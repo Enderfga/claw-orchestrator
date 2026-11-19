@@ -210,6 +210,49 @@ In plugin mode, in `~/.openclaw/openclaw.json`:
 | `sessionTtlMinutes`     | `120`         | Idle sessions are stopped after this long                                                                                                                                                    |
 | `pricingOverrides`      | none          | Per-model rates, USD per 1M tokens: `{"gpt-5.5": {"input": 0, "output": 0, "cached": 0}}` for a flat-rate plan. See [Zeroing a model's pricing](./observability.md#zeroing-a-models-pricing) |
 | `proxy.enabled`         | on            | `false` stops the plugin from registering the multi-model proxy routes on the OpenClaw gateway                                                                                               |
+| `runCompletionWake`     | off           | Wake the agent that started a run when it ends. See [Waking the agent when a run ends](#waking-the-agent-when-a-run-ends)                                                                     |
+
+### Waking the agent when a run ends
+
+An agent that starts a council, fan-out, ultraplan, ultrareview, autoloop or workflow run otherwise learns that the run
+ended only when it next polls the run's status. With `runCompletionWake` on, the plugin records which agent's tool call
+started each run, and when the run reaches `completed`, `failed` or `cancelled` it asks the Gateway to wake that agent's
+main session through `POST /hooks/wake`. The notice names the run, its workflow and its terminal state, and asks the
+agent to read the run's status before acting on it; it never carries run output.
+
+Turn on the Gateway's hook endpoint, with the agents that start runs in its allowlist, and give the plugin the same token:
+
+```jsonc
+{
+  "hooks": {
+    "enabled": true,
+    "token": "<long-random-hook-token>",
+    "allowedAgentIds": ["main", "research"],
+  },
+  "plugins": {
+    "entries": {
+      "claw-orchestrator": {
+        "config": {
+          "runCompletionWake": { "enabled": true, "tokenFile": "/path/to/hooks-token" },
+        },
+      },
+    },
+  },
+}
+```
+
+| Key         | Default                               | Meaning                                                           |
+| ----------- | ------------------------------------- | ----------------------------------------------------------------- |
+| `enabled`   | `false`                               | Turn the wake on                                                  |
+| `url`       | `http://127.0.0.1:18789/hooks/wake`   | The Gateway's wake endpoint                                       |
+| `tokenEnv`  | `OPENCLAW_HOOKS_TOKEN`                | Environment variable of the Gateway process holding the token     |
+| `tokenFile` | unset                                 | File holding the token, read on each send; wins over `tokenEnv`   |
+
+Only runs started by an agent's tool call are attributed; runs started over MCP, the CLI or HTTP send nothing. A
+pending notice is kept in `~/.claw-orchestrator/wake/` until the Gateway accepts it: a refused or unreachable Gateway is
+retried for about three minutes, and what is still pending is sent the next time the plugin starts. The Gateway queues
+a wake for a busy agent and delivers it when the agent's turn ends, but that queue is in memory, so a notice accepted
+just before a Gateway restart can be lost. Keep a periodic status check as the backstop.
 
 ## Next Steps
 

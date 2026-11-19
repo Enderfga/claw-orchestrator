@@ -199,6 +199,7 @@ import {
   resolveForum,
   runForum,
 } from './kernel/forum.js';
+import { RunCompletionWake } from './run-completion-wake.js';
 import { runContract } from './verify/runner.js';
 import { chooseCheckEnv } from './verify/check-env.js';
 import {
@@ -1515,11 +1516,15 @@ export class SessionManager {
   private _ultraappRouter: UltraappRouter | null = null;
   private _ultraappRuntimeMode: 'host' | 'docker' = 'host';
 
+  /** Wakes the agent that started a run when the run ends (opt-in). */
+  private readonly _runCompletionWake: RunCompletionWake;
+
   constructor(config?: Partial<PluginConfig>, logger?: Logger) {
     this.logger = logger || createConsoleLogger('SessionManager');
     // The session forum of this manager, `fm-sessions-<pid>-<start>`: its id now, its files with the first message.
     this._inbox = new InboxManager({ logger: this.logger });
     this._workspaceLocks = new WorkspaceLocks({ logger: this.logger });
+    this._runCompletionWake = new RunCompletionWake(config?.runCompletionWake, this.logger);
     this.pluginConfig = {
       // CLAUDE_BIN is what PersistentClaudeSession already honours when it gets no
       // explicit binary; the manager always passed one, so the variable was dead.
@@ -3671,6 +3676,21 @@ export class SessionManager {
         }),
       );
       this._kernel = kernel;
+      if (this._runCompletionWake.enabled) {
+        kernel.on('kernel-event', ({ runId, event }: { runId: string; event: KernelEvent }) => {
+          if (event.type === 'run_state' && isTerminalRunState(event.state)) {
+            void this._runCompletionWake.onTerminal(runId, { state: event.state, outcome: event.outcome });
+          }
+        });
+        void this._runCompletionWake.sweep((runId) => {
+          const record = loadRun(runId);
+          if (!record) return { exists: false };
+          return {
+            exists: true,
+            terminal: isTerminalRunState(record.state) ? { state: record.state, outcome: record.outcome } : undefined,
+          };
+        });
+      }
     }
     return this._kernel;
   }
@@ -3683,6 +3703,22 @@ export class SessionManager {
     const record = loadRun(name);
     if (!record?.spec || hasInternalNodes(record.spec)) return undefined;
     return record.spec;
+  }
+
+  /**
+   * Every run a caller starts goes through here, so the agent that started it
+   * can be woken when it ends. Runs the kernel starts on its own (subflows) do
+   * not: their parent's notice covers them.
+   */
+  private async _startRun(...args: Parameters<RunKernel['start']>): Promise<RunRecord> {
+    const record = await this.kernel.start(...args);
+    this._runCompletionWake.register(record.runId, record.workflow, () => {
+      const current = loadRun(record.runId);
+      return current && isTerminalRunState(current.state)
+        ? { state: current.state, outcome: current.outcome }
+        : undefined;
+    });
+    return record;
   }
 
   /**
@@ -3703,7 +3739,7 @@ export class SessionManager {
     opts: { runId?: string; cwd?: string; contract?: unknown } = {},
   ): Promise<RunRecord> {
     refuseInternalNodes(spec);
-    return this.kernel.start(spec, opts);
+    return this._startRun(spec, opts);
   }
 
   workflowStatus(runId: string): RunRecord {
@@ -6701,7 +6737,7 @@ export class SessionManager {
   ): Promise<CouncilSession> {
     const runId = `council-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
     const { agents, secrets } = splitAgentSecrets(config.agents);
-    const record = await this.kernel.start(
+    const record = await this._startRun(
       legacyCouncilWorkflow({
         task,
         cwd: config.projectDir,
@@ -6880,7 +6916,7 @@ export class SessionManager {
     }
     const runId = `fanout-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
     const { agents, secrets } = splitAgentSecrets(config.agents);
-    const record = await this.kernel.start(
+    const record = await this._startRun(
       legacyFanoutWorkflow({
         task: config.task,
         cwd: config.projectDir,
@@ -7081,7 +7117,7 @@ export class SessionManager {
     // its permission requests. `opus` goes only to an engine that runs it.
     const engine = defaultEngine();
     const model = opts?.model || defaultModelFor(engine, 'opus');
-    const record = await this.kernel.start(
+    const record = await this._startRun(
       legacyUltraplanWorkflow({
         task,
         cwd,
@@ -7309,7 +7345,7 @@ export class SessionManager {
     // nothing: write-only membership keeps the reviews independent, and the
     // brief goes after the prompt so the persona stays its first line.
     const forum = this._ultraForumConfig(opts?.forum);
-    await this.kernel.start(
+    await this._startRun(
       legacyFanoutWorkflow({
         name: 'ultrareview',
         task: reviewInstruction,
@@ -7792,7 +7828,7 @@ export class SessionManager {
     const { plannerCustomEngine, coderCustomEngine, reviewerCustomEngine, ...persistable } = opts;
     // The forum is the run's, on the spec; the node's config does not repeat it.
     delete persistable.forum;
-    await this.kernel.start(
+    await this._startRun(
       {
         name: 'autoloop',
         cwd: opts.workspace,

@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **The agent that started a run can be woken when the run ends.** An OpenClaw agent that started a council,
+  fan-out, ultraplan, ultrareview, autoloop or workflow run learned that it ended only when it next polled the
+  run's status. With the new `runCompletionWake` plugin setting, the plugin records which agent's tool call
+  started each run and, when the run reaches a terminal state, wakes that agent's main session through the
+  Gateway's `POST /hooks/wake`. The notice names the run, workflow and terminal state, never run output. Pending
+  notices survive an orchestrator restart and are retried until the Gateway accepts them. Off by default; with it
+  off, tool registration is unchanged.
+
 ## [8.1.0] - 2026-12-02
 
 ### Added

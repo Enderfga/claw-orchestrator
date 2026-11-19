@@ -89,6 +89,29 @@
         "propertyNames": {
           "minLength": 1
         }
+      },
+      "runCompletionWake": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Wake the OpenClaw agent that started a run (council, fan-out, autoloop, workflow) when the run ends, through the Gateway's POST /hooks/wake. Needs hooks.enabled and hooks.token on the Gateway, with the agent in hooks.allowedAgentIds. Off by default.",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Turn the wake on."
+          },
+          "url": {
+            "type": "string",
+            "description": "Wake endpoint. Default http://127.0.0.1:18789/hooks/wake."
+          },
+          "tokenEnv": {
+            "type": "string",
+            "description": "Environment variable holding the Gateway hooks token. Default OPENCLAW_HOOKS_TOKEN."
+          },
+          "tokenFile": {
+            "type": "string",
+            "description": "File holding the Gateway hooks token; takes precedence over tokenEnv."
+          }
+        }
       }
     }
   },

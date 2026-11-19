@@ -12,6 +12,7 @@ import type { SwarmSpec } from './swarm.js';
 /** How an MCP server is reached: a process on stdio, streamable HTTP, or the older SSE transport. */
 export type McpTransport = 'stdio' | 'http' | 'sse';
 import { getAliases } from './models.js';
+import type { RunCompletionWakeConfig } from './run-completion-wake.js';
 export type { ModelPricing, ProviderName, ModelDef };
 export {
   getModelPricing,
@@ -1419,6 +1420,8 @@ export interface PluginConfig {
   proxy?: ProxyConfig;
   /** Override or extend model pricing at runtime without a new release. */
   pricingOverrides?: Record<string, Partial<ModelPricing>>;
+  /** Wake the OpenClaw agent that started a run when the run ends. Off by default. */
+  runCompletionWake?: RunCompletionWakeConfig;
 }
 
 export interface ProxyConfig {

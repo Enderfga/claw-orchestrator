@@ -959,6 +959,11 @@ reached (a verifier still runs, to say what state the run left); each node's ses
 own cap, a fan-out's and council's agents too (a fan-out's goal agent runs its child run under it), a
 verifier's fix rounds stop once it is spent, and a goal stops, paused, once it has spent it.
 
+In plugin mode, a run an agent's tool call started can wake that agent when it
+reaches one of the three terminal states, through the Gateway's `/hooks/wake`.
+It is off by default; see
+[Waking the agent when a run ends](./getting-started.md#waking-the-agent-when-a-run-ends).
+
 ## Control
 
 | Action        | Tool               | HTTP                              | CLI                                     |

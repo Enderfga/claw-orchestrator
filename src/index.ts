@@ -46,6 +46,7 @@ import { GOAL_ENGINES, type RunState, type WorkflowSpec } from './kernel/types.j
 import { AUTOLOOP_TIMEOUT_SCHEMA, validateAutoloopTimeoutConfig } from './autoloop/types.js';
 import type { ForumConfig } from './kernel/forum.js';
 import { partialResults, type ToolUpdate } from './turn-stream.js';
+import { withToolCaller } from './run-completion-wake.js';
 
 // ─── Standalone Export ───────────────────────────────────────────────────────
 
@@ -113,7 +114,14 @@ interface AgentToolResult {
 interface PluginAPI {
   pluginConfig: Record<string, unknown>;
   logger: { info(...args: unknown[]): void; error(...args: unknown[]): void; warn(...args: unknown[]): void };
-  registerTool(def: ToolDefinition): void;
+  /**
+   * OpenClaw also accepts a factory, called with the invocation's tool context
+   * (agent id among it) whenever tools are assembled for a turn.
+   */
+  registerTool(
+    def: ToolDefinition | ((ctx: { agentId?: string } | undefined) => ToolDefinition),
+    opts?: { name?: string },
+  ): void;
   on(event: string, handler: (event: Record<string, unknown>, ctx?: unknown) => Promise<void>): void;
   registerHttpRoute(def: {
     path: string;
@@ -259,7 +267,10 @@ export function toolsFor(manager: SessionManager): Map<string, ToolDefinition> {
   plugin.register({
     pluginConfig: {},
     logger: { info: () => {}, warn: () => {}, error: () => {} },
-    registerTool: (def) => tools.set(def.name, def),
+    // With an empty config the run-completion wake is off, so every tool arrives as a plain object.
+    registerTool: (def) => {
+      if (typeof def !== 'function') tools.set(def.name, def);
+    },
     on: () => {},
     registerHttpRoute: () => {},
     registerService: () => {},
@@ -279,6 +290,11 @@ const plugin = {
 
     // Every tool, as registered, for the embedded server's `/tool` route.
     const tools = new Map<string, ToolDefinition>();
+    // With the run-completion wake on, each tool is registered as a factory so
+    // the host's tool context says which agent called it; a run that call starts
+    // is then attributed to that agent. Off, registration is unchanged — hosts
+    // that capture plain tool objects (the MCP shim, tests) never see a factory.
+    const attributeCallers = rawConfig.runCompletionWake?.enabled === true;
     const registerTool = (definition: ToolDefinition): void => {
       const tool: ToolDefinition = {
         ...definition,
@@ -286,7 +302,18 @@ const plugin = {
           normalizeToolResult(await definition.execute(toolCallId, params, signal, onUpdate)),
       };
       tools.set(definition.name, tool);
-      api.registerTool(tool);
+      if (!attributeCallers) {
+        api.registerTool(tool);
+        return;
+      }
+      api.registerTool(
+        (ctx) => ({
+          ...tool,
+          execute: (toolCallId, params, signal, onUpdate) =>
+            withToolCaller({ agentId: ctx?.agentId }, () => tool.execute(toolCallId, params, signal, onUpdate)),
+        }),
+        { name: definition.name },
+      );
     };
 
     // ─── Lazy Init ────────────────────────────────────────────────────────

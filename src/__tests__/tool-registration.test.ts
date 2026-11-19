@@ -713,6 +713,7 @@ describe('openclaw.plugin.json parity', () => {
       sessionTtlMinutes: true,
       proxy: true,
       pricingOverrides: true,
+      runCompletionWake: true,
     };
 
     expect(Object.keys(manifest.configSchema.properties).sort()).toEqual(Object.keys(expected).sort());
