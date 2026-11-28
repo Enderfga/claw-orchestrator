@@ -25,7 +25,18 @@ describe('fan-out output files', () => {
           options.onChunk?.('half a report');
           throw new Error('Timeout waiting for Grok response');
         }
-        if (name.includes('synth')) return { output: 'merged view', events: [] } as never;
+        if (name.includes('synth')) {
+          return {
+            output: 'merged view\n\n<new-forum-post title="DONE: merged">all three agree</new-forum-post>',
+            events: [],
+          } as never;
+        }
+        if (name.endsWith('-agy')) {
+          return {
+            output: 'short <new-forum-post title="FINDING: a.ts:3">off by one</new-forum-post>',
+            events: [],
+          } as never;
+        }
         return { output: name.endsWith('-codex') ? report : 'short', events: [] } as never;
       },
       async stopSession() {},
@@ -57,13 +68,16 @@ describe('fan-out output files', () => {
       expect(byName.codex.outputFile).toBe(path.join(dir, 'codex.md'));
       // Whole, however long.
       expect(fs.readFileSync(byName.codex.outputFile!, 'utf8')).toBe(report);
-      expect(fs.readFileSync(byName.agy.outputFile!, 'utf8')).toBe('short');
+      // A forum block an agent wrote in its answer, posted to the forum, reads as text in the result and the file.
+      expect(byName.agy.output).toBe('short **FINDING: a.ts:3**\n\noff by one');
+      expect(fs.readFileSync(byName.agy.outputFile!, 'utf8')).toBe(byName.agy.output);
       // A timed-out agent's file says so, and holds what it had written.
       expect(byName.slow).toMatchObject({ ok: false, timedOut: true, output: 'half a report' });
       const slow = fs.readFileSync(byName.slow.outputFile!, 'utf8');
       expect(slow).toMatch(/^<!-- failed: timed out after 30 min/);
       expect(slow).toContain('half a report');
       expect(fan.synthesisFile).toBe(path.join(dir, 'synthesis.md'));
+      expect(fan.synthesis).toBe('merged view\n\n**DONE: merged**\n\nall three agree');
       expect(fs.readFileSync(fan.synthesisFile!, 'utf8')).toBe(fan.synthesis);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });

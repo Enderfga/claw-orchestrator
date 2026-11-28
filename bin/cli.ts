@@ -16,10 +16,13 @@ import {
   engineFromFlags,
   sessionBody,
 } from './session-flags.js';
+import { printSendResult, processOutput, streamSessionSend } from './session-send-output.js';
 import { Command } from 'commander';
 import type { GoalArgs } from '../src/kernel/templates/index.js';
 import { createRequire } from 'node:module';
 import * as fs from 'node:fs';
+import * as http from 'node:http';
+import * as https from 'node:https';
 import * as path from 'node:path';
 import * as os from 'node:os';
 
@@ -61,18 +64,56 @@ function getCliVersion(): string {
 
 // ─── HTTP Client ─────────────────────────────────────────────────────────────
 
+/**
+ * One request to the server: its status and body. Not `fetch`: Node's fetch
+ * gives up on a response whose headers take more than five minutes to come, and
+ * a send is answered when its turn ends, however long that is. The CLI waits as
+ * long as the server takes.
+ */
+function request(
+  url: string,
+  method: string,
+  headers: Record<string, string>,
+  body?: string,
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const lib = u.protocol === 'https:' ? https : http;
+    const req = lib.request(
+      u,
+      { method, headers: body === undefined ? headers : { ...headers, 'Content-Length': Buffer.byteLength(body) } },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }));
+        res.on('error', reject);
+      },
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+/** Errors that mean nothing answers at the server's address. */
+const NO_SERVER = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'EADDRNOTAVAIL']);
+
 async function api(path: string, method = 'GET', body?: unknown): Promise<Record<string, unknown>> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   const token = getAuthToken();
   if (token) headers.Authorization = `Bearer ${token}`;
-  const opts: RequestInit = { method, headers };
-  if (body) opts.body = JSON.stringify(body);
+  const base = getBaseUrl();
+  let resp: { status: number; text: string };
   try {
-    const base = getBaseUrl();
-    const resp = await fetch(`${base}${path}`, opts);
-    return (await resp.json()) as Record<string, unknown>;
+    resp = await request(`${base}${path}`, method, headers, body === undefined ? undefined : JSON.stringify(body));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code && NO_SERVER.has(code)) return { ok: false, error: `Cannot connect to ${base} — is the plugin running?` };
+    return { ok: false, error: `The request to ${base}${path} failed: ${(err as Error).message}` };
+  }
+  try {
+    return JSON.parse(resp.text) as Record<string, unknown>;
   } catch {
-    return { ok: false, error: `Cannot connect to ${getBaseUrl()} — is the plugin running?` };
+    return { ok: false, error: `${base}${path} answered HTTP ${resp.status} with no JSON` };
   }
 }
 
@@ -202,9 +243,9 @@ addSessionFlags(
     program
       .command('session-start [name]')
       .description(
-        'Start a persistent coding session on any engine: -e <engine> or --claude / --codex / --codex-app / --agy / --grok / --cursor / --opencode / --acp <preset> / --custom <preset>. Without one, the configured default engine (`clawo config`; Claude Code out of the box)',
+        'Start a persistent coding session on any engine: -e <engine> or --claude / --codex / --codex-app / --agy / --grok / --cursor / --opencode / --acp <preset> / --a2a <preset|url> / --custom <preset>. Without one, the configured default engine (`clawo config`; Claude Code out of the box)',
       )
-      .option('-e, --engine <engine>', 'Engine: claude, codex, codex-app, agy, grok, opencode, acp, or custom'),
+      .option('-e, --engine <engine>', 'Engine: claude, codex, codex-app, agy, grok, opencode, acp, a2a, or custom'),
   ),
 ).action(async (name, opts) => {
   let body: Record<string, unknown>;
@@ -235,9 +276,10 @@ program
     [],
   )
   .option('-t, --timeout <ms>', 'Timeout', '300000')
-  // Kept so scripts that pass it still parse: /session/send answers when the
-  // turn ends and has no streamed form.
-  .option('-s, --stream', 'No effect: the reply arrives when the turn ends')
+  .option(
+    '-s, --stream',
+    'Print the reply as it is written: text on stdout, tool activity and the executor on stderr (with --json, one JSON line per event)',
+  )
   .option('--json', 'Print the whole result as JSON')
   .action(async (name, messageArg, opts) => {
     const message = opts.messageFile ? fs.readFileSync(opts.messageFile, 'utf-8') : messageArg;
@@ -245,7 +287,7 @@ program
       fail('give a message, or --message-file');
       return;
     }
-    const result = await api('/session/send', 'POST', {
+    const body = {
       name,
       message,
       effort: opts.effort,
@@ -253,13 +295,20 @@ program
       ...(opts.model ? { model: opts.model } : {}),
       ...(opts.image.length ? { images: (opts.image as string[]).map((p) => path.resolve(p)) } : {}),
       timeout: parseInt(opts.timeout),
-    });
-    if (opts.json) {
-      console.log(JSON.stringify(result));
-      if (!result.ok) process.exitCode = 1;
-    } else if (result.ok) {
-      console.log(result.output);
-    } else fail(result.error);
+    };
+    if (opts.stream) {
+      const token = getAuthToken();
+      process.exitCode = await streamSessionSend(
+        `${getBaseUrl()}/session/send`,
+        token ? { Authorization: `Bearer ${token}` } : {},
+        body,
+        { json: opts.json },
+        processOutput(),
+      );
+      return;
+    }
+    // An orchestrated session's work goes on stderr, so stdout stays the answer.
+    process.exitCode = printSendResult(await api('/session/send', 'POST', body), { json: opts.json }, processOutput());
   });
 
 program
@@ -343,7 +392,9 @@ program
       console.log(
         p.acp
           ? `    use:   clawo session-start my-session -e acp --acp-agent ${p.id}`
-          : `    use:   clawo session-start my-session -e custom --custom-engine ${p.id}`,
+          : p.a2a
+            ? `    use:   clawo session-start my-session --a2a ${p.id}`
+            : `    use:   clawo session-start my-session -e custom --custom-engine ${p.id}`,
       );
       console.log('');
     }
@@ -582,6 +633,63 @@ program
       console.log(`${u.engine} — unavailable: ${u.reason}`);
     }
     if (!quotas.length && !((r.unavailable as unknown[]) ?? []).length) console.log('No engine has a quota reader.');
+  });
+
+program
+  .command('capabilities [engine]')
+  .description(
+    "What each engine can do and how — the engine's own way, or clawo's fallback — read from the engine wrappers",
+  )
+  .option('--session <name>', 'What this live session can do')
+  .option('--json', 'Print the whole result as JSON')
+  .action(async (engine: string | undefined, opts) => {
+    const r = await callTool('engine_capabilities', {
+      ...(engine ? { engine } : {}),
+      ...(opts.session ? { name: opts.session } : {}),
+    });
+    if (!r) return;
+    if (opts.json) return console.log(JSON.stringify(r));
+    const yes = (b: unknown) => (b ? 'yes' : 'no');
+    // An ACP agent described without a live session: what it adds to stdio is in its own mcpCapabilities.
+    const mcpLine = (c: Record<string, unknown>): string => {
+      const t = (c.mcpServers as string[] | undefined) ?? [];
+      if (!t.length) return 'no';
+      return c.engine === 'acp' && c.source === 'engine'
+        ? `${t.join(', ')}, and what the agent declares`
+        : t.join(', ');
+    };
+    for (const c of (r.engines ?? []) as Array<Record<string, unknown>>) {
+      const title = [
+        String(c.engine),
+        c.variant ? `(${String(c.variant)})` : '',
+        c.version ? String(c.version) : '',
+        c.session ? `— session ${String(c.session)}` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const rewind = (c.rewind as string[] | undefined)?.length ? (c.rewind as string[]).join(', ') : 'no';
+      const rows: Array<[string, string]> = [
+        ['conversation', yes(c.conversation)],
+        ['commands', `${String(c.commands)}${c.commandList ? ', listed' : ''}`],
+        ['quota', yes(c.quota)],
+        ['aside', String(c.aside)],
+        ['rewind', rewind],
+        ['compact', String(c.compact)],
+        ['structured output', String(c.structuredOutput)],
+        ['plan per send', String(c.plan)],
+        ['model per send', yes(c.perSendModel)],
+        ['live switch', `model ${yes(c.liveModelSwitch)}, effort ${yes(c.liveEffortSwitch)}`],
+        ['images', yes(c.images)],
+        ['native goal', yes(c.nativeGoal)],
+        ['mid-turn steering', yes(c.midTurnSteering)],
+        ['resume / fork', `${yes(c.resume)} / ${yes(c.fork)}`],
+        ['read-only', c.readOnly ? String(c.readOnly) : 'refused or not enforced'],
+        ['context breakdown', yes(c.contextBreakdown)],
+        ['MCP servers', mcpLine(c)],
+      ];
+      console.log(title);
+      for (const [k, v] of rows) console.log(`  ${k.padEnd(18)} ${v}`);
+    }
   });
 
 program
@@ -829,10 +937,12 @@ program
         const g = node.kind === 'goal' ? (node.data as Record<string, unknown> | undefined) : undefined;
         if (g) {
           const err = g.lastError as { code?: string; message?: string } | undefined;
+          const moves = (g.failovers as Array<{ from: string; to: string; at: string }> | undefined) ?? [];
           console.log(
             `    goal ${String(g.status)}  ${String(g.tokensUsed)} tokens  ${String(g.timeUsedSeconds)}s  ` +
               `resumes ${String(g.resumes)}  thread ${String(g.threadId)}` +
-              (err ? `\n    last error: ${err.code ?? err.message}` : ''),
+              (err ? `\n    last error: ${err.code ?? err.message}` : '') +
+              moves.map((m) => `\n    usage limit: ${m.from} -> ${m.to} at ${m.at}`).join(''),
           );
         }
       }
@@ -892,12 +1002,13 @@ program
 
 // ─── solve / fanout — start a built-in workflow from the terminal ───────────
 
-type AgentBindingArg = { name: string; engine?: string; model?: string; acpAgent?: string };
+type AgentBindingArg = { name: string; engine?: string; model?: string; acpAgent?: string; a2aAgent?: string };
 
 /**
  * `claude`, `codex:gpt-6.1-sol` → an agent binding. Names are made unique. For
- * `acp` the part after the colon names the agent rather than a model —
- * `acp:kimi-code` — because an ACP agent picks its own model.
+ * `acp` and `a2a` the part after the colon names the agent rather than a model —
+ * `acp:kimi-code`, `a2a:https://agent.example.com` — because such an agent picks
+ * its own model.
  */
 function parseAgentList(list: string, seen = new Map<string, number>()): AgentBindingArg[] {
   return list
@@ -909,8 +1020,11 @@ function parseAgentList(list: string, seen = new Map<string, number>()): AgentBi
       const engine = i === -1 ? item : item.slice(0, i);
       const rest = i === -1 ? undefined : item.slice(i + 1) || undefined;
       const acpAgent = engine === 'acp' ? rest : undefined;
-      const model = engine === 'acp' ? undefined : rest;
-      const base = acpAgent ?? engine;
+      const a2aAgent = engine === 'a2a' ? rest : undefined;
+      const model = engine === 'acp' || engine === 'a2a' ? undefined : rest;
+      // An agent given by URL is named after its host.
+      const a2aName = a2aAgent && /^https?:\/\//i.test(a2aAgent) ? new URL(a2aAgent).host.replace(/:/g, '-') : a2aAgent;
+      const base = acpAgent ?? a2aName ?? engine;
       const n = (seen.get(base) ?? 0) + 1;
       seen.set(base, n);
       return {
@@ -918,6 +1032,7 @@ function parseAgentList(list: string, seen = new Map<string, number>()): AgentBi
         engine,
         ...(model ? { model } : {}),
         ...(acpAgent ? { acpAgent } : {}),
+        ...(a2aAgent ? { a2aAgent } : {}),
       };
     });
 }
@@ -937,6 +1052,11 @@ async function enginesKnown(agents: AgentBindingArg[]): Promise<boolean> {
   }
   if (agents.some((a) => a.engine === 'acp' && !a.acpAgent)) {
     console.error('Error: engine acp needs the agent: write acp:<preset>, e.g. acp:kimi-code (see `clawo engines`)');
+    process.exitCode = 1;
+    return false;
+  }
+  if (agents.some((a) => a.engine === 'a2a' && !a.a2aAgent)) {
+    console.error('Error: engine a2a needs the agent: write a2a:<preset|url>, e.g. a2a:https://agent.example.com');
     process.exitCode = 1;
     return false;
   }
@@ -1208,6 +1328,7 @@ addAgentFlags(
     ...(picked.engine ? { engine: picked.engine } : {}),
     ...(fromE?.model ? { model: fromE.model } : {}),
     ...((picked.acpAgent ?? fromE?.acpAgent) ? { acpAgent: picked.acpAgent ?? fromE?.acpAgent } : {}),
+    ...((picked.a2aAgent ?? fromE?.a2aAgent) ? { a2aAgent: picked.a2aAgent ?? fromE?.a2aAgent } : {}),
     ...fields,
   };
   // Scouts default to the implementer, less what an agent of a fan-out has no field for.
@@ -1239,7 +1360,7 @@ addAgentFlags(
     .argument('<task>', 'The prompt every agent gets')
     .option(
       '-e, --engines <list>',
-      'Comma-separated agents, engine[:model] each; acp:<preset> for an ACP agent (default: the configured default engine and codex)',
+      'Comma-separated agents, engine[:model] each; acp:<preset> for an ACP agent, a2a:<preset|url> for an A2A agent (default: the configured default engine and codex)',
     )
     .option('--claude', 'Add a Claude Code agent')
     .option('--codex', 'Add a Codex agent')
@@ -1248,6 +1369,7 @@ addAgentFlags(
     .option('--grok', 'Add a Grok agent')
     .option('--opencode', 'Add an OpenCode agent')
     .option('--acp <preset>', 'Add an ACP agent (repeatable)', collect, [])
+    .option('--a2a <agent>', 'Add an A2A agent, a preset id or its URL (repeatable)', collect, [])
     .option('--max-budget <usd>', 'Spend cap for the whole run in USD; it fails when reached')
     .option('-s, --synthesize', 'Merge the answers in a final pass (needs two or more agents)')
     .option(
@@ -1255,6 +1377,10 @@ addAgentFlags(
       "Give the agents a shared forum: they post findings and ASKs and read each other's while they work (read-only agents post through their reply)",
     )
     .option('--agent-timeout <minutes>', 'How long each agent may run (default 30)')
+    .option(
+      '--workspace-lock <mode>',
+      'serialize (default): writable agents in one directory take turns; off: they run in parallel too',
+    )
     .option('-c, --check <command>', 'Acceptance check the runtime runs afterwards (repeatable)', collect, [])
     .option('--contract <file>', 'Acceptance contract JSON file (merged with --check)')
     .option(
@@ -1280,6 +1406,7 @@ addAgentFlags(
       (e) => opts[e.replace(/-([a-z])/g, (_: string, c: string) => c.toUpperCase())],
     ),
     ...(opts.acp as string[]).map((p) => `acp:${p}`),
+    ...(opts.a2a as string[]).map((p) => `a2a:${p}`),
   ];
   if (picks.length === 0) {
     const { defaultEngine } = await import('../src/clawo-config.js');
@@ -1303,6 +1430,7 @@ addAgentFlags(
     agentTimeoutMs,
     ...(opts.maxBudget ? { maxBudgetUsd: parseFloat(opts.maxBudget) } : {}),
     ...(opts.forum ? { forum: true } : {}),
+    ...(opts.workspaceLock ? { workspaceLock: opts.workspaceLock as 'serialize' | 'off' } : {}),
   });
   const runId = await startWorkflow(spec, cwd, buildContract(opts.check, opts.contract, undefined, opts), opts);
   if (!runId || !opts.wait || opts.json) return;
@@ -1350,6 +1478,12 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
     '--native-goal',
     "Run the engine's own goal loop instead of clawo's turn loop: agy, grok, cursor and OpenCode 2 have one (Claude Code and Codex run their own either way)",
   )
+  .option(
+    '--fallback <engine>',
+    'An engine the goal goes on on when it stops on a usage limit, e.g. codex, agy:gemini-4-neon, acp:<preset>; repeatable, tried in order',
+    collect,
+    [],
+  )
   .option('--goal-timeout <minutes>', 'Wall-clock budget for one goal pass (default: none)')
   .option('-c, --check <command>', 'Acceptance check the runtime runs after the goal (repeatable)', collect, [])
   .option('--check-timeout <minutes>', 'Timeout for each --check (default 10)')
@@ -1382,8 +1516,9 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
     const { GOAL_OBJECTIVE_MAX_CHARS } = await import('../src/kernel/nodes/goal.js');
     let engine: string | undefined;
     let acpAgent: string | undefined;
+    let a2aAgent: string | undefined;
     try {
-      ({ engine, acpAgent } = engineFromFlags(opts));
+      ({ engine, acpAgent, a2aAgent } = engineFromFlags(opts));
     } catch (err) {
       fail((err as Error).message);
       return;
@@ -1391,7 +1526,7 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
     // With none given the goal carries no engine, and the server gives it the
     // configured default when the run starts (refused there if no goal runs on it).
     if (engine === 'codex-app') engine = 'codex';
-    const goalEngines = ['claude', 'codex', 'agy', 'grok', 'opencode', 'cursor', 'acp'];
+    const goalEngines = ['claude', 'codex', 'agy', 'grok', 'opencode', 'cursor', 'acp', 'a2a'];
     if (engine !== undefined && !goalEngines.includes(engine)) {
       console.error(`Error: a goal runs on ${goalEngines.join(', ')}, not ${engine}`);
       process.exitCode = 1;
@@ -1420,6 +1555,7 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
       contract: contract as never,
       engine: engine as GoalArgs['engine'],
       ...(acpAgent ? { acpAgent } : {}),
+      ...(a2aAgent ? { a2aAgent } : {}),
       model: opts.model,
       effort: opts.effort,
       sandboxMode: opts.sandbox,
@@ -1428,6 +1564,7 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
       threadId: opts.thread,
       tokenBudget: opts.tokenBudget ? parseInt(opts.tokenBudget, 10) : undefined,
       ...(opts.nativeGoal ? { nativeGoal: true } : {}),
+      ...(opts.fallback.length ? { fallbackEngines: opts.fallback as string[] } : {}),
       goalTimeoutMs: minutes(opts.goalTimeout),
       maxRepairs: Math.max(0, parseInt(opts.maxRepairs, 10) || 0),
       ...(opts.isolate ? { isolation: 'worktree' as const } : {}),

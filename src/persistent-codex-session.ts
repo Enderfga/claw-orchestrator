@@ -59,6 +59,7 @@ import { BaseOneShotSession } from './base-oneshot-session.js';
 import { getModelPricing } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { codexConfigArgs, codexFeatureArgs } from './codex-config.js';
+import { McpSecretFiles, codexMcp, refuseConfiguredMcpNames } from './mcp-servers.js';
 import { CodexAppClient, withCodexAppClient } from './codex-app-client.js';
 import {
   CODEX_INIT_PROMPT,
@@ -160,6 +161,19 @@ export class PersistentCodexSession extends BaseOneShotSession {
   readonly commandStyle = 'rpc' as const;
   /** Each turn is its own process, so `--model` can be this turn's alone. */
   readonly perSendModel = true;
+  /** A `plan` send is asked for a plan only, in its message. */
+  readonly planPerSend = true;
+  /** The session's MCP server secrets, kept off the command line; removed at stop. */
+  private readonly _mcpSecrets = new McpSecretFiles();
+  /** The variables a turn's process needs for the session's MCP servers. */
+  private _mcpEnv: Record<string, string> = {};
+  /** `--output-schema`: the last message is the schema-shaped JSON. */
+  readonly nativeJsonSchema = true;
+  /** `codex exec fork <thread>` on the first send. */
+  readonly forksConversation = true;
+  /** `thread/revert` drops turns; the files stay as they are. */
+  readonly rewindTargets = ['turns'] as const;
+  readonly readOnlyMode = 'Codex sandbox (--sandbox read-only)';
 
   /**
    * Captured from the first `thread.started` event. Each subsequent send()
@@ -261,11 +275,21 @@ export class PersistentCodexSession extends BaseOneShotSession {
     return this.codexThreadId;
   }
 
-  /** Refuses a `codexConfig`, `codexFeatures` or `turnCommand` codex would not take before any turn runs. */
+  /**
+   * Refuses a `codexConfig`, `codexFeatures` or `turnCommand` codex would not
+   * take, and an MCP server named like one of Codex's own configuration, before
+   * any turn runs.
+   */
   override async start(): Promise<this> {
     codexConfigArgs(this.options.codexConfig);
     codexFeatureArgs(this.options.codexFeatures);
     codexTurnCommand(this.options.turnCommand);
+    await refuseConfiguredMcpNames('codex', this.options.mcpServers, {
+      bin: this.engineBin,
+      cwd: this.options.cwd,
+      launcher: this.options.launcher,
+      codexProfile: this.options.codexProfile,
+    });
     return super.start();
   }
 
@@ -460,7 +484,11 @@ export class PersistentCodexSession extends BaseOneShotSession {
     args.push(...this._reasoningEffortArgs(turn.effort));
     // The caller's config overrides and feature switches, on every turn: like
     // the sandbox, nothing says a resumed thread keeps them. Keys the wrapper
-    // sets itself were refused in start().
+    // sets itself were refused in start(). The session's MCP servers go first,
+    // so a caller's own `mcp_servers.*` override wins over them.
+    const mcp = codexMcp(this.options.mcpServers, sandbox === 'read-only', this._mcpSecrets);
+    args.push(...mcp.args);
+    this._mcpEnv = mcp.env;
     args.push(...codexConfigArgs(this.options.codexConfig));
     args.push(...codexFeatureArgs(this.options.codexFeatures));
     // `--profile` is rejected by `codex exec resume` and `fork` (like
@@ -569,6 +597,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
       let stdoutBuf = '';
       let stderr = '';
       let assistantText = '';
+      // Tool items reported as they started (`item.started`); their `item.completed` ends them.
+      const startedTools = new Set<string>();
       let lastUsage: CodexTurnCompleted['usage'] | undefined;
       let turnError: string | undefined;
       let settled = false;
@@ -576,7 +606,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
       const proc = spawnEngine(this.engineBin, args, {
         launcher: this.options.launcher,
         cwd: this.options.cwd,
-        env: { ...process.env },
+        env: { ...process.env, ...this._mcpEnv },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       this.currentProc = proc;
@@ -622,6 +652,21 @@ export class PersistentCodexSession extends BaseOneShotSession {
             }
             break;
           }
+          case 'item.started': {
+            // A command or other tool item starting: reported while it runs. Text, reasoning
+            // and plan items are reported when they complete.
+            const it = event as { item?: { id?: string; type?: string } };
+            const itemType = it.item?.type;
+            if (it.item?.id && itemType && !['agent_message', 'reasoning', 'todo_list'].includes(itemType)) {
+              startedTools.add(it.item.id);
+              try {
+                options.callbacks?.onToolUse?.(event);
+              } catch {
+                // User callback errors are not fatal.
+              }
+            }
+            break;
+          }
           case 'item.completed': {
             const it = event as CodexItemCompleted;
             const itemType = it.item?.type;
@@ -650,8 +695,16 @@ export class PersistentCodexSession extends BaseOneShotSession {
               ) {
                 this._stats.toolErrors++;
               }
+              // An item with no `item.started` (a file change, say) starts and ends here.
+              if (!it.item.id || !startedTools.has(it.item.id)) {
+                try {
+                  options.callbacks?.onToolUse?.(event);
+                } catch {
+                  // Same swallow rule.
+                }
+              }
               try {
-                options.callbacks?.onToolUse?.(event);
+                options.callbacks?.onToolResult?.(event);
               } catch {
                 // Same swallow rule.
               }
@@ -895,13 +948,31 @@ export class PersistentCodexSession extends BaseOneShotSession {
 
   // ── The short-lived app-server ─────────────────────────────────────────
 
+  override stop(): void {
+    super.stop();
+    this._mcpSecrets.dispose();
+  }
+
   /** Spawn options for a short-lived app-server that sees what this session's turns see. */
-  codexClientOptions(): { bin: string; cwd?: string; launcher?: readonly string[]; args: string[] } {
+  codexClientOptions(): {
+    bin: string;
+    cwd?: string;
+    launcher?: readonly string[];
+    args: string[];
+    env: Record<string, string>;
+  } {
+    const mcp = codexMcp(
+      this.options.mcpServers,
+      (this.options.sandboxMode || 'workspace-write') === 'read-only',
+      this._mcpSecrets,
+    );
     return {
       bin: this.engineBin,
       cwd: this.options.cwd,
       launcher: this.options.launcher,
+      env: mcp.env,
       args: [
+        ...mcp.args,
         ...codexConfigArgs(this.options.codexConfig),
         ...codexFeatureArgs(this.options.codexFeatures),
         ...this._reasoningEffortArgs(),

@@ -221,7 +221,9 @@ function preparePlannerCall(call: PlannerToolCall, iter: number): PreparedPlanne
           // Omit the rejected value — it is Planner-controlled and may be hostile.
           throw new Error(`spawn_subagents ${field} has unknown engine`);
         }
-        if (value === 'acp') throw new Error(`spawn_subagents ${field} 'acp' is not supported by Autoloop`);
+        if (value === 'acp' || value === 'a2a') {
+          throw new Error(`spawn_subagents ${field} '${value}' is not supported by Autoloop`);
+        }
       }
       for (const field of ['coder_model', 'reviewer_model'] as const) {
         const value = raw[field];

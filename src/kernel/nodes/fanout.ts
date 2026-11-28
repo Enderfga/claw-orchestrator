@@ -31,6 +31,7 @@ import {
   unreadFor,
 } from '../forum.js';
 import { openAsksNote, postHandover } from '../handover.js';
+import { replyBlocksAsText } from '../projections.js';
 import type { GoalNodeData } from './goal.js';
 import { loadRun, runDir } from '../store.js';
 import { sanitizeCwd } from '../../validation.js';
@@ -194,12 +195,14 @@ function writeOutputs(
       return undefined;
     }
   };
+  // The forum blocks in an answer were posted to the run's forum; in the file they read as text.
   for (const r of results) {
-    const text = r.ok ? r.output : `<!-- failed: ${r.error ?? 'unknown error'} -->\n\n${r.output}`;
+    const output = replyBlocksAsText(r.output);
+    const text = r.ok ? output : `<!-- failed: ${r.error ?? 'unknown error'} -->\n\n${output}`;
     const file = write(r.agent, text);
     if (file) r.outputFile = file;
   }
-  return synthesis ? write('synthesis', synthesis) : undefined;
+  return synthesis ? write('synthesis', replyBlocksAsText(synthesis)) : undefined;
 }
 
 /**
@@ -242,6 +245,7 @@ async function runGoalAgent(
         // Stamped and checked at start (`validateSpec`): one of the goal engines.
         engine: a.engine as GoalNode['engine'],
         ...(a.acpAgent ? { acpAgent: a.acpAgent } : {}),
+        ...(a.a2aAgent ? { a2aAgent: a.a2aAgent } : {}),
         cwd,
         ...(a.model ? { model: a.model } : {}),
         ...(a.effort ? { effort: a.effort } : {}),
@@ -250,6 +254,10 @@ async function runGoalAgent(
         ...(a.capacityRetry ? { capacityRetry: a.capacityRetry } : {}),
         ...(a.stallMs ? { stallMs: a.stallMs } : {}),
         ...(a.timeoutMs ? { timeoutMs: a.timeoutMs } : {}),
+        ...(a.fallbackEngines?.length ? { fallbackEngines: a.fallbackEngines } : {}),
+        ...(spec.workspaceLock ? { workspaceLock: spec.workspaceLock } : {}),
+        // A writing goal waits for the agents ahead of it in its workspace for as long as the fan-out may run.
+        ...(ctx.timeoutMs ? { workspaceLockTimeoutMs: ctx.timeoutMs } : {}),
       };
       record = await kernel.start(
         { name: `${ctx.record.spec.name}/${spec.id}/${a.name}`, cwd, nodes: [goal] },
@@ -334,12 +342,14 @@ async function runTurnAgents(
         model: a.model,
         effort: a.effort,
         acpAgent: a.acpAgent,
+        a2aAgent: a.a2aAgent,
         prompt: a.prompt,
         persona: a.persona,
         cwd: a.cwd,
         baseUrl: a.baseUrl,
         permissionMode: a.permissionMode as never,
         sandboxMode: a.sandboxMode,
+        ...(a.fallbackEngines?.length ? { fallbackEngines: a.fallbackEngines } : {}),
         // Credentials never travel in the spec; they arrive through the
         // in-memory side channel keyed by agent name.
         customEngine: customEngines[a.name] as never,
@@ -348,8 +358,12 @@ async function runTurnAgents(
       synthesisEngine: spec.synthesisEngine,
       synthesisModel: spec.synthesisModel,
       synthesisAcpAgent: spec.synthesisAcpAgent,
+      synthesisA2aAgent: spec.synthesisA2aAgent,
       synthesisPermissionMode: spec.synthesisPermissionMode as never,
       maxTurnsPerAgent: spec.maxTurnsPerAgent,
+      ...(spec.workspaceLock ? { workspaceLock: spec.workspaceLock } : {}),
+      // A writing agent waits for the agents ahead of it, goals included, for as long as the node may run.
+      ...(ctx.timeoutMs ? { workspaceLockTimeoutMs: ctx.timeoutMs } : {}),
       // The node's per-agent cap, held to what is left of the run's.
       maxBudgetUsd: minDefined(spec.maxBudgetUsd, ctx.budgetUsd),
       agentTimeoutMs: spec.agentTimeoutMs ?? spec.timeoutMs,

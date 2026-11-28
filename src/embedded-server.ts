@@ -36,6 +36,9 @@ import { handleChatCompletion } from './openai-compat.js';
 import { getModelList } from './models.js';
 import { groupRunOutcomes, readRunOutcomes, type RunOutcomeGrouping } from './run-ledger.js';
 import { MAX_UPLOAD_BODY_BYTES } from './ultraapp/files.js';
+import { streamSend, wantsEventStream } from './turn-stream.js';
+import { A2A_MAX_BODY_BYTES, A2aServer, serveAgentCard, writeRpcError } from './a2a/server.js';
+import { A2A_ERROR, A2A_RPC_PATH, AGENT_CARD_PATH } from './a2a/protocol.js';
 
 import {
   DEFAULT_SERVER_PORT,
@@ -100,8 +103,8 @@ function autoloopErrorStatus(error: unknown): number {
 // dispatches it to `PersistentCustomSession` and spawns `bin`. A per-route
 // guard is only ever as good as the memory of whoever adds the next route.
 // `acpAgent` is the same thing for the `acp` engine: an inline config names the
-// command to run.
-const CUSTOM_ENGINE_KEY = /(custom_?engines?|acp_?agents?)$/i;
+// command to run. `a2aAgent` names a URL and the variable whose value is sent to it.
+const CUSTOM_ENGINE_KEY = /(custom_?engines?|acp_?agents?|a2a_?agents?)$/i;
 
 /**
  * The routes a GET (or HEAD) may reach: reads that change nothing. Every other
@@ -195,19 +198,28 @@ function findCustomEngineKey(value: unknown, depth = 0, trail = ''): string | nu
  */
 function isInlineCustomEngine(value: unknown): boolean {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const cfg = value as { bin?: unknown; binEnv?: unknown; command?: unknown; commandEnv?: unknown };
+  const cfg = value as {
+    bin?: unknown;
+    binEnv?: unknown;
+    command?: unknown;
+    commandEnv?: unknown;
+    url?: unknown;
+    tokenEnv?: unknown;
+  };
   return (
     typeof cfg.bin === 'string' ||
     typeof cfg.binEnv === 'string' ||
     typeof cfg.command === 'string' ||
-    typeof cfg.commandEnv === 'string'
+    typeof cfg.commandEnv === 'string' ||
+    typeof cfg.url === 'string' ||
+    typeof cfg.tokenEnv === 'string'
   );
 }
 
 function rejectCustomEngineOverHttp(body: unknown): string | null {
   const key = findCustomEngineKey(body);
   if (!key) return null;
-  return `${key} may not be given as an inline config over HTTP: it names an executable and its arguments, so it is accepted only from a local caller (MCP tool / SessionManager API). Pass the id of a bundled engine preset instead, or use a built-in engine.`;
+  return `${key} may not be given as an inline config over HTTP: it names an executable and its arguments, or a credential to send, so it is accepted only from a local caller (MCP tool / SessionManager API). Pass the id of a bundled engine preset instead (for an A2A agent, its URL), or use a built-in engine.`;
 }
 
 /**
@@ -349,6 +361,7 @@ export class EmbeddedServer {
   private host: string;
 
   private tools: ReadonlyMap<string, HttpTool> = new Map();
+  private a2a?: A2aServer;
 
   /** The plugin's tools, for `GET /tool` and `POST /tool/<name>`. */
   setTools(tools: ReadonlyMap<string, HttpTool>): void {
@@ -645,6 +658,17 @@ export class EmbeddedServer {
       return;
     }
 
+    // The A2A agent card is how a client learns which token to send, so it is
+    // read without one; it holds no session or run data.
+    if (path === AGENT_CARD_PATH) {
+      serveAgentCard(req, res, {
+        auth: !!this.authToken,
+        version: this.manager.getVersion(),
+        fallbackHost: `${this.host}:${this.port}`,
+      });
+      return;
+    }
+
     // Auth: accept Bearer header, `clawo_auth` cookie, or `?token=` query.
     // We re-read ~/.openclaw/server-token PER REQUEST (64-byte read, kernel
     // page cache, microseconds). Necessary because another clawo instance
@@ -729,9 +753,15 @@ export class EmbeddedServer {
         res.end(JSON.stringify({ ok: false, error: 'Content-Type must be application/json' }));
         return;
       }
-      // An ultraapp upload carries the file itself, base64 inside JSON, so that
-      // one route is sized to the upload limit; every other body stays small.
-      const bodyLimit = /^\/ultraapp\/[^/]+\/files$/.test(path) ? MAX_UPLOAD_BODY_BYTES : MAX_BODY_SIZE;
+      // An ultraapp upload carries the file itself, base64 inside JSON, and an A2A
+      // message may carry an image the same way, so those routes are sized to
+      // their limits; every other body stays small.
+      const bodyLimit =
+        path === A2A_RPC_PATH
+          ? A2A_MAX_BODY_BYTES
+          : /^\/ultraapp\/[^/]+\/files$/.test(path)
+            ? MAX_UPLOAD_BODY_BYTES
+            : MAX_BODY_SIZE;
       let body = '';
       let aborted = false;
       req.on('data', (chunk) => {
@@ -739,6 +769,12 @@ export class EmbeddedServer {
         body += chunk;
         if (body.length > bodyLimit) {
           aborted = true;
+          body = '';
+          if (path === A2A_RPC_PATH) {
+            // An A2A client reads a JSON-RPC error; the rest of the body is read and dropped so it can.
+            writeRpcError(res, null, A2A_ERROR.InvalidRequest, `the request is over ${bodyLimit} bytes`);
+            return;
+          }
           res.writeHead(413, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'Payload too large' }));
           req.destroy();
@@ -750,6 +786,10 @@ export class EmbeddedServer {
         try {
           parsed = JSON.parse(body || '{}');
         } catch {
+          if (path === A2A_RPC_PATH) {
+            writeRpcError(res, null, A2A_ERROR.ParseError, 'Invalid JSON');
+            return;
+          }
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'Invalid JSON' }));
           return;
@@ -773,11 +813,16 @@ export class EmbeddedServer {
         res.writeHead(status, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(data));
       };
+      // A field of a read route: a GET has no body, so its query string carries the
+      // fields; on a POST the body's value wins over the query string's.
+      const pick = (key: string): string | undefined =>
+        (body[key] as string | undefined) ?? query.get(key) ?? undefined;
 
       // Every body, before any route sees it. See rejectCustomEngineOverHttp.
       const customEngineRejection = rejectCustomEngineOverHttp(body);
       if (customEngineRejection) {
-        json(400, { ok: false, error: customEngineRejection });
+        if (path === A2A_RPC_PATH) writeRpcError(res, body, A2A_ERROR.InvalidParams, customEngineRejection);
+        else json(400, { ok: false, error: customEngineRejection });
         return;
       }
 
@@ -791,14 +836,33 @@ export class EmbeddedServer {
       }
 
       if (path === '/session/send') {
-        const result = await this.manager.sendMessage(body.name as string, body.message as string, {
+        const sendOptions = {
           effort: body.effort as EffortLevel | undefined,
           plan: body.plan as boolean | undefined,
           images: body.images as string[] | undefined,
           model: body.model as string | undefined,
           timeout: body.timeout as number | undefined,
-        });
-        json(200, { ok: true, ...result });
+        };
+        // Streamed: Server-Sent Events as the turn runs, ending with the `result` the
+        // plain form answers with (or `error`). A client that disconnects does not stop
+        // the turn: it runs to its end and lands in the session as any turn does.
+        if (wantsEventStream(body, headers.accept)) {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+          });
+          res.flushHeaders();
+          const send = sseSender(res);
+          await streamSend(send, (callbacks) =>
+            this.manager.sendMessage(body.name as string, body.message as string, { ...sendOptions, ...callbacks }),
+          );
+          if (!res.writableEnded && !res.destroyed) res.end();
+          return;
+        }
+        const result = await this.manager.sendMessage(body.name as string, body.message as string, sendOptions);
+        json(200, { ok: !result.error, ...result });
         return;
       }
 
@@ -814,17 +878,19 @@ export class EmbeddedServer {
       }
 
       if (path === '/session/status') {
-        const status = await this.manager.getStatusDetailed(body.name as string);
+        const status = await this.manager.getStatusDetailed(pick('name') as string);
         json(200, { ok: true, ...status });
         return;
       }
 
       if (path === '/session/grep') {
-        validateRegex(body.pattern as string);
+        const pattern = pick('pattern') as string;
+        validateRegex(pattern);
+        const limit = pick('limit');
         const matches = await this.manager.grepSession(
-          body.name as string,
-          body.pattern as string,
-          body.limit as number | undefined,
+          pick('name') as string,
+          pattern,
+          limit === undefined ? undefined : Number(limit),
         );
         json(200, { ok: true, count: matches.length, matches });
         return;
@@ -843,17 +909,14 @@ export class EmbeddedServer {
       }
 
       if (path === '/session/cost') {
-        const cost = this.manager.getCost(body.name as string);
+        const cost = this.manager.getCost(pick('name') as string);
         json(200, { ok: true, ...cost });
         return;
       }
 
       // Durable run ledger. Unlike /session/cost this outlives the process and
-      // covers sessions this server never owned. GET (query string) and POST
-      // (JSON body) both work; the body wins when both supply a field.
+      // covers sessions this server never owned.
       if (path === '/runs') {
-        const pick = (key: string): string | undefined =>
-          (body[key] as string | undefined) ?? query.get(key) ?? undefined;
         const limitRaw = pick('limit');
         const { rows, summary } = this.manager.getRunLedger({
           since: pick('since'),
@@ -871,8 +934,6 @@ export class EmbeddedServer {
       // `by` groups them (model / engine / workflow), for comparing success and
       // cost across runs.
       if (path === '/runs/outcomes') {
-        const pick = (key: string): string | undefined =>
-          (body[key] as string | undefined) ?? query.get(key) ?? undefined;
         const by = pick('by');
         if (by !== undefined && !['model', 'engine', 'workflow'].includes(by)) {
           json(400, { ok: false, error: '`by` is one of model, engine, workflow' });
@@ -910,7 +971,7 @@ export class EmbeddedServer {
       // ─── Agent Teams ─────────────────────────────────────────────
 
       if (path === '/session/team-list') {
-        const response = await this.manager.teamList(body.name as string);
+        const response = await this.manager.teamList(pick('name') as string);
         json(200, { ok: true, response });
         return;
       }
@@ -973,6 +1034,17 @@ export class EmbeddedServer {
           body as Record<string, string>,
         );
         json(200, { ok: true, path: p });
+        return;
+      }
+
+      // ─── A2A (Agent2Agent) ───────────────────────────────────────
+
+      if (path === A2A_RPC_PATH) {
+        this.a2a ??= new A2aServer(this.manager, {
+          auth: () => !!this.authToken,
+          fallbackHost: `${this.host}:${this.port}`,
+        });
+        await this.a2a.handle(body, headers, query, res);
         return;
       }
 

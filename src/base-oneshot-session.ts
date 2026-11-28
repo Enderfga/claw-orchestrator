@@ -143,6 +143,10 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
   get pid(): number | undefined {
     return this.currentProc?.pid ?? undefined;
   }
+  /** The engine executable this session runs. */
+  get engineBinary(): string {
+    return this.engineBin;
+  }
   get isReady(): boolean {
     return this._isReady;
   }
@@ -276,6 +280,12 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
       this._lastTurnTokensIn = tokens;
       this._turnTokensExplicit = true;
     }
+  }
+
+  /** Forget the last turn's prompt size: a new conversation has had no turn yet. */
+  protected _resetContextReading(): void {
+    this._lastTurnTokensIn = 0;
+    this._turnTokensExplicit = false;
   }
 
   /**

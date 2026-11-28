@@ -95,6 +95,7 @@ function makeFixer(ctx: NodeContext, spec: VerifierNode, spent: { costUsd: numbe
             ...(binding.model ? { model: binding.model } : {}),
             ...(binding.effort ? { effort: binding.effort } : {}),
             ...(binding.acpAgent ? { acpAgent: binding.acpAgent } : {}),
+            ...(binding.a2aAgent ? { a2aAgent: binding.a2aAgent } : {}),
             ...(binding.sandboxMode ? { sandboxMode: binding.sandboxMode } : {}),
             permissionMode: (binding.permissionMode as never) ?? 'bypassPermissions',
             // The run's session: its messages go through the run's forum.

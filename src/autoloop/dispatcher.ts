@@ -687,6 +687,7 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
       throw new Error(`${label} custom engine config is required`);
     }
     if (selection.engine === 'acp') throw new Error(`${label} engine 'acp' is not supported by Autoloop`);
+    if (selection.engine === 'a2a') throw new Error(`${label} engine 'a2a' is not supported by Autoloop`);
   }
 
   /**

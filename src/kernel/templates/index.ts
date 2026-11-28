@@ -27,7 +27,7 @@ import { isForumName, isReservedForumName, normalizeForumConfig, type ForumConfi
 import { createConsoleLogger } from '../../logger.js';
 import { ULTRAAPP_COUNCIL_SEATS } from '../../ultraapp/council-adapter.js';
 import { FIXER_TURN_TIMEOUT_MS } from '../nodes/verifier.js';
-import { DEFAULT_NODE_TIMEOUT_MS } from '../engine.js';
+import { fanoutAgentsBudget, fanoutNodeBudget } from '../engine.js';
 import {
   DEFAULT_AGENT_TIMEOUT_MS as COUNCIL_AGENT_TIMEOUT_MS,
   DEFAULT_MAX_ROUNDS,
@@ -39,40 +39,12 @@ import {
   SESSION_READY_TIMEOUT_MS,
 } from '../../constants.js';
 
-// A fan-out or council node's timeout is a backstop for the whole mode, not a
-// second per-agent limit. Agents past the free session slots wait for one, so a
-// node sized for a single agent timed out while the first wave was still running
-// and dropped every result. These bounds assume the worst case — one agent at a
-// time, every retry taken — and each agent is still held to its own timeout.
+export { fanoutAgentsBudget, fanoutNodeBudget };
 
-/** Worst case for a fan-out node: each agent in turn, including its start, then synthesis. */
-export function fanoutNodeBudget(
-  agents: number,
-  synthesize: boolean | undefined,
-  agentTimeoutMs = FANOUT_AGENT_TIMEOUT_MS,
-): number {
-  return (agentTimeoutMs + SESSION_READY_TIMEOUT_MS) * (Math.max(1, agents) + (synthesize ? 1 : 0));
-}
-
-/**
- * The same for a fan-out whose agents may run goals. Goal agents run in parallel
- * with the turn agents and with each other, so the node needs the longer of the
- * two: the turn agents' worst case, or the longest goal (the kernel's node
- * timeout when a goal sets none).
- */
-export function fanoutAgentsBudget(
-  agents: FanoutAgentSpec[],
-  synthesize: boolean | undefined,
-  agentTimeoutMs = FANOUT_AGENT_TIMEOUT_MS,
-): number {
-  const turns = agents.filter((a) => !a.objective?.trim()).length;
-  const goals = agents.filter((a) => !!a.objective?.trim());
-  const turnBudget = turns > 0 ? fanoutNodeBudget(turns, synthesize, agentTimeoutMs) : 0;
-  const goalBudget = goals.length
-    ? Math.max(...goals.map((a) => a.timeoutMs || DEFAULT_NODE_TIMEOUT_MS)) + SESSION_READY_TIMEOUT_MS
-    : 0;
-  return Math.max(turnBudget, goalBudget) || fanoutNodeBudget(agents.length, synthesize, agentTimeoutMs);
-}
+// A council node's timeout is a backstop for the whole mode, not a second
+// per-agent limit, as a fan-out's is (`fanoutNodeBudget` in the kernel): it
+// assumes the worst case — one agent at a time, every retry taken — and each
+// agent is still held to its own timeout.
 
 /**
  * Worst case for a council node. Per agent per round, `Council.runSingleAgent`
@@ -173,6 +145,8 @@ export interface FanoutArgs extends CommonArgs {
   forum?: WorkflowSpec['forum'];
   /** How long each agent's turn may run. Default 30 minutes. */
   agentTimeoutMs?: number;
+  /** See `FanoutNode.workspaceLock`. */
+  workspaceLock?: FanoutNode['workspaceLock'];
 }
 
 export function fanoutWorkflow(args: FanoutArgs): WorkflowSpec {
@@ -192,6 +166,7 @@ export function fanoutWorkflow(args: FanoutArgs): WorkflowSpec {
         cwd: args.cwd,
         agentTimeoutMs: args.agentTimeoutMs ?? FANOUT_AGENT_TIMEOUT_MS,
         timeoutMs: fanoutAgentsBudget(args.agents, args.synthesize, args.agentTimeoutMs),
+        ...(args.workspaceLock ? { workspaceLock: args.workspaceLock } : {}),
       },
     ],
   };
@@ -205,6 +180,7 @@ export interface SolveArgs extends CommonArgs {
     engine?: FanoutAgentSpec['engine'];
     model?: string;
     acpAgent?: string;
+    a2aAgent?: string;
     effort?: FanoutAgentSpec['effort'];
     permissionMode?: string;
     sandboxMode?: FanoutAgentSpec['sandboxMode'];
@@ -274,6 +250,7 @@ export function solveWorkflow(args: SolveArgs): WorkflowSpec {
     engine: args.implementer?.engine,
     model: args.implementer?.model,
     acpAgent: args.implementer?.acpAgent,
+    ...(args.implementer?.a2aAgent ? { a2aAgent: args.implementer.a2aAgent } : {}),
     ...(args.implementer?.effort ? { effort: args.implementer.effort } : {}),
     ...(args.implementer?.permissionMode ? { permissionMode: args.implementer.permissionMode } : {}),
     ...(args.implementer?.sandboxMode ? { sandboxMode: args.implementer.sandboxMode } : {}),
@@ -330,6 +307,7 @@ export function solveWorkflow(args: SolveArgs): WorkflowSpec {
             ...(args.implementer.engine ? { engine: args.implementer.engine } : {}),
             ...(args.implementer.model ? { model: args.implementer.model } : {}),
             ...(args.implementer.acpAgent ? { acpAgent: args.implementer.acpAgent } : {}),
+            ...(args.implementer.a2aAgent ? { a2aAgent: args.implementer.a2aAgent } : {}),
             ...(args.implementer.effort ? { effort: args.implementer.effort } : {}),
             ...(args.implementer.permissionMode ? { permissionMode: args.implementer.permissionMode } : {}),
             ...(args.implementer.sandboxMode ? { sandboxMode: args.implementer.sandboxMode } : {}),
@@ -389,6 +367,8 @@ export interface GoalArgs extends CommonArgs {
   engine?: GoalNode['engine'];
   /** The ACP agent preset, for `engine: 'acp'`. */
   acpAgent?: string;
+  /** The A2A agent, a preset id or its URL, for `engine: 'a2a'`. */
+  a2aAgent?: string;
   /** Model for the goal's thread; omitted means the engine's own default. */
   model?: string;
   effort?: string;
@@ -406,6 +386,8 @@ export interface GoalArgs extends CommonArgs {
   maxRepairs?: number;
   /** The engine's own goal loop instead of clawo's (`GoalNode.nativeGoal`). */
   nativeGoal?: boolean;
+  /** Engines the goal goes on on when it stops on a usage limit (`GoalNode.fallbackEngines`). */
+  fallbackEngines?: string[];
 }
 
 /**
@@ -425,6 +407,7 @@ export function goalWorkflow(args: GoalArgs): WorkflowSpec {
     objective: args.task,
     ...(args.engine ? { engine: args.engine } : {}),
     ...(args.acpAgent ? { acpAgent: args.acpAgent } : {}),
+    ...(args.a2aAgent ? { a2aAgent: args.a2aAgent } : {}),
     cwd: args.cwd,
     model: args.model,
     effort: args.effort,
@@ -435,6 +418,7 @@ export function goalWorkflow(args: GoalArgs): WorkflowSpec {
     tokenBudget: args.tokenBudget,
     timeoutMs: args.goalTimeoutMs,
     ...(args.nativeGoal ? { nativeGoal: true } : {}),
+    ...(args.fallbackEngines?.length ? { fallbackEngines: args.fallbackEngines } : {}),
     // A goal that ends out of budget or blocked still goes to the verifier, so
     // the verdict says what state the tree was left in.
     onFailure: 'continue',
@@ -565,6 +549,7 @@ export interface LegacyFanoutArgs {
   synthesisEngine?: FanoutNode['synthesisEngine'];
   synthesisModel?: string;
   synthesisAcpAgent?: string;
+  synthesisA2aAgent?: string;
   synthesisPermissionMode?: string;
   maxTurnsPerAgent?: number;
   maxBudgetUsd?: number;
@@ -577,6 +562,8 @@ export interface LegacyFanoutArgs {
   forumNorms?: string;
   /** On a forum, `false`: the agents post and do not read (see `FanoutNode.forumCanRead`). */
   forumCanRead?: boolean;
+  /** See `FanoutNode.workspaceLock`. */
+  workspaceLock?: FanoutNode['workspaceLock'];
 }
 
 export function legacyFanoutWorkflow(args: LegacyFanoutArgs): WorkflowSpec {
@@ -594,6 +581,7 @@ export function legacyFanoutWorkflow(args: LegacyFanoutArgs): WorkflowSpec {
         synthesisEngine: args.synthesisEngine,
         synthesisModel: args.synthesisModel,
         synthesisAcpAgent: args.synthesisAcpAgent,
+        synthesisA2aAgent: args.synthesisA2aAgent,
         synthesisPermissionMode: args.synthesisPermissionMode,
         maxTurnsPerAgent: args.maxTurnsPerAgent,
         maxBudgetUsd: args.maxBudgetUsd,
@@ -604,6 +592,7 @@ export function legacyFanoutWorkflow(args: LegacyFanoutArgs): WorkflowSpec {
         ...(args.forumBriefAfter ? { forumBriefAfter: true } : {}),
         ...(args.forumNorms ? { forumNorms: args.forumNorms } : {}),
         ...(args.forumCanRead === false ? { forumCanRead: false } : {}),
+        ...(args.workspaceLock ? { workspaceLock: args.workspaceLock } : {}),
       },
     ],
   };

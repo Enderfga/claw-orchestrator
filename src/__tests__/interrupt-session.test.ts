@@ -125,9 +125,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       expect(await mgr.interruptSession(name)).toEqual({ interrupted: false });
       expect(interrupts()).toBe(0);
 
-      // How a goal sends its turns: written, not waited on.
-      const host = (mgr.goalSession(name) as unknown as { host: { send(t: string, o: object): Promise<unknown> } })
-        .host;
+      // How a goal sends its turns: written, not waited on. The surface holds the workspace around the adapter.
+      const host = (
+        mgr.goalSession(name) as unknown as { inner: { host: { send(t: string, o: object): Promise<unknown> } } }
+      ).inner.host;
       await host.send('work for a while', { waitForComplete: false });
       expect(await mgr.interruptSession(name)).toEqual({ interrupted: true });
       // The CLI reads the control request in its own time.

@@ -64,4 +64,10 @@ export function grokTurnEnd(params: unknown): AcpTurnEnd | undefined {
   };
 }
 
-registerAcpExtension('grok', { turnEnds: { '_x.ai/session_notification': grokTurnEnd } });
+// grok 1.0.92 declares `mcpCapabilities.sse`, but connects to an SSE server as it
+// does to a streamable-HTTP one (it POSTs to the URL, never opens the event stream)
+// and leaves it `unavailable` in `_x.ai/mcp/list`: it takes HTTP servers only.
+registerAcpExtension('grok', {
+  turnEnds: { '_x.ai/session_notification': grokTurnEnd },
+  mcpCapabilities: { http: true },
+});

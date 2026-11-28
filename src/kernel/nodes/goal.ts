@@ -52,6 +52,16 @@ import {
   type ForumDeliveryVia,
 } from '../forum.js';
 import { openAsksNote, type OpenAsk } from '../handover.js';
+import { sessionDefaults } from '../../clawo-config.js';
+import {
+  fallbackLabel,
+  goalCarryOver,
+  normalizeFallbackEngines,
+  SET_ASIDE_MS,
+  type FailoverRecord,
+  type FallbackTarget,
+} from '../../failover.js';
+import { classifyUsageLimit, isUsageLimitCode } from '../../usage-limit.js';
 
 export type GoalStatus = 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete';
 
@@ -124,6 +134,19 @@ export interface GoalNodeData {
   repairOf?: string;
   /** In a completed goal's result, on a run with a forum: the ASKs it left open, or that name it. */
   forum?: { openAsks: OpenAsk[] };
+  /** The goal's engine now: 0 is the node's own, then each of `fallbackEngines` in order. */
+  fallback?: number;
+  /** The engines the goal moved between on usage limits, oldest first. */
+  failovers?: FailoverRecord[];
+  /**
+   * What the engines it left had used. The current thread reports only its own
+   * figures; `tokensUsed`, `timeUsedSeconds` and `costUsd` are these plus that.
+   */
+  carried?: { tokensUsed: number; timeUsedSeconds: number; costUsd: number };
+  /** The spend of each engine it left, for the run's ledger row. */
+  spentBefore?: Array<{ engine: string; model?: string; costUsd: number }>;
+  /** What the engine it left handed over, set ahead of the objective on the engine it moved to. */
+  handedOver?: string;
 }
 
 const TERMINAL: ReadonlySet<string> = new Set(['complete', 'budgetLimited', 'blocked']);
@@ -186,12 +209,44 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   if (!manager?.goalSession && !manager?.codexGoalSession) {
     return { ok: false, error: 'goal node requires a session manager' };
   }
-  const engineName: EngineType =
-    !spec.engine || spec.engine === 'codex' || spec.engine === 'codex-app' ? 'codex-app' : spec.engine;
-  const claude = engineName === 'claude';
-  const codex = engineName === 'codex-app';
+  const goalEngine = (e: string | undefined): EngineType =>
+    !e || e === 'codex' || e === 'codex-app' ? 'codex-app' : (e as EngineType);
+  // The goal's engines: its own, then those it goes on on when one hits a usage
+  // limit (`fallbackEngines`, else the defaults file's for its engine).
+  let fallbacks: FallbackTarget[];
+  try {
+    fallbacks = normalizeFallbackEngines(
+      spec.fallbackEngines ?? sessionDefaults(goalEngine(spec.engine)).fields.fallbackEngines,
+    );
+  } catch (err) {
+    return { ok: false, error: `goal node '${spec.id}': ${(err as Error).message}` };
+  }
+  const own: FallbackTarget = {
+    engine: goalEngine(spec.engine),
+    ...(spec.model ? { model: spec.model } : {}),
+    ...(spec.acpAgent ? { acpAgent: spec.acpAgent } : {}),
+  };
+  const ring: FallbackTarget[] = [own];
+  for (const t of fallbacks) {
+    const target = { ...t, engine: goalEngine(t.engine) };
+    if (!ring.some((r) => fallbackLabel(r) === fallbackLabel(target))) ring.push(target);
+  }
+  const prior = ctx.record.nodes[spec.id]?.data as GoalNodeData | undefined;
+  let at = prior?.fallback !== undefined && prior.fallback < ring.length ? prior.fallback : 0;
+  let current = ring[at];
+  let engineName: EngineType = current.engine;
+  let claude = engineName === 'claude';
+  let codex = engineName === 'codex-app';
   /** The loop is `TurnGoalSession`'s: the conversation id appears with the first turn. */
-  const turns = !claude && !codex;
+  let turns = !claude && !codex;
+  const useEngine = (i: number) => {
+    at = i;
+    current = ring[i];
+    engineName = current.engine;
+    claude = engineName === 'claude';
+    codex = engineName === 'codex-app';
+    turns = !claude && !codex;
+  };
   if (!spec.objective?.trim()) return { ok: false, error: `goal node '${spec.id}' has no objective` };
   if (chars(spec.objective) > GOAL_OBJECTIVE_MAX_CHARS) {
     return {
@@ -202,7 +257,6 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     };
   }
 
-  const prior = ctx.record.nodes[spec.id]?.data as GoalNodeData | undefined;
   // Codex writes a thread to disk with its first turn, so a thread whose goal
   // was never set cannot be resumed, and there is nothing on it to keep.
   const priorThread =
@@ -286,7 +340,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   const resuming = !!priorThread && !finished;
   // The first visit may start on a thread the caller names; after that the
   // checkpoint decides.
-  const startThread = priorThread ?? (spec.threadId?.trim() || undefined);
+  // `threadId` names a thread on the node's own engine.
+  const startThread = priorThread ?? (at === 0 ? spec.threadId?.trim() || undefined : undefined);
   const retry = { ...DEFAULT_RETRY, ...spec.capacityRetry };
   const stallMs = spec.stallMs ?? DEFAULT_STALL_MS;
 
@@ -302,7 +357,17 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     reportedCostUsd: prior?.reportedCostUsd ?? 0,
     ...(prior?.lastError ? { lastError: prior.lastError } : {}),
     ...(prior?.repairOf ? { repairOf: prior.repairOf } : {}),
+    ...(prior?.fallback ? { fallback: prior.fallback } : {}),
+    ...(prior?.failovers?.length ? { failovers: prior.failovers } : {}),
+    ...(prior?.carried ? { carried: prior.carried } : {}),
+    ...(prior?.spentBefore?.length ? { spentBefore: prior.spentBefore } : {}),
+    ...(prior?.handedOver ? { handedOver: prior.handedOver } : {}),
   };
+  /** What the engines the goal left had used; zero until it moves. */
+  const carried = () => data.carried ?? { tokensUsed: 0, timeUsedSeconds: 0, costUsd: 0 };
+  /** The token budget left for the current thread: the node's, less what the engines left used. */
+  const budgetLeft = (): number | null =>
+    spec.tokenBudget === undefined ? null : Math.max(1, spec.tokenBudget - carried().tokensUsed);
   const reported = prior?.reportedCostUsd ?? 0;
   let sessionName = '';
   // Codex reports thread totals, so the spend only ever grows; a reopened
@@ -312,7 +377,9 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     try {
       const status = manager.getStatus?.(sessionName);
       const cost = status?.stats.costUsd;
-      if (typeof cost === 'number' && cost > (data.costUsd ?? 0)) data.costUsd = cost;
+      if (typeof cost === 'number' && carried().costUsd + cost > (data.costUsd ?? 0)) {
+        data.costUsd = carried().costUsd + cost;
+      }
       // The model that ran, once the engine has said (Cursor's `auto` with no model given).
       const model = status?.model ?? status?.reportedModel;
       if (model) data.model = model;
@@ -320,13 +387,22 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       // The session is gone; keep the last figure.
     }
   };
+  /**
+   * While the goal moves to another engine, the checkpoint as it was before the
+   * move: the engine, thread and carried figures it is moving from, with the
+   * spend kept current. Until the next engine has the goal, a run resumed from
+   * the checkpoint picks the goal up where it was and moves it again.
+   */
+  let beforeMove: GoalNodeData | undefined;
+  const checkpoint = (): GoalNodeData =>
+    beforeMove ? { ...beforeMove, costUsd: data.costUsd, reportedCostUsd: data.reportedCostUsd } : { ...data };
   let lastPublish = 0;
   const publish = (force = false) => {
     const now = Date.now();
     if (!force && now - lastPublish < PUBLISH_EVERY_MS) return;
     lastPublish = now;
     readCost();
-    ctx.publish({ ...data });
+    ctx.publish(checkpoint());
   };
   const spent = () => {
     readCost();
@@ -343,14 +419,14 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     const changed = goal.status !== data.status || newThread;
     data.status = goal.status;
     data.objective = goal.objective;
-    data.tokensUsed = goal.tokensUsed;
-    data.timeUsedSeconds = goal.timeUsedSeconds;
+    data.tokensUsed = carried().tokensUsed + goal.tokensUsed;
+    data.timeUsedSeconds = carried().timeUsedSeconds + goal.timeUsedSeconds;
     publish(changed);
   };
   const fail = (error: string): NodeResult => {
     const costUsd = spent();
     publish(true);
-    return { ok: false, error, data: { ...data }, costUsd };
+    return { ok: false, error, data: checkpoint(), costUsd };
   };
   /** The node's result for a goal in a terminal status; undefined while it is not in one. */
   const ended = (): NodeResult | undefined => {
@@ -444,6 +520,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       session = undefined;
     }
     if (sessionName) await manager.stopSession(sessionName).catch(() => undefined);
+    // Its figures were read above; a stopped session has nothing more to say.
+    sessionName = '';
   };
   const open = async (threadId: string | undefined): Promise<string | undefined> => {
     await release();
@@ -458,16 +536,21 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         name: sessionName,
         engine: engineName,
         cwd: spec.cwd || ctx.cwd,
-        model: spec.model,
-        effort: spec.effort as never,
+        model: current.model,
+        effort: (current.effort ?? spec.effort) as never,
         ...(claude
           ? spec.claudeAccount
             ? { claudeAccount: spec.claudeAccount }
             : {}
           : { sandboxMode: spec.sandboxMode }),
         ...(spec.disallowedTools?.length ? { disallowedTools: spec.disallowedTools } : {}),
-        ...(engineName === 'acp' && spec.acpAgent ? { acpAgent: spec.acpAgent } : {}),
+        ...(engineName === 'acp' && current.acpAgent ? { acpAgent: current.acpAgent } : {}),
+        ...(engineName === 'a2a' && (current.a2aAgent ?? spec.a2aAgent)
+          ? { a2aAgent: current.a2aAgent ?? spec.a2aAgent }
+          : {}),
         launcher: spec.launcher,
+        ...(spec.workspaceLock ? { workspaceLock: spec.workspaceLock } : {}),
+        ...(spec.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: spec.workspaceLockTimeoutMs } : {}),
         permissionMode: 'bypassPermissions',
         // The run's session: its messages go through the run's forum.
         ownerRunId: ctx.runId,
@@ -484,18 +567,20 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       return `could not start the ${engineName} session: ${(err as Error).message}`;
     }
     data.engine = engineName;
+    delete data.model;
     try {
-      const model = manager.getStatus?.(sessionName).model ?? spec.model;
+      const model = manager.getStatus?.(sessionName).model ?? current.model;
       if (model) data.model = model;
     } catch {
-      if (spec.model) data.model = spec.model;
+      if (current.model) data.model = current.model;
     }
+    // The thread's own figures: what the engines the goal left used is not this thread's.
     const opening = {
       threadId: threadId ?? claudeId,
       resumed: !!threadId,
       objective: data.objective,
-      tokensUsed: data.tokensUsed,
-      timeUsedSeconds: data.timeUsedSeconds,
+      tokensUsed: Math.max(0, data.tokensUsed - carried().tokensUsed),
+      timeUsedSeconds: Math.max(0, data.timeUsedSeconds - carried().timeUsedSeconds),
     };
     let live: GoalSession | undefined;
     try {
@@ -528,7 +613,14 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
 
   // A cancel or this attempt's timeout gives back the steers not handed over
   // now: the kernel records what the node consumed as soon as it stops waiting.
-  ctx.setHandle({ abort: giveBack });
+  // It also calls off a wait for the workspace the goal may be in, so the
+  // abandoned attempt does not take the workspace once its turn comes.
+  ctx.setHandle({
+    abort: () => {
+      giveBack();
+      if (sessionName) void manager.interruptSession?.(sessionName).catch(() => undefined);
+    },
+  });
   // On a run with a forum the goal is on it while it works: a post pushed to it
   // waits with the steers and reaches the turn in flight within a tick. It is
   // recorded as delivered only once it is in the turn. A Codex objective holds
@@ -573,7 +665,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
           absorb(await session!.setGoal({ status: 'active' }));
         }
       } else {
-        absorb(await session!.setGoal({ objective: data.objective, tokenBudget: spec.tokenBudget ?? null }));
+        absorb(await session!.setGoal({ objective: data.objective, tokenBudget: budgetLeft() }));
       }
     } else {
       // Any red verdict this node's objective was not set against: a repair on
@@ -587,7 +679,13 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       takeSteers();
       const prefaced = pending.filter((p) => p.held.length > 0);
       for (const item of prefaced) pending.splice(pending.indexOf(item), 1);
-      const preface = [...(interrupted ? [interrupted] : []), ...(forumIntro ? [forumIntro] : [])];
+      // On an engine the goal moved to, what the engine before it left goes first.
+      const handedOver = at > 0 ? data.handedOver : undefined;
+      const preface = [
+        ...(handedOver ? [handedOver] : []),
+        ...(interrupted ? [interrupted] : []),
+        ...(forumIntro ? [forumIntro] : []),
+      ];
       // Where each steer's text ends in the preface: in its post, when the forum
       // brief shows it whole, or as a part of its own after the brief.
       const introAt = interrupted ? interrupted.length + 2 : 0;
@@ -604,10 +702,10 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       // never cut. Elsewhere they share the objective's 4,000 characters.
       const composed = claude ? undefined : composeObjectiveKept(preface, spec.objective);
       const goal = composed
-        ? await session!.setGoal({ objective: composed.objective, tokenBudget: spec.tokenBudget ?? null })
+        ? await session!.setGoal({ objective: composed.objective, tokenBudget: budgetLeft() })
         : await session!.setGoal({
             objective: spec.objective,
-            tokenBudget: spec.tokenBudget ?? null,
+            tokenBudget: budgetLeft(),
             ...(preface.length ? { context: preface.join('\n\n') } : {}),
           });
       data.repairOf = red;
@@ -643,6 +741,143 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       retryAt = Date.now() + backoff;
       ctx.logger.info(`[goal ${ctx.runId}/${spec.id}] ${why}; resuming in ${backoff}ms`);
       return undefined;
+    };
+
+    // Engines set aside after a usage limit, until it lifts (an hour when the engine did not say).
+    const setAside = new Map<number, number>();
+    /**
+     * The goal stopped on a usage limit: go on on the next engine of its ring
+     * that is not set aside — a goal there, with the objective and what this one
+     * handed over (`goalCarryOver`), counted in this node, its spend added.
+     * False when no engine is left or none starts; the goal is then back on the
+     * thread it had, and waits out the limit as before.
+     */
+    const failOver = async (): Promise<boolean> => {
+      if (ring.length < 2) return false;
+      const words = data.lastError?.message ?? '';
+      const limit = classifyUsageLimit(engineName, { text: words }) ?? {
+        kind: 'usage' as const,
+        message: words || `${data.status === 'usageLimited' ? 'usage limited' : 'usage limit reached'}`,
+      };
+      const now = Date.now();
+      const resets = limit.resetsAt ? Date.parse(limit.resetsAt) : Number.NaN;
+      setAside.set(at, Number.isFinite(resets) && resets > now ? resets : now + SET_ASIDE_MS);
+      readCost();
+      const back = {
+        index: at,
+        threadId: data.threadId,
+        carried: data.carried,
+        spentBefore: data.spentBefore,
+        handedOver: data.handedOver,
+        model: data.model,
+      };
+      const from = fallbackLabel(ring[at]);
+      const left = { engine: engineName as string, ...(data.model ? { model: data.model } : {}) };
+      const carryOver = goalCarryOver({
+        from: data.model ? `${engineName} (${data.model})` : engineName,
+        cwd: spec.cwd || ctx.cwd,
+        reason: limit.message,
+        lastMessage: data.lastMessage,
+      });
+      let released = false;
+      for (let step = 1; step < ring.length; step++) {
+        const next = (back.index + step) % ring.length;
+        const until = setAside.get(next);
+        if (until !== undefined && until > Date.now()) continue;
+        // Its session's last figures are read as it stops; from here they are carried.
+        if (!released) await release();
+        released = true;
+        beforeMove ??= { ...data };
+        // What this engine used goes with the goal; the next thread counts from zero.
+        data.spentBefore = [
+          ...(back.spentBefore ?? []),
+          { ...left, costUsd: Math.max(0, (data.costUsd ?? 0) - (back.carried?.costUsd ?? 0)) },
+        ];
+        data.carried = {
+          tokensUsed: data.tokensUsed,
+          timeUsedSeconds: data.timeUsedSeconds,
+          costUsd: data.costUsd ?? 0,
+        };
+        data.handedOver = carryOver;
+        useEngine(next);
+        data.threadId = '';
+        const problem = await open(undefined);
+        let goal: GoalSnapshot | undefined;
+        if (!problem) {
+          try {
+            const brief = red !== undefined ? goalRepairBrief(ctx, claude) : undefined;
+            const preface = [carryOver, ...(brief ? [brief] : [])];
+            goal = claude
+              ? await session!.setGoal({
+                  objective: spec.objective,
+                  tokenBudget: budgetLeft(),
+                  context: preface.join('\n\n'),
+                })
+              : await session!.setGoal({
+                  objective: composeObjective(preface, spec.objective),
+                  tokenBudget: budgetLeft(),
+                });
+          } catch (err) {
+            ctx.logger.warn?.(
+              `[goal ${ctx.runId}/${spec.id}] ${fallbackLabel(ring[next])}: the goal was not set: ${(err as Error).message}`,
+            );
+          }
+        } else {
+          ctx.logger.warn?.(
+            `[goal ${ctx.runId}/${spec.id}] could not move to ${fallbackLabel(ring[next])}: ${problem}`,
+          );
+        }
+        if (!goal) {
+          setAside.set(next, Date.now() + SET_ASIDE_MS);
+          continue;
+        }
+        const record: FailoverRecord = {
+          from,
+          to: fallbackLabel(ring[next]),
+          at: new Date().toISOString(),
+          reason: limit.message,
+          ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}),
+        };
+        data.failovers = [...(data.failovers ?? []), record];
+        data.fallback = next;
+        delete data.lastError;
+        capacityError = false;
+        lastNews = Date.now();
+        // The next engine has the goal: the move is checkpointed, its thread with it.
+        beforeMove = undefined;
+        absorb(goal);
+        publish(true);
+        ctx.logger.info(`[goal ${ctx.runId}/${spec.id}] usage limit on ${from}; the goal goes on on ${record.to}`);
+        return true;
+      }
+      // No engine took it: back to the thread the goal had, to wait out the limit there.
+      if (!released) return false;
+      beforeMove = undefined;
+      useEngine(back.index);
+      data.carried = back.carried;
+      data.spentBefore = back.spentBefore;
+      data.handedOver = back.handedOver;
+      if (back.model) data.model = back.model;
+      data.threadId = back.threadId;
+      const reopening = await open(back.threadId || undefined);
+      if (reopening) throw new Error(reopening);
+      if (back.threadId) {
+        absorb(await session!.getGoal());
+        return false;
+      }
+      // Refused before its first turn, it has no thread to go back to: the goal is set again on a new one.
+      const brief = red !== undefined ? goalRepairBrief(ctx, claude) : undefined;
+      const preface = [...(back.handedOver && back.index > 0 ? [back.handedOver] : []), ...(brief ? [brief] : [])];
+      absorb(
+        claude
+          ? await session!.setGoal({
+              objective: spec.objective,
+              tokenBudget: budgetLeft(),
+              ...(preface.length ? { context: preface.join('\n\n') } : {}),
+            })
+          : await session!.setGoal({ objective: composeObjective(preface, spec.objective), tokenBudget: budgetLeft() }),
+      );
+      return false;
     };
 
     for (;;) {
@@ -716,12 +951,16 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       // the same transient condition `usageLimited` names, so it is resumed the
       // same way, within the same bound, rather than ending the node.
       const capacityBlocked = codex && data.status === 'blocked' && capacityError;
-      const end = capacityBlocked ? undefined : ended();
+      // A Codex goal blocked by an account limit (a spend cap too) goes on on the next engine, when it has one.
+      const limitBlocked =
+        codex && data.status === 'blocked' && ring.length > 1 && isUsageLimitCode(data.lastError?.code);
+      const end = capacityBlocked || limitBlocked ? undefined : ended();
       if (end) return end;
 
       const status = data.status;
       const stalled = status === 'active' && !live.turnActive && (Date.now() - lastNews >= stallMs || capacityError);
-      const needsResume = status === 'paused' || status === 'usageLimited' || stalled || capacityBlocked;
+      const needsResume =
+        status === 'paused' || status === 'usageLimited' || stalled || capacityBlocked || limitBlocked;
       if (!needsResume) {
         retryAt = null;
       } else if (
@@ -737,6 +976,9 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         ctx.logger.info(`[goal ${ctx.runId}/${spec.id}] usage limit: moved to the next Claude account; resuming now`);
         lastNews = Date.now();
         absorb(await live.setGoal({ status: 'active' }).catch(() => live.goal));
+      } else if (retryAt === null && (status === 'usageLimited' || limitBlocked) && (await failOver())) {
+        // On the next engine of `fallbackEngines`; nothing to wait for.
+        retryAt = null;
       } else if (retryAt === null) {
         const stop = spendRecovery(
           stalled ? 'stalled' : capacityBlocked ? `blocked by ${data.lastError?.code ?? 'a capacity error'}` : status,

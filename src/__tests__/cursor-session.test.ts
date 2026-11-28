@@ -61,7 +61,8 @@ function createMockProcess() {
   proc.stderr = stderrEmitter;
   proc.stdin = { end: vi.fn() };
   proc.kill = vi.fn();
-  proc.pid = 12345;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.exitCode = null;
   return proc;
 }
@@ -157,6 +158,41 @@ describe('PersistentCursorSession', () => {
       expect(args2[args2.indexOf('--resume') + 1]).toBe('chat-abc123');
       // --continue resumes "the latest chat" and would collide across sessions.
       expect(args2).not.toContain('--continue');
+    });
+
+    it('opens a new chat after newConversation, and adopts its id', async () => {
+      const session = new PersistentCursorSession({ name: 'test', cwd: '/tmp', resumeSessionId: 'cursor-live-old' });
+      await session.start();
+      const usage = { inputTokens: 900, outputTokens: 10, cacheReadTokens: 4000, cacheWriteTokens: 0 };
+      const p1 = session.send('first', { waitForComplete: true });
+      setTimeout(() => {
+        feedLines(mockProc, [
+          JSON.stringify({ type: 'system', subtype: 'init', session_id: 'old' }),
+          JSON.stringify({ type: 'result', subtype: 'success', result: 'ok', usage }),
+        ]);
+        closeProc(mockProc, 0);
+      }, 10);
+      await p1;
+      expect((await session.contextBreakdown())?.totalTokens).toBeGreaterThan(0);
+
+      await session.newConversation();
+      expect(session.sessionId).toMatch(/^cursor-\d+-/);
+      expect(await session.contextBreakdown()).toBeUndefined();
+      expect(session.getStats().contextPercent).toBe(0);
+
+      const proc2 = createMockProcess();
+      mockSpawn.mockReturnValue(proc2);
+      const p2 = session.send('second', { waitForComplete: true });
+      setTimeout(() => {
+        feedLines(proc2, [JSON.stringify({ type: 'system', subtype: 'init', session_id: 'chat-new' })]);
+        closeProc(proc2, 0);
+      }, 10);
+      await p2;
+      const args1 = mockSpawn.mock.calls[0][1] as string[];
+      const args2 = mockSpawn.mock.calls[1][1] as string[];
+      expect(args1[args1.indexOf('--resume') + 1]).toBe('old');
+      expect(args2).not.toContain('--resume');
+      expect(session.sessionId).toBe('cursor-live-chat-new');
     });
 
     it('resumes a persisted cursor chat id from config', async () => {
@@ -968,6 +1004,38 @@ describe('PersistentCursorSession headless features', () => {
       );
       session.stop();
       expect(() => lstatSync(dir)).toThrow();
+    });
+  });
+
+  // Measured on 2026.11.22: Cursor reads ~/.cursor/mcp.json from the home
+  // directory, not from CURSOR_CONFIG_DIR, and loads a plugin's mcp.json as
+  // `plugin-<directory>-<server>`; in its sandbox a call no rule allows is
+  // rejected as the user's refusal.
+  describe('mcpServers', () => {
+    it('loads them as a plugin of the session’s own and allows their tools in its config copy only', async () => {
+      const session = await started({
+        sandboxMode: 'workspace-write',
+        mcpServers: { probe: { command: 'node', args: ['s.mjs'], env: { K: 'v' } } },
+      });
+      await turn(session, 'call it', [result({ inputTokens: 1, outputTokens: 1 })]);
+      const dir = flag(argsOf(), '--plugin-dir');
+      expect(dir).toMatch(/claw-cursor-mcp-[^/]+\/clawo$/);
+      expect(JSON.parse(readFileSync(join(dir, 'mcp.json'), 'utf8'))).toEqual({
+        mcpServers: { probe: { command: 'node', args: ['s.mjs'], env: { K: 'v' } } },
+      });
+      const env = mockSpawn.mock.calls[0][2].env as Record<string, string>;
+      const copy = JSON.parse(readFileSync(join(env.CURSOR_CONFIG_DIR, 'cli-config.json'), 'utf8'));
+      expect(copy.permissions.allow).toEqual(['Mcp(plugin-clawo-probe:*)']);
+      expect(JSON.parse(readFileSync(join(configHome, 'cli-config.json'), 'utf8'))).not.toHaveProperty('permissions');
+      session.stop();
+      expect(() => lstatSync(dir)).toThrow();
+    });
+
+    it('passes no MCP plugin without them', async () => {
+      const session = await started({});
+      await turn(session, 'hi', [result({ inputTokens: 1, outputTokens: 1 })]);
+      expect(argsOf()).not.toContain('--plugin-dir');
+      session.stop();
     });
   });
 

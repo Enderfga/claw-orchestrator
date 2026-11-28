@@ -32,12 +32,15 @@ import {
   type StreamCallbacks,
   type TurnResult,
   type CostBreakdown,
+  type CompactOutcome,
   type CustomEngineConfig,
+  type EngineCommand,
   getModelPricing as _getModelPricingBase,
 } from './types.js';
 import { resolveAlias, estimateTokens, hasOwnPricing, hasPricingOverride } from './models.js';
 import { buildSanitizer } from './sanitize.js';
 import { resolveCustomEngine } from './engine-presets.js';
+import { customPlanMode } from './workspace-lock.js';
 
 import {
   CONTEXT_HIGH_THRESHOLD,
@@ -63,6 +66,32 @@ function getModelPricing(model: string | undefined, engineConfig: CustomEngineCo
     return engineConfig.pricing;
   }
   return _getModelPricingBase(model, 'claude-sonnet-4-6');
+}
+
+/** The config's `commands` as engine commands; throws on a config that cannot take them. */
+function customCommands(engineConfig: CustomEngineConfig): EngineCommand[] | undefined {
+  const { commandStyle, commands, name } = engineConfig;
+  if (commandStyle !== undefined && commandStyle !== 'text') {
+    throw new Error(`Custom engine '${name}': commandStyle must be 'text', not '${String(commandStyle)}'`);
+  }
+  if (commands === undefined) return undefined;
+  if (commandStyle !== 'text') {
+    throw new Error(`Custom engine '${name}': commands need commandStyle 'text', the way its messages take them`);
+  }
+  if (!Array.isArray(commands)) throw new Error(`Custom engine '${name}': commands must be a list`);
+  return commands.map((c) => {
+    const cmd = typeof c?.name === 'string' ? c.name.trim().replace(/^\//, '') : '';
+    if (!/^[\w][\w:.-]*$/.test(cmd)) {
+      throw new Error(`Custom engine '${name}': a command name must be one word, not '${String(c?.name)}'`);
+    }
+    return {
+      name: cmd,
+      ...(typeof c.description === 'string' && c.description ? { description: c.description } : {}),
+      source: 'custom' as const,
+      ...(typeof c.args === 'string' && c.args ? { args: c.args } : {}),
+      startsTurn: true,
+    };
+  });
 }
 
 function resolveBin(engineConfig: CustomEngineConfig): string {
@@ -118,6 +147,14 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     tokensEstimated: false,
   };
 
+  /** The commands the engine's config lists; set only when it lists some. */
+  listCommands?: () => Promise<EngineCommand[]>;
+
+  /** `text` when the engine's config says a `/name args` message runs a command. */
+  get commandStyle(): 'text' | undefined {
+    return this.engineConfig.commandStyle === 'text' ? 'text' : undefined;
+  }
+
   constructor(config: SessionConfig) {
     super();
     if (!config.customEngine) {
@@ -136,6 +173,16 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       ...config,
       permissionMode: config.permissionMode || 'acceptEdits',
     };
+    if (this.engineConfig.persistent) {
+      this.compactDetailed = async (summary) => {
+        const r = (await this.compact(summary)) as TurnResult;
+        const e = r.event as Record<string, unknown>;
+        const failed = !!(e?.is_error || e?.stop_reason === 'error' || e?.stop_reason === 'process_exit');
+        return { ok: !failed, trigger: 'manual', ...(failed && r.text ? { note: r.text } : {}) };
+      };
+    }
+    const commands = customCommands(this.engineConfig);
+    if (commands) this.listCommands = async () => commands;
   }
 
   get pid(): number | undefined {
@@ -152,6 +199,20 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     // A timed-out one-shot turn has returned, but its process may still be running.
     return this._isBusy || this.oneShotProcs.stopping;
   }
+  /** The engine's executable, as `binEnv` / `bin` name it. */
+  get engineBinary(): string {
+    return this.engineBin;
+  }
+  /** Persistent mode asks for a plan in the message; one-shot mode takes no `plan`. */
+  get planPerSend(): boolean {
+    return this.engineConfig.persistent === true;
+  }
+
+  /**
+   * Persistent mode: `/compact` as a message, waited for; the engine reports no
+   * token counts. One-shot mode keeps no conversation, so it has none.
+   */
+  compactDetailed?: (summary?: string) => Promise<CompactOutcome>;
 
   /**
    * 'error' reaches listeners only. With none attached — between turns nothing
@@ -229,9 +290,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     }
 
     // Skip permissions
-    if (this.options.dangerouslySkipPermissions && a.skipPermissions) {
-      args.push(a.skipPermissions);
-    }
+    this._appendSkipPermissionsArg(args);
 
     // Effort
     if (this.options.effort && this.options.effort !== 'auto' && a.effort) {
@@ -491,9 +550,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     this._appendPermissionArgs(args);
 
     // Skip permissions
-    if (this.options.dangerouslySkipPermissions && a.skipPermissions) {
-      args.push(a.skipPermissions);
-    }
+    this._appendSkipPermissionsArg(args);
 
     // Model
     if (this.options.model && a.model) args.push(a.model, this.options.model);
@@ -1108,24 +1165,37 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     return instructions ? `${instructions}\n\n---\n\n${message}` : message;
   }
 
+  /** Whether the session is held to reading: then its CLI runs the config's `plan` value. */
+  private get _readOnly(): boolean {
+    return this.options.sandboxMode === 'read-only';
+  }
+
+  /** The skip-permissions flag, which a read-only session never gets. */
+  private _appendSkipPermissionsArg(args: string[]): void {
+    const flag = this.engineConfig.args.skipPermissions;
+    if (this.options.dangerouslySkipPermissions && flag && !this._readOnly) args.push(flag);
+  }
+
   private _appendPermissionArgs(args: string[]): void {
     const a = this.engineConfig.args;
     const mode = this.options.permissionMode;
 
     // A custom engine is an arbitrary CLI: we have no way to derive its
-    // read-only flag. If the caller asked for a read-only sandbox and the
-    // config doesn't say how to express that, refuse to start rather than
-    // spawn a write-enabled process while the caller believes it is sandboxed.
-    // Silently ignoring the request is the one outcome we must never pick.
-    if (this.options.sandboxMode === 'read-only') {
-      const mapped = mode ? this.engineConfig.permissionModes?.[mode] : undefined;
-      if (!a.permissionMode || !mapped) {
+    // read-only flag. A read-only session runs the config's `plan` value,
+    // whatever permission mode it was given (that mode, acceptEdits by
+    // default, may map to a writing one). A config with no `plan` value
+    // refuses the session rather than spawn a process that can write.
+    if (this._readOnly) {
+      const plan = customPlanMode(this.engineConfig);
+      if (!a.permissionMode || !plan) {
         throw new Error(
           `Custom engine '${this.engineConfig.name}' cannot honor sandboxMode 'read-only': ` +
-            `set args.permissionMode and a permissionModes['${mode ?? 'manual'}'] entry that maps to the CLI's ` +
-            `read-only/plan flag, or start the session without sandboxMode.`,
+            `set args.permissionMode and permissionModes.plan to the CLI's read-only/plan value, ` +
+            `or start the session without sandboxMode.`,
         );
       }
+      args.push(a.permissionMode, plan);
+      return;
     }
 
     if (!mode || !a.permissionMode) return;

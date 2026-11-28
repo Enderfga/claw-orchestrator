@@ -16,12 +16,23 @@
  *   - `session/request_permission` is answered at once from the session's
  *     permission mode. Nothing here can put a question to a person, and an
  *     unanswered request would hold the turn until it times out.
+ *   - What the agent advertises is what the session can do (acp-capabilities.ts):
+ *     the commands of `available_commands_update` run as the prompt `/name args`
+ *     (`commandStyle: 'text'`); its session modes are set with `session/set_mode`
+ *     (or its `mode` config option) — `acpMode` at start, its plan mode for a
+ *     `plan` send, the `mode` command; its `model` and thought-level config
+ *     options (or `session/set_model`) take the session's model and effort at
+ *     start, a live switch, and a model or effort for one send, put back after
+ *     it. A value the agent does not offer is refused before anything is sent.
+ *     Its `plan` updates are the latest plan, on the turn's result and in status.
  *   - An agent's own extensions (`AcpAgentConfig.extension`) can report, by a
  *     notification, every turn that ends — with its usage, and including a turn
  *     the agent started itself (a background workflow reporting back, a
  *     scheduled prompt). Such a turn is delivered as an engine turn
  *     (`SESSION_EVENT.UNSOLICITED_RESULT`), with the text that arrived while no
- *     prompt was in flight.
+ *     prompt was in flight. They can also read the agent's plan from its own
+ *     methods (Cursor's todo list), and give the agent process an environment of
+ *     the session's own (a config directory the agent may write).
  */
 
 import { ChildProcess } from 'node:child_process';
@@ -31,24 +42,35 @@ import * as path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
 
-import { killEngineTree, spawnEngine } from './engine-spawn.js';
+import { AcpAgentState, type AcpPlanEntry, type AcpSetting, type AcpTurnSettings } from './acp-capabilities.js';
+import { killEngineTree, signalEngineGroup, spawnEngine } from './engine-spawn.js';
 import { resolveAcpAgent } from './engine-presets.js';
 import { resolveAlias } from './models.js';
 import { SESSION_EVENT, MAX_HISTORY_ITEMS, DEFAULT_HISTORY_LIMIT } from './constants.js';
 import type {
   AcpAgentConfig,
+  ContextBreakdown,
+  McpTransport,
+  CommandOutcome,
   CostBreakdown,
   EffortLevel,
+  EngineCommand,
   ISession,
   SessionConfig,
   SessionSendOptions,
   SessionStats,
+  StreamCallbacks,
   StreamEvent,
   TurnResult,
 } from './types.js';
 import { sanitizeSecrets } from './sanitize.js';
+import { acpMcpServers, type AcpMcpCapabilities } from './mcp-servers.js';
 
 const DEFAULT_TURN_TIMEOUT_MS = 600_000;
+/** How long a mode, model or effort change may take the agent. */
+const SETTING_TIMEOUT_MS = 30_000;
+/** How long `listCommands` waits for the agent's first command list. */
+const COMMANDS_WAIT_MS = 5_000;
 
 /** A turn's end as an agent extension reports it. */
 export interface AcpTurnEnd {
@@ -60,10 +82,33 @@ export interface AcpTurnEnd {
   usage?: { inputTokens: number; outputTokens: number; cachedReadTokens?: number; costUsd?: number };
 }
 
+/** A plan an agent extension reported: the entries, and the agent session they belong to when it says. */
+export interface AcpPlanReport {
+  sessionId?: string;
+  entries: AcpPlanEntry[];
+  /** The plan as a document, when the agent wrote one; it is added to the reply of the turn that wrote it. */
+  text?: string;
+}
+
 /** What the client reads from one agent's protocol extensions. */
 export interface AcpExtension {
   /** Extension notifications to listen to, each with a reader that returns the turn end it reports, if any. */
-  turnEnds: Record<string, (params: unknown) => AcpTurnEnd | undefined>;
+  turnEnds?: Record<string, (params: unknown) => AcpTurnEnd | undefined>;
+  /**
+   * Extension methods that carry the agent's plan, each with a reader given the
+   * plan so far. Read whether the agent sends one as a request or a
+   * notification; a request is answered "method not found", as by a client that
+   * does not implement it, so the agent goes on as it would without this.
+   */
+  plans?: Record<string, (params: unknown, previous: AcpPlanEntry[] | undefined) => AcpPlanReport | undefined>;
+  /**
+   * The environment the agent process starts with, made for this session (a
+   * config directory of its own the agent may write), and how to remove it once
+   * the process has exited.
+   */
+  environment?(): { env: Record<string, string>; dispose(): void } | undefined;
+  /** The remote MCP transports the agent connects with, where they differ from the `mcpCapabilities` it declares. */
+  mcpCapabilities?: AcpMcpCapabilities;
 }
 
 const ACP_EXTENSIONS = new Map<string, AcpExtension>();
@@ -71,6 +116,63 @@ const ACP_EXTENSIONS = new Map<string, AcpExtension>();
 /** Register an agent's extensions under `name`, for presets that name it in `extension`. */
 export function registerAcpExtension(name: string, extension: AcpExtension): void {
   ACP_EXTENSIONS.set(name, extension);
+}
+
+/** The session updates that describe the session rather than a turn. */
+const STATE_UPDATES: ReadonlySet<string> = new Set([
+  'available_commands_update',
+  'current_mode_update',
+  'config_option_update',
+  'plan',
+  'plan_update',
+  'plan_removed',
+]);
+/** At most this many of them are kept from before the session id is known. */
+const MAX_EARLY_UPDATES = 50;
+
+/**
+ * Extension environments whose agent process has not been seen to exit, with
+ * that process. As this process exits — a server stopping its sessions exits
+ * before their agents' exits are reported — each agent is killed first and its
+ * environment removed after, so the agent never runs on a directory that is gone.
+ */
+const LIVE_ENVIRONMENTS = new Map<() => void, ChildProcess>();
+let environmentsHooked = false;
+
+function removeAtExit(dispose: () => void, proc: ChildProcess): void {
+  LIVE_ENVIRONMENTS.set(dispose, proc);
+  if (environmentsHooked) return;
+  environmentsHooked = true;
+  process.once('exit', () => {
+    for (const [d, child] of LIVE_ENVIRONMENTS) {
+      try {
+        if (child.exitCode === null && child.signalCode === null) signalEngineGroup(child, 'SIGKILL');
+        d();
+      } catch {
+        // Already gone.
+      }
+    }
+  });
+}
+
+/** A setting request, as an error names it. */
+function describeSetting(setting: AcpSetting): string {
+  if (setting.method === 'session/set_mode') return `mode '${setting.modeId}'`;
+  if (setting.method === 'session/set_model') return `model '${setting.modelId}'`;
+  return `${setting.configId} '${setting.value}'`;
+}
+
+/** An agent's error with the detail it put in `data`. */
+function errorText(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  const data = (err as { data?: unknown } | undefined)?.data;
+  const detail =
+    typeof data === 'string'
+      ? data
+      : typeof (data as { message?: unknown })?.message === 'string'
+        ? (data as { message: string }).message
+        : '';
+  return detail && !message.includes(detail) ? `${message} (${detail})` : message;
 }
 
 /** Permission modes under which the agent may act without asking. */
@@ -81,6 +183,10 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private readonly agent: AcpAgentConfig;
   private proc: ChildProcess | null = null;
   private conn: acp.ClientConnection | null = null;
+  /** The session's MCP servers in ACP's shape, kept for every ACP session it opens. */
+  private acpMcpServers: acp.McpServer[] = [];
+  /** The MCP transports the agent takes, once it has started: stdio, and what its `mcpCapabilities` add. */
+  mcpTransports?: McpTransport[];
   private acpSessionId?: string;
   private _isReady = false;
   private _isPaused = false;
@@ -102,9 +208,31 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private turnFail: ((e: Error) => void) | null = null;
   /** The turn in flight's usage, as the agent's extension reported it before the prompt answered. */
   private turnUsage?: AcpTurnEnd['usage'];
+  /** What the turn in flight puts back when it ends (a model, effort or mode for that turn only). */
+  private turnRestore?: AcpTurnSettings['restore'];
   /** Text that arrived while no prompt was in flight: a turn the agent started itself. */
   private engineText = '';
   private readonly extension?: AcpExtension;
+  /** Removes what the extension made for the process, once it has exited. */
+  private disposeEnvironment?: () => void;
+
+  /** What the agent advertised: commands, modes, config options, models, its plan. */
+  private readonly state: AcpAgentState;
+  /** State updates that came before the agent's session id was known (an agent may list its commands then). */
+  private earlyUpdates: acp.SessionNotification[] = [];
+  /** Waiters for the agent's first command list. */
+  private commandWaiters: Array<() => void> = [];
+  /** Set once `listCommands` has waited for a first list: an agent that sent none by then lists none. */
+  private commandsWaited = false;
+
+  /** A `/name args` message runs the agent's command `name`. */
+  readonly commandStyle = 'text' as const;
+  /** A plan per send runs in the agent's plan mode when it offers one; else clawo puts the plan instruction in the message. */
+  get planPerSend(): boolean {
+    return !!this.state.planMode();
+  }
+  /** A send can run on another model the agent offers, put back after the turn. */
+  readonly perSendModel = true;
 
   public sessionId?: string;
   private _stats = {
@@ -138,6 +266,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     }
     this.agent = agent;
     this.options = { ...config, permissionMode: config.permissionMode || 'bypassPermissions' };
+    this.state = new AcpAgentState(agent.name);
     if (agent.extension) {
       this.extension = ACP_EXTENSIONS.get(agent.extension);
       if (!this.extension) throw new Error(`ACP agent '${agent.name}' names an unknown extension '${agent.extension}'`);
@@ -162,6 +291,60 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   get agentSessionId(): string | undefined {
     return this.acpSessionId;
   }
+  /** The command that serves the agent. */
+  get engineBinary(): string {
+    return (this.agent.commandEnv && process.env[this.agent.commandEnv]) || this.agent.command;
+  }
+
+  /**
+   * Open a new session on the same agent process (`session/new`); the next prompt
+   * goes to it, with the instructions a new session gets.
+   */
+  async newConversation(): Promise<void> {
+    if (!this.conn || !this._isReady) throw new Error('Session not ready. Call start() first.');
+    if (this._isBusy) throw new Error('a new ACP session cannot be opened while a turn runs');
+    // A new ACP session starts as the agent's default: the session's servers, model, effort and mode go on it again.
+    const created = await this.conn.agent.request(acp.methods.agent.session.new, {
+      cwd: this.options.cwd || process.cwd(),
+      mcpServers: this.acpMcpServers,
+    });
+    this.acpSessionId = created.sessionId;
+    this.state.absorbSession(created);
+    await this._applySessionSettings();
+    this.pendingInstructions = this._newSessionInstructions();
+    this._stats.contextUsed = 0;
+  }
+
+  /** The session's model, effort and mode, set on its ACP session (an effort the agent has no thought level for is not passed). */
+  private async _applySessionSettings(): Promise<void> {
+    const model = this.options.model?.trim();
+    if (model) await this._applySetting(this.state.modelSetting(this.options.modelOverrides?.[model] ?? model));
+    const effort = this.options.effort;
+    if (effort && effort !== 'auto') {
+      const setting = this.state.effortSetting(effort);
+      if (setting) await this._applySetting(setting);
+      else
+        this.emit(SESSION_EVENT.LOG, `[acp] ${this.agent.name} has no thought level; effort '${effort}' is not passed`);
+    }
+    const mode = this.options.acpMode?.trim();
+    if (mode) await this._applySetting(this.state.modeSetting(mode));
+  }
+
+  /** The context the agent last reported (`usage_update`), against its window. */
+  async contextBreakdown(): Promise<ContextBreakdown | undefined> {
+    if (this._stats.contextUsed <= 0) return undefined;
+    const window = this._stats.contextSize || this.agent.contextWindow || 0;
+    return { totalTokens: this._stats.contextUsed, ...(window ? { windowTokens: window } : {}) };
+  }
+
+  /** `systemPrompt` and `appendSystemPrompt`, for the first prompt of a new session. */
+  private _newSessionInstructions(): string | undefined {
+    const instructions = [this.options.systemPrompt, this.options.appendSystemPrompt]
+      .map((t) => t?.trim())
+      .filter(Boolean)
+      .join('\n\n');
+    return instructions || undefined;
+  }
 
   // ── Lifecycle ──────────────────────────────────────────────────────────
 
@@ -171,20 +354,33 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     this.options.cwd = cwd;
 
     const command = (this.agent.commandEnv && process.env[this.agent.commandEnv]) || this.agent.command;
-    const proc = spawnEngine(command, this.agent.args ?? [], {
-      launcher: this.options.launcher,
-      cwd,
-      env: { ...process.env, ...this.agent.env },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    const own = this.extension?.environment?.();
+    this.disposeEnvironment = own?.dispose;
+    let proc: ChildProcess;
+    try {
+      proc = spawnEngine(command, this.agent.args ?? [], {
+        launcher: this.options.launcher,
+        cwd,
+        env: { ...process.env, ...this.agent.env, ...own?.env },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      this._disposeEnvironment();
+      throw err;
+    }
+    if (own) removeAtExit(own.dispose, proc);
     this.proc = proc;
     proc.stderr?.on('data', (d: Buffer) =>
       this.emit(SESSION_EVENT.LOG, `[acp:${this.agent.name}] ${sanitizeSecrets(d.toString())}`),
     );
     const exited = new Promise<never>((_, reject) => {
-      proc.once('error', (err) => reject(new Error(`could not start ${command}: ${err.message}`)));
+      proc.once('error', (err) => {
+        this._disposeEnvironment();
+        reject(new Error(`could not start ${command}: ${err.message}`));
+      });
       proc.once('exit', (code, signal) => {
         this._isReady = false;
+        this._disposeEnvironment();
         const err = new Error(`ACP agent ${this.agent.name} exited (${signal ?? `code ${code}`})`);
         this.turnFail?.(err);
         this.turnFail = null;
@@ -210,6 +406,22 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         (ctx) => this._onTurnEnd(read(ctx.params)),
       );
     }
+    for (const [method, read] of Object.entries(this.extension?.plans ?? {})) {
+      const take = (params: unknown) => this._onPlanReport(read(params, this.state.plan));
+      client.onNotification(
+        method,
+        (params: unknown) => params,
+        (ctx) => take(ctx.params),
+      );
+      client.onRequest(
+        method,
+        (params: unknown) => params,
+        (ctx) => {
+          take(ctx.params);
+          throw acp.RequestError.methodNotFound(method);
+        },
+      );
+    }
     this.conn = client.connect(stream);
     // A closed connection is a dead session, whether or not the exit has been reported yet.
     this.conn.closed.then(
@@ -227,6 +439,22 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       exited,
     ]);
     const caps = init.agentCapabilities ?? {};
+    // The session's MCP servers, in the shape ACP takes them: a remote one the
+    // agent does not take (its mcpCapabilities, or its extension's) ends the start here.
+    let mcpServers: acp.McpServer[];
+    try {
+      const mcpCaps = this.extension?.mcpCapabilities ?? caps.mcpCapabilities;
+      this.mcpTransports = [
+        'stdio',
+        ...(mcpCaps?.http ? ['http' as const] : []),
+        ...(mcpCaps?.sse ? ['sse' as const] : []),
+      ];
+      mcpServers = acpMcpServers(this.options.mcpServers, mcpCaps, this.agent.name, cwd);
+      this.acpMcpServers = mcpServers;
+    } catch (err) {
+      this.stop();
+      throw err;
+    }
 
     const resumeId = this.options.resumeSessionId;
     if (resumeId) {
@@ -234,15 +462,17 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       // the caller asked for that conversation, and a new one would silently
       // drop everything it knew.
       if (caps.sessionCapabilities?.resume) {
-        await Promise.race([
-          agent.request(acp.methods.agent.session.resume, { sessionId: resumeId, cwd, mcpServers: [] }),
+        const resumed = await Promise.race([
+          agent.request(acp.methods.agent.session.resume, { sessionId: resumeId, cwd, mcpServers }),
           exited,
         ]);
+        this.state.absorbSession(resumed);
       } else if (caps.loadSession) {
-        await Promise.race([
-          agent.request(acp.methods.agent.session.load, { sessionId: resumeId, cwd, mcpServers: [] }),
+        const loaded = await Promise.race([
+          agent.request(acp.methods.agent.session.load, { sessionId: resumeId, cwd, mcpServers }),
           exited,
         ]);
+        this.state.absorbSession(loaded);
       } else {
         this.stop();
         throw new Error(`ACP agent ${this.agent.name} cannot resume a session (no loadSession or resume capability)`);
@@ -252,16 +482,22 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       // that history is not this session's work.
       this.acpSessionId = resumeId;
     } else {
-      const created = await Promise.race([
-        agent.request(acp.methods.agent.session.new, { cwd, mcpServers: [] }),
-        exited,
-      ]);
+      const created = await Promise.race([agent.request(acp.methods.agent.session.new, { cwd, mcpServers }), exited]);
       this.acpSessionId = created.sessionId;
-      const instructions = [this.options.systemPrompt, this.options.appendSystemPrompt]
-        .map((t) => t?.trim())
-        .filter(Boolean)
-        .join('\n\n');
-      this.pendingInstructions = instructions || undefined;
+      this.state.absorbSession(created);
+      this.pendingInstructions = this._newSessionInstructions();
+    }
+    // What the agent said of the session before its id was known (grok lists its commands then).
+    for (const early of this.earlyUpdates.splice(0)) {
+      if (early.sessionId === this.acpSessionId) this._absorbState(early.update as unknown as Record<string, unknown>);
+    }
+
+    // The session's model, effort and mode, on what the agent offers; a value it does not offer ends the start.
+    try {
+      await this._applySessionSettings();
+    } catch (err) {
+      this.stop();
+      throw err;
     }
 
     this.sessionId = `acp-${this.agent.name}-${Date.now().toString(36)}`;
@@ -303,25 +539,65 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   ): Promise<TurnResult | { requestId: number; sent: boolean }> {
     if (!this._isReady || !this.conn || !this.acpSessionId) throw new Error('Session not ready. Call start() first.');
     if (this._isBusy) throw new Error('A turn is already running on this ACP session');
-    let text = typeof message === 'string' ? message : JSON.stringify(message);
-    if (this.pendingInstructions) {
-      text = `${this.pendingInstructions}\n\n---\n\n${text}`;
-      this.pendingInstructions = undefined;
-    }
+    // Refused before anything is sent: a model, effort or plan mode the agent does not offer.
+    const settings = this.state.turnSettings({
+      model: options.model?.trim() || undefined,
+      effort: options.effort && options.effort !== 'auto' ? options.effort : undefined,
+      plan: options.plan,
+    });
+    const text = this._withInstructions(typeof message === 'string' ? message : JSON.stringify(message));
     const id = ++this._requests;
     if (!options.waitForComplete) {
-      this._turn(text, options).catch((err) => this._emitError(err as Error));
+      this._turn(text, options, settings).catch((err) => this._emitError(err as Error));
       return { requestId: id, sent: true };
     }
-    return this._turn(text, options);
+    return this._turn(text, options, settings);
   }
 
-  private async _turn(text: string, options: SessionSendOptions): Promise<TurnResult> {
+  /**
+   * `text` with the instructions still waiting for the first message. A message
+   * that runs one of the agent's commands keeps the command first and takes them
+   * in its arguments; a bare command leaves them for the next message.
+   */
+  private _withInstructions(text: string): string {
+    const instructions = this.pendingInstructions;
+    if (!instructions) return text;
+    const cmd = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trimStart());
+    if (cmd && this.state.commands?.some((c) => c.name === cmd[1])) {
+      if (!cmd[2]?.trim()) return text;
+      this.pendingInstructions = undefined;
+      return `/${cmd[1]} ${instructions}\n\n---\n\n${cmd[2]}`;
+    }
+    this.pendingInstructions = undefined;
+    return `${instructions}\n\n---\n\n${text}`;
+  }
+
+  /** One turn, under the settings it asked for, which are put back after it whatever its outcome. */
+  private async _turn(text: string, options: SessionSendOptions, settings?: AcpTurnSettings): Promise<TurnResult> {
+    this._isBusy = true;
+    this.turnRestore = settings?.restore.length ? [...settings.restore] : undefined;
+    try {
+      for (const setting of settings?.apply ?? []) await this._applySetting(setting);
+    } catch (err) {
+      // Not a turn: the prompt was never sent.
+      await this._restoreSettings();
+      this._isBusy = false;
+      throw err;
+    }
+    try {
+      return await this._prompt(text, options);
+    } finally {
+      await this._restoreSettings();
+      this._isBusy = false;
+    }
+  }
+
+  private async _prompt(text: string, options: SessionSendOptions): Promise<TurnResult> {
     const conn = this.conn!;
     const sessionId = this.acpSessionId!;
-    this._isBusy = true;
     this.turnText = '';
     this.turnUsage = undefined;
+    const planVersion = this.state.planVersion;
     const onText = (chunk: string) => {
       try {
         options.callbacks?.onText?.(chunk);
@@ -343,13 +619,26 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         conn.agent.request(acp.methods.agent.session.prompt, { sessionId, prompt: [{ type: 'text', text }] }),
         aborted,
       ]);
-      this._absorbUsage(response.usage);
+      // An agent that reports each turn's own usage there has it added up; else it is the session's totals.
+      if (response.usage && this.agent.usage === 'turn') {
+        const u = response.usage;
+        this._addTurnUsage({
+          inputTokens: u.inputTokens,
+          outputTokens: u.outputTokens,
+          cachedReadTokens: u.cachedReadTokens ?? 0,
+        });
+      } else this._absorbUsage(response.usage);
       // An agent whose extension reports each turn's usage, instead of the standard totals.
       if (!response.usage && this.turnUsage) this._addTurnUsage(this.turnUsage);
       const ok = response.stopReason === 'end_turn';
       this._stats.turns++;
       if (ok) this._stats.turnsSucceeded++;
       this._stats.lastActivity = new Date().toISOString();
+      // A plan the turn wrote as a document (Cursor's plan mode) is part of its answer.
+      const planned = this.state.planVersion !== planVersion;
+      const doc = planned ? this.state.planText : undefined;
+      if (doc && !this.turnText.includes(doc))
+        this.turnText = this.turnText.trim() ? `${this.turnText}\n\n${doc}` : doc;
       const event: StreamEvent = {
         type: 'result',
         subtype: ok ? 'success' : 'error',
@@ -358,6 +647,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         stop_reason: response.stopReason,
         session_id: this.sessionId,
         total_cost_usd: this._stats.costUsd,
+        // The plan as the agent last reported it during this turn.
+        ...(planned && this.state.plan ? { plan: this.state.plan } : {}),
       };
       this._addHistory({ time: this._stats.lastActivity, type: 'result', event });
       this.emit(SESSION_EVENT.RESULT, event);
@@ -376,9 +667,191 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     } finally {
       clearTimeout(timer);
       this.turnFail = null;
-      this._isBusy = false;
       this.removeListener(SESSION_EVENT.TEXT, onText);
     }
+  }
+
+  // ── Session settings ───────────────────────────────────────────────────
+
+  /** Send one setting request and keep what the agent answered. */
+  private async _applySetting(setting: AcpSetting): Promise<void> {
+    const conn = this.conn;
+    const sessionId = this.acpSessionId;
+    if (!conn || !sessionId) throw new Error(`ACP agent ${this.agent.name} is not running`);
+    const { method, ...fields } = setting;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const response = await Promise.race([
+        conn.agent.request<unknown>(method as string, { sessionId, ...fields }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`no answer within ${SETTING_TIMEOUT_MS / 1000} s`)),
+            SETTING_TIMEOUT_MS,
+          );
+        }),
+      ]);
+      this.state.applied(setting, response);
+      this._addHistory({ time: new Date().toISOString(), type: 'setting', event: setting });
+    } catch (err) {
+      throw new Error(`ACP agent ${this.agent.name} refused ${describeSetting(setting)}: ${errorText(err)}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Put back what the turn in flight changed, where it still differs; a failure is logged, not thrown. */
+  private async _restoreSettings(): Promise<void> {
+    const restore = this.turnRestore;
+    this.turnRestore = undefined;
+    for (const r of restore ?? []) {
+      if (!this.state.differs(r.what, r.value)) continue;
+      try {
+        await this._applySetting(r.setting);
+      } catch (err) {
+        this.emit(
+          SESSION_EVENT.LOG,
+          `[acp:${this.agent.name}] could not put the ${r.what} back to ${r.value}: ${(err as Error).message}`,
+        );
+      }
+    }
+  }
+
+  /** A switch made while a turn runs is kept: that turn no longer puts `what` back. */
+  private _keepSwitch(what: 'model' | 'effort' | 'mode'): void {
+    if (this.turnRestore) this.turnRestore = this.turnRestore.filter((r) => r.what !== what);
+  }
+
+  // ── Commands ───────────────────────────────────────────────────────────
+
+  /**
+   * The commands the agent lists (waiting a moment for its first list), and
+   * clawo's `mode` command when the agent offers modes and has no `mode` of its
+   * own.
+   */
+  async listCommands(): Promise<EngineCommand[]> {
+    if (!this.state.commands && this._isReady && !this.commandsWaited) {
+      await this._commandsListed(COMMANDS_WAIT_MS);
+      this.commandsWaited = true;
+    }
+    const listed = this.state.commands ?? [];
+    const modes = this.state.modes();
+    if (!modes || listed.some((c) => c.name === 'mode')) return listed;
+    return [
+      ...listed,
+      {
+        name: 'mode',
+        description: `List the agent's session modes, or switch to one: ${modes.available.map((m) => m.id).join(', ')}`,
+        source: 'rpc',
+        args: '[mode id or name]',
+        startsTurn: false,
+      },
+    ];
+  }
+
+  /**
+   * Run one of the agent's commands as the prompt `/name args` (a turn), or
+   * clawo's `mode` command (no turn). A name the agent does not list is refused.
+   */
+  async runCommand(
+    name: string,
+    args?: string,
+    opts: { timeout?: number; callbacks?: StreamCallbacks } = {},
+  ): Promise<CommandOutcome> {
+    if (!this._isReady || !this.conn || !this.acpSessionId) throw new Error('Session not ready. Call start() first.');
+    const listed = await this.listCommands();
+    const entry = listed.find((c) => c.name === name);
+    if (entry?.source === 'rpc' && name === 'mode') return this._runModeCommand(args);
+    if (!listed.length) {
+      throw new Error(`ACP agent '${this.agent.name}' lists no commands, so there is no /${name} to run`);
+    }
+    if (!entry) {
+      throw new Error(
+        `there is no command /${name} on ACP agent '${this.agent.name}': session_command list shows what it has`,
+      );
+    }
+    if (this._isBusy) throw new Error('A turn is already running on this ACP session');
+    const text = `/${name}${args?.trim() ? ` ${args.trim()}` : ''}`;
+    try {
+      const r = await this._turn(this._withInstructions(text), { timeout: opts.timeout, callbacks: opts.callbacks });
+      return {
+        name,
+        ok: true,
+        text: r.text,
+        startedTurn: true,
+        ...(r.event.plan ? { data: { plan: r.event.plan } } : {}),
+      };
+    } catch (err) {
+      return { name, ok: false, text: this.turnText, startedTurn: true, error: (err as Error).message };
+    }
+  }
+
+  /** `/<command> <message>`, refused when the agent's command list lacks the command. */
+  applyTurnCommand(command: string, message: string): string {
+    const listed = this.state.commands;
+    if (listed?.length && !listed.some((c) => c.name === command)) {
+      throw new Error(
+        `there is no command /${command} on ACP agent '${this.agent.name}' for the session's turnCommand: ` +
+          'session_command list shows what it has',
+      );
+    }
+    return `/${command} ${message}`;
+  }
+
+  /** clawo's `mode`: the modes with the current one marked, or a switch to the one `args` names. */
+  private async _runModeCommand(args?: string): Promise<CommandOutcome> {
+    const want = args?.trim();
+    if (want) {
+      await this._applySetting(this.state.modeSetting(want));
+      this._keepSwitch('mode');
+    }
+    const modes = this.state.modes()!;
+    const lines = modes.available.map(
+      (m) =>
+        `${m.id === modes.current ? '*' : ' '} ${m.id}${m.name !== m.id ? ` (${m.name})` : ''}` +
+        `${m.description ? ` — ${m.description}` : ''}`,
+    );
+    return {
+      name: 'mode',
+      ok: true,
+      text: want ? `mode: ${modes.current}` : lines.join('\n'),
+      data: { current: modes.current, modes: modes.available },
+      startedTurn: false,
+    };
+  }
+
+  /** Resolves once the agent has listed its commands, or after `ms`. */
+  private _commandsListed(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const waiter = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        this.commandWaiters = this.commandWaiters.filter((w) => w !== waiter);
+        resolve();
+      }, ms);
+      timer.unref?.();
+      this.commandWaiters.push(waiter);
+    });
+  }
+
+  // ── Model and effort ───────────────────────────────────────────────────
+
+  /** Select `model` among the models the agent offers, in place; refused, naming them, when it offers none such. */
+  async setModelLive(model: string): Promise<boolean> {
+    await this._applySetting(this.state.modelSetting(model));
+    this._keepSwitch('model');
+    this.options.model = model;
+    return true;
+  }
+
+  /** Set the agent's thought level to `level`, in place; refused when it has no such level. */
+  async setEffortLive(level: EffortLevel): Promise<boolean> {
+    const setting = this.state.effortSetting(level);
+    if (!setting) return false;
+    await this._applySetting(setting);
+    this._keepSwitch('effort');
+    return true;
   }
 
   // ── Agent → client ─────────────────────────────────────────────────────
@@ -398,9 +871,16 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   }
 
   private _onUpdate(params: acp.SessionNotification): void {
-    if (params.sessionId !== this.acpSessionId) return;
+    if (params.sessionId !== this.acpSessionId) {
+      // Before the session id is known, what the agent says of the session is kept for it.
+      if (this.acpSessionId === undefined && STATE_UPDATES.has(params.update.sessionUpdate)) {
+        if (this.earlyUpdates.length < MAX_EARLY_UPDATES) this.earlyUpdates.push(params);
+      }
+      return;
+    }
     const update = params.update;
     this._stats.lastActivity = new Date().toISOString();
+    if (this._absorbState(update as unknown as Record<string, unknown>)) return;
     switch (update.sessionUpdate) {
       case 'agent_message_chunk':
         if (update.content.type === 'text') {
@@ -435,6 +915,33 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         break;
       default:
         break;
+    }
+  }
+
+  /** A session update that describes the session (commands, modes, options, plan); true when it was one. */
+  private _absorbState(update: Record<string, unknown>): boolean {
+    if (!this.state.absorbUpdate(update)) return false;
+    if (update.sessionUpdate === 'available_commands_update') {
+      for (const wake of this.commandWaiters.splice(0)) wake();
+    }
+    return true;
+  }
+
+  /** A plan the agent's extension reported. */
+  private _onPlanReport(report: AcpPlanReport | undefined): void {
+    if (!report || (report.sessionId !== undefined && report.sessionId !== this.acpSessionId)) return;
+    this.state.setPlan(report.entries, report.text);
+  }
+
+  /** Remove what the extension made for the process; once. */
+  private _disposeEnvironment(): void {
+    const dispose = this.disposeEnvironment;
+    this.disposeEnvironment = undefined;
+    if (dispose) LIVE_ENVIRONMENTS.delete(dispose);
+    try {
+      dispose?.();
+    } catch {
+      // Already gone.
     }
   }
 
@@ -522,6 +1029,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       sessionId: this.sessionId,
       uptime: this._startTime ? Math.round((Date.now() - new Date(this._startTime).getTime()) / 1000) : 0,
       acpSessionId: this.acpSessionId,
+      ...(this.state.currentMode() !== undefined ? { acpMode: this.state.currentMode() } : {}),
+      ...(this.state.plan ? { acpPlan: this.state.plan } : {}),
     };
   }
 
@@ -532,7 +1041,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   getCost(): CostBreakdown {
     const p = this.agent.pricing;
     return {
-      model: this.options.model || this.agent.name,
+      model: this.state.currentModel() || this.options.model || this.agent.name,
       tokensIn: this._stats.tokensIn,
       tokensOut: this._stats.tokensOut,
       cachedTokens: this._stats.cachedTokens,

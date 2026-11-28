@@ -46,11 +46,13 @@
  */
 
 import { appendRunOutcome, readRunLedger, spendFromTurns } from '../run-ledger.js';
+import { knownVersionOfEngine } from '../provenance.js';
 import { EventEmitter } from 'node:events';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defaultEngine } from '../clawo-config.js';
+import { normalizeFallbackEngines } from '../failover.js';
 import { sanitizeCwd } from '../validation.js';
 import type { EngineType } from '../types.js';
 import { createConsoleLogger, type Logger } from '../logger.js';
@@ -133,10 +135,51 @@ import {
   type SubflowNode,
   type WorkflowSpec,
   GOAL_ENGINES,
+  type FanoutAgentSpec,
   type GoalEngine,
 } from './types.js';
+import { DEFAULT_AGENT_TIMEOUT_MS as FANOUT_AGENT_TIMEOUT_MS } from '../fanout.js';
+import { SESSION_READY_TIMEOUT_MS } from '../constants.js';
 
 export const DEFAULT_NODE_TIMEOUT_MS = 30 * 60_000;
+
+// A fan-out node's timeout is a backstop for the whole mode, not a second
+// per-agent limit. Agents past the free session slots wait for one, and agents
+// that can write and share a workspace take turns in it, so these bounds assume
+// the worst case — one agent at a time — and each agent is still held to its
+// own timeout. The kernel gives a fan-out node without `timeoutMs` this bound;
+// the built-in workflows set it.
+
+/** Worst case for a fan-out node of turn agents: each agent in turn, including its start, then synthesis. */
+export function fanoutNodeBudget(
+  agents: number,
+  synthesize: boolean | undefined,
+  agentTimeoutMs = FANOUT_AGENT_TIMEOUT_MS,
+): number {
+  return (agentTimeoutMs + SESSION_READY_TIMEOUT_MS) * (Math.max(1, agents) + (synthesize ? 1 : 0));
+}
+
+/**
+ * The same for a fan-out whose agents may run goals: the turn agents' worst
+ * case, then each goal in turn — its `timeoutMs`, or the kernel's node timeout
+ * when it sets none — since a goal holds a workspace it shares with other
+ * writing agents for as long as it is active.
+ */
+export function fanoutAgentsBudget(
+  agents: FanoutAgentSpec[],
+  synthesize: boolean | undefined,
+  agentTimeoutMs = FANOUT_AGENT_TIMEOUT_MS,
+): number {
+  const turns = agents.filter((a) => !a.objective?.trim()).length;
+  const goals = agents.filter((a) => !!a.objective?.trim());
+  const turnBudget = turns > 0 ? fanoutNodeBudget(turns, synthesize, agentTimeoutMs) : 0;
+  const goalBudget = goals.reduce(
+    (sum, a) => sum + (a.timeoutMs || DEFAULT_NODE_TIMEOUT_MS) + SESSION_READY_TIMEOUT_MS,
+    0,
+  );
+  return turnBudget + goalBudget || fanoutNodeBudget(agents.length, synthesize, agentTimeoutMs);
+}
+
 /** setTimeout fires at once for a delay past a signed 32-bit millisecond count. */
 const MAX_TIMER_MS = 2_147_483_647;
 export const DEFAULT_MAX_NODE_VISITS = 50;
@@ -599,8 +642,8 @@ function checkSpecDirs(spec: WorkflowSpec, startCwd: string | undefined): void {
   }
 }
 
-/** Why a goal cannot run on `engine` (with `acpAgent`), if it cannot. */
-function goalEngineProblem(engine: unknown, acpAgent: unknown): string | undefined {
+/** Why a goal cannot run on `engine` (with `acpAgent` / `a2aAgent`), if it cannot. */
+function goalEngineProblem(engine: unknown, acpAgent: unknown, a2aAgent: unknown): string | undefined {
   if (!GOAL_ENGINES.includes(engine as GoalEngine)) {
     return `a goal runs on engine ${GOAL_ENGINES.filter((e) => e !== 'codex-app')
       .map((e) => `'${e}'`)
@@ -608,6 +651,53 @@ function goalEngineProblem(engine: unknown, acpAgent: unknown): string | undefin
   }
   if (engine === 'acp' && (typeof acpAgent !== 'string' || !acpAgent.trim())) {
     return "a goal on engine 'acp' names its agent preset (acpAgent)";
+  }
+  if (engine === 'a2a' && (typeof a2aAgent !== 'string' || !a2aAgent.trim())) {
+    return "a goal on engine 'a2a' names its agent, a preset id or its URL (a2aAgent)";
+  }
+  return undefined;
+}
+
+/**
+ * What is wrong with a goal's `fallbackEngines`: an entry that is not a goal
+ * engine, or one that cannot hold `disallowedTools` the goal asks for.
+ */
+function goalFallbackProblem(fallbacks: unknown, disallowedTools: unknown): string | undefined {
+  if (fallbacks === undefined) return undefined;
+  if (!Array.isArray(fallbacks) || fallbacks.some((e) => typeof e !== 'string')) {
+    return 'fallbackEngines must be a list of engines, e.g. ["codex", "agy"]';
+  }
+  let targets;
+  try {
+    targets = normalizeFallbackEngines(fallbacks);
+  } catch (err) {
+    return `fallbackEngines: ${(err as Error).message}`;
+  }
+  for (const t of targets) {
+    const problem = goalEngineProblem(t.engine, t.acpAgent, t.a2aAgent);
+    if (problem) return `fallbackEngines: ${problem}`;
+    if (Array.isArray(disallowedTools) && disallowedTools.length > 0 && t.engine !== 'claude' && t.engine !== 'grok') {
+      return `fallbackEngines: disallowedTools is not supported on engine '${t.engine}' (engines claude, grok)`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * A read-only goal on Claude Code, refused: its goal loop runs with permissions
+ * bypassed, and Claude Code's read-only mode, plan mode, holds a loop at its
+ * first plan, so `sandboxMode: 'read-only'` there would be dropped.
+ */
+function goalReadOnlyProblem(engine: unknown, fallbacks: unknown, sandboxMode: unknown): string | undefined {
+  if (sandboxMode !== 'read-only') return undefined;
+  let targets: string[] = [];
+  try {
+    targets = normalizeFallbackEngines(fallbacks).map((t) => t.engine);
+  } catch {
+    // Reported by goalFallbackProblem.
+  }
+  if (engine === 'claude' || targets.includes('claude')) {
+    return "sandboxMode 'read-only' is not supported on a Claude Code goal, which runs with permissions bypassed; put the boundary in launcher, or run the goal on another engine";
   }
   return undefined;
 }
@@ -631,10 +721,26 @@ export function validateSpec(spec: WorkflowSpec): void {
     if (node.timeoutMs !== undefined && (!Number.isFinite(node.timeoutMs) || node.timeoutMs <= 0)) {
       throw new Error(`Node '${node.id}': timeoutMs must be a positive number`);
     }
+    const lock = (node as { workspaceLock?: unknown }).workspaceLock;
+    if (lock !== undefined && lock !== 'serialize' && lock !== 'off') {
+      throw new Error(`Node '${node.id}': workspaceLock must be serialize or off`);
+    }
+    if (node.kind === 'goal' && node.workspaceLockTimeoutMs !== undefined) {
+      const wait = node.workspaceLockTimeoutMs as unknown;
+      if (typeof wait !== 'number' || !Number.isFinite(wait) || wait <= 0) {
+        throw new Error(`Node '${node.id}': workspaceLockTimeoutMs must be a positive number`);
+      }
+    }
     // Refused, not mapped: a goal that named an engine the node does not know
     // would run somewhere else without a word.
     if (node.kind === 'goal' && node.engine !== undefined) {
-      const problem = goalEngineProblem(node.engine, node.acpAgent);
+      const problem = goalEngineProblem(node.engine, node.acpAgent, node.a2aAgent);
+      if (problem) throw new Error(`Node '${node.id}': ${problem}`);
+    }
+    if (node.kind === 'goal') {
+      const problem =
+        goalFallbackProblem(node.fallbackEngines, node.disallowedTools) ??
+        goalReadOnlyProblem(node.engine, node.fallbackEngines, node.sandboxMode);
       if (problem) throw new Error(`Node '${node.id}': ${problem}`);
     }
     if (node.kind === 'fanout') {
@@ -643,7 +749,10 @@ export function validateSpec(spec: WorkflowSpec): void {
         if (typeof a.objective !== 'string' || !a.objective.trim()) {
           throw new Error(`Node '${node.id}': agent '${a.name}' has an empty objective`);
         }
-        const problem = goalEngineProblem(a.engine, a.acpAgent);
+        const problem =
+          goalEngineProblem(a.engine, a.acpAgent, a.a2aAgent) ??
+          goalFallbackProblem(a.fallbackEngines, undefined) ??
+          goalReadOnlyProblem(a.engine, a.fallbackEngines, a.sandboxMode);
         if (problem) throw new Error(`Node '${node.id}': agent '${a.name}' runs a goal, and ${problem}`);
       }
       if (goals.length > 0 && node.synthesize) {
@@ -740,10 +849,12 @@ function configuredEngines(): EngineDefaults {
     session,
     goal: () => {
       if (session === 'codex' || session === 'codex-app') return 'codex';
-      // `acp` needs a preset the default does not carry; custom and the legacy engines run no goal.
-      if (session !== 'acp' && GOAL_ENGINES.includes(session as GoalEngine)) return session as GoalEngine;
+      // `acp` and `a2a` need an agent the default does not carry; custom and the legacy engines run no goal.
+      if (session !== 'acp' && session !== 'a2a' && GOAL_ENGINES.includes(session as GoalEngine)) {
+        return session as GoalEngine;
+      }
       throw new Error(
-        `A goal cannot run on the default engine ${session}: give the goal an engine (--claude, --codex, --agy, --grok, --opencode or --acp <preset>)`,
+        `A goal cannot run on the default engine ${session}: give the goal an engine (--claude, --codex, --agy, --grok, --opencode, --acp <preset> or --a2a <agent>)`,
       );
     },
   };
@@ -1504,19 +1615,38 @@ export class RunKernel extends EventEmitter {
       );
       for (const node of record.spec.nodes) {
         if (node.kind !== 'goal') continue;
-        const data = record.nodes[node.id]?.data as { costUsd?: number; engine?: string; model?: string } | undefined;
+        const data = record.nodes[node.id]?.data as
+          | {
+              costUsd?: number;
+              engine?: string;
+              model?: string;
+              spentBefore?: Array<{ engine: string; model?: string; costUsd: number }>;
+            }
+          | undefined;
         if (!data?.engine || !data.costUsd) continue;
-        const same = agents.find((a) => a.engine === data.engine && a.model === data.model);
-        if (same) {
-          same.costUsd = Math.round((same.costUsd + data.costUsd) * 10000) / 10000;
-          same.turns += 1;
-        } else {
-          agents.push({
-            engine: data.engine,
-            ...(data.model ? { model: data.model } : {}),
-            costUsd: data.costUsd,
-            turns: 1,
-          });
+        // A goal that moved engines on usage limits spent on each of them. A goal's turns have no rows of
+        // their own: each part's version is the one this process read for its engine.
+        const before = data.spentBefore ?? [];
+        const earlier = before.reduce((sum, p) => sum + (p.costUsd || 0), 0);
+        const parts = [...before, { engine: data.engine, model: data.model, costUsd: data.costUsd - earlier }];
+        for (const part of parts) {
+          if (!(part.costUsd > 0)) continue;
+          const engineVersion = knownVersionOfEngine(part.engine);
+          const same = agents.find(
+            (a) => a.engine === part.engine && a.model === part.model && a.engineVersion === engineVersion,
+          );
+          if (same) {
+            same.costUsd = Math.round((same.costUsd + part.costUsd) * 10000) / 10000;
+            same.turns += 1;
+          } else {
+            agents.push({
+              engine: part.engine,
+              ...(part.model ? { model: part.model } : {}),
+              costUsd: Math.round(part.costUsd * 10000) / 10000,
+              turns: 1,
+              ...(engineVersion ? { engineVersion } : {}),
+            });
+          }
         }
       }
       const ended = record.endedAt ?? new Date().toISOString();
@@ -1827,9 +1957,15 @@ export class RunKernel extends EventEmitter {
     const maxAttempts = (spec.retry?.max ?? 0) + 1;
     // Autoloops and goals own their long-lived timeout policy. An explicit node
     // timeout is still honoured, but the kernel's generic 30-minute default must
-    // not end a healthy loop merely because it is still running.
+    // not end a healthy loop merely because it is still running. A fan-out's
+    // default is its agents' worst case, one after another.
     const timeoutMs =
-      spec.timeoutMs ?? (spec.kind === 'autoloop' || spec.kind === 'goal' ? undefined : this.nodeTimeoutMs);
+      spec.timeoutMs ??
+      (spec.kind === 'autoloop' || spec.kind === 'goal'
+        ? undefined
+        : spec.kind === 'fanout'
+          ? fanoutAgentsBudget(spec.agents, spec.synthesize, spec.agentTimeoutMs)
+          : this.nodeTimeoutMs);
     let last: NodeResult = { ok: false, error: 'not attempted' };
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {

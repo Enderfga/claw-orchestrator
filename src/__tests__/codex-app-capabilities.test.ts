@@ -45,7 +45,8 @@ function createMockProc(responder: Responder) {
   proc.stdout = new Readable({ read() {} });
   proc.stderr = new EventEmitter();
   proc.kill = vi.fn();
-  proc.pid = 7777;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.written = written;
   proc.stdin = Object.assign(new EventEmitter(), {
     writable: true,

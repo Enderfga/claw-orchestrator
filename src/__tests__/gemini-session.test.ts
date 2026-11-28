@@ -38,7 +38,8 @@ function createMockProcess() {
   proc.stderr = stderrEmitter;
   proc.stdin = { end: vi.fn() };
   proc.kill = vi.fn();
-  proc.pid = 12345;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.exitCode = null;
   return proc;
 }

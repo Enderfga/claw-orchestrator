@@ -350,6 +350,17 @@ describe('a model per send', () => {
     expect(readRunLedger({ session: 'm' }).map((r) => r.model)).toEqual(['gemini-3.8-pro', 'gemini-3.8-flash']);
   });
 
+  it("is an ACP agent's own model name, passed as given: no registry alias", async () => {
+    const s = await start(() => new CapableSession(), 'm', {
+      engine: 'acp',
+      acpAgent: { name: 'fx', command: 'fx' },
+      modelOverrides: { fast: 'gpt-5.4-mini[reasoning=medium]' },
+    });
+    await mgr.sendMessage('m', 'hi', { model: 'opus' });
+    await mgr.sendMessage('m', 'hi', { model: 'fast' });
+    expect(s.sends.map((x) => x.options?.model)).toEqual(['opus', 'gpt-5.4-mini[reasoning=medium]']);
+  });
+
   it('is refused before the turn on an engine that cannot', async () => {
     const s = await start(() => new PlainSession(), 'm');
     await expect(mgr.sendMessage('m', 'hi', { model: 'opus' })).rejects.toThrow(
@@ -403,12 +414,17 @@ describe('compaction', () => {
 });
 
 describe('asides and rewinds', () => {
-  it('answers aside through the session, and refuses where the engine has no way', async () => {
+  it('answers aside through the session, and on a session of its own where the engine has no way', async () => {
     const s = await start(() => new CapableSession(), 'a');
     expect(await mgr.askAside('a', 'what file?')).toEqual({ text: 'aside: what file?' });
     expect(s.asked).toEqual(['what file?']);
-    await start(() => new PlainSession(), 'p');
-    await expect(mgr.askAside('p', 'what file?')).rejects.toThrow(/side question is not supported on agy/);
+    expect(made).toHaveLength(1);
+    const p = await start(() => new PlainSession(), 'p');
+    const answer = await mgr.askAside('p', 'what file?');
+    expect(answer.text).toMatch(/^reply: .*Question: what file\?$/s);
+    // A second session answered; the session's own conversation got nothing.
+    expect(made).toHaveLength(3);
+    expect(p.sends).toEqual([]);
   });
 
   it('rewinds through the session and drops the turns from the handoff record', async () => {
@@ -451,6 +467,18 @@ describe('live model and effort switches', () => {
     expect(s.liveModel).toMatch(/^claude-opus/);
     expect(made).toHaveLength(1);
     expect(mgr.getStatus('sw').model).toMatch(/^claude-opus/);
+  });
+
+  it("switches an ACP agent to a model by the agent's own name, not one the registry knows", async () => {
+    const s = await start(() => new CapableSession(), 'acp-sw', {
+      engine: 'acp',
+      acpAgent: { name: 'fx', command: 'fx' },
+    });
+    const info = await mgr.switchModel('acp-sw', 'claude-opus-5-5[context=300k,effort=medium]');
+    expect(info.live).toBe(true);
+    expect(s.liveModel).toBe('claude-opus-5-5[context=300k,effort=medium]');
+    await mgr.switchModel('acp-sw', 'opus');
+    expect(s.liveModel).toBe('opus');
   });
 
   it('restarts the session when the engine cannot switch in place', async () => {
@@ -576,10 +604,12 @@ describe('native goal loops', () => {
     const s = await start(() => new CapableSession(), 'g');
     const adapter = new EventEmitter() as unknown as GoalSession;
     s.nativeGoal = adapter;
-    expect(mgr.goalSession('g', undefined, { native: true })).toBe(adapter);
+    // Behind the surface that holds the workspace while the goal is active.
+    const inner = (g: GoalSession | undefined) => (g as unknown as { inner: GoalSession } | undefined)?.inner;
+    expect(inner(mgr.goalSession('g', undefined, { native: true }))).toBe(adapter);
     const turnLoop = mgr.goalSession('g');
     expect(turnLoop).toBeDefined();
-    expect(turnLoop).not.toBe(adapter);
+    expect(inner(turnLoop)).not.toBe(adapter);
   });
 
   it('refuses native on an engine that has no goal loop of its own', async () => {

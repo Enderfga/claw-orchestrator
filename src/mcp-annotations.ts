@@ -50,6 +50,7 @@ export const TOOL_ANNOTATIONS: Record<string, ToolAnnotation> = {
   ultraapp_get: { readOnlyHint: true, idempotentHint: true },
   ultraapp_status: { readOnlyHint: true, idempotentHint: true },
   engine_quota: { readOnlyHint: true, idempotentHint: true },
+  engine_capabilities: { readOnlyHint: true, idempotentHint: true },
   // destructive
   session_stop: { destructiveHint: true },
   council_abort: { destructiveHint: true },

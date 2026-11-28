@@ -172,11 +172,18 @@ function fit(text: string, room: number): string | undefined {
  * line saying how many turns it held. Every turn's text is fenced the way
  * openai-compat fences replayed turns, so a transcript that contains the block's
  * own tags cannot close the block early and speak as a different role.
+ * `framingText` replaces the handoff's closing paragraph, for a render that is
+ * not a handoff (a side question's context).
  */
-export function renderHandoff(t: Transcript, src: HandoffSource, maxChars = DEFAULT_HANDOFF_CHARS): HandoffRender {
+export function renderHandoff(
+  t: Transcript,
+  src: HandoffSource,
+  maxChars = DEFAULT_HANDOFF_CHARS,
+  framingText?: string,
+): HandoffRender {
   if (!t.entries.length) return { text: '', turns: 0, omitted: 0 };
   const turns = t.entries.map((e) => ({ role: e.role, text: fenceHistoryTags(e.text) }));
-  const tail = framing(src);
+  const tail = framingText ?? framing(src);
   const shell = '<conversation_history>\n</conversation_history>\n\n'.length + tail.length;
   let budget = Math.max(maxChars, MIN_HANDOFF_CHARS) - shell;
 

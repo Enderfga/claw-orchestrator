@@ -154,6 +154,92 @@ describe('ACP session resume and list', () => {
   });
 });
 
+// ACP asks an agent to connect to the client's MCP servers; clawo hands them to the engine session.
+describe("the ACP client's MCP servers", () => {
+  const CLIENT_SERVERS = [
+    { name: 'db', command: '/usr/bin/db-mcp', args: ['--ro'], env: [{ name: 'DB_TOKEN', value: 't1' }] },
+    {
+      type: 'http',
+      name: 'docs',
+      url: 'https://mcp.example.com/mcp',
+      headers: [{ name: 'Authorization', value: 'B' }],
+    },
+    { type: 'sse', name: 'legacy', url: 'http://127.0.0.1:9/sse', headers: [] },
+    { name: 'plain', command: '/usr/bin/plain-mcp', args: [], env: [] },
+  ];
+  const SESSION_SERVERS = {
+    db: { command: '/usr/bin/db-mcp', args: ['--ro'], env: { DB_TOKEN: 't1' } },
+    docs: { url: 'https://mcp.example.com/mcp', headers: { Authorization: 'B' }, transport: 'http' },
+    legacy: { url: 'http://127.0.0.1:9/sse', transport: 'sse' },
+    plain: { command: '/usr/bin/plain-mcp' },
+  };
+
+  it('declares HTTP and SSE beside stdio, which an agent always takes', async () => {
+    const { conn, init } = await connect(fakeManager());
+    expect(init.agentCapabilities?.mcpCapabilities).toEqual({ http: true, sse: true });
+    conn.close();
+  });
+
+  it('gives the servers of session/new to the session, and again every time it starts', async () => {
+    const manager = fakeManager();
+    const { conn } = await connect(manager);
+    const { sessionId } = await conn.agent.request('session/new', {
+      cwd: '/repo',
+      mcpServers: CLIENT_SERVERS as acp.McpServer[],
+    });
+    expect(manager.starts[0].mcpServers).toEqual(SESSION_SERVERS);
+    // A permission change, a model change, an idle restart and a cancel all start it again.
+    await conn.agent.request('session/set_config_option', { sessionId, configId: 'permission', value: 'plan' });
+    await conn.agent.request('session/set_config_option', { sessionId, configId: 'model', value: 'gpt-5.5' });
+    manager.reap(sessionId);
+    await conn.agent.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+    expect(manager.starts).toHaveLength(4);
+    for (const start of manager.starts) expect(start.mcpServers).toEqual(SESSION_SERVERS);
+    conn.close();
+  });
+
+  it('gives the servers of session/resume to a saved session, and starts a live one again with new ones', async () => {
+    const manager = fakeManager([{ name: 'acp-abc', cwd: '/repo', engine: 'codex', lastActivity: 1 }]);
+    const { conn } = await connect(manager);
+    await conn.agent.request('session/resume', {
+      sessionId: 'acp-abc',
+      cwd: '/repo',
+      mcpServers: CLIENT_SERVERS as acp.McpServer[],
+    });
+    expect(manager.starts[0]).toMatchObject({ name: 'acp-abc', engine: 'codex', mcpServers: SESSION_SERVERS });
+    // The same servers again, or none named: the live session goes on as it is.
+    await conn.agent.request('session/resume', {
+      sessionId: 'acp-abc',
+      cwd: '/repo',
+      mcpServers: CLIENT_SERVERS as acp.McpServer[],
+    });
+    await conn.agent.request('session/resume', { sessionId: 'acp-abc', cwd: '/repo' });
+    expect(manager.starts).toHaveLength(1);
+    await conn.agent.request('session/resume', { sessionId: 'acp-abc', cwd: '/repo', mcpServers: [] });
+    expect(manager.stops).toEqual([{ name: 'acp-abc', keepPersisted: true }]);
+    expect(manager.starts).toHaveLength(2);
+    expect(manager.starts[1]).not.toHaveProperty('mcpServers');
+    conn.close();
+  });
+
+  it('refuses two servers of one name, and MCP over ACP, before any session starts', async () => {
+    const manager = fakeManager();
+    const { conn } = await connect(manager);
+    const twice = [CLIENT_SERVERS[0], { ...CLIENT_SERVERS[3], name: 'db' }] as acp.McpServer[];
+    await expect(conn.agent.request('session/new', { cwd: '/repo', mcpServers: twice })).rejects.toMatchObject({
+      code: -32602,
+      data: expect.stringMatching(/two MCP servers are named db/),
+    });
+    const overAcp = [{ type: 'acp', name: 'x', serverId: 'x' }] as unknown as acp.McpServer[];
+    await expect(conn.agent.request('session/new', { cwd: '/repo', mcpServers: overAcp })).rejects.toMatchObject({
+      code: -32602,
+      data: expect.stringMatching(/an? acp MCP server is not supported/),
+    });
+    expect(manager.starts).toEqual([]);
+    conn.close();
+  });
+});
+
 // The manager stops a session idle past its TTL and keeps only the persisted
 // resume handle; the adapter still holds the ACP session, so it has to bring the
 // engine session back rather than fail on a name the manager no longer knows.

@@ -69,6 +69,7 @@ import { SESSION_EVENT, MAX_HISTORY_ITEMS, DEFAULT_HISTORY_LIMIT, TURN_TIMEOUT_M
 import { sanitizeSecrets } from './sanitize.js';
 import { codexReasoningEffort } from './persistent-codex-session.js';
 import { codexConfigObject, codexFeatureArgs } from './codex-config.js';
+import { McpSecretFiles, codexMcp, refuseConfiguredMcpNames } from './mcp-servers.js';
 import { codexInitializeParams, type CodexRpc } from './codex-app-client.js';
 import {
   CODEX_INIT_PROMPT,
@@ -277,6 +278,22 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   readonly commandStyle = 'rpc' as const;
   /** `turn/start` takes a model; the session's own is restored on the next turn. */
   readonly perSendModel = true;
+  /** A `plan` send runs in Codex's plan collaboration mode. */
+  readonly planPerSend = true;
+  /** The session's MCP server secrets, kept off the command line; removed at stop. */
+  private readonly _mcpSecrets = new McpSecretFiles();
+  /** Each turn's `outputSchema`: the final answer is the schema-shaped JSON. */
+  readonly nativeJsonSchema = true;
+  /** `thread/fork` at start. */
+  readonly forksConversation = true;
+  /** `thread/revert` drops turns; the files stay as they are. */
+  readonly rewindTargets = ['turns'] as const;
+  readonly readOnlyMode = "Codex sandbox (thread sandbox 'read-only')";
+
+  /** The `codex` executable this session runs. */
+  get engineBinary(): string {
+    return this.codexBin;
+  }
 
   private options: SessionConfig;
   private codexBin: string;
@@ -424,7 +441,21 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
 
   // ── Lifecycle ──────────────────────────────────────────────────────────
 
+  /**
+   * Start the app-server and open the thread. A start that fails stops what it
+   * started — the app-server, and the launch files holding its MCP servers'
+   * env: no one stops a session that never started.
+   */
   async start(): Promise<this> {
+    try {
+      return await this._start();
+    } catch (err) {
+      this.stop();
+      throw err;
+    }
+  }
+
+  private async _start(): Promise<this> {
     // What codex would not take is refused before a process exists.
     if (this.options.ignoreRules) {
       throw new Error(
@@ -446,14 +477,27 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       this.options.cwd = path.resolve(this.options.cwd);
       if (!fs.existsSync(this.options.cwd)) fs.mkdirSync(this.options.cwd, { recursive: true });
     }
+    // Awaited only with servers to check: without, the process starts before start() yields.
+    if (this.options.mcpServers) {
+      await refuseConfiguredMcpNames('codex', this.options.mcpServers, {
+        bin: this.codexBin,
+        cwd: this.options.cwd,
+        launcher: this.options.launcher,
+      });
+    }
 
-    const args = ['app-server', '--listen', 'stdio://', '--enable', 'goals', ...featureArgs];
-    this.proc = spawnEngine(this.codexBin, args, {
+    // The session's MCP servers as process-level overrides: every thread this
+    // process opens, resumes or forks, and the goal loop's own turns, read them.
+    const mcp = codexMcp(this.options.mcpServers, this.options.sandboxMode === 'read-only', this._mcpSecrets);
+    const mcpArgs = mcp.args;
+    const args = ['app-server', '--listen', 'stdio://', '--enable', 'goals', ...featureArgs, ...mcpArgs];
+    const child = spawnEngine(this.codexBin, args, {
       launcher: this.options.launcher,
       cwd: this.options.cwd,
-      env: { ...process.env },
+      env: { ...process.env, ...mcp.env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    this.proc = child;
 
     this._rl = readline.createInterface({ input: this.proc.stdout!, crlfDelay: Infinity });
     this._rl.on('line', (line) => this._handleLine(line));
@@ -463,11 +507,13 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     });
 
     // Ends the process's part in this session once, whether it exited or never
-    // started. Pending requests and the turn are rejected so callers don't hang.
+    // started. Pending requests and the turn are rejected so callers don't hang,
+    // and the launch files go: nothing launches an MCP server any more.
     let ended = false;
     const end = (code: number | null, reason: string): void => {
       if (ended) return;
       ended = true;
+      if (this.proc === child) this._mcpSecrets.dispose();
       this._isReady = false;
       for (const pending of this.pendingRequests.values()) {
         pending.reject(new Error(`codex app-server ${reason} before responding`));
@@ -640,6 +686,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   }
 
   stop(): void {
+    this._mcpSecrets.dispose();
     if (this._rl) {
       this._rl.close();
       this._rl = null;
@@ -964,8 +1011,12 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       const id = await this._startTurn(this._turnStartParams(input, options));
       const turn = await this._awaitTurn(id, 'send', timeout);
       // A failed turn is surfaced as a rejection (mirrors the exec wrapper), not
-      // an empty-text resolve, so callers see the failure.
-      if (turn.failed) throw new Error(`Codex app-server turn failed${turn.text ? `: ${turn.text}` : ''}`);
+      // an empty-text resolve, so callers see the failure — and why, when the
+      // server said (a usage limit, a model at capacity), as `codex exec` does.
+      if (turn.failed) {
+        const why = turn.errorMessage ?? turn.text;
+        throw new Error(`Codex app-server turn failed${why ? `: ${why}` : ''}`);
+      }
       return { text: turn.text, event: this._resultEvent(turn) };
     } finally {
       this.removeListener(SESSION_EVENT.TEXT, onText);

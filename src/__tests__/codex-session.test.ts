@@ -14,9 +14,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const mockSpawn = vi.fn();
+// `codex mcp list --json`, which a session with mcpServers runs at start: none configured unless a test says so.
+const mockExec = vi.fn(async (..._args: unknown[]) => ({ stdout: '[]', stderr: '' }));
 vi.mock('../engine-spawn.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../engine-spawn.js')>()),
   spawnEngine: (...args: unknown[]) => mockSpawn(...args),
+  execEngine: (...args: unknown[]) => mockExec(...args),
 }));
 
 const { PersistentCodexSession } = await import('../persistent-codex-session.js');
@@ -40,7 +43,8 @@ function createMockProcess() {
     },
   };
   proc.kill = vi.fn();
-  proc.pid = 4242;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.exitCode = null;
   return proc;
 }
@@ -160,6 +164,89 @@ describe('PersistentCodexSession', () => {
     expect(secondArgs.slice(0, 3)).toEqual(['exec', 'resume', 'thread-7']);
     expect(secondArgs.at(-1)).toBe('-');
     expect(secondProc.stdin.written).toBe('again');
+  });
+
+  // Measured on 0.172.0: `-c mcp_servers.<name>.…` loads the server for the run,
+  // and without an approval mode its tool fails "requires approval, but approval
+  // policy is never".
+  it('passes mcpServers as -c overrides on every turn, before codexConfig, and to its short-lived app-server', async () => {
+    const session = new PersistentCodexSession({
+      name: 'test',
+      cwd: '/tmp',
+      mcpServers: { probe: { command: 'node', args: ['s.mjs'] } },
+      codexConfig: { 'mcp_servers.probe.startup_timeout_sec': 30 },
+    });
+    await session.start();
+    const expected = [
+      '-c',
+      'mcp_servers.probe.command="node"',
+      '-c',
+      'mcp_servers.probe.args=["s.mjs"]',
+      '-c',
+      'mcp_servers.probe.default_tools_approval_mode="approve"',
+      '-c',
+      'mcp_servers.probe.startup_timeout_sec=30',
+    ];
+    const contains = (args: string[]) => {
+      const at = args.indexOf(expected[1]) - 1;
+      return at >= 0 && expected.every((v, i) => args[at + i] === v);
+    };
+
+    const first = session.send('hi', { waitForComplete: true });
+    setTimeout(() => runTurn(mockProc, 'thread-mcp'), 10);
+    await first;
+    expect(contains(mockSpawn.mock.calls[0][1] as string[])).toBe(true);
+
+    const secondProc = createMockProcess();
+    mockSpawn.mockReturnValueOnce(secondProc);
+    const second = session.send('again', { waitForComplete: true });
+    setTimeout(() => runTurn(secondProc, 'thread-mcp'), 10);
+    await second;
+    const resumed = mockSpawn.mock.calls[1][1] as string[];
+    expect(resumed.slice(0, 3)).toEqual(['exec', 'resume', 'thread-mcp']);
+    expect(contains(resumed)).toBe(true);
+    expect(contains(session.codexClientOptions().args)).toBe(true);
+    session.stop();
+  });
+
+  // Measured on 0.172.0: `-c mcp_servers.docs.url=…` over a `[mcp_servers.docs]` of config.toml
+  // keeps that table's bearer_token_env_var, env, enabled and enabled_tools.
+  it('refuses, before any turn, an MCP server named like one of Codex’s own configuration', async () => {
+    mockExec.mockResolvedValueOnce({ stdout: JSON.stringify([{ name: 'docs' }]), stderr: '' });
+    const session = new PersistentCodexSession({
+      name: 'test',
+      cwd: '/tmp',
+      codexProfile: 'work',
+      mcpServers: { docs: { url: 'https://mcp.example.com/mcp' } },
+    });
+    await expect(session.start()).rejects.toThrow(
+      /mcpServers\.docs: Codex's own configuration has an MCP server named docs/,
+    );
+    expect(mockExec).toHaveBeenLastCalledWith(
+      'codex',
+      ['--profile', 'work', 'mcp', 'list', '--json'],
+      expect.objectContaining({ cwd: '/tmp' }),
+    );
+    expect(mockSpawn).not.toHaveBeenCalled();
+    session.stop();
+  });
+
+  it('approves only the read-only tools of mcpServers on a read-only session', async () => {
+    const session = new PersistentCodexSession({
+      name: 'test',
+      cwd: '/tmp',
+      sandboxMode: 'read-only',
+      mcpServers: { probe: { url: 'http://127.0.0.1:9/mcp' } },
+    });
+    await session.start();
+    const p = session.send('hi', { waitForComplete: true });
+    setTimeout(() => runTurn(mockProc, 'thread-ro'), 10);
+    await p;
+    const args = mockSpawn.mock.calls[0][1] as string[];
+    expect(args).toContain('mcp_servers.probe.url="http://127.0.0.1:9/mcp"');
+    expect(args).toContain('mcp_servers.probe.default_tools_approval_mode="writes"');
+    expect(args).not.toContain('mcp_servers.probe.default_tools_approval_mode="approve"');
+    session.stop();
   });
 
   // On Windows `codex` is an npm .cmd shim run through cmd.exe, which cuts an
@@ -842,6 +929,46 @@ describe('PersistentCodexSession — codex 0.171 flags', () => {
     const outPath = lastMessagePath(mockSpawn.mock.calls[0][1] as string[])!;
     expect(existsSync(outPath)).toBe(false);
     expect((mockSpawn.mock.calls[0][1] as string[]).at(-1)).toBe('-');
+    session.stop();
+  });
+
+  // Measured on 0.172.0: a command arrives as `item.started` (in_progress) and then
+  // `item.completed` with its exit code; a file change only as `item.completed`.
+  it('reports a tool call when it starts and ends it when it completes', async () => {
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
+    await session.start();
+    const seen: Array<[string, unknown]> = [];
+    const p = session.send('run it', {
+      waitForComplete: true,
+      callbacks: {
+        onToolUse: (e) => seen.push(['use', (e as { item: unknown }).item]),
+        onToolResult: (e) => seen.push(['result', (e as { item: unknown }).item]),
+      },
+    });
+    const started = { id: 'item_1', type: 'command_execution', command: 'ls', exit_code: null, status: 'in_progress' };
+    const done = { id: 'item_1', type: 'command_execution', command: 'ls', exit_code: 2, status: 'failed' };
+    const change = { id: 'item_2', type: 'file_change', changes: [{ path: 'a.ts', kind: 'add' }] };
+    setTimeout(() => {
+      mockProc.stdout.push(JSON.stringify({ type: 'thread.started', thread_id: 'thread-tools' }) + '\n');
+      mockProc.stdout.push(JSON.stringify({ type: 'item.started', item: started }) + '\n');
+      mockProc.stdout.push(JSON.stringify({ type: 'item.started', item: { id: 'item_9', type: 'reasoning' } }) + '\n');
+      mockProc.stdout.push(JSON.stringify({ type: 'item.completed', item: done }) + '\n');
+      mockProc.stdout.push(JSON.stringify({ type: 'item.completed', item: change }) + '\n');
+      mockProc.stdout.push(
+        JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'ok' } }) + '\n',
+      );
+      mockProc.stdout.push(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1 } }) + '\n');
+      mockProc.stdout.push(null);
+      mockProc.emit('close', 0);
+    }, 10);
+    await p;
+    expect(seen).toEqual([
+      ['use', started],
+      ['result', done],
+      ['use', change],
+      ['result', change],
+    ]);
+    expect(session.getStats()).toMatchObject({ toolCalls: 2, toolErrors: 1 });
     session.stop();
   });
 

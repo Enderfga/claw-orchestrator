@@ -48,6 +48,9 @@ import {
   type ClaudeInitLists,
 } from './claude-commands.js';
 import { registerQuotaReader } from './engine-quota.js';
+import { claudeMcpAllowRules, removeMcpConfigFile, writeClaudeMcpConfigFile } from './mcp-servers.js';
+import { DELEGATE_SERVER } from './delegation.js';
+import { TextJoiner } from './turn-stream.js';
 
 import {
   CONTEXT_HIGH_THRESHOLD,
@@ -171,6 +174,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _rl: readline.Interface | null = null;
   private _isReady = false;
   private _isPaused = false;
+  /** The session's `mcpServers` as a `--mcp-config` file of its own, removed when its process ends. */
+  private _mcpConfigFile: string | undefined;
   private _isBusy = false;
   /**
    * A user message was written and its turn's `result` has not come: set by every
@@ -180,6 +185,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _turnOpen = false;
   private currentRequestId = 0;
   private _streamCallbacks: StreamCallbacks | null = null;
+  /** The send's text across the turn's assistant messages, each starting a paragraph of its own. */
+  private _streamText = new TextJoiner();
   private _contextHighFired = false;
   private _realModel: string | null = null;
   /**
@@ -273,6 +280,20 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   readonly commandStyle = 'text' as const;
   /** `send()` runs a turn on another model (`set_model`, put back after the turn). */
   readonly perSendModel = true;
+  /** A `plan` send runs in plan mode, put back after the turn. */
+  readonly planPerSend = true;
+  /** `--json-schema`: the result carries the value as `structured_output`. */
+  readonly nativeJsonSchema = true;
+  /** `--fork-session` with `--resume`. */
+  readonly forksConversation = true;
+  /** `rewind_conversation` by turns or message id; `rewind_files` from the session's file checkpoints. */
+  readonly rewindTargets = ['turns', 'messageId', 'files'] as const;
+  readonly readOnlyMode = 'plan mode (--permission-mode plan)';
+
+  /** The `claude` executable this session runs. */
+  get engineBinary(): string {
+    return this.claudeBin;
+  }
 
   public sessionId?: string;
   public stats: InternalStats;
@@ -433,7 +454,28 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
 
   // ─── Start ───────────────────────────────────────────────────────────────
 
+  /**
+   * Start the CLI and wait until it is ready. A start that fails removes the
+   * files it wrote (the account's credential, the `mcpServers` config): no one
+   * stops a session that never started.
+   */
   async start(): Promise<this> {
+    try {
+      return await this._start();
+    } catch (err) {
+      this.removeAccountSettings();
+      this._removeMcpConfigFile();
+      throw err;
+    }
+  }
+
+  /** The session's `--mcp-config` file and its directory, gone; written again by the next start. */
+  private _removeMcpConfigFile(): void {
+    removeMcpConfigFile(this._mcpConfigFile);
+    this._mcpConfigFile = undefined;
+  }
+
+  private async _start(): Promise<this> {
     // Before buildSettingsArgs(), which writes an account's credential file.
     checkClaudeOptions(this.options);
     const resolvedBin = this.claudeBin;
@@ -578,6 +620,12 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     if (this.options.mcpConfig) {
       const configs = Array.isArray(this.options.mcpConfig) ? this.options.mcpConfig : [this.options.mcpConfig];
       for (const c of configs) args.push('--mcp-config', c);
+    }
+    // The session's own servers, one more config file beside any given ones:
+    // a file of the session's own, so a server's env and headers stay out of the process's arguments.
+    if (this.options.mcpServers) {
+      this._mcpConfigFile ??= writeClaudeMcpConfigFile(this.options.mcpServers);
+      args.push('--mcp-config', this._mcpConfigFile);
     }
     // Only the servers of --mcp-config; with none given, no MCP servers at all.
     if (this.options.strictMcpConfig) args.push('--strict-mcp-config');
@@ -739,7 +787,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     // Both handlers belong to this process only. switchAccount() replaces the
     // process in place, and the old one's `close` lands after the new one has
     // started; acting on it would mark the new process dead and delete its
-    // credential file.
+    // credential and MCP config files.
     const child = this.proc;
     const superseded = () => this.proc !== null && this.proc !== child;
 
@@ -750,6 +798,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       this._engineCommand = undefined;
       this._failControls(`the Claude process exited (code ${code})`);
       this.removeAccountSettings();
+      this._removeMcpConfigFile();
       this.emit(SESSION_EVENT.CLOSE, code);
     });
 
@@ -883,6 +932,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
           // zero. Reset the per-message baseline so the next delta is measured
           // against this message, not the previous one.
           this._msgProvisional = { in: 0, out: 0, cacheRead: 0, cacheCreate: 0, cacheCreate1h: 0 };
+          this._streamText.boundary();
         } else if (innerType === 'content_block_delta') {
           // No tool_use handling on `content_block_start`: the same block arrives
           // again, with the same id and its full input, as an `assistant` event
@@ -891,7 +941,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
           const delta = (inner as Record<string, unknown>).delta as Record<string, unknown> | undefined;
           if (delta?.type === 'text_delta' && delta.text) {
             try {
-              this._streamCallbacks?.onText?.(delta.text as string);
+              this._streamCallbacks?.onText?.(this._streamText.text(delta.text as string));
             } catch (err) {
               this.emit(SESSION_EVENT.LOG, `[stream callback error] onText: ${(err as Error).message}`);
             }
@@ -919,10 +969,22 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         // `tool_result` event, so a failed tool is only visible here.
         if (Array.isArray(event.message?.content)) {
           for (const block of event.message.content as Array<Record<string, unknown>>) {
-            if (block?.type === 'tool_result' && block.is_error === true) {
+            if (block?.type !== 'tool_result') continue;
+            if (block.is_error === true) {
               this.stats.toolErrors++;
               this._fireHook('onToolError', { tool: block.tool_use_id, error: block.content });
             }
+            const resultEvent = {
+              tool_use_id: block.tool_use_id,
+              is_error: block.is_error === true,
+              content: block.content,
+            };
+            try {
+              this._streamCallbacks?.onToolResult?.(resultEvent);
+            } catch (err) {
+              this.emit(SESSION_EVENT.LOG, `[stream callback error] onToolResult: ${(err as Error).message}`);
+            }
+            this.emit(SESSION_EVENT.TOOL_RESULT, resultEvent);
           }
         }
         this.emit(SESSION_EVENT.USER_ECHO, event);
@@ -938,6 +1000,9 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
               this.stats.toolCalls++;
               const toolEvent = {
                 tool: {
+                  ...(typeof (block as Record<string, unknown>).id === 'string'
+                    ? { id: (block as Record<string, unknown>).id }
+                    : {}),
                   name: (block as Record<string, unknown>).name,
                   input: (block as Record<string, unknown>).input || {},
                 },
@@ -1162,7 +1227,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     });
     this._turnOpen = true;
 
-    if (options.callbacks) this._streamCallbacks = options.callbacks;
+    if (options.callbacks) {
+      this._streamCallbacks = options.callbacks;
+      this._streamText = new TextJoiner();
+    }
 
     if (options.waitForComplete) {
       this._isBusy = true;
@@ -1427,6 +1495,16 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       !(this.options.disallowedTools ?? []).includes('Workflow')
     ) {
       allowed.push('Workflow');
+    }
+    // The session's MCP servers' tools: nobody is attached to approve one. Not
+    // for an orchestrated session's planner under dontAsk, the mode that holds
+    // it to reading: there an allowed MCP tool runs whether it writes or not.
+    // clawo's delegation tools are the exception: a planner's agents are read-only.
+    const planner = !!this.options.executor && this._permissionMode === 'dontAsk';
+    const denied = new Set(this.options.disallowedTools ?? []);
+    for (const rule of this.options.mcpServers ? claudeMcpAllowRules(this.options.mcpServers) : []) {
+      if (planner && rule !== `mcp__${DELEGATE_SERVER}`) continue;
+      if (!allowed.includes(rule) && !denied.has(rule)) allowed.push(rule);
     }
     return allowed;
   }
@@ -1967,6 +2045,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   stop(): void {
     this._fireHook('onStop', { cost: this.getCost(), stats: this.getStats() });
     this._endProcess();
+    this._removeMcpConfigFile();
     this._isPaused = false;
     this.emit(SESSION_EVENT.CLOSE, 143);
   }

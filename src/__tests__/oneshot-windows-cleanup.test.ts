@@ -31,7 +31,8 @@ function createMockProcess() {
   proc.stdout = new Readable({ read() {} });
   proc.stderr = new EventEmitter();
   proc.kill = vi.fn();
-  proc.pid = 4242;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.exitCode = null;
   return proc;
 }
@@ -63,7 +64,7 @@ describe('one-shot session cleanup on Windows', () => {
     await stopMidTurn();
     expect(mockExecFileSync).toHaveBeenCalledWith(
       'taskkill',
-      ['/pid', '4242', '/T', '/F'],
+      ['/pid', '2147483647', '/T', '/F'],
       expect.objectContaining({ timeout: 5_000 }),
     );
     expect(proc.kill).not.toHaveBeenCalled();

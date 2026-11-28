@@ -48,6 +48,7 @@ export const TURN_GOAL_ENGINES: ReadonlySet<EngineType> = new Set<EngineType>([
   'opencode',
   'cursor',
   'acp',
+  'a2a',
 ]);
 
 /** What the adapter needs from a session. Every one-shot engine's session provides it. */
@@ -102,13 +103,13 @@ export const MAX_UNDECLARED_TURNS = 30;
 /** One turn may run this long; a turn that outlives it is a failed turn, and the node resumes the goal. */
 export const TURN_GOAL_TURN_TIMEOUT_MS = 3 * 60 * 60_000;
 
-/** Map a failed turn's error onto the codes the node treats as transient; see `classifyClaudeError`. */
+/**
+ * Map a failed turn's error onto the codes the node treats as transient; see
+ * `classifyClaudeError`, which reads a usage limit the way every engine words
+ * one (`usageLimitKind`).
+ */
 export function classifyTurnError(text: string): string | null {
-  const code = classifyClaudeError(text);
-  if (code) return code;
-  // Antigravity and the Gemini API word an exhausted allowance this way.
-  if (/quota|resource.?exhausted|out of credits|insufficient credits/i.test(text)) return 'usageLimitExceeded';
-  return null;
+  return classifyClaudeError(text);
 }
 
 /** The ending the agent declared on the last line of its reply, if any. */

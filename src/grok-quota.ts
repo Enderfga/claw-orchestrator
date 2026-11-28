@@ -21,6 +21,7 @@ import * as path from 'node:path';
 import { registerQuotaReader } from './engine-quota.js';
 import { grokAcpCall } from './grok-acp-client.js';
 import type { EngineQuota, QuotaWindow } from './types.js';
+import { usageLimitKind } from './usage-limit.js';
 
 /** grok's home directory (`GROK_HOME`, else `~/.grok`). */
 export function grokHome(): string {
@@ -47,9 +48,16 @@ export interface GrokRefusal {
 
 interface LogLine {
   ts?: string;
+  /** The grok process that logged it; a session's subagents run in its process, under ids of their own. */
+  pid?: number;
   sid?: string;
   msg?: string;
   ctx?: { kind?: string; status_code?: number; message?: string };
+}
+
+/** A model call's line from grok's log, with its time. */
+interface InferenceLine extends LogLine {
+  atMs: number;
 }
 
 /** The last `bytes` of `file`, cut to whole lines; '' when it cannot be read. */
@@ -70,6 +78,41 @@ function readTail(file: string, bytes: number): string {
   }
 }
 
+/** The model calls grok logged since `since`, oldest first. */
+function inferenceLines(file: string, since: number): InferenceLine[] {
+  const lines: InferenceLine[] = [];
+  for (const raw of readTail(file, LOG_TAIL_BYTES).split('\n')) {
+    // Cheap filter first: the log is mostly other events.
+    if (!raw.includes('shell.turn.inference_')) continue;
+    let line: LogLine;
+    try {
+      line = JSON.parse(raw) as LogLine;
+    } catch {
+      continue;
+    }
+    const atMs = line.ts ? Date.parse(line.ts) : Number.NaN;
+    if (Number.isFinite(atMs) && atMs >= since) lines.push({ ...line, atMs });
+  }
+  return lines;
+}
+
+/** The refusal a failed model call logged, or undefined for a call that failed otherwise. */
+function refusalOf(line: InferenceLine): GrokRefusal | undefined {
+  if (line.msg !== 'shell.turn.inference_failed') return undefined;
+  if (line.ctx?.kind !== 'rate_limited' && line.ctx?.status_code !== 429) return undefined;
+  const message = line.ctx?.message ?? 'rate limited';
+  const counts = /tokens \(actual\/limit\):\s*(\d+)\s*\/\s*(\d+)/i.exec(message);
+  return {
+    at: new Date(line.atMs).toISOString(),
+    ...(line.sid ? { sessionId: line.sid } : {}),
+    message,
+    ...(counts ? { used: Number(counts[1]), limit: Number(counts[2]) } : {}),
+    rolling24h: /rolling 24-hour window/i.test(message),
+  };
+}
+
+const logFileOf = (logFile: string | undefined): string => logFile ?? path.join(grokHome(), 'logs', 'unified.jsonl');
+
 /**
  * The latest usage-limit refusal in grok's log, unless a model call succeeded
  * after it — then the limit was not binding any more.
@@ -80,37 +123,52 @@ function readTail(file: string, bytes: number): string {
 export function latestGrokRefusal(
   opts: { sessionId?: string; sinceMs?: number; logFile?: string } = {},
 ): GrokRefusal | undefined {
-  const file = opts.logFile ?? path.join(grokHome(), 'logs', 'unified.jsonl');
-  const since = opts.sinceMs ?? Date.now() - DAY_MS;
   let refusal: GrokRefusal | undefined;
-  for (const raw of readTail(file, LOG_TAIL_BYTES).split('\n')) {
-    // Cheap filter first: the log is mostly other events.
-    if (!raw.includes('shell.turn.inference_')) continue;
-    let line: LogLine;
-    try {
-      line = JSON.parse(raw) as LogLine;
-    } catch {
+  for (const line of inferenceLines(logFileOf(opts.logFile), opts.sinceMs ?? Date.now() - DAY_MS)) {
+    if (opts.sessionId && line.sid !== opts.sessionId) continue;
+    if (line.msg === 'shell.turn.inference_done') refusal = undefined;
+    else refusal = refusalOf(line) ?? refusal;
+  }
+  return refusal;
+}
+
+/** A refusal that says the account's allowance is spent, not that requests are throttled. */
+function isAccountRefusal(message: string): boolean {
+  return /\bsubscription:/i.test(message) || usageLimitKind(message) === 'usage';
+}
+
+/**
+ * The refusal that stopped a turn of grok session `sessionId` since `sinceMs`,
+ * if no model call of the session succeeded after it.
+ *
+ * The session's own calls are its id's and its subagents' — a goal's planner
+ * and verifiers run as subagents in the session's grok process, under ids of
+ * their own — and any refusal among them counts. Another session's call counts
+ * only when it says the account's allowance is spent (`subscription:…`, usage
+ * exhausted): that limit is the account's, while a throttle and a success are
+ * that session's own. With no `sessionId` (a session's first turn, refused
+ * before grok named it), only the account's refusals are read.
+ */
+export function grokTurnRefusal(opts: {
+  sessionId?: string;
+  sinceMs: number;
+  logFile?: string;
+}): GrokRefusal | undefined {
+  const lines = inferenceLines(logFileOf(opts.logFile), opts.sinceMs);
+  const pids = new Set<number>();
+  for (const line of lines) {
+    if (opts.sessionId && line.sid === opts.sessionId && typeof line.pid === 'number') pids.add(line.pid);
+  }
+  const own = (line: InferenceLine) =>
+    !!opts.sessionId && (line.sid === opts.sessionId || (typeof line.pid === 'number' && pids.has(line.pid)));
+  let refusal: GrokRefusal | undefined;
+  for (const line of lines) {
+    if (line.msg === 'shell.turn.inference_done') {
+      if (own(line)) refusal = undefined;
       continue;
     }
-    if (opts.sessionId && line.sid !== opts.sessionId) continue;
-    const at = line.ts ? Date.parse(line.ts) : Number.NaN;
-    if (!Number.isFinite(at) || at < since) continue;
-    if (line.msg === 'shell.turn.inference_done') {
-      refusal = undefined;
-    } else if (
-      line.msg === 'shell.turn.inference_failed' &&
-      (line.ctx?.kind === 'rate_limited' || line.ctx?.status_code === 429)
-    ) {
-      const message = line.ctx?.message ?? 'rate limited';
-      const counts = /tokens \(actual\/limit\):\s*(\d+)\s*\/\s*(\d+)/i.exec(message);
-      refusal = {
-        at: new Date(at).toISOString(),
-        ...(line.sid ? { sessionId: line.sid } : {}),
-        message,
-        ...(counts ? { used: Number(counts[1]), limit: Number(counts[2]) } : {}),
-        rolling24h: /rolling 24-hour window/i.test(message),
-      };
-    }
+    const found = refusalOf(line);
+    if (found && (own(line) || isAccountRefusal(found.message))) refusal = found;
   }
   return refusal;
 }

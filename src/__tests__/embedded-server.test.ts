@@ -702,6 +702,26 @@ describe('EmbeddedServer', () => {
       expect(manager.getCost).toHaveBeenCalledWith('test');
     });
 
+    // These routes answer GET, which has no body: the query string carries the fields.
+    it('reads a session read route’s fields from the query string on GET, and the body’s first on POST', async () => {
+      expect((await request(port, '/session/status?name=q1')).status).toBe(200);
+      expect(manager.getStatusDetailed).toHaveBeenLastCalledWith('q1');
+      expect((await request(port, '/session/cost?name=q2')).status).toBe(200);
+      expect(manager.getCost).toHaveBeenLastCalledWith('q2');
+      expect((await request(port, '/session/team-list?name=q3')).status).toBe(200);
+      expect(manager.teamList).toHaveBeenLastCalledWith('q3');
+      expect((await request(port, '/session/grep?name=q4&pattern=err&limit=5')).status).toBe(200);
+      expect(manager.grepSession).toHaveBeenLastCalledWith('q4', 'err', 5);
+      expect((await request(port, '/session/grep?name=q5&pattern=err')).status).toBe(200);
+      expect(manager.grepSession).toHaveBeenLastCalledWith('q5', 'err', undefined);
+      const post = await request(port, '/session/grep?name=q6&pattern=x', {
+        method: 'POST',
+        body: { name: 'b6', pattern: 'warn', limit: 2 },
+      });
+      expect(post.status).toBe(200);
+      expect(manager.grepSession).toHaveBeenLastCalledWith('b6', 'warn', 2);
+    });
+
     it('starts the /council/new preset with every agent on the current Opus', async () => {
       const councilStart = vi.fn().mockResolvedValue({ id: 'c1', status: 'running' });
       (manager as unknown as { councilStart: typeof councilStart }).councilStart = councilStart;

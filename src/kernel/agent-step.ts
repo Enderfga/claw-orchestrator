@@ -40,6 +40,8 @@ export interface SessionManagerLike {
   goalSession?(name: string, open?: GoalSessionOpen, opts?: { native?: boolean }): GoalSession | undefined;
   /** Move a Claude session its account refused to the next account in the rotation; true when it moved. */
   rotateClaudeAccount?(name: string): Promise<boolean>;
+  /** Stop the session's turn, or a turn of it still waiting for its workspace. */
+  interruptSession?(name: string): Promise<{ interrupted: boolean }>;
 }
 
 export interface AgentStepArgs {

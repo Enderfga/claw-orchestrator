@@ -47,10 +47,24 @@ every engine passes through, not only through Claude Code's `--max-budget-usd`.
 | `error`                                   | Failure text, truncated to 500 chars. Absent when the turn resolved but the engine did not count it as succeeded (an interrupted or non-SUCCESS turn), so a failed row does not always carry one                                                                                                                                                                                                                                                                                                                                                                                            |
 | `refusalFallback`                         | `{ from, to, category? }` when the model refused and the engine re-ran the turn on another model (Claude Code’s refusal fallback, for example Opus 5.5 to an older Opus on a `cyber` refusal). Absent otherwise                                                                                                                                                                                                                                                                                                                                                                             |
 | `origin`                                  | `engine` on a turn the engine started itself (a `/loop` tick, a scheduled wakeup, a background workflow reporting back), not a send; absent on sends. Such a turn is its own row, never part of the row of a send that was waiting. A reply the engine gave without running a model (`localCommand`) has no row. Cursor reports a process's usage only as it exits, so a Cursor `/loop`'s whole usage lands on its last tick's row when the loop ends, on its own or by `session_interrupt`; `session_stop` ends it without that report, and the loop's usage is not recorded               |
+| `limited`                                 | `usage` or `rate` on a turn the engine refused on a usage or rate limit, after which the session moved to its next engine (`fallbackEngines`); the turn sent again there is the session's next row, under that engine's `engine` and `model`. Absent otherwise                                                                                                                                                                                                                                                                                                                              |
 | `parent`                                  | The run id — workflow, council, fan-out, ultraplan, ultrareview or autoloop — when the turn belongs to one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `delegatedBy`                             | The session whose agent delegated the work, on a turn of an agent it started (`delegation`). Absent otherwise                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `nodeKind`                                | The kind of work the row was, when it is not a plain send: the caller's (`fanout`, `council`, …), or `compaction` (the summary turn of a compaction on an engine that cannot compact) or `aside` (a side question answered on a throwaway session of its own)                                                                                                                                                                                                                                                                                                                               |
+| `clawoVersion`                            | The claw-orchestrator version that recorded the row                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `engineVersion`                           | The engine CLI version the turn ran on, as its `--version` prints it (`2.1.332`, `0.172.0`, `2026.11.22-e9042b2`). Read once per executable per process, starting when a session is created; a first turn that ends before the read waits for it. Absent when it could not be read, and for a custom engine or ACP agent given inline rather than as a bundled preset (an arbitrary command may not take `--version`)                                                                                                                                                                       |
 
 Deltas rather than totals means summing a query window gives that window's spend
 without double-counting.
+
+Rows written before `clawoVersion` and `engineVersion` were recorded have neither;
+every read surface takes them as they are.
+
+A side question answered on a throwaway session (an engine with no side questions
+of its own, see `session_aside`) is a row of the session it was asked of, with that
+session's name, `nodeKind: 'aside'`, and the throwaway's tokens and cost. That spend
+is not in the session's engine `stats`; it is in the session's `costUsd` and counts
+toward its `maxBudgetUsd`.
 
 Every send funnels through `SessionManager.sendMessage`, so council, fanout,
 autoloop, workflow agent nodes and verifier fixers, cross-session inbox
@@ -97,10 +111,13 @@ workflow run (`solve`, `goal`, `fanout`, council, a custom spec) ends, the kerne
 writes one **run row** to `~/.claw-orchestrator/runs/outcomes/<day>.jsonl`: `runId`,
 `workflow`, `state`, `outcome` (`verified` / `refuted` / `unverified`), `costUsd`,
 `durationMs`, `cwd`, `contractId`, `evidenceId`, `error`, the `branch` an isolated run
-saved to, and `agents` — the run's spend by engine and model, from its turns under the
-run's id and from its goal nodes, whose turns run inside their session and are not
-turn rows. A run that is resumed and ends again writes another row; readers keep the
-latest.
+saved to, `clawoVersion`, and `agents` — the run's spend by engine, model and engine
+version (`engineVersion`), from its turns under the run's id and from its goal nodes,
+whose turns run inside their session and are not turn rows (a goal's `engineVersion`
+is the one the process read for its engine). A goal that moved engines on usage limits
+(`fallbackEngines`) has its spend split between them, each engine's part under its own
+engine and model. A run that is resumed and ends again writes another row; readers keep
+the latest.
 
 ```bash
 clawo runs --by model                      # last 30 days, grouped by the models a run used
@@ -141,6 +158,10 @@ Notes:
 - `session_list` / `GET /session/list` expose `costUsd`, and `budgetUsd` and
   `budgetExhausted` when a cap is set, so a stalled session shows _why_ it stopped
   taking turns.
+- A session that moved engines on a usage limit (`fallbackEngines`) is held to one cap
+  across them: `costUsd`, `stats` and the cap check add what the engines it left spent
+  to what the engine it runs on now reports. Its `failovers` in `coding_session_status`
+  and on the send result list the moves.
 - The turns a goal runs on its own (a `goal` workflow node on any engine, or a
   Codex goal set with `codex_goal_set`) are not sends: they write no ledger row, and
   the session's cap does not stop a goal while it runs. Their spend does count toward

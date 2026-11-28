@@ -7,7 +7,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { SESSION_EVENT } from '../constants.js';
-import type { CustomEngineConfig } from '../types.js';
+import type { CustomEngineConfig, SessionConfig } from '../types.js';
 
 const mockSpawn = vi.fn();
 const mockKillTree = vi.fn();
@@ -83,7 +83,8 @@ function createMockProc() {
   };
   proc.kill = vi.fn();
   proc.unref = () => undefined;
-  proc.pid = 5150;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.exitCode = null;
   proc.killed = false;
   return proc;
@@ -182,5 +183,90 @@ describe('PersistentCustomSession — one-shot cleanup', () => {
     session.stop();
     expect(mockKillTree).toHaveBeenCalledWith(proc);
     expect(proc.kill).not.toHaveBeenCalled();
+  });
+});
+
+// A read-only custom session runs the CLI's plan value: the permission mode it
+// was given (acceptEdits by default) may map to a writing one.
+describe('PersistentCustomSession — read-only', () => {
+  beforeEach(() => mockSpawn.mockReset());
+
+  const engine = (over: Partial<CustomEngineConfig> = {}): CustomEngineConfig => ({
+    name: 'modes-cli',
+    bin: 'x',
+    args: { print: '-p', permissionMode: '--mode', skipPermissions: '--yolo' },
+    permissionModes: { acceptEdits: 'edit', bypassPermissions: 'yolo', plan: 'read-only' },
+    ...over,
+  });
+
+  async function oneShotArgv(config: Partial<SessionConfig>): Promise<string[]> {
+    const proc = createMockProc();
+    mockSpawn.mockReturnValueOnce(proc);
+    const session = new PersistentCustomSession({ name: 'ro', cwd: process.cwd(), ...config });
+    await session.start();
+    const turn = session.send('hi', { waitForComplete: true });
+    setTimeout(() => {
+      proc.stdout.push(null);
+      setTimeout(() => proc.emit('close', 0), 5);
+    }, 5);
+    await turn;
+    return mockSpawn.mock.calls.at(-1)![1] as string[];
+  }
+
+  it('one-shot: passes the plan value whatever the permission mode, and no skip flag', async () => {
+    for (const permissionMode of [undefined, 'acceptEdits', 'bypassPermissions', 'default'] as const) {
+      const argv = await oneShotArgv({
+        customEngine: engine(),
+        sandboxMode: 'read-only',
+        permissionMode,
+        dangerouslySkipPermissions: true,
+      });
+      expect(argv, String(permissionMode)).toEqual(['-p', 'hi', '--mode', 'read-only']);
+    }
+    // Without sandboxMode the session's own mode goes through as before.
+    expect(await oneShotArgv({ customEngine: engine(), permissionMode: 'acceptEdits' })).toEqual([
+      '-p',
+      'hi',
+      '--mode',
+      'edit',
+    ]);
+  });
+
+  it('persistent: starts the CLI with the plan value', async () => {
+    const proc = createMockProc();
+    mockSpawn.mockReturnValue(proc);
+    const session = new PersistentCustomSession({
+      name: 'ro',
+      cwd: process.cwd(),
+      customEngine: engine({ persistent: true }),
+      sandboxMode: 'read-only',
+      dangerouslySkipPermissions: true,
+    });
+    const started = session.start();
+    proc.stdout.push(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's1' }) + '\n');
+    await started;
+    const argv = mockSpawn.mock.calls[0][1] as string[];
+    expect(argv).toEqual(['-p', '--mode', 'read-only']);
+  });
+
+  it('refuses a config that maps no plan value, even when it maps the session’s own mode', async () => {
+    const noPlan = engine({ permissionModes: { acceptEdits: 'edit' } });
+    const persistent = new PersistentCustomSession({
+      name: 'ro',
+      cwd: process.cwd(),
+      customEngine: { ...noPlan, persistent: true },
+      sandboxMode: 'read-only',
+      permissionMode: 'acceptEdits',
+    });
+    await expect(persistent.start()).rejects.toThrow(/cannot honor sandboxMode 'read-only'.*permissionModes\.plan/);
+    const oneShot = new PersistentCustomSession({
+      name: 'ro',
+      cwd: process.cwd(),
+      customEngine: noPlan,
+      sandboxMode: 'read-only',
+    });
+    await oneShot.start();
+    await expect(oneShot.send('hi', { waitForComplete: true })).rejects.toThrow(/permissionModes\.plan/);
+    expect(mockSpawn).not.toHaveBeenCalled();
   });
 });

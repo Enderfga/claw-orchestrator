@@ -8,14 +8,27 @@
  * `src/__tests__/cli-session-flags.test.ts` holds the two together.
  *
  * The engine is picked with `-e <engine>` or a shorthand (`--codex`, `--agy`,
- * `--acp <preset>`, …); with neither, the server's configured default runs
+ * `--acp <preset>`, `--a2a <preset|url>`, …); with neither, the server's configured default runs
  * (Claude Code out of the box; `clawo config set defaults.engine <engine>`).
  */
+
+import * as fs from 'node:fs';
 
 import type { Command } from 'commander';
 import { SESSION_START_PROPERTIES } from '../src/session-params.js';
 
-type Kind = 'bool' | 'string' | 'number' | 'list' | 'argv' | 'json' | 'kv' | 'stringOrBool' | 'stringOrNumber';
+type Kind =
+  | 'bool'
+  | 'string'
+  | 'number'
+  | 'list'
+  | 'argv'
+  | 'json'
+  | 'jsonOrString'
+  | 'jsonOrBool'
+  | 'kv'
+  | 'stringOrBool'
+  | 'stringOrNumber';
 
 export interface SessionFlag {
   field: string;
@@ -32,6 +45,7 @@ export const NOT_FLAGS: Record<string, string> = {
   engine: '-e/--engine and the engine shorthands',
   customEngine: '--custom <preset> (a preset id; inline configs are not accepted over HTTP)',
   acpAgent: '--acp <preset> (a preset id; inline configs are not accepted over HTTP)',
+  a2aAgent: '--a2a <preset|url> (a preset id or the agent URL; inline configs are not accepted over HTTP)',
 };
 
 /** Spellings and short forms the CLI had before the flags were built from the schema. */
@@ -44,6 +58,9 @@ const OVERRIDES: Record<string, Partial<SessionFlag>> = {
   sandboxMode: { aliases: ['--sandbox <mode>'] },
   launcher: { kind: 'argv' },
   codexConfig: { kind: 'kv' },
+  executor: { kind: 'jsonOrString', spec: '--executor <engine[:model]|json>' },
+  orchestratorRoles: { kind: 'kv' },
+  delegation: { kind: 'jsonOrBool', spec: '--delegation [json]' },
 };
 
 function kebab(field: string): string {
@@ -71,7 +88,9 @@ function valueName(kind: Kind, field: string): string {
     case 'argv':
       return ' <arg>';
     case 'json':
-      return ' <json>';
+      return ' <json|@file|->';
+    case 'jsonOrString':
+      return ' <value>';
     case 'kv':
       return ' <key=value>';
     case 'stringOrBool':
@@ -127,6 +146,17 @@ function parseScalar(raw: string): string | number | boolean {
   return raw;
 }
 
+/**
+ * A JSON flag's text: `@<file>` reads the file and `-` stdin, so a value that
+ * holds credentials (`--mcp-servers`) need not be an argument, which every user
+ * of the machine can read.
+ */
+function jsonText(value: string): string {
+  if (value === '-') return fs.readFileSync(0, 'utf8');
+  if (value.startsWith('@')) return fs.readFileSync(value.slice(1), 'utf8');
+  return value;
+}
+
 function parseValue(f: SessionFlag, value: unknown): unknown {
   switch (f.kind) {
     case 'bool':
@@ -147,10 +177,16 @@ function parseValue(f: SessionFlag, value: unknown): unknown {
       return value;
     case 'json':
       try {
-        return JSON.parse(String(value));
+        return JSON.parse(jsonText(String(value)));
       } catch (e) {
         throw new Error(`${f.spec.replace(/ .*/, '')} needs JSON: ${(e as Error).message}`);
       }
+    case 'jsonOrString':
+      return typeof value === 'string' && value.trim().startsWith('{')
+        ? parseValue({ ...f, kind: 'json' }, value)
+        : value;
+    case 'jsonOrBool':
+      return value === true ? true : parseValue({ ...f, kind: 'json' }, value);
     case 'kv': {
       const pairs = value as string[];
       if (pairs.length === 1 && pairs[0].trim().startsWith('{')) return JSON.parse(pairs[0]);
@@ -190,12 +226,17 @@ export function sessionBody(opts: Record<string, unknown>): Record<string, unkno
 
 export const ENGINE_SHORTHANDS = ['claude', 'codex', 'codex-app', 'agy', 'grok', 'opencode', 'cursor'] as const;
 
-/** `--claude`, `--codex`, … `--acp <preset>`, `--custom <preset>`, beside `-e`. */
+/** `--claude`, `--codex`, … `--acp <preset>`, `--a2a <preset|url>`, `--custom <preset>`, beside `-e`. */
 export function addEngineFlags(cmd: Command, what = 'Run on'): Command {
   for (const e of ENGINE_SHORTHANDS) cmd.option(`--${e}`, `${what} ${e} (same as -e ${e})`);
   cmd.option('--acp <preset>', `${what} an ACP agent preset (same as -e acp --acp-agent <preset>)`);
+  cmd.option(
+    '--a2a <agent>',
+    `${what} a remote A2A agent: a preset id or its URL (same as -e a2a --a2a-agent <agent>)`,
+  );
   cmd.option('--custom <preset>', `${what} a custom engine preset (same as -e custom --custom-engine <preset>)`);
   cmd.option('--acp-agent <preset>', 'With -e acp: the bundled ACP agent preset (see `clawo engines`)');
+  cmd.option('--a2a-agent <agent>', 'With -e a2a: the A2A agent, a bundled preset id or its URL');
   cmd.option('--custom-engine <preset>', 'With -e custom: the bundled engine preset (see `clawo engines`)');
   return cmd;
 }
@@ -207,27 +248,36 @@ export function addEngineFlags(cmd: Command, what = 'Run on'): Command {
 export function engineFromFlags(opts: Record<string, unknown>): {
   engine?: string;
   acpAgent?: string;
+  a2aAgent?: string;
   customEngine?: string;
 } {
-  const picks: Array<{ engine: string; acpAgent?: string; customEngine?: string; said: string }> = [];
+  const picks: Array<{ engine: string; acpAgent?: string; a2aAgent?: string; customEngine?: string; said: string }> =
+    [];
   if (typeof opts.engine === 'string' && opts.engine) picks.push({ engine: opts.engine, said: `-e ${opts.engine}` });
   for (const e of ENGINE_SHORTHANDS) {
     if (opts[attrOf(`--${e}`)]) picks.push({ engine: e, said: `--${e}` });
   }
   if (typeof opts.acp === 'string') picks.push({ engine: 'acp', acpAgent: opts.acp, said: `--acp ${opts.acp}` });
+  if (typeof opts.a2a === 'string') picks.push({ engine: 'a2a', a2aAgent: opts.a2a, said: `--a2a ${opts.a2a}` });
   if (typeof opts.custom === 'string') {
     picks.push({ engine: 'custom', customEngine: opts.custom, said: `--custom ${opts.custom}` });
   }
   const engines = new Set(picks.map((p) => p.engine));
   if (engines.size > 1) throw new Error(`pick one engine, not ${picks.map((p) => p.said).join(' and ')}`);
   if (picks.length === 0) {
-    if (opts.acpAgent || opts.customEngine)
-      throw new Error('--acp-agent and --custom-engine go with -e acp / -e custom');
+    if (opts.acpAgent || opts.a2aAgent || opts.customEngine)
+      throw new Error('--acp-agent, --a2a-agent and --custom-engine go with -e acp / -e a2a / -e custom');
     return {};
   }
   const acpAgent = picks.find((p) => p.acpAgent)?.acpAgent ?? (opts.acpAgent as string | undefined);
+  const a2aAgent = picks.find((p) => p.a2aAgent)?.a2aAgent ?? (opts.a2aAgent as string | undefined);
   const customEngine = picks.find((p) => p.customEngine)?.customEngine ?? (opts.customEngine as string | undefined);
-  return { engine: picks[0].engine, ...(acpAgent ? { acpAgent } : {}), ...(customEngine ? { customEngine } : {}) };
+  return {
+    engine: picks[0].engine,
+    ...(acpAgent ? { acpAgent } : {}),
+    ...(a2aAgent ? { a2aAgent } : {}),
+    ...(customEngine ? { customEngine } : {}),
+  };
 }
 
 // ─── The same names on the workflow commands ────────────────────────────────

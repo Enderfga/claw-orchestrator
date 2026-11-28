@@ -8,7 +8,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SessionConfig, StreamEvent } from '../types.js';
@@ -30,7 +30,8 @@ function createMockStream() {
 }
 
 class MockProcess extends EventEmitter {
-  pid = 12345;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  pid = 2_147_483_647;
   killed = false;
   exitCode: number | null = null;
   /** Each control request written to stdin is answered with success, as the CLI does. */
@@ -547,6 +548,96 @@ describe('PersistentClaudeSession', () => {
       expect(await argvFor({ strictMcpConfig: false })).not.toContain('--strict-mcp-config');
     });
 
+    // Measured on 2.1.332: an inline --mcp-config loads the server, and with
+    // --permission-prompts none its tool is denied unless an allow rule names it.
+    it('gives mcpServers as one --mcp-config file of the session own beside the mcpConfig files, and approves their tools', async () => {
+      const mcpServers = { probe: { command: 'node', args: ['s.mjs'], env: { PROBE_KEY: 'k1' } } };
+      const argv = await argvFor({ mcpConfig: '/x/mcp.json', mcpServers, allowedTools: ['Read'] });
+      const [given, file] = valuesOf(argv, '--mcp-config');
+      expect(given).toBe('/x/mcp.json');
+      // The server's env is in an owner-only file, never in the arguments.
+      expect(argv.join(' ')).not.toContain('k1');
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({
+        mcpServers: { probe: { type: 'stdio', command: 'node', args: ['s.mjs'], env: { PROBE_KEY: 'k1' } } },
+      });
+      session.stop();
+      expect(existsSync(file)).toBe(false);
+      expect(valuesOf(argv, '--allowed-tools')).toEqual(['Read,mcp__probe']);
+      expect(await argvFor({ mcpServers, disallowedTools: ['mcp__probe'] })).not.toContain('--allowed-tools');
+      session.stop();
+      expect(await argvFor({})).not.toContain('--mcp-config');
+    });
+
+    // No one stops a session whose start failed, and a process that ended reads the file no more.
+    it('removes the mcpServers file when the process ends or the start fails, not only at stop', async () => {
+      const { spawnEngine: spawn } = await import('../engine-spawn.js');
+      const mcpServers = { probe: { command: 'node', env: { PROBE_KEY: 'k1' } } };
+      const fileOf = () => valuesOf(vi.mocked(spawn).mock.calls.at(-1)![1] as string[], '--mcp-config')[0];
+
+      // Ended after the start.
+      await argvFor({ mcpServers });
+      const ended = fileOf();
+      expect(existsSync(ended)).toBe(true);
+      mockProc.emit('close', 1);
+      expect(existsSync(ended)).toBe(false);
+
+      // Exited before it was ready.
+      session = new PersistentClaudeSession(makeConfig({ mcpServers }));
+      const early = session.start();
+      const exited = fileOf();
+      mockProc.emit('close', 1);
+      await expect(early).rejects.toThrow(/exited prematurely/);
+      expect(existsSync(exited)).toBe(false);
+
+      // Failed with no close to follow.
+      session = new PersistentClaudeSession(makeConfig({ mcpServers }));
+      const failing = session.start();
+      const failed = fileOf();
+      mockProc.emit('error', new Error('readline broke'));
+      await expect(failing).rejects.toThrow(/readline broke/);
+      expect(existsSync(failed)).toBe(false);
+
+      // Refused by the OS before any process ran (an argument with a NUL byte).
+      vi.mocked(spawn).mockImplementationOnce(() => {
+        throw new TypeError("The argument 'args[3]' must be a string without null bytes");
+      });
+      session = new PersistentClaudeSession(makeConfig({ mcpServers }));
+      await expect(session.start()).rejects.toThrow(/null bytes/);
+      expect(existsSync(fileOf())).toBe(false);
+    });
+
+    // Under dontAsk Claude Code runs a tool an allow rule names, writing or not: an
+    // orchestrated session's planner held to reading that way gets no MCP tool approved.
+    it('approves no MCP tool for an orchestrated session’s planner under dontAsk, unless allowedTools names it', async () => {
+      const mcpServers = { probe: { command: 'node', args: ['s.mjs'] } };
+      const executor = { engine: 'codex' as const };
+      const planner = await argvFor({ mcpServers, executor, permissionMode: 'dontAsk' });
+      expect(valuesOf(planner, '--permission-mode')).toEqual(['dontAsk']);
+      expect(planner).toContain('--mcp-config');
+      expect(planner).not.toContain('--allowed-tools');
+      session.stop();
+      const named = await argvFor({ mcpServers, executor, permissionMode: 'dontAsk', allowedTools: ['mcp__probe'] });
+      expect(valuesOf(named, '--allowed-tools')).toEqual(['mcp__probe']);
+      session.stop();
+      // A planner that may write, and a session under dontAsk that is no planner, are approved as before.
+      const writer = await argvFor({ mcpServers, executor, permissionMode: 'acceptEdits' });
+      expect(valuesOf(writer, '--allowed-tools')).toEqual(['mcp__probe']);
+      session.stop();
+      expect(valuesOf(await argvFor({ mcpServers, permissionMode: 'dontAsk' }), '--allowed-tools')).toEqual([
+        'mcp__probe',
+      ]);
+      session.stop();
+      // clawo's delegation tools stay approved: a planner's agents are read-only.
+      const delegating = await argvFor({
+        mcpServers: { ...mcpServers, 'clawo-delegate': { command: 'node', args: ['d.mjs'] } },
+        executor,
+        permissionMode: 'dontAsk',
+      });
+      expect(valuesOf(delegating, '--allowed-tools')).toEqual(['mcp__clawo-delegate']);
+      session.stop();
+    });
+
     it('passes the setting sources comma-joined, and an empty list as an empty value', async () => {
       expect(valuesOf(await argvFor({ settingSources: ['project', 'local'] }), '--setting-sources')).toEqual([
         'project,local',
@@ -686,11 +777,57 @@ describe('PersistentClaudeSession', () => {
       for (const event of twoToolTurn) mockProc.stdout.emit('data', Buffer.from(JSON.stringify(event) + '\n'));
       expect(session.stats.toolCalls).toBe(2);
       expect(seen).toEqual([
-        { tool: { name: 'Bash', input: { command: 'echo one' } } },
-        { tool: { name: 'Bash', input: { command: 'exit 3' } } },
+        { tool: { id: 'toolu_1', name: 'Bash', input: { command: 'echo one' } } },
+        { tool: { id: 'toolu_2', name: 'Bash', input: { command: 'exit 3' } } },
       ]);
       expect(session.stats.toolErrors).toBe(1);
       expect(session.stats.turnsSucceeded).toBe(1);
+    });
+
+    // Each assistant message streams its own text, with nothing between it and the last one.
+    it("starts each assistant message's text on a paragraph of its own in a send's stream", async () => {
+      const texts: string[] = [];
+      const waiting = session.send('two messages', {
+        waitForComplete: true,
+        timeout: 60_000,
+        callbacks: { onText: (t) => texts.push(t) },
+      });
+      const delta = (text: string) => ({
+        type: 'stream_event',
+        event: { type: 'content_block_delta', delta: { type: 'text_delta', text } },
+      });
+      for (const event of [
+        { type: 'stream_event', event: { type: 'message_start' } },
+        delta('Looking'),
+        delta('.'),
+        { type: 'stream_event', event: { type: 'message_start' } },
+        delta('Done.'),
+        { type: 'result', subtype: 'success', result: 'Done.' },
+      ]) {
+        mockProc.stdout.emit('data', Buffer.from(JSON.stringify(event) + '\n'));
+      }
+      await waiting;
+      expect(texts).toEqual(['Looking', '.', '\n\nDone.']);
+    });
+
+    // Claude Code returns a tool's result inside the next user message, not as an event of its own.
+    it("hands a send's stream each tool result, by the id of its call", async () => {
+      const uses: unknown[] = [];
+      const results: unknown[] = [];
+      const waiting = session.send('run two commands', {
+        waitForComplete: true,
+        timeout: 60_000,
+        callbacks: { onToolUse: (e) => uses.push(e), onToolResult: (e) => results.push(e) },
+      });
+      for (const event of twoToolTurn.slice(1)) {
+        mockProc.stdout.emit('data', Buffer.from(JSON.stringify(event) + '\n'));
+      }
+      await waiting;
+      expect(uses).toHaveLength(2);
+      expect(results).toEqual([
+        { tool_use_id: 'toolu_1', is_error: false, content: 'one' },
+        { tool_use_id: 'toolu_2', is_error: true, content: 'Exit code 3' },
+      ]);
     });
 
     it('does not hand a waiting send the reply of a turn it did not send', async () => {

@@ -61,6 +61,20 @@ describe('acp engine', () => {
     expect(second.text).toMatch(/^echo:again turn=2/);
   });
 
+  it('opens a new agent session on newConversation, on the same process, with the instructions again', async () => {
+    const s = await open({ appendSystemPrompt: 'CHARTER' });
+    await turn(s, 'hello');
+    const before = s.agentSessionId;
+    const pid = s.pid;
+    expect((await s.contextBreakdown())?.totalTokens).toBe(500);
+    await s.newConversation();
+    expect(s.agentSessionId).not.toBe(before);
+    expect(s.pid).toBe(pid);
+    expect(await s.contextBreakdown()).toBeUndefined();
+    const fresh = await turn(s, 'again');
+    expect(fresh.text).toMatch(new RegExp(`^echo:CHARTER\\n\\n---\\n\\nagain turn=1 session=${s.agentSessionId}`));
+  });
+
   it('refuses sandboxMode read-only instead of running writable under that label', () => {
     const cwd = os.tmpdir();
     expect(
@@ -105,6 +119,21 @@ describe('acp engine', () => {
       contextPercent: 10,
       acpSessionId: id,
     });
+  });
+
+  it("adds up an agent's usage when its preset says each turn reports its own (`usage: 'turn'`)", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-acp-'));
+    const s = new PersistentAcpSession({
+      name: 'acp-turn-usage',
+      cwd,
+      acpAgent: { ...agent(), usage: 'turn' },
+    } as SessionConfig);
+    live.push(s);
+    await s.start();
+    await turn(s, 'one');
+    await turn(s, 'two');
+    // The fixture reports 100 then 200 input tokens: as turns they are 300, as totals they would be 200.
+    expect(s.getStats()).toMatchObject({ tokensIn: 300, tokensOut: 30, cachedTokens: 120 });
   });
 
   it('answers a permission request from the permission mode, without waiting', async () => {

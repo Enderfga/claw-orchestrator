@@ -33,6 +33,7 @@ import { statSync } from 'node:fs';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { execFileSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { withoutServerCredential } from './kernel/secrets.js';
+import { LINEAGE_ENV, lineageEnvValue } from './workspace-lock.js';
 
 /** Extensions CreateProcess runs directly — everything else needs cmd.exe. */
 const DIRECT_EXEC_EXTS = new Set(['.exe', '.com']);
@@ -247,13 +248,19 @@ export class EngineProcessSet {
   }
 }
 
-/** The environment an engine runs with: the given one (or the server's), minus the server's credential, PWD at cwd. */
+/**
+ * The environment an engine runs with: the given one (or the server's), minus the server's credential, PWD at
+ * cwd, and the lineage of the session it runs for (`CLAWO_WORKSPACE_LINEAGE`, src/workspace-lock.ts).
+ */
 function engineEnv(base: NodeJS.ProcessEnv | undefined, cwd: string | undefined): NodeJS.ProcessEnv {
   const env = withoutServerCredential(base ?? process.env);
   // `cwd` moves the process but leaves the inherited PWD naming the parent's
   // directory, and some engines trust PWD: opencode resolves its project from
   // it, so a session started by a server ran in the server's directory.
   if (cwd) env.PWD = resolvePath(cwd);
+  // The session this process runs for, so a clawo it starts knows whose turn it works in.
+  const lineage = lineageEnvValue();
+  if (lineage) env[LINEAGE_ENV] = lineage;
   return env;
 }
 

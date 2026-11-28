@@ -27,7 +27,17 @@ import * as acp from '@agentclientprotocol/sdk';
 import { ACP_SESSION_PREFIX } from './constants.js';
 import type { Logger } from './logger.js';
 import { getContextWindow, getModelList, resolveEngineAndModel } from './models.js';
-import type { CouncilConfig, CouncilEvent, CouncilSession, EngineType, PermissionMode } from './types.js';
+import type {
+  CouncilConfig,
+  CouncilEvent,
+  CouncilSession,
+  EngineType,
+  McpServerSpec,
+  PermissionMode,
+  StreamEvent,
+} from './types.js';
+import { turnStreamMapper } from './turn-stream.js';
+import { turnWritesWorkspace } from './workspace-lock.js';
 
 // ─── Manager surface ────────────────────────────────────────────────────────
 
@@ -226,6 +236,7 @@ const ENGINE_LABELS: Record<string, string> = {
   opencode: 'OpenCode',
   custom: 'Custom',
   acp: 'ACP agent',
+  a2a: 'A2A agent',
 };
 
 /**
@@ -239,10 +250,10 @@ const ENGINE_LABELS: Record<string, string> = {
  * `provider/model` strings, so the registry holds none to enumerate, and
  * `resolveEngineAndModel` never routes a model to it — a `provider/model`
  * string resolves to the claude engine. This agent therefore cannot open an
- * opencode session at all. `acp` is hidden because an ACP agent picks its own
- * model.
+ * opencode session at all. `acp` and `a2a` are hidden because such an agent picks
+ * its own model.
  */
-const HIDDEN_ENGINES = new Set<string>(['gemini', 'acp']);
+const HIDDEN_ENGINES = new Set<string>(['gemini', 'acp', 'a2a']);
 
 /**
  * The cross-engine model selector, grouped by engine.
@@ -315,11 +326,93 @@ interface AcpSessionState {
   model: string;
   engine: EngineType;
   permissionMode: PermissionMode;
+  /** The client's MCP servers, given to the engine session every time it starts. */
+  mcpServers?: Record<string, McpServerSpec>;
   modeId: string;
   /** Settles the in-flight prompt as cancelled; see `cancel()`. */
   cancelInFlight?: () => void;
   /** Council run parked at its human gate, awaiting /council_accept or /council_reject. */
   parkedCouncilId?: string;
+}
+
+/**
+ * What holds a session on `engine` to the selector's permission. `plan` is the
+ * engine's plan mode where it has one that refuses writes (Claude Code, agy,
+ * grok, Cursor, an ACP agent); on an engine that takes no permission mode
+ * (Codex, the legacy gemini engine) it is the engine's read-only sandbox too.
+ */
+function permissionFields(
+  engine: EngineType,
+  permissionMode: PermissionMode,
+): { permissionMode: PermissionMode; sandboxMode?: 'read-only' } {
+  const sandboxed = permissionMode === 'plan' && turnWritesWorkspace({ engine, permissionMode });
+  return { permissionMode, ...(sandboxed ? { sandboxMode: 'read-only' as const } : {}) };
+}
+
+/** The config the engine session of an ACP session starts with, whenever it starts. */
+function engineSessionConfig(state: AcpSessionState): Record<string, unknown> {
+  return {
+    name: state.name,
+    cwd: state.cwd,
+    engine: state.engine,
+    model: state.model,
+    ...permissionFields(state.engine, state.permissionMode),
+    ...(state.mcpServers ? { mcpServers: state.mcpServers } : {}),
+  };
+}
+
+/**
+ * The MCP servers of a client's `session/new` or `session/resume` as the
+ * session's `mcpServers`: a stdio server (`command`, `args`, `env` as name and
+ * value pairs) as `{ command, args, env }`, an HTTP or SSE one as
+ * `{ url, headers, transport }`. Undefined for none. Two servers of one name,
+ * and MCP over ACP, which this agent does not declare, are refused; the
+ * session layer checks the rest, and an engine that cannot take a server
+ * fails the session with its reason.
+ */
+export function acpClientMcpServers(list: unknown): Record<string, McpServerSpec> | undefined {
+  if (list === undefined || list === null) return undefined;
+  if (!Array.isArray(list)) throw acp.RequestError.invalidParams('mcpServers must be a list');
+  const pairs = (v: unknown, what: string): Record<string, string> => {
+    if (v === undefined || v === null) return {};
+    if (!Array.isArray(v)) throw acp.RequestError.invalidParams(`${what} must be a list of name and value pairs`);
+    return Object.fromEntries(
+      v.map((p) => {
+        const { name, value } = (p ?? {}) as { name?: unknown; value?: unknown };
+        if (typeof name !== 'string' || typeof value !== 'string') {
+          throw acp.RequestError.invalidParams(`${what} must be a list of name and value pairs`);
+        }
+        return [name, value];
+      }),
+    );
+  };
+  const out: Record<string, McpServerSpec> = {};
+  for (const entry of list) {
+    const s = (entry ?? {}) as Record<string, unknown>;
+    const name = s.name;
+    if (typeof name !== 'string' || !name) throw acp.RequestError.invalidParams('an MCP server needs a name');
+    if (name in out) throw acp.RequestError.invalidParams(`two MCP servers are named ${name}`);
+    if (s.type === 'http' || s.type === 'sse') {
+      const headers = pairs(s.headers, `mcpServers ${name}: headers`);
+      out[name] = {
+        url: s.url as string,
+        ...(Object.keys(headers).length ? { headers } : {}),
+        transport: s.type,
+      };
+    } else if (s.type === undefined || s.type === 'stdio') {
+      const env = pairs(s.env, `mcpServers ${name}: env`);
+      out[name] = {
+        command: s.command as string,
+        ...(Array.isArray(s.args) && s.args.length ? { args: s.args as string[] } : {}),
+        ...(Object.keys(env).length ? { env } : {}),
+      };
+    } else {
+      throw acp.RequestError.invalidParams(
+        `mcpServers ${name}: a ${String(s.type)} MCP server is not supported; this agent takes stdio, http and sse`,
+      );
+    }
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 /** Parse a leading slash command out of a prompt. */
@@ -389,6 +482,9 @@ export function createAcpAgent(manager: SessionManagerLike, options: AcpAgentOpt
         loadSession: false,
         sessionCapabilities: { resume: {}, list: {} },
         promptCapabilities: { image: false, audio: false, embeddedContext: false },
+        // The client's MCP servers go to the engine session (`mcpServers`): stdio on every engine
+        // that takes them, HTTP and SSE where the engine does; one it cannot take fails the session.
+        mcpCapabilities: { http: true, sse: true },
       },
     }))
 
@@ -401,23 +497,19 @@ export function createAcpAgent(manager: SessionManagerLike, options: AcpAgentOpt
       }
       const sessionId = mintSessionId();
       const { engine, model } = resolveEngineAndModel(defaultModel);
-
-      await manager.startSession({
-        name: sessionId,
-        cwd,
-        engine,
-        model,
-        permissionMode: defaultPermissionMode,
-      });
-
-      sessions.set(sessionId, {
+      const state: AcpSessionState = {
         name: sessionId,
         cwd,
         model,
         engine,
         permissionMode: defaultPermissionMode,
+        mcpServers: acpClientMcpServers(ctx.params.mcpServers),
         modeId: ACP_DEFAULT_MODE,
-      });
+      };
+
+      await manager.startSession(engineSessionConfig(state));
+
+      sessions.set(sessionId, state);
       log?.info(`session/new ${sessionId} engine=${engine} model=${model} cwd=${cwd}`);
 
       // Advertise the mode commands once the client knows this session exists.
@@ -441,9 +533,15 @@ export function createAcpAgent(manager: SessionManagerLike, options: AcpAgentOpt
 
     .onRequest('session/resume', async (ctx) => {
       const { sessionId, cwd } = ctx.params;
+      const mcpServers = acpClientMcpServers(ctx.params.mcpServers);
       const live = sessions.get(sessionId);
       if (live) {
-        await ensureEngineSession(manager, live, log);
+        // Servers other than the ones it runs with start the engine session again with them.
+        if (ctx.params.mcpServers !== undefined && JSON.stringify(mcpServers) !== JSON.stringify(live.mcpServers)) {
+          live.mcpServers = mcpServers;
+          await manager.stopSession(live.name, { keepPersisted: true }).catch(() => {});
+          await manager.startSession(engineSessionConfig(live));
+        } else await ensureEngineSession(manager, live, log);
         return {
           modes: { currentModeId: live.modeId, availableModes: ACP_MODES },
           configOptions: [buildModelConfigOption(live.model), buildPermissionConfigOption(live.permissionMode)],
@@ -462,15 +560,17 @@ export function createAcpAgent(manager: SessionManagerLike, options: AcpAgentOpt
       const model = saved.model ?? resolveEngineAndModel(defaultModel).model;
 
       // Started by name, the session layer resumes the engine's own conversation.
-      await manager.startSession({ name: sessionId, cwd, engine, model, permissionMode: defaultPermissionMode });
-      sessions.set(sessionId, {
+      const state: AcpSessionState = {
         name: sessionId,
         cwd,
         model,
         engine,
         permissionMode: defaultPermissionMode,
+        mcpServers,
         modeId: ACP_DEFAULT_MODE,
-      });
+      };
+      await manager.startSession(engineSessionConfig(state));
+      sessions.set(sessionId, state);
       log?.info(`session/resume ${sessionId} engine=${engine} model=${model} cwd=${cwd}`);
 
       setTimeout(() => {
@@ -516,13 +616,7 @@ export function createAcpAgent(manager: SessionManagerLike, options: AcpAgentOpt
         // over. On the same engine the restart resumes it. The ACP session id is
         // unaffected either way.
         await manager.stopSession(state.name, { keepPersisted: engine === state.engine }).catch(() => {});
-        await manager.startSession({
-          name: state.name,
-          cwd: state.cwd,
-          engine,
-          model,
-          permissionMode: state.permissionMode,
-        });
+        await manager.startSession(engineSessionConfig({ ...state, engine, model }));
         state.engine = engine;
         state.model = model;
       } else if (ctx.params.configId === ACP_CONFIG_PERMISSION) {
@@ -535,13 +629,7 @@ export function createAcpAgent(manager: SessionManagerLike, options: AcpAgentOpt
         }
         state.permissionMode = value as PermissionMode;
         await manager.stopSession(state.name, { keepPersisted: true }).catch(() => {});
-        await manager.startSession({
-          name: state.name,
-          cwd: state.cwd,
-          engine: state.engine,
-          model: state.model,
-          permissionMode: state.permissionMode,
-        });
+        await manager.startSession(engineSessionConfig(state));
       } else {
         throw acp.RequestError.invalidParams(`Unknown config option: ${ctx.params.configId}`);
       }
@@ -619,6 +707,8 @@ export function createAcpAgent(manager: SessionManagerLike, options: AcpAgentOpt
       // would send the answer twice, so the final block is only emitted when
       // nothing streamed — which is the case for one-shot wrappers.
       let streamedChars = 0;
+      // Tool calls in every engine's shape; a call the engine gives an id is closed by its result.
+      const toolEvents = turnStreamMapper();
 
       const send = () =>
         manager.sendMessage(state.name, task, {
@@ -632,16 +722,35 @@ export function createAcpAgent(manager: SessionManagerLike, options: AcpAgentOpt
           },
           onEvent: (event) => {
             if (cancelled) return;
-            if (event.type === 'tool_use' && event.tool?.name) {
+            const e = toolEvents(event as StreamEvent);
+            if (!e || e.event === 'text') return;
+            const a = e.data;
+            const callId = a.id
+              ? `${sessionId}-${a.source ? `${a.source}-` : ''}${a.id}`
+              : `${sessionId}-${a.name}-${Date.now()}`;
+            if (e.event === 'tool_use' && a.name) {
+              const input = a.input;
               void ctx.client.notify('session/update', {
                 sessionId,
                 update: {
                   sessionUpdate: 'tool_call',
-                  toolCallId: `${sessionId}-${event.tool.name}-${Date.now()}`,
-                  title: event.tool.name,
+                  toolCallId: callId,
+                  title: a.source ? `${a.source}: ${a.name}` : a.name,
                   kind: 'other',
                   status: 'in_progress',
-                  rawInput: (event.tool.input ?? {}) as Record<string, unknown>,
+                  rawInput: (input && typeof input === 'object' && !Array.isArray(input) ? input : {}) as Record<
+                    string,
+                    unknown
+                  >,
+                },
+              });
+            } else if (e.event === 'tool_result' && a.id && a.name) {
+              void ctx.client.notify('session/update', {
+                sessionId,
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: callId,
+                  status: a.isError ? 'failed' : 'completed',
                 },
               });
             }
@@ -737,15 +846,7 @@ export function cancelAcpTurn(manager: SessionManagerLike, state: AcpSessionStat
   // conversation once the engine has reported one.
   void manager
     .stopSession(state.name, { keepPersisted: true })
-    .then(() =>
-      manager.startSession({
-        name: state.name,
-        cwd: state.cwd,
-        engine: state.engine,
-        model: state.model,
-        permissionMode: state.permissionMode,
-      }),
-    )
+    .then(() => manager.startSession(engineSessionConfig(state)))
     .catch((err) => log?.warn(`cancel teardown failed for ${state.name}: ${String(err)}`));
   return true;
 }
@@ -761,13 +862,7 @@ export function cancelAcpTurn(manager: SessionManagerLike, state: AcpSessionStat
 async function ensureEngineSession(manager: SessionManagerLike, state: AcpSessionState, log?: Logger): Promise<void> {
   if (!manager.hasSession || manager.hasSession(state.name)) return;
   log?.info(`restarting ${state.name}: the session layer dropped it while idle`);
-  await manager.startSession({
-    name: state.name,
-    cwd: state.cwd,
-    engine: state.engine,
-    model: state.model,
-    permissionMode: state.permissionMode,
-  });
+  await manager.startSession(engineSessionConfig(state));
 }
 
 // ─── Orchestration modes ────────────────────────────────────────────────────
@@ -808,7 +903,7 @@ async function runCouncilMode(
   try {
     council = await manager.councilStart(task, {
       name: 'ACP Council',
-      agents: ACP_COUNCIL_AGENTS.map((a) => ({ ...a, permissionMode: state.permissionMode })),
+      agents: ACP_COUNCIL_AGENTS.map((a) => ({ ...a, ...permissionFields(a.engine, state.permissionMode) })),
       maxRounds: ACP_COUNCIL_MAX_ROUNDS,
       projectDir: state.cwd,
       defaultPermissionMode: state.permissionMode,

@@ -20,6 +20,7 @@ import * as path from 'node:path';
 
 import type {
   AgentDefinition,
+  ContextBreakdown,
   EffortLevel,
   EngineCommand,
   SessionConfig,
@@ -33,9 +34,12 @@ import { sanitizeSecrets } from './sanitize.js';
 import { SESSION_EVENT } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
 import { CursorConfigMirror } from './cursor-config-dir.js';
+import { cursorMcpAllowRules, removeMcpSecretDir, writeCursorMcpPlugin } from './mcp-servers.js';
 import { cursorModelForEffort, cursorModelIds } from './cursor-models.js';
 import { listCursorCommands } from './cursor-commands.js';
 import { CursorGoalSession } from './cursor-goal-session.js';
+// The `cursor` ACP preset's extension (its own config directory, its todo list as the plan).
+import './cursor-acp-extension.js';
 
 /**
  * Enforced read-only for Cursor Agent.
@@ -195,12 +199,17 @@ export class PersistentCursorSession extends BaseOneShotSession {
   readonly commandStyle = 'text' as const;
   /** Every process takes its own `--model`, so one send can run on another model. */
   readonly perSendModel = true;
+  /** A `plan` send runs `--mode plan`. */
+  readonly planPerSend = true;
+  readonly readOnlyMode = "Cursor's Ask mode (--mode ask) and a deny-all-writes .cursor/cli.json";
 
   private _currentRl: readline.Interface | null = null;
   /** Throwaway dir holding the read-only `.cursor/cli.json`; removed on stop(). */
   private _roConfigDir?: string;
   /** The plugin directory the session's `agents` are written to, once; removed on stop(). */
   private _agentsDir?: string;
+  /** The directory holding the plugin that carries the session's `mcpServers`, written once; removed on stop(). */
+  private _mcpDir?: string;
   /** The session's own Cursor config directory (`CURSOR_CONFIG_DIR`); see `CursorConfigMirror`. */
   private _mirror?: CursorConfigMirror;
   /** The process now running, and the `/loop` process held after its send returned. */
@@ -323,6 +332,21 @@ export class PersistentCursorSession extends BaseOneShotSession {
     return list;
   }
 
+  /** The next send opens a new Cursor chat instead of resuming this one. */
+  async newConversation(): Promise<void> {
+    this.cursorChatId = undefined;
+    this.sessionId = `cursor-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    this._contextTokens = 0;
+    this._resetContextReading();
+  }
+
+  /** The prompt of the last plain turn (input, cache reads and writes) against the model's window. */
+  async contextBreakdown(): Promise<ContextBreakdown | undefined> {
+    if (this._contextTokens <= 0) return undefined;
+    const window = this._effectiveContextWindow();
+    return { totalTokens: this._contextTokens, ...(window ? { windowTokens: window } : {}) };
+  }
+
   /** The next process runs on `model`: nothing to restart. */
   async setModelLive(model: string): Promise<boolean> {
     this.options.model = model;
@@ -373,13 +397,16 @@ export class PersistentCursorSession extends BaseOneShotSession {
     this._loop = undefined;
     // Removed once every process signalled above has exited, so nothing it still writes is lost.
     const dirs = [this._mirror, this._agentsDir];
+    const mcpDir = this._mcpDir;
     this._mirror = undefined;
     this._agentsDir = undefined;
+    this._mcpDir = undefined;
     const remove = () => {
       for (const dir of dirs) {
         if (dir instanceof CursorConfigMirror) dir.remove();
         else if (dir) fs.rmSync(dir, { recursive: true, force: true });
       }
+      if (mcpDir) removeMcpSecretDir(mcpDir);
     };
     if (this._liveProcs.size === 0) remove();
     else for (const proc of this._liveProcs) proc.once('close', () => this._liveProcs.size === 0 && remove());
@@ -486,6 +513,12 @@ export class PersistentCursorSession extends BaseOneShotSession {
       }
       args.push('--plugin-dir', this._agentsDir);
     }
+    // The session's MCP servers, as a plugin of the session's own: Cursor reads
+    // MCP servers only from ~/.cursor/mcp.json, the project's and plugins'.
+    if (this.options.mcpServers) {
+      this._mcpDir ??= path.join(os.tmpdir(), `claw-cursor-mcp-${this.sessionId}`);
+      args.push('--plugin-dir', writeCursorMcpPlugin(this._mcpDir, this.options.mcpServers));
+    }
     // A flag `--help` does not list (2026.11.22: "internal only; can be used multiple times"), measured to work.
     for (const image of options.images ?? []) args.push('--image', image);
 
@@ -509,7 +542,10 @@ export class PersistentCursorSession extends BaseOneShotSession {
     // Cursor loads our deny config (`.cursor/cli.json`) from there while still
     // operating on the real project via `--workspace`. The repo is never touched.
     const spawnCwd = readOnly ? this._ensureReadOnlyConfigDir() : this.options.cwd;
-    this._mirror ??= new CursorConfigMirror(path.join(os.tmpdir(), `claw-cursor-cfg-${this.sessionId}`));
+    // The session's MCP tools are approved in the mirror's copy of the user's config.
+    this._mirror ??= new CursorConfigMirror(path.join(os.tmpdir(), `claw-cursor-cfg-${this.sessionId}`), {
+      allow: cursorMcpAllowRules(this.options.mcpServers),
+    });
     const configDir = this._mirror.prepare();
     this._turnModel = model;
 

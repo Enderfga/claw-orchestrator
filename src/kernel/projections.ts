@@ -219,8 +219,9 @@ export function toFanoutSession(record: RunRecord): FanoutSession {
     agentCount: data?.agentCount ?? declared?.agents?.length ?? 0,
     startedAt: record.createdAt,
     finishedAt: record.endedAt,
-    results: data?.results ?? [],
-    synthesis: data?.synthesis,
+    // Forum blocks an agent wrote in its answer were posted; here they read as text.
+    results: (data?.results ?? []).map((r) => (r.output ? { ...r, output: replyBlocksAsText(r.output) } : r)),
+    synthesis: data?.synthesis === undefined ? undefined : replyBlocksAsText(data.synthesis),
     ...(data?.synthesisFile ? { synthesisFile: data.synthesisFile } : {}),
     synthesisError: data?.synthesisError,
     error: record.error,

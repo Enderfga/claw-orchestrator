@@ -81,7 +81,7 @@ import {
 import { grokAcpCall } from './grok-acp-client.js';
 import { GrokGoalSession, type GrokGoalOpen } from './grok-goal-session.js';
 // Registers grok's quota reader (engine-quota.ts).
-import { grokHome, latestGrokRefusal } from './grok-quota.js';
+import { grokHome, grokTurnRefusal } from './grok-quota.js';
 // Registers grok's ACP extensions, read by the `acp` engine under the `grok` preset.
 import './grok-acp-extension.js';
 import type { GoalSession } from './kernel/nodes/goal.js';
@@ -331,6 +331,13 @@ export class PersistentGrokSession extends BaseOneShotSession {
   readonly commandStyle = 'text' as const;
   /** Every turn is its own process, so `--model` can name a model for one turn. */
   readonly perSendModel = true;
+  /** A `plan` send runs `--permission-mode plan`. */
+  readonly planPerSend = true;
+  /** `--json-schema`: the reply's text pieces join into the conforming object. */
+  readonly nativeJsonSchema = true;
+  /** `--fork-session` with `--resume`. */
+  readonly forksConversation = true;
+  readonly readOnlyMode = "grok's OS sandbox (--sandbox read-only)";
 
   /** What the last run's `available_commands` line offered. */
   private advertisedCommands?: string[];
@@ -1126,7 +1133,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
       this._reportTurnInputTokens(after.used);
       return { ok: true, trigger: 'manual', ...counts, ...(unused ? { note: unused.trim() } : {}) };
     }
-    const refused = latestGrokRefusal({ sinceMs: startedAt });
+    const refused = grokTurnRefusal({ sessionId: this.grokSessionId, sinceMs: startedAt });
     const why =
       !before || !after
         ? "grok's /compact ran, but /session-info did not report the context size, so whether it shrank is unknown"
@@ -1244,13 +1251,15 @@ export class PersistentGrokSession extends BaseOneShotSession {
   }
 
   /**
-   * A usage-limit refusal grok logged since `sinceMs`, if no model call has
-   * succeeded after it. Any session's: the limit is the account's, and a goal's
-   * planner and verifiers run as subagents under session ids of their own
-   * (1.0.92: the planner's 429 was logged under the subagent's id).
+   * A usage-limit refusal grok logged for this session since `sinceMs`, if no
+   * model call of the session has succeeded after it: any refusal of the
+   * session's own calls — its id's, and its subagents' (a goal's planner and
+   * verifiers run as subagents under ids of their own; 1.0.92 logged the
+   * planner's 429 under the subagent's id) — and another session's only when
+   * it says the account's allowance is spent (`grokTurnRefusal`).
    */
   usageLimitSince(sinceMs: number): string | undefined {
-    return latestGrokRefusal({ sinceMs })?.message;
+    return grokTurnRefusal({ sessionId: this.grokSessionId, sinceMs })?.message;
   }
 
   // ── Helpers ────────────────────────────────────────────────────────────

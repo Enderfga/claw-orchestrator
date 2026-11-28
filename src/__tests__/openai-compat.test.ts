@@ -2758,6 +2758,81 @@ describe('handleChatCompletion — streaming an engine that does not emit deltas
   });
 });
 
+describe('handleChatCompletion — streaming a request that carries tools', () => {
+  beforeEach(__resetSeededConversations);
+
+  const TOOLS = [
+    { type: 'function', function: { name: 'get_weather', description: 'Weather', parameters: { type: 'object' } } },
+  ];
+  type Frame = {
+    choices?: Array<{
+      delta?: { content?: string; tool_calls?: Array<{ function: { name: string; arguments: string } }> };
+      finish_reason?: string | null;
+    }>;
+  };
+  const contents = (sse: string[]): string[] =>
+    sseFrames({ sse })
+      .map((f) => (f as Frame).choices?.[0]?.delta?.content)
+      .filter((c): c is string => Boolean(c));
+
+  async function stream(chunks: string[], output: string) {
+    const { res, seen } = recordingRes();
+    let duringTurn: string[] = [];
+    const manager = {
+      startSession: async (c: Record<string, unknown>) => ({ name: c.name as string }),
+      sendMessage: async (_n: string, _m: string, opts?: { onChunk?: (s: string) => void }) => {
+        for (const c of chunks) opts?.onChunk?.(c);
+        duringTurn = contents(seen.sse);
+        return { output, events: [] };
+      },
+      stopSession: async () => {},
+      listSessions: () => [],
+      getStatus: () => ({ stats: { tokensIn: 1, tokensOut: 1, contextPercent: 1 } }),
+      compactSession: async () => ({}),
+    };
+    await handleChatCompletion(
+      manager as never,
+      { model: 'claude-sonnet-4-6', stream: true, messages: [{ role: 'user', content: 'weather?' }], tools: TOOLS },
+      {},
+      res,
+    );
+    const frames = sseFrames(seen) as Frame[];
+    return {
+      duringTurn,
+      contents: contents(seen.sse),
+      calls: frames.flatMap((f) => f.choices?.[0]?.delta?.tool_calls ?? []),
+      finish: frames.at(-1)?.choices?.[0]?.finish_reason,
+    };
+  }
+
+  it('streams the text before the tool calls while the turn runs, and parses the calls when it ends', async () => {
+    const block = '<tool_calls>[{"name": "get_weather", "arguments": {"city": "Tokyo"}}]</tool_calls>';
+    const r = await stream(
+      ['Let me check ', 'the weather. ', block.slice(0, 9), block.slice(9)],
+      `Let me check the weather. ${block}`,
+    );
+    expect(r.duringTurn).toEqual(['Let me check ', 'the weather. ']);
+    expect(r.contents.join('')).toBe('Let me check the weather. ');
+    expect(r.calls.map((c) => c.function.name)).toEqual(['get_weather']);
+    expect(r.finish).toBe('tool_calls');
+  });
+
+  it('streams a reply with no markup whole, once, and ends it with stop', async () => {
+    const r = await stream(['It is ', 'sunny.'], 'It is sunny.');
+    expect(r.duringTurn).toEqual(['It is ', 'sunny.']);
+    expect(r.contents.join('')).toBe('It is sunny.');
+    expect(r.calls).toEqual([]);
+    expect(r.finish).toBe('stop');
+  });
+
+  it('holds the text from a `<` that starts no tool call, and sends it when the turn ends', async () => {
+    const r = await stream(['If a ', '< b then ', 'swap.'], 'If a < b then swap.');
+    expect(r.duringTurn).toEqual(['If a ']);
+    expect(r.contents.join('')).toBe('If a < b then swap.');
+    expect(r.finish).toBe('stop');
+  });
+});
+
 // ── The status webhook is best-effort: a URL it cannot POST to must not fail the completion.
 //
 //    `http.request` throws synchronously on an `https://` or malformed URL, and the first status

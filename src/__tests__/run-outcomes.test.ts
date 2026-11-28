@@ -6,6 +6,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   appendRunOutcome,
   appendRunRow,
@@ -14,10 +15,18 @@ import {
   outcomeKey,
   readRunLedger,
   readRunOutcomes,
+  spendFromTurns,
+  type RunLedgerRow,
   type RunOutcomeRow,
 } from '../run-ledger.js';
 import { RunKernel } from '../kernel/engine.js';
 import { registerDefaultExecutors } from '../kernel/nodes/index.js';
+
+const PACKAGE_VERSION = (
+  JSON.parse(fs.readFileSync(fileURLToPath(new URL('../../package.json', import.meta.url)), 'utf8')) as {
+    version: string;
+  }
+).version;
 
 let tmp: string;
 const saved = { runs: process.env.CLAWO_RUNS_DIR, wf: process.env.CLAWO_WF_DIR };
@@ -85,6 +94,39 @@ describe('run rows', () => {
     expect(formatOutcomeGroups(groups, 'model')).toMatch(/codex:gpt-6\.1-terra\s+4\s+2\s+1\s+1\s+67%/);
   });
 
+  it('split spend by engine version, and group rows written before versions as before', () => {
+    const turn = (over: Partial<RunLedgerRow>): RunLedgerRow => ({
+      ts: '2026-11-24T01:00:00.000Z',
+      session: 's',
+      engine: 'codex',
+      model: 'gpt-6.1-terra',
+      cwd: '/repo',
+      turn: 1,
+      tokensIn: 1,
+      tokensOut: 1,
+      cachedTokens: 0,
+      costUsd: 0.1,
+      tokensEstimated: false,
+      durationMs: 1,
+      toolCalls: 0,
+      toolErrors: 0,
+      ok: true,
+      ...over,
+    });
+    expect(
+      spendFromTurns([
+        turn({}),
+        turn({}),
+        turn({ engineVersion: '0.172.0' }),
+        turn({ engineVersion: '0.173.0', costUsd: 0.2 }),
+      ]),
+    ).toEqual([
+      { engine: 'codex', model: 'gpt-6.1-terra', costUsd: 0.2, turns: 2 },
+      { engine: 'codex', model: 'gpt-6.1-terra', costUsd: 0.1, turns: 1, engineVersion: '0.172.0' },
+      { engine: 'codex', model: 'gpt-6.1-terra', costUsd: 0.2, turns: 1, engineVersion: '0.173.0' },
+    ]);
+  });
+
   it('keep the latest row of a run that ended twice, and stay out of the turn ledger', () => {
     appendRunOutcome(outcome({ runId: 'x', ts: '2026-11-24T01:00:00.000Z', outcome: 'refuted' }));
     appendRunOutcome(outcome({ runId: 'x', ts: '2026-11-24T02:00:00.000Z', outcome: 'verified' }));
@@ -121,6 +163,7 @@ describe('a workflow run as it ends', () => {
         toolErrors: 0,
         ok: true,
         parent: ctx.runId,
+        ...(engine === 'codex' ? { engineVersion: '0.172.0' } : {}),
       });
       fs.writeFileSync(path.join(repo, 'out.txt'), 'done\n');
       return { ok: true, output: 'ok', costUsd: engine === 'claude' ? 0.2 : 0.3 };
@@ -149,8 +192,10 @@ describe('a workflow run as it ends', () => {
     });
     expect(row.agents.sort((a, b) => a.engine.localeCompare(b.engine))).toEqual([
       { engine: 'claude', model: 'claude-opus-5', costUsd: 0.2, turns: 1 },
-      { engine: 'codex', model: 'gpt-6.1-terra', costUsd: 0.3, turns: 1 },
+      { engine: 'codex', model: 'gpt-6.1-terra', costUsd: 0.3, turns: 1, engineVersion: '0.172.0' },
     ]);
+    // Provenance: the clawo that wrote the row, and each agent's engine version where its turns recorded one.
+    expect(row.clawoVersion).toBe(PACKAGE_VERSION);
     expect(row.durationMs).toBeGreaterThanOrEqual(0);
   });
 });

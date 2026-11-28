@@ -233,11 +233,14 @@ function readRaw(): ClawoConfig {
   }
 }
 
+/** Written readable by its owner only: a session default such as `mcpServers` can hold credentials. */
 function writeRaw(config: ClawoConfig): void {
   const file = configPath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + '\n');
+  fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
+  // `mode` applies only to a file the write creates, not to one already there.
+  fs.chmodSync(tmp, 0o600);
   fs.renameSync(tmp, file);
   cache = undefined;
 }

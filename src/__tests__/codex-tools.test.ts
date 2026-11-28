@@ -40,7 +40,8 @@ function createMockProcess() {
     },
   });
   proc.kill = vi.fn();
-  proc.pid = 5151;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.exitCode = null;
   return proc;
 }

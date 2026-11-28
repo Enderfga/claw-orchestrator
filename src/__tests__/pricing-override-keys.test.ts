@@ -28,7 +28,8 @@ function createMockStream() {
   return stream;
 }
 class MockProcess extends EventEmitter {
-  pid = 4243;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  pid = 2_147_483_647;
   stdin = { write: vi.fn(), end: vi.fn(), on: vi.fn() };
   stdout = createMockStream();
   stderr = createMockStream();

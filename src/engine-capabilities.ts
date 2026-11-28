@@ -1,0 +1,220 @@
+/**
+ * What each engine can do, and how — read from the engine's session wrapper.
+ *
+ * Nothing here is a table kept by hand. Each answer is read from a session
+ * object: the optional `ISession` methods it has (`askAside`, `rewind`,
+ * `compactDetailed`, `setModelLive`, `deliverMidTurn`, …), the readonly fields it
+ * declares (`commandStyle`, `perSendModel`, `planPerSend`, `nativeJsonSchema`,
+ * `rewindTargets`, `readOnlyMode`, `forksConversation`), and what clawo fills in
+ * where the engine has none (`capability-fallbacks.ts`, `structured-output.ts`).
+ * For an engine, the object is a session the wrapper constructs and never
+ * starts; for a session name, the live session. A capability a wrapper gains
+ * shows here by itself.
+ */
+
+import * as os from 'node:os';
+import { quotaEngines } from './engine-quota.js';
+import { mcpTransports } from './mcp-servers.js';
+import { PersistentClaudeSession } from './persistent-session.js';
+import { PersistentCodexAppServerSession } from './persistent-codex-app-session.js';
+import { noteEngineVersion, versionCommandOf } from './provenance.js';
+import {
+  ENGINE_TYPES,
+  engineHasNativeConversation,
+  type CustomEngineConfig,
+  type EngineType,
+  type ISession,
+  type McpTransport,
+  type PermissionMode,
+  type SessionConfig,
+} from './types.js';
+
+/** How a capability is had: the engine's own, or clawo's built from what every engine has. */
+export type CapabilityRoute = 'native' | 'fallback';
+
+export interface EngineCapabilities {
+  engine: EngineType;
+  /** A form of the engine with capabilities of its own: a `custom` engine is `one-shot` or `persistent`. */
+  variant?: string;
+  /** `engine`: read from a session the wrapper constructed and did not start; `session`: the live session named. */
+  source: 'engine' | 'session';
+  session?: string;
+  /** What the engine CLI's `--version` printed, where it could be read. */
+  version?: string;
+  /** The session carries its conversation from one send to the next. */
+  conversation: boolean;
+  /** How engine commands run: `/name args` in a message, an RPC, or not at all. */
+  commands: 'text' | 'rpc' | 'none';
+  /** `session_command list` can list them. */
+  commandList: boolean;
+  /** `engine_quota` has a reader for the engine. */
+  quota: boolean;
+  /** `session_aside`: the engine's own, or a throwaway read-only session seeded with the conversation. */
+  aside: CapabilityRoute;
+  /** What `session_rewind` takes; empty when the engine cannot rewind. */
+  rewind: Array<'turns' | 'messageId' | 'files'>;
+  /**
+   * `session_compact`: the engine's own; a summary turn and a fresh conversation
+   * seeded with it; `not-needed` on an engine that starts every send without the
+   * conversation before it; `unsupported`.
+   */
+  compact: CapabilityRoute | 'not-needed' | 'unsupported';
+  /** `jsonSchema`: taken by the engine, or asked for in the message; validated either way. */
+  structuredOutput: CapabilityRoute;
+  /** `plan` on a send: the engine's plan mode, or asked for in the message. */
+  plan: CapabilityRoute;
+  /** `model` on a send runs that turn on another model. */
+  perSendModel: boolean;
+  /** `session_switch_model` switches in place, without a restart. */
+  liveModelSwitch: boolean;
+  /** An effort switch applies in place. */
+  liveEffortSwitch: boolean;
+  images: boolean;
+  /** `nativeGoal`: the engine's own goal loop behind the goal node. */
+  nativeGoal: boolean;
+  /** A message to a busy session reaches the turn in flight (`deliverMidTurn`). */
+  midTurnSteering: boolean;
+  /** A session resumes a stored conversation by id. */
+  resume: boolean;
+  /** `forkSession` branches a resumed conversation. */
+  fork: boolean;
+  /** How `sandboxMode: 'read-only'` is enforced; absent where such a session is refused or not enforced. */
+  readOnly?: string;
+  /** `contextBreakdown` reads the context's size from the engine. */
+  contextBreakdown: boolean;
+  /**
+   * The MCP server transports `mcpServers` takes; empty where the engine takes
+   * none. `delegation` needs stdio. An ACP agent, described without a live
+   * session, is listed with stdio only: what it adds is in its `mcpCapabilities`.
+   */
+  mcpServers: McpTransport[];
+}
+
+export interface DescribeContext {
+  engine: EngineType;
+  /** The session's custom engine config, resolved. */
+  customEngine?: CustomEngineConfig;
+  /** Whether a send with images reaches the model (SessionManager's image gate). */
+  images: boolean;
+  source: 'engine' | 'session';
+  session?: string;
+  version?: string;
+  variant?: string;
+}
+
+/** The capabilities of `session`, as its wrapper and clawo's fallbacks give them. */
+export function describeCapabilities(session: ISession, ctx: DescribeContext): EngineCapabilities {
+  const { engine } = ctx;
+  const custom = ctx.customEngine;
+  const conversation = engineHasNativeConversation(engine, custom);
+  const compact: EngineCapabilities['compact'] = session.compactDetailed
+    ? 'native'
+    : !conversation
+      ? 'not-needed'
+      : session.newConversation
+        ? 'fallback'
+        : 'unsupported';
+  // A custom engine resumes only through its config's `--resume`-style flag, in persistent mode.
+  const resume = engine === 'custom' ? !!custom?.persistent && !!custom.args?.resume : conversation;
+  return {
+    engine,
+    ...(ctx.variant ? { variant: ctx.variant } : {}),
+    source: ctx.source,
+    ...(ctx.session ? { session: ctx.session } : {}),
+    ...(ctx.version ? { version: ctx.version } : {}),
+    conversation,
+    commands: session.commandStyle === 'text' ? 'text' : session.runCommand ? 'rpc' : 'none',
+    commandList: typeof session.listCommands === 'function',
+    quota: quotaEngines().includes(engine),
+    aside: session.askAside ? 'native' : 'fallback',
+    rewind: session.rewind ? [...(session.rewindTargets ?? ['turns'])] : [],
+    compact,
+    structuredOutput: session.nativeJsonSchema ? 'native' : 'fallback',
+    plan: session.planPerSend ? 'native' : 'fallback',
+    perSendModel: !!session.perSendModel,
+    liveModelSwitch: typeof session.setModelLive === 'function',
+    liveEffortSwitch: typeof session.setEffortLive === 'function',
+    images: ctx.images,
+    // SessionManager.goalSession: Claude Code's /goal and codex-app's thread goal run behind
+    // adapters of their own; any other engine's through `nativeGoalSession`.
+    nativeGoal:
+      session instanceof PersistentClaudeSession ||
+      session instanceof PersistentCodexAppServerSession ||
+      typeof session.nativeGoalSession === 'function',
+    midTurnSteering: typeof session.deliverMidTurn === 'function',
+    resume,
+    fork: !!session.forksConversation,
+    ...(readOnlyOf(session, engine, custom) ? { readOnly: readOnlyOf(session, engine, custom) } : {}),
+    contextBreakdown: typeof session.contextBreakdown === 'function',
+    mcpServers: [...(session.mcpTransports ?? mcpTransports(engine))],
+  };
+}
+
+/** A custom engine is held read-only by its config's mapping of `plan` to its CLI's flag, when it has one. */
+function readOnlyOf(session: ISession, engine: EngineType, custom: CustomEngineConfig | undefined): string | undefined {
+  if (session.readOnlyMode) return session.readOnlyMode;
+  if (engine === 'custom' && custom?.args?.permissionMode && custom.permissionModes?.plan) {
+    return `the engine's own flag (${custom.args.permissionMode} ${custom.permissionModes.plan})`;
+  }
+  return undefined;
+}
+
+/** A custom engine as the capability listing constructs it: an executable that is never run. */
+function probeCustomEngine(persistent: boolean): CustomEngineConfig {
+  return { name: 'custom', bin: 'custom-engine', persistent, args: {} } as CustomEngineConfig;
+}
+
+export interface ProbeHost {
+  /** SessionManager's engine dispatch: constructs the engine's wrapper, starts nothing. */
+  createSession(engine: EngineType, config: SessionConfig): ISession;
+  permissionMode: PermissionMode;
+  images(engine: EngineType): boolean;
+}
+
+/**
+ * The capabilities of `engine`, or of every engine but the legacy `gemini`: a
+ * custom engine in each of its modes. Each is read from a session its wrapper
+ * constructs and never starts, at the version its installed CLI's `--version`
+ * prints (which decides OpenCode 1 or 2, `applyEngineVersion`).
+ */
+export async function probeEngineCapabilities(
+  engine: EngineType | undefined,
+  host: ProbeHost,
+): Promise<EngineCapabilities[]> {
+  if (engine !== undefined && !ENGINE_TYPES.includes(engine)) throw new Error(`unknown engine '${String(engine)}'`);
+  const engines = engine ? [engine] : ENGINE_TYPES.filter((e) => e !== 'gemini');
+  type Probe = { engine: EngineType; variant?: string; customEngine?: CustomEngineConfig };
+  const probes = engines.flatMap((e): Probe[] =>
+    e === 'custom'
+      ? [
+          { engine: e, variant: 'one-shot', customEngine: probeCustomEngine(false) },
+          { engine: e, variant: 'persistent', customEngine: probeCustomEngine(true) },
+        ]
+      : [{ engine: e }],
+  );
+  return Promise.all(
+    probes.map(async (p) => {
+      const config: SessionConfig = {
+        name: 'engine-capabilities',
+        cwd: os.tmpdir(),
+        engine: p.engine,
+        permissionMode: host.permissionMode,
+        ...(p.customEngine ? { customEngine: p.customEngine } : {}),
+        ...(p.engine === 'acp' ? { acpAgent: { name: 'acp-agent', command: 'acp-agent' } } : {}),
+        // Never contacted: an a2a session reads its agent's card when it starts, and this one does not.
+        ...(p.engine === 'a2a' ? { a2aAgent: { name: 'a2a-agent', url: 'http://127.0.0.1:9/' } } : {}),
+      };
+      const session = host.createSession(p.engine, config);
+      const version = await noteEngineVersion(versionCommandOf(session, p.engine, config), p.engine);
+      session.applyEngineVersion?.(version);
+      return describeCapabilities(session, {
+        engine: p.engine,
+        customEngine: p.customEngine,
+        images: host.images(p.engine),
+        source: 'engine',
+        ...(p.variant ? { variant: p.variant } : {}),
+        ...(version ? { version } : {}),
+      });
+    }),
+  );
+}

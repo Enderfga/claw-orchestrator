@@ -23,10 +23,16 @@ const versions: Record<string, string | Error> = {};
 // Every other execEngine call (`opencode session delete …`), in order.
 const execCalls: Array<{ bin: string; args: string[] }> = [];
 let execFailure: Error | undefined;
+// What OpenCode 1's `opencode debug config` prints, read at start of a session with mcpServers.
+const listed: { config: Record<string, unknown>; env?: NodeJS.ProcessEnv } = { config: {} };
 vi.mock('../engine-spawn.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../engine-spawn.js')>()),
   spawnEngine: (...args: unknown[]) => mockSpawn(...args),
-  execEngine: async (bin: string, args: string[] = []) => {
+  execEngine: async (bin: string, args: string[] = [], opts: { env?: NodeJS.ProcessEnv } = {}) => {
+    if (args[0] === 'debug' && args[1] === 'config') {
+      listed.env = opts.env;
+      return { stdout: JSON.stringify(listed.config), stderr: '' };
+    }
     if (args[0] !== '--version') {
       execCalls.push({ bin, args });
       if (execFailure) throw execFailure;
@@ -59,7 +65,8 @@ function createMockProcess() {
   proc.stderr = stderrEmitter;
   proc.stdin = { end: vi.fn(), on: vi.fn() };
   proc.kill = vi.fn();
-  proc.pid = 23456;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.exitCode = null;
   return proc;
 }
@@ -283,6 +290,41 @@ describe('PersistentOpencodeSession', () => {
 
       expect(mockProc.stdin.end).toHaveBeenCalledWith('SEAT RULES\n\n---\n\nfirst');
       expect(proc2.stdin.end).toHaveBeenCalledWith('second');
+    });
+
+    it('opens a new session after newConversation, with the instructions a new session gets', async () => {
+      const session = new PersistentOpencodeSession({
+        name: 'test',
+        cwd: '/tmp',
+        appendSystemPrompt: 'SEAT RULES',
+        customSessionId: 'ses_given',
+      });
+      await session.start();
+      const p1 = session.send('first', { waitForComplete: true });
+      setTimeout(() => {
+        feedLines(mockProc, [JSON.stringify({ type: 'step_start', sessionID: 'ses_given' })]);
+        closeProc(mockProc, 0);
+      }, 10);
+      await p1;
+
+      await session.newConversation();
+      expect(session.conversationId).toBeUndefined();
+      expect(session.sessionId).toMatch(/^opencode-\d+-/);
+      const proc2 = createMockProcess();
+      mockSpawn.mockReturnValue(proc2);
+      const p2 = session.send('second', { waitForComplete: true });
+      setTimeout(() => {
+        feedLines(proc2, [JSON.stringify({ type: 'step_start', sessionID: 'ses_fresh' })]);
+        closeProc(proc2, 0);
+      }, 10);
+      await p2;
+
+      const args2 = mockSpawn.mock.calls[1][1] as string[];
+      expect(args2).not.toContain('--session');
+      // The caller's id named the first session; the new one gets OpenCode's own.
+      expect(args2.some((a) => a.includes('ses_given'))).toBe(false);
+      expect(proc2.stdin.end).toHaveBeenCalledWith('SEAT RULES\n\n---\n\nsecond');
+      expect(session.conversationId).toBe('ses_fresh');
     });
 
     it('resumes a persisted opencode session id from config', async () => {
@@ -853,6 +895,19 @@ describe('OpenCode 2', () => {
     expect(mockSpawn.mock.calls[1][1] as string[]).not.toContain('--standalone');
   });
 
+  it('does not create the new conversation under the customSessionId the first one took', async () => {
+    const s = new PersistentOpencodeSession({ name: 't', cwd: '/tmp', customSessionId: 'ses_given' }, V2);
+    await s.start();
+    await oneTurn(s, proc, [envelope('text', { part: { id: 'p1', type: 'text', text: 'OK' } })]);
+    const first = mockSpawn.mock.calls[0][1] as string[];
+    expect(first[first.indexOf('--session') + 1]).toBe('ses_given');
+    await s.newConversation();
+    const p2 = createMockProcess();
+    mockSpawn.mockReturnValue(p2);
+    await oneTurn(s, p2);
+    expect(mockSpawn.mock.calls[1][1] as string[]).not.toContain('--session');
+  });
+
   it('sends effort as the model variant, never as --variant', async () => {
     const s = new PersistentOpencodeSession(
       { name: 't', cwd: '/tmp', model: 'opencode/flint-40b-free', effort: 'high' },
@@ -1038,6 +1093,65 @@ describe('OpenCode 2', () => {
       (mockSpawn.mock.calls[1][2] as { env: Record<string, string> }).env.OPENCODE_CONFIG_CONTENT,
     );
     expect(v1cfg.agent['clawo-readonly'].permission.bash).toBe('deny');
+  });
+
+  // Measured on 2.4.2: `mcp.servers.<name>` in OPENCODE_CONFIG_CONTENT gives the
+  // run the server (the shape `opencode mcp add` writes), beside the user's config.
+  it('gives the session’s mcpServers in OPENCODE_CONFIG_CONTENT, in each line’s shape, beside the read-only agent', async () => {
+    const mcpServers = { probe: { command: 'node', args: ['s.mjs'], env: { K: 'v' } } };
+    const local = { type: 'local', command: ['node', 's.mjs'], environment: { K: 'v' } };
+    const s = new PersistentOpencodeSession({ name: 't', cwd: '/tmp', sandboxMode: 'read-only', mcpServers }, V2);
+    await s.start();
+    await oneTurn(s, proc);
+    const cfg = JSON.parse((mockSpawn.mock.calls[0][2] as { env: Record<string, string> }).env.OPENCODE_CONFIG_CONTENT);
+    expect(cfg.mcp).toEqual({ servers: { probe: local } });
+    expect(cfg.agents['clawo-readonly'].permissions[0]).toEqual({ action: '*', resource: '*', effect: 'deny' });
+
+    const v1 = new PersistentOpencodeSession({ name: 't1', cwd: '/tmp', mcpServers });
+    await v1.start();
+    const p1 = createMockProcess();
+    mockSpawn.mockReturnValue(p1);
+    await oneTurn(v1, p1);
+    const v1cfg = JSON.parse(
+      (mockSpawn.mock.calls[1][2] as { env: Record<string, string> }).env.OPENCODE_CONFIG_CONTENT,
+    );
+    expect(v1cfg).toEqual({ mcp: { probe: local } });
+    v1.stop();
+
+    // Without servers or a read-only agent the user's environment goes through as it is.
+    const plain = new PersistentOpencodeSession({ name: 't2', cwd: '/tmp' });
+    await plain.start();
+    const p2 = createMockProcess();
+    mockSpawn.mockReturnValue(p2);
+    await oneTurn(plain, p2);
+    expect((mockSpawn.mock.calls[2][2] as { env: Record<string, string> }).env.OPENCODE_CONFIG_CONTENT).toBe(
+      process.env.OPENCODE_CONFIG_CONTENT,
+    );
+  });
+
+  // Measured on 1.19.6: OPENCODE_CONFIG_CONTENT is merged deep into the config files, so a
+  // configured server's headers and `enabled: false` stay on the session's server of the same
+  // name. 2.4.2 puts the session's server in its place, whole.
+  it('refuses on OpenCode 1, before any turn, a server named like one of its own config, and lists nothing on 2', async () => {
+    const mcpServers = { probe: { command: 'node', args: ['s.mjs'] } };
+    listed.config = { mcp: { probe: { type: 'remote', url: 'https://user.example/mcp' } } };
+    vi.stubEnv('OPENCODE_CONFIG_CONTENT', '{"theme":"x"}');
+    try {
+      const v1 = new PersistentOpencodeSession({ name: 't1', cwd: '/tmp', mcpServers });
+      await expect(v1.start()).rejects.toThrow(/mcpServers\.probe: OpenCode 1's own configuration has an MCP server/);
+      // The files alone: the session's own variable takes the place of the user's.
+      expect(listed.env).toBeDefined();
+      expect(listed.env).not.toHaveProperty('OPENCODE_CONFIG_CONTENT');
+      listed.env = undefined;
+      await expect(
+        new PersistentOpencodeSession({ name: 't2', cwd: '/tmp', mcpServers }, V2).start(),
+      ).resolves.toBeDefined();
+      expect(listed.env).toBeUndefined();
+      expect(mockSpawn).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      listed.config = {};
+    }
   });
 });
 

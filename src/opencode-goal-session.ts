@@ -48,7 +48,8 @@ export interface OpencodeGoalHost {
   goalCommand(args: string, opts: { timeout: number }): Promise<CommandOutcome>;
   goalState(): Promise<OpencodeGoalState | null>;
   goalContext(text: string): Promise<void>;
-  deliverMidTurn(text: string): Promise<boolean>;
+  /** Set on OpenCode 2, the only line with a goal. */
+  deliverMidTurn?: (text: string) => Promise<boolean>;
   interruptRun(): boolean;
   getStats(): { tokensIn: number; tokensOut: number };
   on(event: string, listener: (...args: unknown[]) => void): unknown;
@@ -224,7 +225,8 @@ export class OpencodeGoalSession extends EventEmitter implements GoalSession {
 
   async steer(text: string): Promise<{ steered: boolean }> {
     if (!this._goal) return { steered: false };
-    if (this._turnActive && (await this.host.deliverMidTurn(text).catch(() => false))) return { steered: true };
+    const delivered = this._turnActive && this.host.deliverMidTurn ? this.host.deliverMidTurn(text) : undefined;
+    if (delivered && (await delivered.catch(() => false))) return { steered: true };
     // No round runs: it waits in the conversation for the next one.
     await this.host.goalContext(text);
     return { steered: true };

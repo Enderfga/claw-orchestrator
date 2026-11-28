@@ -100,6 +100,12 @@ export interface AgentNode extends NodeBase, AgentBinding {
   /** The name this node's agent is on the run forum as. Default: the node id. */
   forumName?: string;
   /**
+   * Whether this node's writing sessions take turns with the other writing
+   * sessions in their workspace, as `workspaceLock` on a session (default
+   * `serialize`); `off` lets them write alongside.
+   */
+  workspaceLock?: 'serialize' | 'off';
+  /**
    * On a run with a forum: what the brief asks of this agent when it posts, in
    * place of the default sentences after the tag list (a mode's own rules).
    */
@@ -151,7 +157,11 @@ export interface FanoutAgentSpec extends AgentBinding {
   capacityRetry?: { max: number; backoffMs?: number };
   /** Goal agents: an active goal with no turn and no news for this long is resumed. */
   stallMs?: number;
-  /** Goal agents: how long the goal may run. Default: the kernel's node timeout. */
+  /**
+   * Goal agents: how long the goal may run, from when the fan-out starts it, a
+   * wait for its workspace included. Default: none of its own; the fan-out's
+   * timeout bounds it.
+   */
   timeoutMs?: number;
 }
 
@@ -164,6 +174,8 @@ export interface FanoutNode extends NodeBase {
   synthesisModel?: string;
   /** The ACP agent preset for a synthesis pass on engine `acp`. */
   synthesisAcpAgent?: string;
+  /** The A2A agent (a preset id or its URL) for a synthesis pass on engine `a2a`. */
+  synthesisA2aAgent?: string;
   synthesisPermissionMode?: string;
   maxTurnsPerAgent?: number;
   maxBudgetUsd?: number;
@@ -184,6 +196,15 @@ export interface FanoutNode extends NodeBase {
    * place of the default sentences after the tag list (a mode's own rules).
    */
   forumNorms?: string;
+  /**
+   * `workspaceLock` for every agent's session, goal agents' included (default
+   * `serialize`): agents that can write and share a workspace take turns — a
+   * goal agent for as long as its goal is active — while read-only agents, and
+   * agents each in a workspace of its own, run in parallel. Each agent waits for
+   * its workspace for as long as the node may run. `off` runs writable agents
+   * in one workspace in parallel too.
+   */
+  workspaceLock?: 'serialize' | 'off';
   /**
    * On a run with a forum, `false`: the agents post to it and do not read it.
    * Their brief lists no posts and names no command to read, and a teammate's
@@ -293,7 +314,17 @@ export interface AutoloopNode extends NodeBase {
  * wall-clock budget.
  */
 /** The engines a goal runs on. */
-export const GOAL_ENGINES = ['claude', 'codex', 'codex-app', 'agy', 'grok', 'opencode', 'cursor', 'acp'] as const;
+export const GOAL_ENGINES = [
+  'claude',
+  'codex',
+  'codex-app',
+  'agy',
+  'grok',
+  'opencode',
+  'cursor',
+  'acp',
+  'a2a',
+] as const;
 export type GoalEngine = (typeof GOAL_ENGINES)[number];
 
 export interface GoalNode extends NodeBase {
@@ -308,6 +339,16 @@ export interface GoalNode extends NodeBase {
   engine?: GoalEngine;
   /** The ACP agent preset, for `engine: 'acp'`. */
   acpAgent?: string;
+  /**
+   * Engines the goal goes on on, in order, when it stops on a usage limit (after
+   * Claude Code's other accounts): `"codex"`, `"agy:gemini-4-neon"`, `"acp:<preset>"`
+   * — goal engines only. The objective continues there in this node, with what the
+   * engine before handed over; the spend of every engine is the node's. Omitted, the
+   * defaults file's `fallbackEngines` for the goal's engine.
+   */
+  fallbackEngines?: string[];
+  /** The A2A agent, a preset id or its URL, for `engine: 'a2a'`. */
+  a2aAgent?: string;
   cwd?: string;
   model?: string;
   effort?: string;
@@ -321,6 +362,20 @@ export interface GoalNode extends NodeBase {
   claudeAccount?: string;
   /** Argv prefix the engine runs under, e.g. a sandbox wrapper. Caller-authored. */
   launcher?: string[];
+  /**
+   * Whether the goal's session holds its workspace while the goal is active, as
+   * `workspaceLock` on a session (default `serialize`); `off` lets it write
+   * alongside the other writing sessions there.
+   */
+  workspaceLock?: 'serialize' | 'off';
+  /**
+   * How long the goal waits for its workspace, each time it is set or resumed,
+   * while other writing sessions hold it, as `workspaceLockTimeoutMs` on a
+   * session (default one hour). A fan-out gives its goal agents its own
+   * timeout, so a goal waits for the agents ahead of it for as long as the
+   * fan-out may run.
+   */
+  workspaceLockTimeoutMs?: number;
   /**
    * Start on this existing codex-app thread instead of a new one: its goal is
    * replaced by `objective`, and the agent keeps the thread's history. Used

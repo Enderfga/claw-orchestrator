@@ -23,6 +23,8 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
   killEngineTree: vi.fn(),
   execEngine: async (bin: string, args: string[] = []) => {
     if (args[0] === '--version') return { stdout: `${versions[bin] ?? 'opencode v2.4.2'}\n`, stderr: '' };
+    // OpenCode 1's merged config, read at start of a session with mcpServers: no servers of its own.
+    if (args[0] === 'debug' && args[1] === 'config') return { stdout: '{}', stderr: '' };
     return { stdout: '', stderr: '' };
   },
 }));
@@ -94,7 +96,8 @@ function createMockProcess() {
   proc.stderr = stderr;
   proc.stdin = { end: vi.fn(), on: vi.fn() };
   proc.kill = vi.fn();
-  proc.pid = 34567;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.exitCode = null;
   return proc;
 }
@@ -313,7 +316,7 @@ describe('OpenCode 2 held server', () => {
       mockSpawn.mockReturnValueOnce(p);
       const sent = s.send('again', { waitForComplete: true });
       await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(2));
-      expect(await s.deliverMidTurn('STEER')).toBe(true);
+      expect(await s.deliverMidTurn!('STEER')).toBe(true);
       expect(srv.calls.find((c) => c.path === `/api/session/${SID}/prompt`)?.body).toEqual({
         text: 'STEER',
         delivery: 'steer',
@@ -321,12 +324,12 @@ describe('OpenCode 2 held server', () => {
       finish(p);
       await sent;
       // No turn in flight: the caller queues it.
-      expect(await s.deliverMidTurn('LATER')).toBe(false);
+      expect(await s.deliverMidTurn!('LATER')).toBe(false);
     });
 
-    it('cannot steer an OpenCode 1 turn', async () => {
+    it('cannot steer an OpenCode 1 turn: the session has no deliverMidTurn', async () => {
       const s = await oc({}, V1);
-      expect(await s.deliverMidTurn('x')).toBe(false);
+      expect(s.deliverMidTurn).toBeUndefined();
     });
 
     it("interrupts a server turn through the server's /interrupt, and maps its error to interrupted", async () => {
@@ -648,6 +651,13 @@ describe('OpenCode 2 held server', () => {
   });
 
   describe('OpenCode 1', () => {
+    it('refuses MCP servers on a read-only session, which its read-only agent would not hold, and takes them on OpenCode 2', async () => {
+      const mcpServers = { probe: { command: 'node', args: ['s.mjs'] } };
+      await expect(oc({ sandboxMode: 'read-only', mcpServers }, V1)).rejects.toThrow(/read-only OpenCode 1 session/);
+      await expect(oc({ sandboxMode: 'read-only', mcpServers })).resolves.toBeDefined();
+      await expect(oc({ mcpServers }, V1)).resolves.toBeDefined();
+    });
+
     it('runs a command as run --command with its arguments on stdin, and has no server capabilities', async () => {
       const s = await oc({}, V1);
       expect(s.commandStyle).toBe('rpc');

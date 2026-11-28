@@ -36,6 +36,10 @@ export interface CursorConfigMirrorOptions {
   source?: string;
   /** Entries made as empty directories of the mirror's own instead of links (what a run must not add to). */
   isolate?: readonly string[];
+  /** Permission rules added to the copy's `permissions.allow`, for this session only (e.g. `Mcp(server:*)`). */
+  allow?: readonly string[];
+  /** Files copied like the config file instead of linked (what a run must not write through to the user's). */
+  copy?: readonly string[];
 }
 
 /**
@@ -45,6 +49,8 @@ export interface CursorConfigMirrorOptions {
 export class CursorConfigMirror {
   private readonly source: string;
   private readonly isolate: ReadonlySet<string>;
+  private readonly allow: readonly string[];
+  private readonly copies: readonly string[];
 
   constructor(
     readonly dir: string,
@@ -52,6 +58,8 @@ export class CursorConfigMirror {
   ) {
     this.source = opts.source ?? cursorConfigHome();
     this.isolate = new Set(opts.isolate ?? []);
+    this.allow = opts.allow ?? [];
+    this.copies = [CURSOR_CONFIG_FILE, ...(opts.copy ?? [])];
   }
 
   /**
@@ -68,7 +76,7 @@ export class CursorConfigMirror {
       // Chats must land in the user's directory: create it where Cursor would, so the link has a target.
       fs.mkdirSync(path.join(this.source, 'chats'), { recursive: true });
       for (const name of fs.readdirSync(this.source)) {
-        if (name === CURSOR_CONFIG_FILE) continue;
+        if (this.copies.includes(name)) continue;
         const at = path.join(this.dir, name);
         if (this.isolate.has(name)) {
           fs.mkdirSync(at, { recursive: true });
@@ -79,12 +87,22 @@ export class CursorConfigMirror {
         const dir = fs.statSync(target).isDirectory();
         fs.symlinkSync(target, at, dir && process.platform === 'win32' ? 'junction' : dir ? 'dir' : 'file');
       }
-      const config = path.join(this.source, CURSOR_CONFIG_FILE);
-      const copy = path.join(this.dir, CURSOR_CONFIG_FILE);
-      if (fs.existsSync(config)) {
-        fs.rmSync(copy, { force: true });
-        fs.copyFileSync(config, copy);
-        fs.chmodSync(copy, 0o600);
+      for (const name of this.copies) {
+        const config = path.join(this.source, name);
+        const copy = path.join(this.dir, name);
+        if (fs.existsSync(config)) {
+          fs.rmSync(copy, { force: true });
+          fs.copyFileSync(config, copy);
+          fs.chmodSync(copy, 0o600);
+        }
+      }
+      const configCopy = path.join(this.dir, CURSOR_CONFIG_FILE);
+      if (this.allow.length) {
+        try {
+          addAllowRules(configCopy, this.allow);
+        } catch {
+          // A config Cursor cannot read either: the copy stays as the user wrote it.
+        }
       }
       return this.dir;
     } catch {
@@ -117,6 +135,24 @@ export async function withCursorConfigMirror<T>(fn: (env: NodeJS.ProcessEnv) => 
   } finally {
     mirror.remove();
   }
+}
+
+/**
+ * Add `rules` to `permissions.allow` of the config file at `file` (the mirror's
+ * copy), creating the file when the user has none. Throws on a file that is not
+ * a JSON object.
+ */
+function addAllowRules(file: string, rules: readonly string[]): void {
+  const config: Record<string, unknown> = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error(`${file} is not a JSON object`);
+  const permissions = (config.permissions ?? {}) as { allow?: unknown; deny?: unknown };
+  const allow = Array.isArray(permissions.allow) ? (permissions.allow as unknown[]) : [];
+  config.permissions = {
+    ...permissions,
+    allow: [...allow, ...rules.filter((r) => !allow.includes(r))],
+    deny: Array.isArray(permissions.deny) ? permissions.deny : [],
+  };
+  fs.writeFileSync(file, JSON.stringify(config, null, 2), { mode: 0o600 });
 }
 
 /** Whether `p` exists, a dangling link included. */

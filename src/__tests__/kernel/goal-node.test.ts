@@ -13,13 +13,13 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { RunKernel } from '../../kernel/engine.js';
+import { RunKernel, validateSpec } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
 import { composeObjective, GOAL_OBJECTIVE_MAX_CHARS } from '../../kernel/nodes/goal.js';
 import type { GoalSnapshot, GoalStatus, GoalNodeData } from '../../kernel/nodes/goal.js';
-import { goalWorkflow } from '../../kernel/templates/index.js';
+import { fanoutAgentsBudget, fanoutWorkflow, goalWorkflow } from '../../kernel/templates/index.js';
 import { acquireLease, commit, loadRun, releaseLease } from '../../kernel/store.js';
-import type { RunRecord, WorkflowSpec } from '../../kernel/types.js';
+import type { FanoutNode, RunRecord, WorkflowSpec } from '../../kernel/types.js';
 import { ensureForumSpool, forumPost } from '../../kernel/forum.js';
 
 let tmp: string;
@@ -344,6 +344,34 @@ describe('goal node', () => {
     const session = [...m.sessions.values()][0];
     expect(session.interrupted).toBe(1);
     expect(session.sets.at(-1)).toEqual({ status: 'paused' });
+  });
+
+  it('on cancel, calls off a wait for the workspace the goal is still in', async () => {
+    // setGoal does not return while the session's turn waits for its workspace.
+    let release!: () => void;
+    const m = Object.assign(
+      fakeManager(() => {
+        const s = new FakeGoalSession('t');
+        s.setGoal = () =>
+          new Promise<GoalSnapshot>((_resolve, reject) => (release = () => reject(new Error('called off'))));
+        return s;
+      }),
+      { interrupted: [] as string[] },
+    );
+    (m as unknown as { interruptSession(name: string): Promise<{ interrupted: boolean }> }).interruptSession = async (
+      name: string,
+    ) => {
+      m.interrupted.push(name);
+      release();
+      return { interrupted: true };
+    };
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal());
+    await new Promise((r) => setTimeout(r, 50));
+    kernel.cancel(run.runId);
+    const done = await kernel.wait(run.runId);
+    expect(done!.state).toBe('cancelled');
+    expect(m.interrupted).toEqual([String(m.starts[0].name)]);
   });
 
   it('delivers a steer into the running turn', async () => {
@@ -877,6 +905,32 @@ describe('goal node on claude', () => {
     );
   });
 
+  it('refuses a read-only goal that would run on Claude Code, whose goal loop cannot be held to reading', async () => {
+    const kernel = kernelWith(fakeManager(() => new FakeGoalSession('t')));
+    await expect(kernel.start(oneGoal({ engine: 'claude', sandboxMode: 'read-only' }))).rejects.toThrow(
+      /sandboxMode 'read-only' is not supported on a Claude Code goal/,
+    );
+    await expect(
+      kernel.start(oneGoal({ engine: 'codex', sandboxMode: 'read-only', fallbackEngines: ['claude'] })),
+    ).rejects.toThrow(/not supported on a Claude Code goal/);
+    await expect(
+      kernel.start({
+        name: 'f',
+        cwd: '/tmp',
+        nodes: [
+          {
+            id: 'fan',
+            kind: 'fanout',
+            prompt: 'p',
+            agents: [{ name: 'a', engine: 'claude', objective: 'o', sandboxMode: 'read-only' }],
+          } as never,
+        ],
+      }),
+    ).rejects.toThrow(/agent 'a' runs a goal, and sandboxMode 'read-only' is not supported on a Claude Code goal/);
+    // On codex it holds.
+    expect((await kernel.start(oneGoal({ engine: 'codex', sandboxMode: 'read-only' }))).runId).toBeTruthy();
+  });
+
   it('opens a claude session with its own id and a transcript it can resume, then completes', async () => {
     const m = claudeManager((s) => {
       s.onSet = (_p, self) => self.move('complete', { tokensUsed: 42 });
@@ -1034,6 +1088,54 @@ describe('fan-out agents that run goals', () => {
     expect(data.goalRuns.alpha).not.toBe(data.goalRuns.beta);
     const objectives = [...m.sessions.values()].map((s) => s.sets[0]?.objective).filter(Boolean);
     expect(objectives.sort()).toEqual(['build it in alpha', 'build it in beta']);
+  });
+
+  it("gives every agent the fan-out's own timeout as its wait for the workspace, sized for agents that take turns", async () => {
+    const m = mixedManager();
+    const kernel = kernelWith(m);
+    const run = await kernel.start(spec(tmp));
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.impl.state).toBe('succeeded');
+    // A node written without `timeoutMs` is bounded for its agents one after another: the turn agent, then each goal.
+    const agents = (spec(tmp).nodes[0] as FanoutNode).agents;
+    const bound = fanoutAgentsBudget(agents, undefined);
+    expect(bound).toBe(3 * (30 * 60_000 + 30_000));
+    // Each agent waits for the writers ahead of it for as long as the node may run, goals included.
+    expect(m.starts.map((c) => [c.engine, c.workspaceLockTimeoutMs])).toEqual(
+      expect.arrayContaining([
+        ['claude', bound],
+        ['codex-app', bound],
+        ['codex-app', bound],
+      ]),
+    );
+    expect(m.starts).toHaveLength(3);
+    const goalRuns = (done!.nodes.impl.data as { goalRuns: Record<string, string> }).goalRuns;
+    expect(loadRun(goalRuns.alpha)!.spec.nodes[0]).toMatchObject({ kind: 'goal', workspaceLockTimeoutMs: bound });
+
+    // A node's own timeout is the wait.
+    const m2 = mixedManager();
+    const kernel2 = kernelWith(m2);
+    const timed = await kernel2.start({
+      ...spec(tmp),
+      nodes: [{ ...(spec(tmp).nodes[0] as FanoutNode), timeoutMs: 7_200_000 }],
+    });
+    await kernel2.wait(timed.runId);
+    expect(m2.starts.map((c) => c.workspaceLockTimeoutMs)).toEqual([7_200_000, 7_200_000, 7_200_000]);
+  });
+
+  it('sizes the fan-out template for goals that take turns, and refuses a bad wait on a goal node', () => {
+    const agents = [
+      { name: 'a', engine: 'codex' as const, objective: 'part a', timeoutMs: 2 * 3_600_000 },
+      { name: 'b', engine: 'codex' as const, objective: 'part b', timeoutMs: 3 * 3_600_000 },
+      { name: 'c', engine: 'claude' as const },
+    ];
+    const node = fanoutWorkflow({ task: 't', cwd: tmp, agents }).nodes[0] as FanoutNode;
+    // One turn agent, then the two goals one after the other — not the longer goal alone.
+    expect(node.timeoutMs).toBe(30 * 60_000 + 30_000 + 2 * 3_600_000 + 30_000 + 3 * 3_600_000 + 30_000);
+    expect(() => validateSpec(oneGoal({ workspaceLockTimeoutMs: 0 }))).toThrow(
+      /workspaceLockTimeoutMs must be a positive number/,
+    );
+    expect(() => validateSpec(oneGoal({ workspaceLockTimeoutMs: 60_000 }))).not.toThrow();
   });
 
   it('refuses at start a goal agent on an engine no goal runs on, and synthesis beside goal agents', async () => {

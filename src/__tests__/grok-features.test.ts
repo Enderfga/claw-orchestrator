@@ -26,7 +26,7 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
 const { PersistentGrokSession } = await import('../persistent-grok-session.js');
 const commands = await import('../grok-commands.js');
 const { GrokGoalSession, grokGoalCommand } = await import('../grok-goal-session.js');
-const { latestGrokRefusal, grokQuotaFrom, readGrokQuota } = await import('../grok-quota.js');
+const { latestGrokRefusal, grokTurnRefusal, grokQuotaFrom, readGrokQuota } = await import('../grok-quota.js');
 const { grokAcpCall } = await import('../grok-acp-client.js');
 const { classifyTurnError } = await import('../turn-goal-session.js');
 const { SESSION_EVENT } = await import('../constants.js');
@@ -58,7 +58,8 @@ function fakeProc(args: string[]): FakeProc {
     write: vi.fn(),
   };
   proc.kill = vi.fn();
-  proc.pid = 4242;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.args = args;
   return proc;
 }
@@ -758,6 +759,40 @@ describe('PersistentGrokSession — goal state and stop', () => {
     expect(s.usageLimitSince(now)).toBeUndefined();
   });
 
+  it("reads another session's throttle and success as that session's, not this one's", async () => {
+    const s = await withConversation();
+    fs.mkdirSync(path.join(home, 'logs'));
+    const now = Date.now();
+    const line = (msAgo: number, pid: number, sid: string, msg: string, ctx: Record<string, unknown> = {}) =>
+      JSON.stringify({ ts: new Date(now - msAgo).toISOString(), pid, sid, msg, ctx });
+    const throttle = { kind: 'rate_limited', status_code: 429, message: 'API error (status 429 Too Many Requests)' };
+    const write = (...lines: string[]) => fs.writeFileSync(path.join(home, 'logs', 'unified.jsonl'), lines.join('\n'));
+    // Another grok process was throttled while this session's turn ran: not this turn's refusal.
+    write(
+      line(3_000, 500, SID, 'shell.turn.inference_start'),
+      line(2_000, 600, 'other', 'shell.turn.inference_failed', throttle),
+    );
+    expect(s.usageLimitSince(now - 5_000)).toBeUndefined();
+    // A subagent in this session's process (its own id, the same pid) was throttled: it is.
+    write(
+      line(3_000, 500, SID, 'shell.turn.inference_start'),
+      line(2_000, 500, 'planner', 'shell.turn.inference_failed', throttle),
+    );
+    expect(s.usageLimitSince(now - 5_000)).toBe(throttle.message);
+    // This session's refusal stands when another session's call succeeds after it.
+    write(
+      line(3_000, 500, SID, 'shell.turn.inference_failed', throttle),
+      line(2_000, 600, 'other', 'shell.turn.inference_done'),
+    );
+    expect(s.usageLimitSince(now - 5_000)).toBe(throttle.message);
+    // And is gone once one of its own calls succeeds.
+    write(
+      line(3_000, 500, SID, 'shell.turn.inference_failed', throttle),
+      line(2_000, 500, SID, 'shell.turn.inference_done'),
+    );
+    expect(s.usageLimitSince(now - 5_000)).toBeUndefined();
+  });
+
   it('stops the side processes with the session', async () => {
     const s = await withConversation();
     const procs = script(() => undefined);
@@ -1025,6 +1060,31 @@ describe('grok quota', () => {
     expect(latestGrokRefusal({ logFile: log, sessionId: 's1' })).toBeUndefined();
     expect(latestGrokRefusal({ logFile: log, sinceMs: Date.now() - 60_000 })).toBeUndefined();
     expect(latestGrokRefusal({ logFile: path.join(dir, 'missing.jsonl') })).toBeUndefined();
+  });
+
+  it("reads a turn's refusal from its own session, and from others only when the account is spent", () => {
+    const failed = (sid: string, message: string, pid = 1) =>
+      JSON.stringify({
+        ts: at(1),
+        pid,
+        sid,
+        msg: 'shell.turn.inference_failed',
+        ctx: { kind: 'rate_limited', status_code: 429, message },
+      });
+    const since = Date.now() - 5 * 60_000;
+    // Another session spent the account's allowance: it is this turn's refusal too, even before grok named the session.
+    fs.writeFileSync(log, refusalLine(2, 's2'));
+    expect(grokTurnRefusal({ logFile: log, sessionId: 's1', sinceMs: since })?.sessionId).toBe('s2');
+    expect(grokTurnRefusal({ logFile: log, sinceMs: since })?.sessionId).toBe('s2');
+    // Another session's throttle is not.
+    fs.writeFileSync(log, failed('s2', 'API error (status 429 Too Many Requests): slow down', 2));
+    expect(grokTurnRefusal({ logFile: log, sessionId: 's1', sinceMs: since })).toBeUndefined();
+    expect(latestGrokRefusal({ logFile: log, sinceMs: since })?.sessionId).toBe('s2');
+    // Its own is, and only its own success after a refusal clears it.
+    fs.writeFileSync(log, [failed('s1', 'slow down'), doneLine(0, 's2')].join('\n'));
+    expect(grokTurnRefusal({ logFile: log, sessionId: 's1', sinceMs: since })?.message).toBe('slow down');
+    fs.writeFileSync(log, [refusalLine(2, 's2'), doneLine(1, 's1')].join('\n'));
+    expect(grokTurnRefusal({ logFile: log, sessionId: 's1', sinceMs: since })).toBeUndefined();
   });
 
   it('builds the quota from the plan and the refusal', () => {

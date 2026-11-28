@@ -27,6 +27,7 @@ import type {
 import { type Logger } from './logger.js';
 import { mapBounded } from './concurrency.js';
 import { sanitizeCwd } from './validation.js';
+import { DEFAULT_WORKSPACE_WAIT_MS } from './workspace-lock.js';
 import { fenceForumText } from './kernel/forum/render.js';
 import * as path from 'node:path';
 
@@ -78,6 +79,8 @@ export interface FanoutConfig {
   synthesisEngine?: EngineType;
   /** The ACP agent preset the synthesis pass starts when `synthesisEngine` is `acp`. */
   synthesisAcpAgent?: string;
+  /** The A2A agent (a preset id or its URL) the synthesis pass talks to when `synthesisEngine` is `a2a`. */
+  synthesisA2aAgent?: string;
   /**
    * Kept for callers that set it. The synthesis pass reads the agents' answers
    * and writes one of its own, so it always runs read-only: `permissionMode:
@@ -88,6 +91,18 @@ export interface FanoutConfig {
   agentTimeoutMs?: number;
   maxTurnsPerAgent?: number;
   maxBudgetUsd?: number;
+  /**
+   * `workspaceLock` for every agent's session (default `serialize`): agents that
+   * can write and share a workspace take turns; read-only agents, and agents
+   * each in a directory of its own, run in parallel. `off` runs them all at once.
+   */
+  workspaceLock?: 'serialize' | 'off';
+  /**
+   * How long a writable agent waits for the agents ahead of it in its
+   * workspace. Default: the number of agents times `agentTimeoutMs`, or an
+   * hour when that is longer. The kernel's node passes its own timeout.
+   */
+  workspaceLockTimeoutMs?: number;
   /**
    * Identity for this run, supplied by the kernel.
    *
@@ -139,6 +154,8 @@ export interface FanoutAgentResult {
   durationMs: number;
   /** What this agent's turn cost, as its send measured it. */
   costUsd?: number;
+  /** How long the agent's turn waited for its workspace, behind another writing agent's. */
+  workspaceWaitMs?: number;
   /** A goal agent: the child run its goal ran in, and how the goal ended. */
   goal?: { runId: string; status?: string; tokensUsed?: number; threadId?: string };
 }
@@ -275,6 +292,13 @@ export class Fanout {
         maxBudgetUsd: this.config.maxBudgetUsd,
         customEngine: spec.customEngine,
         ...(spec.acpAgent === undefined ? {} : { acpAgent: spec.acpAgent }),
+        ...(spec.fallbackEngines?.length ? { fallbackEngines: spec.fallbackEngines } : {}),
+        ...(this.config.workspaceLock ? { workspaceLock: this.config.workspaceLock } : {}),
+        // A writable agent waits at most for the turns of the agents ahead of it in its workspace.
+        workspaceLockTimeoutMs:
+          this.config.workspaceLockTimeoutMs ??
+          Math.max(DEFAULT_WORKSPACE_WAIT_MS, this.config.agents.length * timeoutMs),
+        ...(spec.a2aAgent === undefined ? {} : { a2aAgent: spec.a2aAgent }),
         ...this._owner(),
       });
       leave = this.config.onAgentSession?.(spec.name, sessionName);
@@ -310,6 +334,7 @@ export class Fanout {
         ...(error ? this._failure(error, timeoutMs) : {}),
         durationMs: Date.now() - start,
         ...(result.usage ? { costUsd: this._charge(result.usage.costUsd) } : {}),
+        ...(result.workspaceWaitMs ? { workspaceWaitMs: result.workspaceWaitMs } : {}),
       };
     } catch (err) {
       return {
@@ -405,8 +430,9 @@ export class Fanout {
         engine,
         model: this.config.synthesisModel,
         ...(this.config.synthesisAcpAgent === undefined ? {} : { acpAgent: this.config.synthesisAcpAgent }),
+        ...(this.config.synthesisA2aAgent === undefined ? {} : { a2aAgent: this.config.synthesisA2aAgent }),
         permissionMode: 'plan',
-        ...(engine === 'acp' ? {} : { sandboxMode: 'read-only' as const }),
+        ...(engine === 'acp' || engine === 'a2a' ? {} : { sandboxMode: 'read-only' as const }),
         maxTurns: this.config.maxTurnsPerAgent ?? DEFAULT_MAX_TURNS,
         maxBudgetUsd: this.config.maxBudgetUsd,
         ...this._owner(),

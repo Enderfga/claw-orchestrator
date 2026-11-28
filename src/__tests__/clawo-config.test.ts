@@ -52,6 +52,21 @@ describe('the defaults file', () => {
     expect(unsetConfigValue('defaults.engine')).toBe(false);
   });
 
+  it('is readable by its owner only, since a default such as mcpServers can hold credentials', () => {
+    fs.writeFileSync(configPath(), '{}\n', { mode: 0o644 });
+    fs.chmodSync(configPath(), 0o644);
+    setConfigValue('engines.codex.mcpServers', '{"db":{"command":"db-mcp","env":{"DB_PASSWORD":"p"}}}');
+    expect(fs.statSync(configPath()).mode & 0o777).toBe(0o600);
+    unsetConfigValue('engines.codex.mcpServers');
+    expect(fs.statSync(configPath()).mode & 0o777).toBe(0o600);
+    // The write goes through a temporary file; one already there from an earlier write gets the mode too.
+    const tmp = `${configPath()}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, '', { mode: 0o644 });
+    fs.chmodSync(tmp, 0o644);
+    setConfigValue('defaults.effort', 'high');
+    expect(fs.statSync(configPath()).mode & 0o777).toBe(0o600);
+  });
+
   it('refuses keys and values that are not session fields', () => {
     expect(() => setConfigValue('defaults.engine', 'emacs')).toThrow(/must be one of/);
     expect(() => setConfigValue('defaults.colour', 'red')).toThrow(/not a session field/);

@@ -7,8 +7,170 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Orchestrated sessions.** `executor` on `session_start` (`clawo session-start --executor codex`) splits a session
+  in two: its own model talks with you and plans, and an executor — a session of its own on any engine,
+  `<name>-executor` — does the work in the same directory, for example Gemini on agy planning for Codex, or Claude
+  Code for Codex on GPT-5.5. The planner hands out work in `<executor-task>` blocks, gets each task's reply back,
+  checks the work and hands out more, or answers, for up to `maxRounds` rounds (default 3). The planner reads but does
+  not change the workspace (read-only, `dontAsk` on Claude Code) unless told otherwise. Each turn has its own
+  run-ledger row on the session that ran it; the send's `usage` covers them all and `orchestration` lists the tasks;
+  `maxBudgetUsd` caps both sides together; `session_interrupt` stops whichever side runs. The executor starts and
+  stops with the session and comes back when the session is resumed by name.
+- `orchestratorRoles` on an Antigravity session picks the planner and executor of agy's own Orchestrator
+  (`--orchestrator-roles planner=gemini-4-neon-high --orchestrator-roles executor=claude-sonnet-5-5`), for that
+  session only. `coding_session_status` says which models the last Orchestrator turn ran on, and a role agy ran on
+  another model is logged: agy takes only some models as executor.
+- **Delegation.** `delegation` on `session_start` (`clawo session-start --delegation`) lets the session's agent hand
+  work to other engines itself, mid-turn. It gets five tools on an MCP server clawo adds to the session —
+  `delegate`, `delegate_wait`, `delegate_send`, `delegate_list`, `delegate_stop` — and decides on its own which
+  engines to use, how many agents to start and when to wait. Each agent is a session of its own (`<name>-d<n>`, or
+  the name the agent gives it) in the same directory with the session's permissions: a read-only session's agents
+  are read-only. An agent keeps its conversation between tasks, stops with the session, and can delegate in turn up
+  to `maxDepth` levels; `engines` limits where agents run and `maxChildren` how many run at a time. A task longer
+  than the tool call's wait (45 s by default) answers `running`, and `delegate_wait` picks it up. The session's
+  `maxBudgetUsd` covers the whole tree, an interrupt reaches the agents' tasks, and each agent's ledger rows carry
+  `delegatedBy`. Each call reaches a loopback endpoint of the session manager with a token of the session's own, so
+  delegation works the same under `clawo serve`, the MCP server, the OpenClaw plugin and the SDK.
+- **MCP servers per session.** `mcpServers` on `session_start` (`clawo session-start --mcp-servers @servers.json`, a
+  `clawo config` key) gives a session MCP servers of its own, by name — stdio (`command`, `args`, `env`) or remote
+  (`url`, `headers`, `transport: 'http' | 'sse'`) — beside the user's MCP configuration and never written into it,
+  with their tools approved: Claude Code (a `--mcp-config` file readable by the owner only, and `mcp__<name>` allow
+  rules), Codex and codex-app (`-c mcp_servers.*`; stdio environments and HTTP headers through files and
+  environment variables, not the command line), Cursor (a plugin directory of the session's own), OpenCode 1 and 2
+  (`OPENCODE_CONFIG_CONTENT`) and ACP agents (`session/new`, `load` and `resume`, held to the agent's
+  `mcpCapabilities`). The files holding their secrets are removed when the session stops or the process exits, and
+  on Claude Code and codex-app also when the engine process ends or the session fails to start. In a read-only
+  session Claude Code and Codex run only the tools a server marks read-only, and an orchestrated
+  session's Claude Code planner under `dontAsk` gets none of their tools approved. agy and grok in print mode,
+  custom engines, A2A agents, an SSE server on Codex or OpenCode, a transport an ACP agent does not take, a
+  read-only OpenCode 1 session, and on Codex and OpenCode 1 a name their own configuration already has (they would
+  merge the two) refuse the session at start; the `agy-acp` and `grok` ACP presets take them. An executor, a
+  handoff's new session and an engine a session fails over to get the same servers. clawo as an ACP agent gives a
+  session the MCP servers its client names in `session/new` and `session/resume` (stdio, HTTP and SSE).
+- `clawo session-start` reads a JSON flag's value from a file (`--mcp-servers @servers.json`) or stdin
+  (`--mcp-servers -`).
+- **Engine failover at usage limits.** `fallbackEngines` (`clawo session-start --fallback-engines`, a `clawo config`
+  key): when a turn hits a usage or rate limit — after Claude Code's own accounts — the session goes on on the next
+  engine under the same name and directory, with the conversation carried over, and the message is sent again, at
+  most once per engine. The moves are listed as `failovers` on the send result and in `coding_session_status`; the
+  refused turn keeps its own ledger row (`limited`); spend, stats and `maxBudgetUsd` add up across engines; resuming
+  by name resumes on the new engine. A read-only session stays read-only on the engine it moves to, and an engine of
+  the list that could never take the session (its `mcpServers`, its `delegation`) fails the start. Executors, agent
+  nodes, fan-out agents and council seats take it in their specs.
+- Goals go on on another engine at a usage limit too: `fallbackEngines` on a goal node, the goal template,
+  `workflow_start`, and `clawo goal --fallback <engine>`. The objective continues in the same node with what the
+  engine before it handed over, and the run's outcome row splits the spend by engine. The move is checkpointed once
+  the next engine has the goal, so a run resumed in the middle of one picks the goal up on the engine and thread it
+  was moving from.
+- One usage-limit classification for every engine (`src/usage-limit.ts`), with the reset time when the engine gives
+  one.
+- **Workspace turns.** Sessions that can write to the same workspace — one git work tree, or one directory outside
+  git — take turns, across every clawo process on the machine. Read-only sessions never wait, and separate worktrees
+  are separate workspaces. An orchestrated send holds the workspace for all its rounds, and its executor and the
+  agents a session delegates to work under the hold of the turn they work for; a session started from inside a turn
+  enters under its ancestor's hold. A goal holds its workspace while active, and a rewind that restores files takes
+  it like a turn; a goal still waiting for its workspace when its session is stopped or replaced fails instead of
+  taking it. A crashed holder's hold is reclaimed. `workspaceLock` (`serialize` | `off`) and
+  `workspaceLockTimeoutMs` are session fields and `clawo config` keys; agent, fan-out and goal nodes, `fanout_start`
+  and `clawo fanout --workspace-lock` take `workspaceLock`, and goal nodes `workspaceLockTimeoutMs`. Send and
+  fan-out results report `workspaceWaitMs`, and `coding_session_status` the workspace's holders.
+- **A2A, both ways** (Agent2Agent protocol 1.0, JSON-RPC binding). The embedded server publishes an Agent Card at
+  `/.well-known/agent-card.json` and serves `/a2a` behind the server token: `SendMessage`, `SendStreamingMessage`,
+  `GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`, `GetExtendedAgentCard`. A context is a coding session on
+  the default engine or the engine its skill names, a message is a turn, `CancelTask` interrupts it, and the reply
+  streams as the task's artifact; clawo's session extension takes the skill, session fields and per-message effort,
+  model and plan, and reports each task's engine, model and usage. A client that disconnects ends its wait or its
+  stream, not its task. A context's skill and session fields are kept in an owner-only file, so after a restart its
+  session starts with them again and a client may restate them; a request takes an image of up to 20 MB.
+- The `a2a` engine: a session on a remote A2A agent, named by URL (`--a2a https://…`, its token from
+  `CLAWO_A2A_TOKEN_<HOST>[_<PORT>]`, each `.` of the host written `_` and each `-` written `__`), an `a2a` preset, or
+  an inline config from a local caller. The context carries the conversation; replies stream when the agent streams,
+  and the task is polled otherwise and when a stream closes before its task ends; an interrupt is `CancelTask`; a
+  model, skill, sandbox or images go only where the agent's card says they can, and are refused otherwise; a plan
+  send carries `plan` to an agent with clawo's session extension, and asks for a plan in the message otherwise.
+  Requests go only to the agent's origin and the origins its config lists in `interfaceOrigins`, redirects are not
+  followed, and cards, answers and replies are read up to a size limit. Fan-out, council, workflow nodes, `solve`,
+  goals, executors and `session_handoff` take `a2aAgent`, and `fallbackEngines` and `delegation` take
+  `a2a:<preset|url>`.
+- **Turn streaming on every surface.** `POST /session/send` with `stream: true` (or `Accept: text/event-stream`)
+  answers with Server-Sent Events — `text`, `tool_use`, `tool_result`, an orchestrated session's executor events
+  tagged `source: "executor"`, then the same JSON the plain call returns; `clawo session-send --stream` prints the
+  text as it arrives and tool activity on stderr (`--json`: one line per event); MCP `session_send` sends
+  `notifications/progress` when the call carries a `progressToken`; ACP clients get a `tool_call_update` for every
+  tool call; the OpenAI-compatible endpoint streams when the request carries `tools`.
+- **The same capabilities on every engine.** Structured output: `jsonSchema` goes in the message where the engine
+  takes none, and every reply's value is validated and returned as `structuredOutput` (or
+  `structuredOutputError`), with one retry carrying the validation error. Compaction on Cursor, OpenCode 1 and ACP
+  agents: a summary turn, then a fresh conversation of the same engine seeded with it (`trigger: 'fallback'`). Side
+  questions on every engine: where the engine has none, a throwaway read-only session of the same engine and model
+  answers from the conversation record, with its own ledger row (`nodeKind: 'aside'`) counted toward the session's
+  budget. A plan per send on every engine: a plan-only instruction where the engine's sends take no `plan`.
+- `engine_capabilities` tool and `clawo capabilities [engine] [--session <name>]`: what each engine or live session
+  can do and how — the engine's own way, or clawo's fallback — read from the engine wrappers.
+- `clawoVersion` and `engineVersion` on every run-ledger row and workflow outcome row.
+- The `acp` engine uses what the agent advertises: its commands (`session_command`, `turnCommand`), session modes
+  (`acpMode`, `plan` sends, the `mode` command), models and thought levels (at start, as a live switch and per send)
+  and plan updates (`stats.acpPlan`, the turn's `plan`). An ACP preset can say its agent reports usage per turn
+  (`usage: "turn"`), which is added up; `agy-acp` does.
+- Custom engines declare `commandStyle: 'text'` and `commands`.
+
+### Changed
+
+- The defaults file (`~/.claw-orchestrator/config.json`) is written readable by its owner only.
+- A `jsonSchema` that cannot be used fails the session start.
+- OpenCode 1 sessions take no messages mid-turn (`deliverMidTurn`).
+- A persistent custom engine's compaction reports `ok: false` when its `/compact` turn fails.
+- The goal loops count grok's free-usage refusal, Codex's out-of-credits and spend-cap messages and Cursor's limit
+  codes as usage limits; "Context limit reached", a disk quota, and a limit that names nothing of the account ("Tool
+  call limit reached", grok's "max-turns limit reached") are no longer one.
+- A failed codex-app turn's error carries the server's reason.
+- Writable fan-out agents that share a workspace take turns, goal agents included (a goal for its active stretch);
+  read-only agents still run in parallel, and `workspaceLock: 'off'` keeps the earlier behaviour. Each agent waits
+  for its workspace for as long as the fan-out may run, and the fan-out's timeout is sized for its agents one after
+  another: the goal agents' timeouts add up instead of the longest one counting, and a `fanout` node written
+  without `timeoutMs` gets that bound instead of 30 minutes.
+- `POST /session/send` answers `ok: false` for a turn that failed, and `clawo session-send` exits 1 for it.
+- A goal on Claude Code with `sandboxMode: 'read-only'` (a goal node, a fan-out goal agent, or a goal whose
+  `fallbackEngines` include Claude Code) fails at start. Its loop runs with permissions bypassed, so the setting was
+  not applied.
+
 ### Fixed
 
+- `maxBudgetUsd` holds every turn a session runs: an engine command that starts one (`session_command`), the engine's
+  own side question, a compaction and the retry of a reply that missed its schema are refused once the cap is reached.
+  An engine command that starts a turn waits for the workspace and holds it, as a send does.
+- A read-only session handed off to another engine (`session_handoff`) is read-only there too, whatever way its own
+  engine held it.
+- A read-only custom-engine session (`sandboxMode: 'read-only'`) runs the CLI's `permissionModes.plan` value whatever
+  its `permissionMode`, and is not given the CLI's skip-permissions flag. It ran the value of its permission mode
+  (`acceptEdits` by default) whenever the config mapped that mode, so a config that mapped it to a writing value let
+  the session write. A config with no `permissionModes.plan` refuses a read-only session.
+- `clawo acp`: the `plan` permission ("Plan (read-only)") runs Codex sessions, legacy gemini sessions and the council's
+  Codex seat in their engine's read-only sandbox. These engines take no permission mode, so they ran writable.
+- `GET /session/status`, `/session/grep`, `/session/cost` and `/session/team-list` read their fields from the query
+  string (`?name=<session>`, and `pattern` and `limit` for grep), as `/runs` does. A GET has no body, so these
+  answered "Session 'undefined' not found".
+- A Claude Code session whose start fails before its process runs (an argument the system refuses, such as one with
+  a NUL byte) removes the files it wrote for its start at once, not when the server exits.
+- `clawo session-send` without `--stream` waits for a turn however long it runs. It used to give up after five
+  minutes with "Cannot connect" while the turn went on; a server that answers with no JSON is now named as such.
+- A grok goal's usage limit is read from grok's log for its own session: another grok session's throttle no longer
+  counts as this one's refusal, and another session's successful call no longer hides it. Another session's
+  refusal still counts when it says the account's allowance is spent. The same goes for the reason a compaction
+  gives.
+- `clawo-mcp` stops the sessions it started, and exits, when its host closes stdin or sends SIGTERM or SIGINT; the
+  engine processes used to outlive it.
+- A fan-out's answers and synthesis, in `fanout_status` and in their saved files, show a forum post an agent wrote in
+  its reply as text (its title in bold, then its body), as ultrareview does, instead of the block's markup.
+- The `cursor` ACP preset runs on a config directory of the session's own and no longer changes the user's default
+  Cursor model.
+- ACP: every engine's tool calls appear, and each is closed by a `tool_call_update` (`completed` or `failed`).
+- Codex and Grok tool events reached stream consumers under the engine's own type.
+- Claude Code tool results are reported to the stream; Codex commands are reported when they start.
+- Streamed text puts each message after a tool call on a paragraph of its own.
+- The OpenAI-compatible endpoint streams the text before a tool call when the request carries `tools`.
 - The skill's description in `skills/SKILL.md` is valid YAML again. A quote in it ended the string early, so a host
   with a strict YAML parser (Antigravity) did not load the skill.
 

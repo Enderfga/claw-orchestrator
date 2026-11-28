@@ -27,7 +27,8 @@ type Reply = { response?: unknown; error?: string } | null;
 
 /** A `claude` process: answers control requests through `replies`, by subtype. */
 class MockProcess extends EventEmitter {
-  pid = 4321;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  pid = 2_147_483_647;
   killed = false;
   exitCode: number | null = null;
   stdout = createMockStream();

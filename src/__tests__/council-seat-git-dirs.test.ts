@@ -196,3 +196,15 @@ describe('a sandboxed Codex seat’s changes', { timeout: 30_000 }, () => {
     expect(fs.existsSync(proof)).toBe(false);
   });
 });
+
+describe('a council seat’s session', { timeout: 30_000 }, () => {
+  it('moves to the engines its seat names when a turn hits a usage limit (fallbackEngines)', async () => {
+    const m = fakeManager();
+    await runCouncil(
+      [seat('alice', { engine: 'grok', fallbackEngines: ['codex'] }), seat('bob', { engine: 'claude' })],
+      m,
+    );
+    expect(m.started.find((c) => String(c.name).includes('alice'))?.fallbackEngines).toEqual(['codex']);
+    expect(m.started.find((c) => String(c.name).includes('bob'))?.fallbackEngines).toBeUndefined();
+  });
+});

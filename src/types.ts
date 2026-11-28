@@ -4,6 +4,12 @@
 
 // Re-export model types and functions from centralized registry
 import type { ModelPricing, ProviderName, ModelDef } from './models.js';
+import type { ExecutorOutcome, ExecutorSpec } from './orchestrator.js';
+import type { FailoverRecord } from './failover.js';
+import type { DelegationSpec } from './delegation.js';
+
+/** How an MCP server is reached: a process on stdio, streamable HTTP, or the older SSE transport. */
+export type McpTransport = 'stdio' | 'http' | 'sse';
 import { getAliases } from './models.js';
 export type { ModelPricing, ProviderName, ModelDef };
 export {
@@ -55,8 +61,28 @@ export const ENGINE_TYPES = [
   'opencode',
   'custom',
   'acp',
+  'a2a',
 ] as const;
 export type EngineType = (typeof ENGINE_TYPES)[number];
+
+// ─── MCP servers ────────────────────────────────────────────────────────────
+
+/** An MCP server the session starts as a process and talks to over stdio. */
+export interface McpStdioServerSpec {
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+}
+
+/** An MCP server the session reaches at a URL: streamable HTTP (`http`, the default) or legacy SSE. */
+export interface McpRemoteServerSpec {
+  url: string;
+  headers?: Record<string, string>;
+  transport?: 'http' | 'sse';
+}
+
+/** One entry of `SessionConfig.mcpServers`. */
+export type McpServerSpec = McpStdioServerSpec | McpRemoteServerSpec;
 
 /** Common execution binding shared by every directly configured agent. */
 export interface AgentBinding {
@@ -69,6 +95,13 @@ export interface AgentBinding {
    * config can carry an environment; `session_start` takes inline configs.
    */
   acpAgent?: string;
+  /**
+   * Engines the agent's session moves to, in order, when a turn hits a usage
+   * limit: `"codex"`, `"codex:gpt-5.5"`, `"acp:<preset>"` (`SessionConfig.fallbackEngines`).
+   */
+  fallbackEngines?: string[];
+  /** The agent an `a2a` engine talks to: a bundled preset id or the agent's URL. */
+  a2aAgent?: string;
 }
 
 /**
@@ -123,6 +156,7 @@ export function engineHasNativeConversation(
     case 'cursor':
     case 'grok':
     case 'acp':
+    case 'a2a':
       return true;
     case 'custom':
       // A persistent custom engine is a long-running stdin/stdout process, so it
@@ -253,6 +287,19 @@ export interface CustomEngineConfig {
    * Applied as global replacements with '***'.
    */
   sanitizePatterns?: string[];
+
+  /**
+   * `text`: a message `/name args` runs the CLI's command `name`, so
+   * `session_command run` and `turnCommand` send commands as messages. Absent:
+   * the session takes no commands.
+   */
+  commandStyle?: 'text';
+
+  /**
+   * The commands the CLI takes (`session_command list`); with them, a name not
+   * listed is refused instead of sent to the model. Needs `commandStyle: 'text'`.
+   */
+  commands?: Array<{ name: string; description?: string; args?: string }>;
 }
 
 // ─── ACP Agent Config ───────────────────────────────────────────────────────
@@ -282,6 +329,44 @@ export interface AcpAgentConfig {
    * turn it started itself, and what each turn used.
    */
   extension?: string;
+  /**
+   * What the agent's `PromptResponse.usage` counts: the session's running totals
+   * (`session`, the default), or that turn's own usage (`turn`, as `agy acp`
+   * reports it), which is added up instead of taken.
+   */
+  usage?: 'session' | 'turn';
+}
+
+// ─── A2A Agent Config ───────────────────────────────────────────────────────
+//
+// A remote agent that speaks the Agent2Agent protocol (A2A 1.0, JSON-RPC
+// binding). The card at its URL says the rest: its endpoint, whether it
+// streams, the credential it takes.
+
+export interface A2aAgentConfig {
+  /** Display name (logs, session ids); the URL's host when absent. */
+  name?: string;
+  /** The agent's base URL, where `/.well-known/agent-card.json` is, or its card's URL. */
+  url: string;
+  /**
+   * Origins besides the card's own (`https://api.example.com`) where the card may
+   * put the agent's endpoint. Requests go nowhere else.
+   */
+  interfaceOrigins?: string[];
+  /**
+   * The environment variable holding the agent's token, sent as its card asks
+   * (HTTP Bearer, or an API key header). Absent: `CLAWO_A2A_TOKEN_<HOST>[_<PORT>]`,
+   * named after the URL's origin, when it is set.
+   */
+  tokenEnv?: string;
+  /** The agent's skill to use, by its id on the card; needs clawo's session extension. */
+  skill?: string;
+  /** Session fields for the agent's session (a clawo agent: `cwd`, `permissionMode`, …), sent with the first message. */
+  session?: Record<string, unknown>;
+  /** Context window in tokens, for an agent that reports none. */
+  contextWindow?: number;
+  /** Price per million tokens, used only when the agent reports no cost. */
+  pricing?: { input: number; output: number; cached?: number };
 }
 
 // ─── Session Config ──────────────────────────────────────────────────────────
@@ -343,6 +428,45 @@ export interface SessionConfig {
    * session takes no commands (see `ISession.commandStyle`).
    */
   turnCommand?: string;
+  /**
+   * The executor of an orchestrated session (src/orchestrator.ts): another
+   * session, on any engine, that does the work this session's model plans and
+   * checks. `"engine"`, `"engine:model"`, `"acp:<preset>"`, or an `ExecutorSpec`.
+   */
+  executor?: ExecutorSpec | string;
+  /** Set on an executor session: the orchestrated session it works for. */
+  executorOf?: string;
+  /**
+   * The session's agent may hand work to other engines itself (src/delegation.ts):
+   * it gets clawo's delegation tools as an MCP server. `true`, or the engines a
+   * child may run on and how deep and wide delegation goes.
+   */
+  delegation?: DelegationSpec | boolean;
+  /** Set on a session another session's agent delegated to: that session. */
+  delegatedBy?: string;
+  /**
+   * Engines to go on on, in order, when a turn hits a usage or rate limit:
+   * `"engine"`, `"engine:model"`, `"acp:<preset>"`, `"custom:<preset>"`. The
+   * session moves to the next one under the same name, with the conversation
+   * carried over, and the turn is sent again (src/failover.ts).
+   */
+  fallbackEngines?: string[];
+  /**
+   * Whether this session's writing turns take turns with the other writing
+   * sessions in its workspace — one git work tree, or one directory outside git
+   * (src/workspace-lock.ts). `serialize` (the default): a writing turn waits for
+   * the one running there to end. `off`: its turns neither wait nor hold it.
+   */
+  workspaceLock?: 'serialize' | 'off';
+  /** How long a writing turn waits for its workspace before the send fails (default one hour). */
+  workspaceLockTimeoutMs?: number;
+  /**
+   * Antigravity only: the Planner and Executor of agy's Orchestrator model, as
+   * model ids from `agy models` (`gemini-4-neon-high`) or their labels. Passed
+   * in `--settings` for this session only; agy runs the executor only on the
+   * models it allows there, and `getStats().orchestratorRoles` says what ran.
+   */
+  orchestratorRoles?: { planner?: string; executor?: string };
   // System prompts
   systemPrompt?: string;
   appendSystemPrompt?: string;
@@ -370,6 +494,13 @@ export interface SessionConfig {
   fallbackModel?: string | string[];
   jsonSchema?: string;
   mcpConfig?: string | string[];
+  /**
+   * MCP servers for this session, by name, on every engine that can take them
+   * per session (src/mcp-servers.ts): given beside the user's own MCP
+   * configuration, never written into it. An engine that cannot take them
+   * refuses the session at start.
+   */
+  mcpServers?: Record<string, McpServerSpec>;
   settings?: string;
   /**
    * Enable Claude Code "ultracode" / dynamic workflows for this session (Claude engine only).
@@ -535,9 +666,9 @@ export interface SessionConfig {
    */
   restricted?: boolean;
   /**
-   * Claude Code: use only the MCP servers in `mcpConfig` (`--strict-mcp-config`).
-   * Without it a session also gets every MCP server of the user's and the
-   * project's configuration; with it and no `mcpConfig`, none.
+   * Claude Code: use only the MCP servers in `mcpConfig` and `mcpServers`
+   * (`--strict-mcp-config`). Without it a session also gets every MCP server of
+   * the user's and the project's configuration; with it and neither, none.
    */
   strictMcpConfig?: boolean;
   /**
@@ -606,6 +737,17 @@ export interface SessionConfig {
    * HTTP, as for `customEngine`).
    */
   acpAgent?: AcpAgentConfig | string;
+  /**
+   * ACP engine only: the agent's session mode to start in, by the id or name it
+   * lists (`session/set_mode`, or its `mode` config option). Refused at start when
+   * the agent offers no such mode.
+   */
+  acpMode?: string;
+  /**
+   * The remote agent — required when engine is 'a2a'. A bundled preset id, the
+   * agent's URL, or, from a local caller only, an inline config.
+   */
+  a2aAgent?: A2aAgentConfig | string;
 }
 
 // ─── Session Stats ───────────────────────────────────────────────────────────
@@ -686,6 +828,14 @@ export interface SessionStats {
   grokSessionId?: string;
   /** ACP session id from `session/new`; a later session loads it with `session/load` or `session/resume`. */
   acpSessionId?: string;
+  /** ACP: the agent's current session mode, as it last reported it. */
+  acpMode?: string;
+  /** ACP: the agent's latest plan (`plan` session update, or an extension's todo list), entries with their status. */
+  acpPlan?: Array<{ content: string; status: string; priority?: string; id?: string }>;
+  /** A2A context id the remote agent keeps the conversation under; a later session continues it (`resumeSessionId`). */
+  a2aContextId?: string;
+  /** Antigravity: the models the last Orchestrator turn planned and executed on, read from agy's transcript. */
+  orchestratorRoles?: { planner?: string; executor?: string };
   /**
    * True when the most recent turn's token counts came from estimateTokens()
    * because the engine reported no usage. Cost derived from those counts is an
@@ -798,6 +948,34 @@ export interface SessionInfo {
   budgetExhausted?: boolean;
   /** The Claude account the session is running under now, when it runs under one. */
   claudeAccount?: string;
+  /** An orchestrated session's executor: its session, engine and model, and what it has spent. */
+  executor?: { session: string; engine: EngineType; model?: string; costUsd?: number };
+  /** An executor session: the orchestrated session it works for. */
+  executorOf?: string;
+  /** A session another session's agent delegated to: that session. */
+  delegatedBy?: string;
+  /** The sessions this session's agent delegated to, live now: engine, model, whether a task runs, what each spent. */
+  delegates?: Array<{
+    agent: string;
+    session: string;
+    engine: EngineType;
+    model?: string;
+    running: boolean;
+    costUsd: number;
+  }>;
+  /** The engines the session has moved between on usage limits, oldest first (`fallbackEngines`). */
+  failovers?: FailoverRecord[];
+  /**
+   * The workspace the session's writing turns take turns in, once a turn has
+   * resolved it: who holds it now, how many turns wait for it, and since when
+   * this session's turn has waited, when it is waiting.
+   */
+  workspace?: {
+    path: string;
+    holders: Array<{ session: string; kind: string; since: string; pid: number; local: boolean }>;
+    waiting: number;
+    waitingSince?: string;
+  };
 }
 
 /** A tool call the engine refused to run during a turn. */
@@ -840,11 +1018,35 @@ export interface SendResult {
    */
   usage?: { tokensIn: number; tokensOut: number; costUsd: number };
   /**
+   * An orchestrated session's send: the tasks its planner handed the executor
+   * and what each returned, over how many rounds. `usage` covers every turn of
+   * the send, the executor's included.
+   */
+  orchestration?: { executor: string; rounds: number; tasks: ExecutorOutcome[]; stoppedAtMaxRounds?: boolean };
+  /**
+   * How long the turn waited for its workspace, while another session's writing
+   * turn held it (src/workspace-lock.ts). Present only when it waited.
+   */
+  workspaceWaitMs?: number;
+  /**
    * True when the engine answered the message itself, as an info command that
    * ran no model (`TurnResult.localCommand`). Such an answer is not a turn: it is
    * not in the run ledger and not in the conversation a handoff carries.
    */
   localCommand?: true;
+  /**
+   * On a session with `jsonSchema`: the value the reply carries, parsed and
+   * checked against the schema. A reply that did not conform was sent back once
+   * with the validation error, and `output` is the answer to that.
+   */
+  structuredOutput?: unknown;
+  /** On a session with `jsonSchema`: why there is no `structuredOutput` (no JSON, or JSON that does not conform). */
+  structuredOutputError?: string;
+  /**
+   * The engines this send moved the session to on usage limits, in order: the
+   * message was sent again on each, and `output` is the last one's answer.
+   */
+  failovers?: FailoverRecord[];
 }
 
 export interface GeneratedImage {
@@ -985,7 +1187,13 @@ export interface CompactOutcome {
   ok: boolean;
   preTokens?: number;
   postTokens?: number;
-  trigger: 'manual' | 'auto';
+  /**
+   * `fallback`: the engine cannot compact, so clawo summarized the conversation in
+   * a turn and the next send starts a fresh conversation seeded with the summary.
+   */
+  trigger: 'manual' | 'auto' | 'fallback';
+  /** A fallback's summary, in the output tokens its turn reported. */
+  summaryTokens?: number;
   note?: string;
 }
 
@@ -1102,6 +1310,35 @@ export interface ISession {
   readonly commandStyle?: 'text' | 'rpc';
   /** True: `send()` honours `options.model` for that turn only. */
   readonly perSendModel?: boolean;
+  /** True: `send()` honours `options.plan` for that turn. */
+  readonly planPerSend?: boolean;
+  /**
+   * True: the engine takes `jsonSchema` itself and shapes the reply to it. Without
+   * it the schema goes in the message (see `structured-output.ts`).
+   */
+  readonly nativeJsonSchema?: boolean;
+  /** True: `forkSession` branches the resumed conversation instead of continuing it. */
+  readonly forksConversation?: boolean;
+  /** What `rewind` takes: a number of turns, a message id, and whether it can restore files. */
+  readonly rewindTargets?: ReadonlyArray<'turns' | 'messageId' | 'files'>;
+  /** How a `sandboxMode: 'read-only'` session is held to it. Absent: such a session is refused or not enforced. */
+  readonly readOnlyMode?: string;
+  /** The MCP server transports this live session's engine takes, where they are its own (an ACP agent's). */
+  readonly mcpTransports?: ReadonlyArray<McpTransport>;
+  /** The executable the session runs, as the wrapper resolved it (its `--version` is the ledger's `engineVersion`). */
+  readonly engineBinary?: string;
+  /**
+   * Leave the conversation the session continues: the next send starts a new
+   * one on the engine (a new chat, session or thread) and the session's stats
+   * carry on. What a compaction falls back to on an engine that cannot compact.
+   */
+  newConversation?(): Promise<void>;
+  /**
+   * Take the capabilities of the installed engine release (its `--version`):
+   * for a wrapper whose capabilities depend on it, as OpenCode 1 and 2 differ.
+   * `start()` applies it; the capability listing applies it to a session it never starts.
+   */
+  applyEngineVersion?(version: string | undefined): void;
   /** The commands this session can run. Called per `session_command list`, so cache it when it is costly. */
   listCommands?(): Promise<EngineCommand[]>;
   /** Run one command (`name` without the `/`). */

@@ -1,10 +1,11 @@
 # MCP integration
 
-Claw Orchestrator ships a Model Context Protocol (MCP) server (`clawo-mcp`) so any MCP-compatible host can drive its 85 tools.
+Claw Orchestrator ships a Model Context Protocol (MCP) server (`clawo-mcp`) so any MCP-compatible host can drive its 86 tools.
 
 This document covers:
 
 - [How it works](#how-it-works)
+  - [Progress notifications](#progress-notifications)
 - [Host configuration](#host-configuration)
   - [Hermes Agent](#hermes-agent)
   - [Claude Desktop / Claude Code](#claude-desktop--claude-code)
@@ -34,7 +35,7 @@ Tools fall into a few groups:
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Session lifecycle       | `session_start`, `session_send`, `session_handoff`, `session_stop`, `session_list`, `session_grep`, `session_compact`, `session_update_tools`, `session_switch_model`, `session_command`, `session_aside`, `session_rewind` |
 | Cross-session messaging | `session_send_to`, `session_inbox`, `session_deliver_inbox`                                                                                                                                                                 |
-| Status / introspection  | `sessions_overview`, `coding_session_status`, `coding_agents_list`, `engine_quota`                                                                                                                                          |
+| Status / introspection  | `sessions_overview`, `coding_session_status`, `coding_agents_list`, `engine_quota`, `engine_capabilities`                                                                                                                   |
 | Multi-agent council     | `council_start`, `council_status`, `council_abort`, `council_inject`, `council_review`, `council_accept`, `council_reject`                                                                                                  |
 | Ultraplan / ultrareview | `ultraplan_start`, `ultraplan_status`, `ultrareview_start`, `ultrareview_status`                                                                                                                                            |
 | Autoloop                | `autoloop_start`, `autoloop_chat`, `autoloop_status`, `autoloop_list`, `autoloop_reset_agent`, `autoloop_rebind_role`, `autoloop_stop`, `autoloop_resume`                                                                   |
@@ -61,8 +62,28 @@ When invoked, `clawo-mcp`:
 1. Sets `CLAWO_NO_EMBEDDED_SERVER=1` (unless the variable is already set) so the orchestrator does not bind its HTTP control plane (port 18796) — MCP-only deployments do not need it.
 2. Captures the plugin's registered tools via an in-memory shim.
 3. Speaks MCP over stdio. All log lines go to stderr; stdout is reserved for the protocol.
+4. Exits when the host closes its stdin or sends SIGTERM or SIGINT, after stopping the sessions it started, with their engine processes and temporary files.
 
 A `tools/call` returns the tool's result as text content blocks. A tool that throws, or a name that is not advertised, comes back as a result with `isError: true` and the message as text.
+
+### Progress notifications
+
+A `tools/call` for `session_send` that carries a `progressToken` in its `_meta` gets the turn as it runs: one
+`notifications/progress` per event, sent before the result.
+
+| Event                                           | `message`                                          |
+| ----------------------------------------------- | -------------------------------------------------- |
+| A piece of the session's reply text             | the text itself                                    |
+| A tool call starting                            | `[Bash npm test]` — the tool and its main argument |
+| A tool call ending                              | `[Bash done]` or `[Bash failed]`                   |
+| The executor's text, on an orchestrated session | `executor: <text>`                                 |
+| The executor's tool calls                       | `[executor: Edit src/a.ts]`                        |
+
+`progress` counts the notifications (1, 2, 3, …) and there is no `total`. The text messages of the session's own
+reply, joined, are its streamed text, which can hold more than the result's `output` (see
+[sessions.md](./sessions.md#streaming-a-turn)). The result itself is the same as without a token. A client that
+resets its request timeout on progress (the TypeScript SDK's `resetTimeoutOnProgress`) keeps a long turn alive
+this way. A call without a token gets no notifications; the other tools send none.
 
 ---
 
@@ -256,7 +277,7 @@ The engines themselves (`claude`, `codex`, `agy`, `grok`, `opencode`, and any AC
 
 ## Tool filtering
 
-85 tools is a lot for a small context window. Reduce noise either at the host level (most hosts have an `include` / `exclude` filter — see Hermes example above) or at the server level via `CLAWO_MCP_TOOLS`:
+86 tools is a lot for a small context window. Reduce noise either at the host level (most hosts have an `include` / `exclude` filter — see Hermes example above) or at the server level via `CLAWO_MCP_TOOLS`:
 
 ```bash
 CLAWO_MCP_TOOLS="session_start,session_send,session_stop,council_start,council_status" clawo-mcp
@@ -284,7 +305,7 @@ For "let the model commission an ultrareview before merging":
 
 | Annotation                        | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `readOnlyHint` + `idempotentHint` | `session_list`, `sessions_overview`, `coding_session_status`, `session_grep`, `session_inbox`, `coding_agents_list`, `team_list`, `council_status`, `council_review`, `ultraplan_status`, `ultrareview_status`, `autoloop_status`, `autoloop_list`, `codex_goal_get`, `claude_goal_status`, `claude_agents_list`, `plugin_details`, `codex_models`, `codex_thread_list`, `fanout_status`, `workflow_status`, `workflow_list`, `ultraapp_list`, `ultraapp_get`, `ultraapp_status`, `engine_quota`                                                                                                                               |
+| `readOnlyHint` + `idempotentHint` | `session_list`, `sessions_overview`, `coding_session_status`, `session_grep`, `session_inbox`, `coding_agents_list`, `team_list`, `council_status`, `council_review`, `ultraplan_status`, `ultrareview_status`, `autoloop_status`, `autoloop_list`, `codex_goal_get`, `claude_goal_status`, `claude_agents_list`, `plugin_details`, `codex_models`, `codex_thread_list`, `fanout_status`, `workflow_status`, `workflow_list`, `ultraapp_list`, `ultraapp_get`, `ultraapp_status`, `engine_quota`, `engine_capabilities`                                                                                                        |
 | `destructiveHint`                 | `session_stop`, `council_abort`, `council_accept`, `council_reject`, `autoloop_stop`, `project_purge`, `codex_interrupt`, `codex_rollback`, `fanout_abort`, `workflow_cancel`, `ultraapp_build_cancel`, `ultraapp_promote_version`, `ultraapp_stop_container`, `ultraapp_delete`, `session_rewind`                                                                                                                                                                                                                                                                                                                             |
 | `openWorldHint`                   | `session_start`, `session_send`, `session_handoff`, `team_send`, `session_send_to`, `session_deliver_inbox`, `council_start`, `council_inject`, `ultraplan_start`, `ultrareview_start`, `autoloop_start`, `autoloop_chat`, `autoloop_resume`, `codex_resume`, `codex_review`, `codex_goal_set`, `codex_goal_resume`, `session_compact`, `session_command`, `session_aside`, `claude_goal_set`, `codex_steer`, `fanout_start`, `workflow_start`, `workflow_resume`, `workflow_approve`, `verify_run`, `ultraapp_new`, `ultraapp_answer`, `ultraapp_add_file`, `ultraapp_spec_edit`, `ultraapp_build_start`, `ultraapp_feedback` |
 | none                              | `autoloop_reset_agent`, `autoloop_rebind_role`, `codex_goal_pause`, `codex_goal_clear`, `session_update_tools`, `session_switch_model`, `claude_goal_clear`, `codex_fork`, `workflow_steer`, `workflow_forum`, `ultraapp_start_container`                                                                                                                                                                                                                                                                                                                                                                                      |

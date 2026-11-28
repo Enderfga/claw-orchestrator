@@ -11,7 +11,13 @@ import * as os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { withoutServerCredential } from './kernel/secrets.js';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { execEngine, killEngineTree, spawnEngine } from './engine-spawn.js';
+import {
+  execEngine,
+  killEngineTree,
+  spawnEngine,
+  STOPPED_ENGINE_GRACE_MS,
+  STOPPED_ENGINE_KILL_WAIT_MS,
+} from './engine-spawn.js';
 
 import * as http from 'node:http';
 import { createRequire } from 'node:module';
@@ -55,6 +61,14 @@ interface PersistedSession {
   chrome?: boolean;
   /** The Claude account the caller asked for (a name or `auto`), not the one it moved to. */
   claudeAccount?: string;
+  /** An orchestrated session's executor, so a resume by name orchestrates again. */
+  executor?: ExecutorSpec;
+  /** A delegating session's `delegation`, so a resume by name delegates again. */
+  delegation?: DelegationSpec;
+  /** The engine a session with `fallbackEngines` started on, as `engine[:model]`, when it has moved since. */
+  failoverPrimary?: string;
+  /** The engines it moves to on a usage limit, so a resume by name keeps them. */
+  fallbackEngines?: string[];
   originalCreated: string;
   lastResumed: string;
   lastActivity: number;
@@ -207,9 +221,88 @@ import { withFileLock } from './kernel/file-lock.js';
 import { InboxManager, type SessionLookup } from './inbox-manager.js';
 import { compileSafeRegex, sanitizeCwd, validateImagePaths, validateName } from './validation.js';
 import { defaultEngine, sessionDefaults } from './clawo-config.js';
+import {
+  loadJsonSchema,
+  settleStructuredOutput,
+  withSchemaInstruction,
+  type StructuredOutcome,
+} from './structured-output.js';
+import {
+  asideMessage,
+  asideSessionConfig,
+  compactionSeed,
+  compactionSummaryPrompt,
+  withPlanInstruction,
+} from './capability-fallbacks.js';
+import { knownEngineVersion, noteEngineVersion, pendingEngineVersion, versionCommandOf } from './provenance.js';
+import { describeCapabilities, probeEngineCapabilities, type EngineCapabilities } from './engine-capabilities.js';
 
 /** Engines whose wrapper passes `SendOptions.images` to the model. */
-const IMAGE_ENGINES = new Set<string>(['claude', 'codex', 'codex-app', 'grok', 'opencode', 'cursor']);
+const IMAGE_ENGINES = new Set<string>(['claude', 'codex', 'codex-app', 'grok', 'opencode', 'cursor', 'a2a']);
+
+/**
+ * Engines whose sessions can run read-only: an orchestrated session's planner
+ * does, unless told otherwise. Not Claude Code, whose read-only mode is plan
+ * mode — a plan presented for approval, not a task handed on — so its planner
+ * runs `dontAsk` instead: reads go on, an edit or a command is refused.
+ */
+const READ_ONLY_PLANNER_ENGINES: ReadonlySet<EngineType> = new Set<EngineType>([
+  'codex',
+  'codex-app',
+  'agy',
+  'grok',
+  'cursor',
+  'opencode',
+]);
+
+/**
+ * How an orchestrated session's planner on `engine` is held to reading, when
+ * the caller did not say how it works: its engine's read-only sandbox;
+ * `dontAsk` on Claude Code; `plan` on an ACP agent, whose permission requests
+ * are then refused, and on a custom engine that maps `plan` to a flag of its
+ * CLI. Undefined on an engine that cannot be held to it (an A2A agent, a
+ * custom engine with no such flag, the legacy gemini engine): its brief alone
+ * tells it not to change the workspace.
+ */
+function plannerReadOnly(
+  engine: EngineType,
+  customEngine: SessionConfig['customEngine'],
+): Partial<Pick<SessionConfig, 'sandboxMode' | 'permissionMode'>> | undefined {
+  if (READ_ONLY_PLANNER_ENGINES.has(engine)) return { sandboxMode: 'read-only' };
+  if (engine === 'claude') return { permissionMode: 'dontAsk' };
+  if (engine === 'acp') return { permissionMode: 'plan' };
+  if (engine === 'custom') {
+    const custom = resolveCustomEngine(customEngine);
+    if (custom && !turnWritesWorkspace({ engine, customEngine: custom, permissionMode: 'plan' })) {
+      return { permissionMode: 'plan' };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Whether a session only reads, as delegation holds its agents to it: a session
+ * whose turns do not write, and an orchestrated session's Claude Code planner
+ * under `dontAsk`, which reads and hands writing to its executor.
+ */
+function readsOnly(config: Partial<SessionConfig>): boolean {
+  if (!turnWritesWorkspace(config)) return true;
+  return !!config.executor && (config.engine ?? 'claude') === 'claude' && config.permissionMode === 'dontAsk';
+}
+
+/**
+ * Why `delegation` cannot work on a session so configured: an engine that takes
+ * no MCP servers per session, or a read-only Cursor or OpenCode session, whose
+ * read-only mode runs no MCP tool at all. Undefined when it can.
+ */
+function delegationUnsupported(engine: EngineType, config: Partial<SessionConfig>): string | undefined {
+  const unsupported = mcpServersUnsupported(engine, { [DELEGATE_SERVER]: { command: 'node' } });
+  if (unsupported) return `delegation needs MCP servers: ${unsupported}`;
+  if ((engine === 'cursor' || engine === 'opencode') && !turnWritesWorkspace({ ...config, engine })) {
+    return `delegation is not supported on a read-only ${engine} session: its read-only mode runs no MCP tools`;
+  }
+  return undefined;
+}
 import { PersistentClaudeSession } from './persistent-session.js';
 import {
   ClaudeAccountPool,
@@ -236,13 +329,39 @@ import { PersistentCodexAppServerSession, type ThreadGoal } from './persistent-c
 import type { GoalSession } from './kernel/nodes/goal.js';
 import { ClaudeGoalSession, type ClaudeGoalOpen } from './claude-goal-session.js';
 import { TURN_GOAL_ENGINES, TurnGoalSession } from './turn-goal-session.js';
+import {
+  DEFAULT_WORKSPACE_WAIT_MS,
+  normalizeWorkspaceLock,
+  normalizeWorkspaceWait,
+  resolveWorkspace,
+  runInLineage,
+  sessionWorkspace,
+  turnWritesWorkspace,
+  WorkspaceHeldGoal,
+  WorkspaceLocks,
+  type HoldKind,
+  type WorkspaceHold,
+} from './workspace-lock.js';
 import { PersistentCursorSession } from './persistent-cursor-session.js';
 import { PersistentGrokSession } from './persistent-grok-session.js';
 import { PersistentOpencodeSession } from './persistent-opencode-session.js';
 import { PersistentAgySession } from './persistent-agy-session.js';
 import { PersistentCustomSession } from './persistent-custom-session.js';
 import { PersistentAcpSession } from './persistent-acp-session.js';
+import { PersistentA2aSession } from './persistent-a2a-session.js';
 import { resolveCustomEngine } from './engine-presets.js';
+import {
+  DEFAULT_EXECUTOR_ROUNDS,
+  executorSessionName,
+  executorTasks,
+  normalizeExecutorSpec,
+  plannerMessage,
+  reportMessage,
+  withoutTasks,
+  type ExecutorOutcome,
+  type ExecutorSpec,
+} from './orchestrator.js';
+import { TextJoiner } from './turn-stream.js';
 import {
   type SessionConfig,
   type SessionInfo,
@@ -281,6 +400,7 @@ import {
   type TurnResult,
   overrideModelPricing,
   ENGINE_BINARY_NAMES,
+  engineHasNativeConversation,
 } from './types.js';
 import { quotaEngines, readEngineQuota } from './engine-quota.js';
 import {
@@ -292,6 +412,22 @@ import {
   getModelPricing,
 } from './models.js';
 import { isAgyConversationId } from './agy-conversation.js';
+import { classifyUsageLimit, type UsageLimit } from './usage-limit.js';
+import {
+  failoverConfig,
+  fallbackLabel,
+  newFailoverState,
+  nextTarget,
+  normalizeFallbackEngines,
+  normalizeFallbackTarget,
+  readOnlyOn,
+  pushRecord,
+  retire,
+  setAside,
+  withRetired,
+  type FailoverRecord,
+  type FailoverState,
+} from './failover.js';
 import { Council } from './council.js';
 import { Fanout, type FanoutConfig, type FanoutSession, type FanoutAgentSpec } from './fanout.js';
 import { AutoloopRunner, type AutoloopInputSnapshot } from './autoloop/runner.js';
@@ -317,6 +453,22 @@ import { normalizeForumConfig, type ForumConfig } from './kernel/forum.js';
 import { UltraappManager } from './ultraapp/manager.js';
 import { UltraappStore, defaultStoreRoot } from './ultraapp/store.js';
 import type { UltraappRouter } from './ultraapp/router.js';
+import { mcpServersUnsupported, normalizeMcpServers } from './mcp-servers.js';
+import {
+  childSessionName,
+  DEFAULT_DELEGATION_CHILDREN,
+  DEFAULT_DELEGATION_DEPTH,
+  DELEGATE_READ_ONLY_ENV,
+  DELEGATE_SERVER,
+  delegateMcpLaunch,
+  delegateTarget,
+  DelegationEndpoint,
+  engineAllowed,
+  normalizeDelegation,
+  waitSecondsOf,
+  type DelegateToolName,
+  type DelegationSpec,
+} from './delegation.js';
 import {
   PERSIST_DISK_TTL_MS,
   DEBOUNCED_SAVE_MS,
@@ -330,6 +482,17 @@ import {
 } from './constants.js';
 
 // ─── Internal Types ──────────────────────────────────────────────────────────
+
+/** A task a delegating session's agent handed to one of its children, and how it ended. */
+interface DelegateTask {
+  startedAt: number;
+  /** Settles when the task does, never rejects. */
+  promise: Promise<void>;
+  done?: { ok: boolean; output: string; error?: string; durationMs: number };
+}
+
+/** The longest reply a delegate tool call hands back; the rest stays in the child's conversation. */
+const DELEGATE_REPLY_CHARS = 20_000;
 
 interface ManagedSession {
   session: ISession;
@@ -373,6 +536,22 @@ interface ManagedSession {
   engineTurns?: EngineTurn[];
   /** Set once the engine said it cannot compact: `autoCompactPercent` stops trying. */
   cannotCompact?: boolean;
+  /** An orchestrated send in progress: which side runs now, and whether it was interrupted. */
+  orchestration?: { stage: 'planner' | 'executor'; aborted: boolean };
+  /** On a session another session's agent delegated to: its last task, running or done. */
+  delegateTask?: DelegateTask;
+  /** On a delegating session: how many children it has started, for their names. */
+  delegateCount?: number;
+  /** What the sessions that worked for it (its executor, its delegates) spent before they stopped, theirs included. */
+  retiredWorkersUsd?: number;
+  /** On a delegating session: delegate calls starting a child now, held against `maxChildren`. */
+  delegatesStarting?: number;
+  /** Counts interrupts, so a delegate call that started a child before one does not hand it the task. */
+  interrupts?: number;
+  /** The workspace the session's writing turns take turns in, once one has resolved it. */
+  workspace?: string;
+  /** Orchestrated sends, one at a time: each holds it for all its rounds. */
+  orchestrateChain?: Promise<unknown>;
   /**
    * The conversation as sent and answered, kept for `handoffSession()`. Not the
    * engine's history buffer, which is capped by event count and loses the
@@ -385,6 +564,16 @@ interface ManagedSession {
    * so a first turn that fails does not strand the conversation it was carrying.
    */
   pendingHandoff?: string;
+  /**
+   * What the session spent outside its engine's own totals: side questions
+   * answered on a throwaway session of the same engine. Counted toward
+   * `maxBudgetUsd` and in the session's `costUsd`, and each has its own ledger row.
+   */
+  sideSpendUsd?: number;
+  /** The executable whose `--version` is the session's `engineVersion` on its ledger rows. */
+  versionCommand?: string;
+  /** The engines it moves between on usage limits (`fallbackEngines`), and the spend of those it left. */
+  failover?: FailoverState;
 }
 
 /** The counters a ledger row is the difference of. */
@@ -710,6 +899,7 @@ function validateAutoloopRole(
   // An Autoloop role is configured by engine name alone and has no field for the
   // agent an `acp` engine starts, so the session could only fail later.
   if (resolved === 'acp') throw new Error(`${label} engine 'acp' is not supported by Autoloop`);
+  if (resolved === 'a2a') throw new Error(`${label} engine 'a2a' is not supported by Autoloop`);
   return resolved;
 }
 
@@ -1226,6 +1416,12 @@ export class SessionManager {
   private _claudeGoals = new Map<string, ClaudeGoalSession | TurnGoalSession>();
   /** Engines' own goal adapters (`nativeGoal`), by session name, with the session each was made over. */
   private _nativeGoals = new Map<string, { host: ISession; adapter: GoalSession & { detach?(): void } }>();
+  /** Writing sessions in one workspace take turns (src/workspace-lock.ts). */
+  private readonly _workspaceLocks: WorkspaceLocks;
+  /** The delegation endpoint, started when the first delegating session starts. */
+  private _delegation?: DelegationEndpoint;
+  /** Each session's goal surface, holding its workspace while the goal is active. */
+  private _heldGoals = new Map<string, WorkspaceHeldGoal>();
   private _pendingSessions = new Map<string, Promise<SessionInfo>>();
   /**
    * Starts that passed the capacity check and are not in `sessions` yet. The
@@ -1265,6 +1461,7 @@ export class SessionManager {
     this.logger = logger || createConsoleLogger('SessionManager');
     // The session forum of this manager, `fm-sessions-<pid>-<start>`: its id now, its files with the first message.
     this._inbox = new InboxManager({ logger: this.logger });
+    this._workspaceLocks = new WorkspaceLocks({ logger: this.logger });
     this.pluginConfig = {
       // CLAUDE_BIN is what PersistentClaudeSession already honours when it gets no
       // explicit binary; the manager always passed one, so the variable was dead.
@@ -1405,10 +1602,15 @@ export class SessionManager {
     }
   }
 
+  /**
+   * `adopt`: the started session goes into an existing managed session instead
+   * of a new one (`_failOver`), which keeps its send chain, record and ledger.
+   */
   private async _startReservedSession(
     name: string,
     config: Partial<SessionConfig> & { name?: string },
     release: () => void,
+    adopt?: (fresh: ManagedSession) => ManagedSession,
   ): Promise<SessionInfo> {
     // Auto-resume: if we have a persisted claudeSessionId for this name, inject it.
     // Skip when the caller asked for no persistence — either spelling. This read
@@ -1441,6 +1643,7 @@ export class SessionManager {
     // likewise `sandboxMode: undefined` means "no sandbox". Callers that simply
     // omit a key (MCP session_start, HTTP /session/start, auto-resume by name)
     // leave it absent, so the persisted/default fallback below still applies.
+    const worksFor = config.executorOf ?? config.delegatedBy;
     const fullConfig: SessionConfig = {
       // Configured defaults first: anything below, and anything the caller set,
       // goes over them.
@@ -1451,7 +1654,8 @@ export class SessionManager {
       effort: config.effort || configured.effort || this.pluginConfig.defaultEffort,
       model:
         config.model ||
-        persisted?.model ||
+        // A registry entry's model is its engine's: a session restarted on another engine does not take it.
+        (persisted && (persisted.engine ?? 'claude') === engine ? persisted.model : undefined) ||
         configured.model ||
         defaultModelFor(engine, generalModel) ||
         defaultModelFor(engine, this.pluginConfig.defaultModel),
@@ -1459,19 +1663,103 @@ export class SessionManager {
       autoCompactPercent: config.autoCompactPercent ?? persisted?.autoCompactPercent ?? configured.autoCompactPercent,
       chrome: config.chrome ?? persisted?.chrome ?? configured.chrome,
       claudeAccount: config.claudeAccount ?? persisted?.claudeAccount ?? configured.claudeAccount,
+      // A session that works for another (an executor, an agent another session delegated to)
+      // takes neither from the defaults file or the registry: only what its parent gave it.
+      executor: worksFor ? config.executor : (config.executor ?? persisted?.executor ?? configured.executor),
+      delegation: worksFor ? config.delegation : (config.delegation ?? persisted?.delegation ?? configured.delegation),
+      fallbackEngines: config.fallbackEngines ?? persisted?.fallbackEngines ?? configured.fallbackEngines,
       ...config,
       ...(resumeId ? { resumeSessionId: resumeId } : {}),
     };
 
-    // Resolve model alias
+    // Resolve model alias (an ACP agent's models are its own names)
     if (fullConfig.model) {
-      fullConfig.resolvedModel = this._resolveModel(fullConfig.model, fullConfig.modelOverrides);
+      fullConfig.resolvedModel =
+        engine === 'acp'
+          ? (fullConfig.modelOverrides?.[fullConfig.model] ?? fullConfig.model)
+          : this._resolveModel(fullConfig.model, fullConfig.modelOverrides);
     }
 
     // Write the resolved engine back so downstream consumers of the managed
     // config (agy resume-id lookups, _persistSession's registry entry) see the
     // real engine even when it came from the persisted registry.
     fullConfig.engine = engine;
+
+    // The session's MCP servers, the defaults file's included: checked, and refused
+    // before anything spawns on an engine that cannot take them per session.
+    if (fullConfig.mcpServers !== undefined) {
+      const servers = normalizeMcpServers(fullConfig.mcpServers);
+      const unsupported = servers && mcpServersUnsupported(engine, servers);
+      if (unsupported) throw new CapabilityUnsupportedError(unsupported);
+      if (servers) fullConfig.mcpServers = servers;
+      else delete fullConfig.mcpServers;
+    }
+
+    // An orchestrated session: its model plans, an executor session does the work.
+    if (fullConfig.executor === undefined) delete fullConfig.executor;
+    else {
+      if (fullConfig.executorOf) throw new Error('an executor session cannot have an executor of its own');
+      fullConfig.executor = normalizeExecutorSpec(fullConfig.executor);
+      // The planner's turns hand out work in text blocks: a reply held to a schema cannot.
+      if (fullConfig.jsonSchema !== undefined) {
+        throw new Error('executor and jsonSchema cannot be combined: the planner hands out work in its reply text');
+      }
+      // The executor works in the session's directory, not in a worktree the planner's engine makes for itself.
+      if (fullConfig.worktree) {
+        throw new Error("executor and worktree cannot be combined: the executor works in the session's directory");
+      }
+      // The planner reads and plans; the executor writes. Unless the caller said
+      // how the planner may work, it works read-only where its engine can.
+      const saidHow =
+        (config.sandboxMode ?? persisted?.sandboxMode ?? configured.sandboxMode) !== undefined ||
+        (config.permissionMode ?? configured.permissionMode) !== undefined;
+      const readOnly = saidHow ? undefined : plannerReadOnly(engine, fullConfig.customEngine);
+      if (readOnly) Object.assign(fullConfig, readOnly);
+    }
+    // Delegation: the session's agent gets clawo's delegation tools as an MCP server,
+    // so an engine that takes no MCP servers per session cannot delegate.
+    const delegation = normalizeDelegation(fullConfig.delegation);
+    if (!delegation) delete fullConfig.delegation;
+    else {
+      const unsupported = delegationUnsupported(engine, fullConfig);
+      if (unsupported) throw new CapabilityUnsupportedError(unsupported);
+      // The agents it starts work in the session's directory, not in a worktree its engine makes for itself.
+      if (fullConfig.worktree) {
+        throw new Error(
+          "delegation and worktree cannot be combined: the agents it starts work in the session's directory",
+        );
+      }
+      if (fullConfig.mcpServers && DELEGATE_SERVER in fullConfig.mcpServers) {
+        throw new Error(
+          `mcpServers.${DELEGATE_SERVER} is the name of the delegation tools' server; name yours otherwise`,
+        );
+      }
+      fullConfig.delegation = delegation;
+    }
+    // Read before anything spawns: an entry that names no engine fails the start.
+    if (fullConfig.fallbackEngines === undefined) delete fullConfig.fallbackEngines;
+    else {
+      // An engine the session could never go on on is refused now, not found out at a limit.
+      for (const target of normalizeFallbackEngines(fullConfig.fallbackEngines)) {
+        const label = fallbackLabel(target);
+        const mcp = fullConfig.mcpServers && mcpServersUnsupported(target.engine, fullConfig.mcpServers);
+        if (mcp)
+          throw new CapabilityUnsupportedError(
+            `fallbackEngines: ${label} cannot take the session's mcpServers: ${mcp}`,
+          );
+        const delegating =
+          fullConfig.delegation &&
+          delegationUnsupported(target.engine, failoverConfig(fullConfig as SessionConfig, target));
+        if (delegating) throw new CapabilityUnsupportedError(`fallbackEngines: ${label}: ${delegating}`);
+      }
+      // The worktree is one its engine made: another engine would work outside it.
+      if (fullConfig.worktree && normalizeFallbackEngines(fullConfig.fallbackEngines).length) {
+        throw new Error("fallbackEngines and worktree cannot be combined: the worktree is the engine's own");
+      }
+    }
+
+    normalizeWorkspaceLock(fullConfig.workspaceLock);
+    normalizeWorkspaceWait(fullConfig.workspaceLockTimeoutMs);
 
     // A session a run's mode started takes its messages through that run's forum: Claude Code's
     // own peer messages from other sessions on this machine are refused unless the mode said otherwise.
@@ -1501,7 +1789,18 @@ export class SessionManager {
         }
       }
     }
-    const session = this._createSession(engine, fullConfig);
+    // Read and compiled once here, so a schema that cannot be used fails the start, not every send.
+    // The engine is given the schema itself: one named by its file's path is read here.
+    const schema =
+      fullConfig.jsonSchema === undefined ? undefined : loadJsonSchema(fullConfig.jsonSchema, fullConfig.cwd);
+    const forEngine = schema ? { ...fullConfig, jsonSchema: schema.text } : fullConfig;
+    // Only a delegating session awaits here (the endpoint starts on first use), as with accounts above.
+    const session = this._createSession(
+      engine,
+      fullConfig.delegation ? await this._withDelegateServer(name, forEngine) : forEngine,
+    );
+    const versionCommand = versionCommandOf(session, engine, fullConfig);
+    void noteEngineVersion(versionCommand, engine);
     // Refused before anything spawns: a session whose engine takes no commands
     // would send `/boost …` to the model as text.
     if (turnCommandOf(fullConfig) && session.commandStyle !== 'text' && !session.applyTurnCommand) {
@@ -1514,7 +1813,7 @@ export class SessionManager {
     session.on(SESSION_EVENT.LOG, (...args: unknown[]) => this.logger.info(`[Session:${name}]`, ...args));
 
     try {
-      await session.start();
+      await runInLineage(this._lineage(name, fullConfig), () => session.start());
     } catch (err) {
       this._circuitBreaker.recordFailure(engine);
       throw err;
@@ -1531,7 +1830,7 @@ export class SessionManager {
       this._savePids();
     }
 
-    const managed: ManagedSession = {
+    const fresh: ManagedSession = {
       session,
       config: fullConfig,
       created: persisted?.originalCreated || new Date().toISOString(),
@@ -1540,7 +1839,10 @@ export class SessionManager {
       claudeSessionId: this._sessionResumeId(engine, session),
       skipPersistence: skipPersist,
       ...(account ? { account: account.name } : {}),
+      ...(versionCommand ? { versionCommand } : {}),
+      ...(fullConfig.fallbackEngines?.length ? { failover: this._failoverStateOf(fullConfig, persisted) } : {}),
     };
+    const managed = adopt ? adopt(fresh) : fresh;
 
     release();
     this.sessions.set(name, managed);
@@ -1555,6 +1857,16 @@ export class SessionManager {
       }
     }
 
+    // The executor starts with the session, so a missing engine or model fails the start.
+    if (fullConfig.executor) {
+      try {
+        await this._executorSession(name, managed);
+      } catch (err) {
+        await this.stopSession(name, { keepPersisted: true }).catch(() => undefined);
+        throw err;
+      }
+    }
+
     // Persist registry after session is live (skip for ephemeral sessions
     // like the openai-compat bridge that set skipPersistence: true)
     if (!skipPersist) {
@@ -1565,7 +1877,20 @@ export class SessionManager {
   }
 
   async sendMessage(name: string, message: string, options: SendOptions = {}): Promise<SendResult> {
-    return this._sendTurn(name, message, options);
+    return this._sendOrOrchestrate(name, message, options);
+  }
+
+  /** A send, through the session's executor when it is orchestrated (a plan-only send never is). */
+  private _sendOrOrchestrate(
+    name: string,
+    message: string,
+    options: SendOptions,
+    onDispatch?: () => void,
+    replyTo?: string,
+  ): Promise<SendResult> {
+    const managed = this._getSession(name);
+    if (managed.config.executor && !options.plan) return this._orchestrate(name, message, options, onDispatch, replyTo);
+    return this._sendTurn(name, message, options, onDispatch, replyTo);
   }
 
   /**
@@ -1579,9 +1904,11 @@ export class SessionManager {
     options: SendOptions,
     onDispatch?: () => void,
     replyTo?: string,
+    internal: { record?: boolean; continues?: string; handoff?: Transcript } = {},
   ): Promise<SendResult> {
     const managed = this._getSession(name);
     const releaseChain = await this._acquireSendChain(name, managed);
+    let workspaceHold: WorkspaceHold | undefined;
 
     try {
       managed.lastActivity = Date.now();
@@ -1590,10 +1917,7 @@ export class SessionManager {
       // --max-budget-usd (an in-CLI stop is cheaper than an after-the-fact one),
       // but every other engine ignores that flag, so this gate is what actually
       // makes `maxBudgetUsd` mean something on codex/cursor/agy/opencode/custom.
-      checkBudget(this._spentUsd(managed), managed.config.maxBudgetUsd, {
-        session: name,
-        engine: managed.config.engine || 'claude',
-      });
+      this._checkBudgets(name, managed);
 
       // A model for this turn only, refused before anything runs on an engine that
       // cannot take one per send, as images are: an answer from the session's own
@@ -1609,7 +1933,11 @@ export class SessionManager {
               'switch the session with session_switch_model instead',
           );
         }
-        sendModel = this._resolveModel(options.model.trim(), managed.config.modelOverrides);
+        // An ACP agent names its own models (`default`, `opus`, `gpt-5.4[reasoning=medium]`): no registry aliases.
+        sendModel =
+          managed.config.engine === 'acp'
+            ? (managed.config.modelOverrides?.[options.model.trim()] ?? options.model.trim())
+            : this._resolveModel(options.model.trim(), managed.config.modelOverrides);
       }
 
       // Compact before the send rather than after the previous reply, so the
@@ -1642,15 +1970,23 @@ export class SessionManager {
       };
 
       if (options.effort) sendOpts.effort = options.effort;
-      if (options.plan) sendOpts.plan = true;
       if (sendModel) sendOpts.model = sendModel;
+      // `jsonSchema`: a reply to a message is read for the value it carries (structured-output.ts).
+      // A command, a plan and an orchestrated session's inner turns answer in other shapes.
+      const schema =
+        managed.config.jsonSchema !== undefined &&
+        !options.plan &&
+        internal.record !== false &&
+        !message.trimStart().startsWith('/')
+          ? loadJsonSchema(managed.config.jsonSchema, managed.cwd)
+          : undefined;
       if (options.images !== undefined) {
         // Refused, not dropped: a turn about a screenshot answered without it
         // reads as an answer.
         const engine = managed.config.engine ?? 'claude';
         if (!IMAGE_ENGINES.has(engine)) {
           throw new Error(
-            `Session '${name}' runs on ${engine}, which cannot take images; claude, codex, codex-app, grok, opencode and cursor can`,
+            `Session '${name}' runs on ${engine}, which cannot take images; claude, codex, codex-app, grok, opencode, cursor and an a2a agent whose card takes them can`,
           );
         }
         sendOpts.images = validateImagePaths(options.images, [
@@ -1659,6 +1995,15 @@ export class SessionManager {
           os.tmpdir(),
         ]);
       }
+
+      // A writing turn waits for its workspace's turn, after the session's own sends.
+      workspaceHold = await this._holdWorkspace(
+        name,
+        managed,
+        'turn',
+        turnWritesWorkspace(managed.config, { plan: options.plan }),
+      );
+      const waited = workspaceHold?.waitedMs ? { workspaceWaitMs: workspaceHold.waitedMs } : {};
 
       // A plain session answers a message by writing a `<new-forum-post>` block: it goes back to
       // the sender, as the block is completed and from the whole reply.
@@ -1678,8 +2023,12 @@ export class SessionManager {
             this.logger.warn?.(`sendMessage stream callback threw: ${(err as Error).message}`);
           }
         };
+        // Each message's text on a paragraph of its own once joined: after a tool call, and,
+        // for a turn that continues an earlier one in the same stream, after that one's text.
+        const joiner = new TextJoiner(internal.continues);
         sendOpts.callbacks = {
-          onText: (text: string) => {
+          onText: (raw: string) => {
+            const text = joiner.text(raw);
             safe(() => options.onChunk?.(text));
             safe(() => options.onEvent?.({ type: 'text', result: text } as StreamEvent));
             if (relay) {
@@ -1688,11 +2037,15 @@ export class SessionManager {
               if (/<\/new-forum-post>/i.test(streamed.slice(-(text.length + 17)))) safe(() => relay.take(streamed));
             }
           },
+          // `type` last: an engine's own event has a `type` of its own (Codex `item.completed`,
+          // Grok `tool_call`), which would otherwise replace the one that says what this is.
           onToolUse: (event: unknown) => {
-            safe(() => options.onEvent?.({ type: 'tool_use', ...(event as object) } as StreamEvent));
+            joiner.boundary();
+            safe(() => options.onEvent?.({ ...(event as object), type: 'tool_use' } as StreamEvent));
           },
           onToolResult: (event: unknown) => {
-            safe(() => options.onEvent?.({ type: 'tool_result', ...(event as object) } as StreamEvent));
+            joiner.boundary();
+            safe(() => options.onEvent?.({ ...(event as object), type: 'tool_result' } as StreamEvent));
           },
         };
       }
@@ -1702,37 +2055,120 @@ export class SessionManager {
       // openai-compat, MCP, CLI), so a single hook covers all of them.
       const ledgerBefore = this._statsSnapshot(managed);
       managed.ledgerMark = ledgerBefore;
-      const startedAt = Date.now();
+      let startedAt = Date.now();
       let turnError: string | undefined;
       let localCommand = false;
+      const dims = {
+        nodeKind: options.nodeKind,
+        taskKind: options.taskKind,
+        ...(sendModel ? { model: sendModel } : {}),
+      };
+      // The engines this send moved to on usage limits, and what the turns they refused spent.
+      const moves = {
+        tried: new Set<number>(),
+        records: [] as FailoverRecord[],
+        tokensIn: 0,
+        tokensOut: 0,
+        costUsd: 0,
+      };
 
       try {
         // A session handed off from another engine carries that conversation in
         // front of its first message; after that the engine holds it itself.
-        let outgoing = managed.pendingHandoff ? `${managed.pendingHandoff}\n\n${message}` : message;
-        // The session's turn command takes every message, except one that is itself a command.
-        const turnCommand = turnCommandOf(managed.config);
-        if (turnCommand && !message.trimStart().startsWith('/')) {
-          outgoing = managed.session.applyTurnCommand
-            ? managed.session.applyTurnCommand(turnCommand, outgoing)
-            : `/${turnCommand} ${outgoing}`;
-        }
+        const compose = (): string => {
+          // An engine whose sends take no `plan` is asked for a plan in the message. Decided
+          // for the engine the turn goes to now: a move to another engine may change it.
+          const planInMessage = !!options.plan && !managed.session.planPerSend;
+          if (options.plan && !planInMessage) sendOpts.plan = true;
+          else delete sendOpts.plan;
+          let body = planInMessage ? withPlanInstruction(message) : message;
+          if (schema && !managed.session.nativeJsonSchema) body = withSchemaInstruction(body, schema.text);
+          let outgoing = managed.pendingHandoff ? `${managed.pendingHandoff}\n\n${body}` : body;
+          // The session's turn command takes every message, except one that is itself a command.
+          const turnCommand = turnCommandOf(managed.config);
+          if (turnCommand && !message.trimStart().startsWith('/')) {
+            outgoing = managed.session.applyTurnCommand
+              ? managed.session.applyTurnCommand(turnCommand, outgoing)
+              : `/${turnCommand} ${outgoing}`;
+          }
+          return outgoing;
+        };
         onDispatch?.();
-        let result = await managed.session.send(outgoing, sendOpts);
-        // An account that refused the turn: continue the conversation under the next
-        // account in the rotation and send the turn again, at most once per account.
-        for (let tries = this._rotationSize(); tries > 0; tries--) {
-          if (!(await this._rotateAfterTurn(name, managed))) break;
-          result = await managed.session.send(outgoing, sendOpts);
+        const lineage = this._lineage(name);
+        let result!: Awaited<ReturnType<ISession['send']>>;
+        // A turn refused on a usage limit goes on on the session's next engine and is
+        // sent again there, at most once per engine (`fallbackEngines`, `_failOver`).
+        for (;;) {
+          const outgoing = compose();
+          let limit: UsageLimit | undefined;
+          let refusal: { error: unknown } | undefined;
+          try {
+            result = await runInLineage(lineage, () => managed.session.send(outgoing, sendOpts));
+            // An account that refused the turn: continue the conversation under the next
+            // account in the rotation and send the turn again, at most once per account.
+            for (let tries = this._rotationSize(); tries > 0; tries--) {
+              if (!(await this._rotateAfterTurn(name, managed))) break;
+              result = await runInLineage(lineage, () => managed.session.send(outgoing, sendOpts));
+            }
+            limit = this._turnLimit(managed, { result }, startedAt);
+          } catch (err) {
+            limit = this._turnLimit(managed, { error: err }, startedAt);
+            if (!limit) throw err;
+            refusal = { error: err };
+          }
+          const moved =
+            !!limit &&
+            (await this._failOver(name, managed, limit, {
+              startedAt,
+              parent: options.parentRunId,
+              dims,
+              moves,
+              images: sendOpts.images !== undefined,
+              handoff: internal.handoff,
+            }));
+          if (!moved) {
+            if (refusal) throw refusal.error;
+            break;
+          }
+          // A model named for this send is the old engine's; the engine moved to runs its own.
+          delete sendOpts.model;
+          // The engine moved to may write where the one left did not (a plan send it takes
+          // as an instruction): the re-sent turn then waits for the workspace and holds it.
+          if (!workspaceHold && turnWritesWorkspace(managed.config, { plan: options.plan })) {
+            workspaceHold = await this._holdWorkspace(name, managed, 'turn', true);
+          }
+          startedAt = Date.now();
+        }
+        // A reply that does not carry a conforming value is sent back once, in this send.
+        let structured: StructuredOutcome | undefined;
+        if (schema && 'text' in result && !result.localCommand) {
+          structured = await settleStructuredOutput(
+            result,
+            schema,
+            async (retry) => {
+              const r = await runInLineage(lineage, () => managed.session.send(retry, sendOpts));
+              return 'text' in r ? r : { text: '', event: { type: 'result' } };
+            },
+            // The retry is a turn: it runs only under the spend cap.
+            () => {
+              try {
+                this._checkBudgets(name, managed);
+                return undefined;
+              } catch (err) {
+                return (err as Error).message;
+              }
+            },
+          );
+          result = structured.result;
         }
         const after = this._statsSnapshot(managed);
         // From the mark, not from `ledgerBefore`: a turn the engine started and
         // finished while this one waited has its own row, and is not this send's.
         const base = managed.ledgerMark ?? ledgerBefore;
         const usage = {
-          tokensIn: Math.max(0, after.tokensIn - base.tokensIn),
-          tokensOut: Math.max(0, after.tokensOut - base.tokensOut),
-          costUsd: Math.max(0, after.costUsd - base.costUsd),
+          tokensIn: Math.max(0, after.tokensIn - base.tokensIn) + moves.tokensIn,
+          tokensOut: Math.max(0, after.tokensOut - base.tokensOut) + moves.tokensOut,
+          costUsd: Math.max(0, after.costUsd - base.costUsd) + moves.costUsd,
         };
 
         // Update the resume-capable session ID if available (skip disk persist
@@ -1778,7 +2214,10 @@ export class SessionManager {
           // An info command the engine answered itself is not a turn: no ledger
           // row, and nothing a handoff should carry as conversation.
           localCommand = result.localCommand === true;
-          if (!localCommand) {
+          // An orchestrated send records the user's message and the final answer itself.
+          if (!localCommand && internal.record === false) {
+            if (!turnError) managed.pendingHandoff = undefined;
+          } else if (!localCommand) {
             // The record holds what the caller said, never the replayed history in
             // front of it — a second handoff would otherwise nest one inside the other.
             managed.transcript ??= newTranscript();
@@ -1788,8 +2227,10 @@ export class SessionManager {
               managed.pendingHandoff = undefined;
             }
           }
+          const value = structured?.structuredOutput;
           return {
-            output: result.text,
+            // A value the engine reported beside an empty reply (`structured_output`) is the answer.
+            output: result.text || (value !== undefined ? JSON.stringify(value) : ''),
             sessionId: this._managedResumeId(managed),
             error: turnError,
             events: [],
@@ -1797,14 +2238,28 @@ export class SessionManager {
             ...(permissionDenials.length ? { permissionDenials } : {}),
             ...(images.length ? { images } : {}),
             ...(localCommand ? { localCommand: true as const } : {}),
+            ...(value !== undefined ? { structuredOutput: value } : {}),
+            ...(structured?.structuredOutputError ? { structuredOutputError: structured.structuredOutputError } : {}),
+            ...(moves.records.length ? { failovers: moves.records } : {}),
+            ...waited,
           };
         }
 
-        return { output: '', sessionId: this._managedResumeId(managed), events: [], usage };
+        return {
+          output: '',
+          sessionId: this._managedResumeId(managed),
+          events: [],
+          usage,
+          ...(moves.records.length ? { failovers: moves.records } : {}),
+          ...waited,
+        };
       } catch (err) {
         turnError = (err as Error).message;
         throw err;
       } finally {
+        // Started with the session; a row waits for it only on a first turn quicker than `--version`.
+        const versionRead = pendingEngineVersion(managed.versionCommand);
+        if (versionRead) await versionRead;
         if (localCommand) managed.ledgerMark = this._statsSnapshot(managed);
         else {
           this._recordRunTurn(
@@ -1814,16 +2269,534 @@ export class SessionManager {
             startedAt,
             turnError,
             options.parentRunId,
-            {
-              nodeKind: options.nodeKind,
-              taskKind: options.taskKind,
-              ...(sendModel ? { model: sendModel } : {}),
-            },
+            moves.records.length ? { nodeKind: options.nodeKind, taskKind: options.taskKind } : dims,
           );
         }
       }
     } finally {
+      if (workspaceHold) this._releaseWhenIdle(managed, workspaceHold);
       releaseChain();
+    }
+  }
+
+  /**
+   * The executor session of an orchestrated session, started — or started
+   * again, after a stop or an idle timeout — when it is not running.
+   */
+  private async _executorSession(name: string, managed: ManagedSession): Promise<ManagedSession> {
+    const spec = managed.config.executor as ExecutorSpec;
+    const child = executorSessionName(name);
+    const running = this.sessions.get(child);
+    if (running) {
+      if (running.config.executorOf !== name) {
+        throw new Error(`a session named '${child}' exists and is not the executor of '${name}'`);
+      }
+      return running;
+    }
+    await this.startSession({
+      name: child,
+      engine: spec.engine,
+      cwd: managed.cwd,
+      ...(managed.config.addDir?.length ? { addDir: managed.config.addDir } : {}),
+      ...(managed.config.mcpServers ? { mcpServers: managed.config.mcpServers } : {}),
+      ...(spec.model ? { model: spec.model } : {}),
+      ...(spec.effort ? { effort: spec.effort } : {}),
+      ...(spec.permissionMode ? { permissionMode: spec.permissionMode } : {}),
+      ...(spec.sandboxMode ? { sandboxMode: spec.sandboxMode } : {}),
+      ...(spec.turnCommand ? { turnCommand: spec.turnCommand } : {}),
+      ...(spec.acpAgent ? { acpAgent: spec.acpAgent } : {}),
+      ...(spec.a2aAgent ? { a2aAgent: spec.a2aAgent } : {}),
+      ...(spec.customEngine ? { customEngine: spec.customEngine } : {}),
+      ...(spec.fallbackEngines?.length ? { fallbackEngines: spec.fallbackEngines } : {}),
+      ...(managed.skipPersistence ? { noSessionPersistence: true } : {}),
+      ...(managed.config.ownerRunId ? { ownerRunId: managed.config.ownerRunId } : {}),
+      ...(managed.config.workspaceLock ? { workspaceLock: managed.config.workspaceLock } : {}),
+      ...(managed.config.workspaceLockTimeoutMs
+        ? { workspaceLockTimeoutMs: managed.config.workspaceLockTimeoutMs }
+        : {}),
+      executorOf: name,
+    });
+    return this._getSession(child);
+  }
+
+  // ─── Delegation ────────────────────────────────────────────────────────────
+
+  /**
+   * The session's config as its engine gets it: its MCP servers with the
+   * delegation tools' server added, which reaches the delegation endpoint with
+   * this session's token. The token and the server stay off the session's own
+   * config, so neither is persisted nor handed to an executor or a child.
+   */
+  private async _withDelegateServer(name: string, config: SessionConfig): Promise<SessionConfig> {
+    this._delegation ??= new DelegationEndpoint((parent, tool, args) => this._delegateCall(parent, tool, args));
+    const url = await this._delegation.url();
+    const launch = delegateMcpLaunch();
+    const readOnly = readsOnly(config);
+    return {
+      ...config,
+      mcpServers: {
+        ...config.mcpServers,
+        [DELEGATE_SERVER]: {
+          command: launch.command,
+          args: launch.args,
+          env: {
+            CLAWO_DELEGATE_URL: url,
+            CLAWO_DELEGATE_TOKEN: this._delegation.token(name),
+            ...(readOnly ? { [DELEGATE_READ_ONLY_ENV]: '1' } : {}),
+          },
+        },
+      },
+    };
+  }
+
+  /** One delegate tool call of the session `parent`'s agent (the endpoint has checked its token). */
+  private async _delegateCall(
+    parent: string,
+    tool: DelegateToolName,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const managed = this.sessions.get(parent);
+    const spec = managed?.config.delegation;
+    if (!managed || !spec || typeof spec !== 'object') throw new Error(`session '${parent}' does not delegate`);
+    const wait = waitSecondsOf(args.waitSeconds);
+    switch (tool) {
+      case 'delegate':
+        return this._delegate(parent, managed, spec, args, wait);
+      case 'delegate_wait':
+        return this._delegateOutcome(parent, this._findDelegate(parent, args.name), wait);
+      case 'delegate_send': {
+        const child = this._findDelegate(parent, args.name);
+        if (typeof args.message !== 'string' || !args.message.trim()) throw new Error('message must say the next task');
+        return this._delegateSend(parent, child, args.message, wait);
+      }
+      case 'delegate_list':
+        return { ok: true, agents: this._delegatesOf(parent).map((child) => this._delegateInfo(parent, child)) };
+      case 'delegate_stop': {
+        const child = this._findDelegate(parent, args.name);
+        const info = this._delegateInfo(parent, child);
+        await this.stopSession(child);
+        return { ok: true, agent: info.agent, session: child, stopped: true, costUsd: info.costUsd };
+      }
+    }
+    throw new Error(`no tool ${String(tool)}`);
+  }
+
+  /** `delegate`: a child started on the engine the agent named, or one it named before, given the task. */
+  private async _delegate(
+    parent: string,
+    managed: ManagedSession,
+    spec: DelegationSpec,
+    args: Record<string, unknown>,
+    wait: number,
+  ): Promise<Record<string, unknown>> {
+    if (typeof args.task !== 'string' || !args.task.trim()) throw new Error('task must say what the agent should do');
+    const given = typeof args.name === 'string' && args.name.trim() ? args.name : undefined;
+    // An agent it already has, by that name: the task goes to it.
+    const existing = given
+      ? this._delegatesOf(parent).find((c) => c === childSessionName(parent, 0, given))
+      : undefined;
+    if (existing) return this._delegateSend(parent, existing, args.task, wait);
+
+    const target = delegateTarget(args.engine);
+    if (!engineAllowed(target, spec.engines)) {
+      throw new Error(`session '${parent}' delegates only to ${spec.engines!.join(', ')}`);
+    }
+    // Counted with the children still starting: delegate calls run concurrently.
+    const live = this._delegatesOf(parent).length + (managed.delegatesStarting ?? 0);
+    const maxChildren = spec.maxChildren ?? DEFAULT_DELEGATION_CHILDREN;
+    if (live >= maxChildren) {
+      throw new Error(`'${parent}' has ${live} agents, as many as it may have at a time; stop one with delegate_stop`);
+    }
+    const depth = this._delegationDepth(parent) + 1;
+    const maxDepth = spec.maxDepth ?? DEFAULT_DELEGATION_DEPTH;
+    if (depth > maxDepth) throw new Error(`delegation goes ${maxDepth} levels deep, and '${parent}' is at the last`);
+    // Refused before anything starts, like a send: the children's spend counts against this session's cap.
+    this._checkBudgets(parent, managed);
+
+    managed.delegateCount = (managed.delegateCount ?? 0) + 1;
+    const child = childSessionName(parent, managed.delegateCount, given);
+    if (this.sessions.has(child)) throw new Error(`a session named '${child}' exists; give the agent another name`);
+    const cfg = managed.config;
+    // The child works as the session does: in its directory, and read-only when it is.
+    const readOnly = readsOnly(cfg);
+    const childConfig: Partial<SessionConfig> & { name: string } = {
+      name: child,
+      engine: target.engine,
+      ...(target.model ? { model: target.model } : {}),
+      ...(target.effort ? { effort: target.effort } : {}),
+      ...(target.acpAgent ? { acpAgent: target.acpAgent } : {}),
+      ...(target.customEngine ? { customEngine: target.customEngine } : {}),
+      ...(target.a2aAgent ? { a2aAgent: target.a2aAgent } : {}),
+      cwd: managed.cwd,
+      ...(cfg.addDir?.length ? { addDir: cfg.addDir } : {}),
+      ...(!readOnly && cfg.sandboxMode ? { sandboxMode: cfg.sandboxMode } : {}),
+      // A permission mode is an engine's own word; it carries to a child on the same engine.
+      ...(cfg.permissionMode && target.engine === this._engineOf(managed)
+        ? { permissionMode: cfg.permissionMode }
+        : {}),
+      ...(readOnly ? readOnlyOn(target.engine) : {}),
+      ...(cfg.ownerRunId ? { ownerRunId: cfg.ownerRunId } : {}),
+      ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
+      ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),
+      noSessionPersistence: true,
+      delegatedBy: parent,
+    };
+    // The root's limits hold for the whole tree. The last level gets no tools, nor does
+    // a child whose engine could not run them (no MCP servers, a read-only Cursor or
+    // OpenCode session): it works on its own.
+    if (depth < maxDepth && !delegationUnsupported(target.engine, childConfig)) childConfig.delegation = spec;
+
+    // A tool call is answered within what its engine waits for it: the child's start comes off the wait.
+    const startedAt = Date.now();
+    const interrupts = managed.interrupts ?? 0;
+    managed.delegatesStarting = (managed.delegatesStarting ?? 0) + 1;
+    try {
+      await this.startSession(childConfig);
+    } finally {
+      managed.delegatesStarting -= 1;
+    }
+    // Stopped or interrupted while the child started: the child does not get the task.
+    if (this.sessions.get(parent) !== managed || (managed.interrupts ?? 0) !== interrupts) {
+      const stopped = this.sessions.get(parent) !== managed;
+      await this.stopSession(child).catch(() => undefined);
+      throw new Error(`'${parent}' was ${stopped ? 'stopped' : 'interrupted'} while the agent started`);
+    }
+    const left = Math.max(0, wait - (Date.now() - startedAt) / 1000);
+    return this._delegateSend(parent, child, args.task, left);
+  }
+
+  /** A task given to the child `child`, answered with its reply, or `running` after `wait` seconds. */
+  private async _delegateSend(
+    parent: string,
+    child: string,
+    message: string,
+    wait: number,
+  ): Promise<Record<string, unknown>> {
+    const managed = this._getSession(child);
+    if (managed.delegateTask && !managed.delegateTask.done) {
+      throw new Error(`'${this._delegateInfo(parent, child).agent}' is still on its task; delegate_wait for it`);
+    }
+    const startedAt = Date.now();
+    const task: DelegateTask = { startedAt, promise: Promise.resolve() };
+    task.promise = this.sendMessage(child, message).then(
+      (r) => {
+        task.done = {
+          ok: !r.error,
+          output: r.output ?? '',
+          ...(r.error ? { error: r.error } : {}),
+          durationMs: Date.now() - startedAt,
+        };
+      },
+      (err: Error) => {
+        task.done = { ok: false, output: '', error: err.message, durationMs: Date.now() - startedAt };
+      },
+    );
+    managed.delegateTask = task;
+    return this._delegateOutcome(parent, child, wait);
+  }
+
+  /** The child's task as a tool call answers it, after waiting up to `wait` seconds for it to end. */
+  private async _delegateOutcome(parent: string, child: string, wait: number): Promise<Record<string, unknown>> {
+    const task = this.sessions.get(child)?.delegateTask;
+    if (task && !task.done && wait > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([task.promise, new Promise<void>((resolve) => (timer = setTimeout(resolve, wait * 1000)))]);
+      clearTimeout(timer);
+    }
+    const info = this._delegateInfo(parent, child);
+    if (!task?.done) {
+      return task
+        ? { ok: true, ...info, runningSeconds: Math.round((Date.now() - task.startedAt) / 1000) }
+        : { ok: true, ...info };
+    }
+    const reply =
+      task.done.output.length > DELEGATE_REPLY_CHARS
+        ? `${task.done.output.slice(0, DELEGATE_REPLY_CHARS)}\n[… cut; the rest is in the agent's conversation]`
+        : task.done.output;
+    return {
+      ok: task.done.ok,
+      ...info,
+      reply,
+      ...(task.done.error ? { error: task.done.error } : {}),
+      durationMs: task.done.durationMs,
+    };
+  }
+
+  /** The live sessions `parent`'s agent delegated to. */
+  private _delegatesOf(parent: string): string[] {
+    return [...this.sessions].filter(([, m]) => m.config.delegatedBy === parent).map(([name]) => name);
+  }
+
+  /** A child of `parent`, as the agent names it: the name `delegate` gave back, or its session. */
+  private _findDelegate(parent: string, raw: unknown): string {
+    if (typeof raw !== 'string' || !raw.trim()) throw new Error('name must name an agent this session delegated to');
+    const children = this._delegatesOf(parent);
+    const found = children.find((c) => c === raw.trim() || c === childSessionName(parent, 0, raw));
+    if (!found) {
+      throw new Error(
+        `'${raw}' is not an agent of this session${children.length ? `; its agents: ${children.map((c) => this._delegateInfo(parent, c).agent).join(', ')}` : ''}`,
+      );
+    }
+    return found;
+  }
+
+  /** How a tool call describes a child: its name to the agent, session, engine, model, state and spend. */
+  private _delegateInfo(
+    parent: string,
+    child: string,
+  ): { agent: string; session: string; engine: EngineType; model?: string; status: string; costUsd: number } {
+    const m = this._getSession(child);
+    const task = m.delegateTask;
+    const model = m.config.resolvedModel || m.config.model || this._reportedModel(m);
+    return {
+      agent: child.startsWith(`${parent}-`) ? child.slice(parent.length + 1) : child,
+      session: child,
+      engine: this._engineOf(m),
+      ...(model ? { model } : {}),
+      status: !task ? 'idle' : !task.done ? 'running' : task.done.ok ? 'done' : 'failed',
+      costUsd: Math.round(this._treeSpentUsd(child, m) * 10000) / 10000,
+    };
+  }
+
+  /** How many delegations down the session is: 0 for a session no one delegated to. */
+  private _delegationDepth(name: string): number {
+    let depth = 0;
+    let at = this.sessions.get(name)?.config.delegatedBy;
+    while (at !== undefined && depth < 16) {
+      depth++;
+      at = this.sessions.get(at)?.config.delegatedBy;
+    }
+    return depth;
+  }
+
+  /** The session's spend cap, held to what the planner, its executor and their delegates have spent together. */
+  private _checkOrchestrationBudget(name: string, managed: ManagedSession): void {
+    this._checkBudgets(name, managed);
+  }
+
+  /**
+   * The spend caps a turn of the session is held to: its own `maxBudgetUsd`,
+   * and that of every session it works for (an orchestrated session, for its
+   * executor; a delegating session, for its children), each over what that
+   * session and everything working for it have spent.
+   */
+  private _checkBudgets(name: string, managed: ManagedSession): void {
+    let at: string | undefined = name;
+    let m: ManagedSession | undefined = managed;
+    for (let hops = 0; at !== undefined && m && hops < 16; hops++) {
+      if (m.config.maxBudgetUsd !== undefined) {
+        checkBudget(this._treeSpentUsd(at, m), m.config.maxBudgetUsd, {
+          session: at,
+          engine: m.config.engine || 'claude',
+        });
+      }
+      at = m.config.executorOf ?? m.config.delegatedBy;
+      m = at === undefined ? undefined : this.sessions.get(at);
+    }
+  }
+
+  /**
+   * What a session and the sessions working for it have spent: its executor,
+   * the children its agent delegated to, theirs, and the children it stopped.
+   */
+  private _treeSpentUsd(name: string, managed: ManagedSession, depth = 0): number {
+    let total = this._spentUsd(managed) + (managed.retiredWorkersUsd ?? 0);
+    if (depth >= 16) return total;
+    for (const [child, m] of this.sessions) {
+      if (m.config.executorOf === name || m.config.delegatedBy === name) {
+        total += this._treeSpentUsd(child, m, depth + 1);
+      }
+    }
+    return total;
+  }
+
+  /**
+   * A new session's failover ring: from the engine it starts on, or, resumed by
+   * name after a move, from the engine it first started on, placed at the one it
+   * runs on now.
+   */
+  private _failoverStateOf(config: SessionConfig, persisted: PersistedSession | undefined): FailoverState {
+    // Only a resume of the session as it was: started on another engine, it is a new ring.
+    if (persisted?.failoverPrimary && (persisted.engine ?? 'claude') === config.engine) {
+      try {
+        return newFailoverState(config, normalizeFallbackTarget(persisted.failoverPrimary));
+      } catch {
+        // An entry this version cannot read starts the ring afresh.
+      }
+    }
+    return newFailoverState(config);
+  }
+
+  /**
+   * A session that worked for another (an executor, a delegate) is leaving: what
+   * it and its own workers spent stays on the session it worked for, for that
+   * session's cap.
+   */
+  private _retireWorker(name: string, managed: ManagedSession): void {
+    const owner = managed.config.executorOf ?? managed.config.delegatedBy;
+    const parent = owner === undefined ? undefined : this.sessions.get(owner);
+    if (parent) parent.retiredWorkersUsd = (parent.retiredWorkersUsd ?? 0) + this._treeSpentUsd(name, managed);
+  }
+
+  /**
+   * Whether the session, or a session working for it, is doing something: a
+   * send in flight or queued, an orchestrated send between its steps, a
+   * delegated task running, a delegate call starting a child.
+   */
+  private _busy(name: string, managed: ManagedSession, depth = 0): boolean {
+    if (managed.sendChain || managed.orchestration || managed.delegatesStarting) return true;
+    if (managed.delegateTask && !managed.delegateTask.done) return true;
+    if (depth >= 16) return false;
+    for (const [child, m] of this.sessions) {
+      if ((m.config.executorOf === name || m.config.delegatedBy === name) && this._busy(child, m, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * An orchestrated send (`executor`). The planner answers, or hands out tasks
+   * in `<executor-task>` blocks; each runs on the executor session, one after
+   * another, and their reports go back to the planner, which checks the work —
+   * for up to `maxRounds` rounds of tasks. The conversation record keeps the
+   * user's message and the final answer; every turn has its own ledger row, on
+   * the session that ran it.
+   */
+  private async _orchestrate(
+    name: string,
+    message: string,
+    options: SendOptions,
+    onDispatch?: () => void,
+    replyTo?: string,
+  ): Promise<SendResult> {
+    const managed = this._getSession(name);
+    const prior = managed.orchestrateChain ?? Promise.resolve();
+    let releaseLink!: () => void;
+    const link = new Promise<void>((resolve) => {
+      releaseLink = resolve;
+    });
+    const chained = prior.then(
+      () => link,
+      () => link,
+    );
+    managed.orchestrateChain = chained;
+    await prior.catch(() => undefined);
+
+    const spec = managed.config.executor as ExecutorSpec;
+    const maxRounds = spec.maxRounds ?? DEFAULT_EXECUTOR_ROUNDS;
+    const executorName = executorSessionName(name);
+    const state: { stage: 'planner' | 'executor'; aborted: boolean } = { stage: 'planner', aborted: false };
+    managed.orchestration = state;
+    const total = { tokensIn: 0, tokensOut: 0, costUsd: 0 };
+    const add = (r: SendResult): void => {
+      total.tokensIn += r.usage?.tokensIn ?? 0;
+      total.tokensOut += r.usage?.tokensOut ?? 0;
+      total.costUsd += r.usage?.costUsd ?? 0;
+    };
+    // A report is a follow-up turn: what the caller asked of the turn, without what was only for the first.
+    const followUp: SendOptions = {
+      ...(options.timeout ? { timeout: options.timeout } : {}),
+      ...(options.effort ? { effort: options.effort } : {}),
+      ...(options.model ? { model: options.model } : {}),
+      ...(options.parentRunId ? { parentRunId: options.parentRunId } : {}),
+      ...(options.nodeKind ? { nodeKind: options.nodeKind } : {}),
+      ...(options.taskKind ? { taskKind: options.taskKind } : {}),
+      ...(options.onChunk ? { onChunk: options.onChunk } : {}),
+      ...(options.onEvent ? { onEvent: options.onEvent } : {}),
+    };
+    const onEvent = options.onEvent;
+    const executorOptions: SendOptions = {
+      ...(options.timeout ? { timeout: options.timeout } : {}),
+      ...(options.parentRunId ? { parentRunId: options.parentRunId } : {}),
+      ...(options.nodeKind ? { nodeKind: options.nodeKind } : {}),
+      ...(options.taskKind ? { taskKind: options.taskKind } : {}),
+      ...(onEvent ? { onEvent: (e: StreamEvent) => onEvent({ ...e, source: 'executor' }) } : {}),
+    };
+    const tasks: ExecutorOutcome[] = [];
+    let rounds = 0;
+    let stopped = false;
+    // The conversation with this send's rounds in it so far: what the planner carries
+    // to another engine if one of its turns here hits a usage limit (`fallbackEngines`).
+    const live = cloneTranscript(managed.transcript ?? newTranscript());
+    let workspaceHold: WorkspaceHold | undefined;
+    try {
+      // One turn of the workspace for the whole send: the executor's tasks and the
+      // planner's checks of them, with no other writer between them.
+      workspaceHold = await this._holdWorkspace(
+        name,
+        managed,
+        'orchestration',
+        this._orchestrationWrites(managed, spec, executorName),
+      );
+      let reply = await this._sendTurn(name, plannerMessage(message, spec, managed.cwd), options, onDispatch, replyTo, {
+        record: false,
+      });
+      add(reply);
+      recordExchange(live, 'user', message);
+      recordExchange(live, 'assistant', reply.output);
+      while (!reply.error && !state.aborted) {
+        const pending = executorTasks(reply.output);
+        if (!pending.length) break;
+        if (rounds >= maxRounds) {
+          stopped = true;
+          break;
+        }
+        rounds++;
+        const outcomes: ExecutorOutcome[] = [];
+        for (const task of pending) {
+          if (state.aborted) break;
+          this._checkOrchestrationBudget(name, managed);
+          await this._executorSession(name, managed);
+          // An interrupt that came while the executor (re)started stops the send here, before the task.
+          if (state.aborted) break;
+          state.stage = 'executor';
+          try {
+            const done = await this._sendTurn(executorName, task, executorOptions);
+            add(done);
+            outcomes.push({ task, ok: !done.error, output: done.output, ...(done.error ? { error: done.error } : {}) });
+          } catch (err) {
+            outcomes.push({ task, ok: false, output: '', error: (err as Error).message });
+          } finally {
+            state.stage = 'planner';
+          }
+        }
+        tasks.push(...outcomes);
+        if (state.aborted || !outcomes.length) break;
+        this._checkOrchestrationBudget(name, managed);
+        const report = reportMessage(outcomes, { lastRound: rounds >= maxRounds, executor: executorName });
+        reply = await this._sendTurn(name, report, followUp, undefined, undefined, {
+          record: false,
+          continues: reply.output,
+          handoff: live,
+        });
+        add(reply);
+        recordExchange(live, 'user', report);
+        recordExchange(live, 'assistant', reply.output);
+      }
+      const answer = withoutTasks(reply.output);
+      if (!reply.error && !reply.localCommand) {
+        managed.transcript ??= newTranscript();
+        recordExchange(managed.transcript, 'user', message);
+        recordExchange(managed.transcript, 'assistant', answer);
+      }
+      return {
+        ...reply,
+        output: answer,
+        usage: {
+          tokensIn: total.tokensIn,
+          tokensOut: total.tokensOut,
+          costUsd: Math.round(total.costUsd * 1e6) / 1e6,
+        },
+        ...(state.aborted && !reply.error ? { error: 'interrupted' } : {}),
+        orchestration: { executor: executorName, rounds, tasks, ...(stopped ? { stoppedAtMaxRounds: true } : {}) },
+        ...(workspaceHold?.waitedMs ? { workspaceWaitMs: workspaceHold.waitedMs } : {}),
+      };
+    } finally {
+      workspaceHold?.release();
+      managed.orchestration = undefined;
+      releaseLink();
+      if (managed.orchestrateChain === chained) managed.orchestrateChain = undefined;
     }
   }
 
@@ -1845,11 +2818,12 @@ export class SessionManager {
     const link = new Promise<void>((resolve) => {
       resolveLink = resolve;
     });
-    managed.sendChain = prior.then(() => link).catch(() => link);
+    const tail = prior.then(() => link).catch(() => link);
+    managed.sendChain = tail;
     const release = () => {
       resolveLink();
-      // If this was the tail of the chain, clear it so memory doesn't grow.
-      if (managed.sendChain === link) managed.sendChain = undefined;
+      // The tail of the chain: nothing waits behind this send, and nothing is in flight.
+      if (managed.sendChain === tail) managed.sendChain = undefined;
     };
     try {
       await prior;
@@ -1876,6 +2850,99 @@ export class SessionManager {
     } finally {
       release();
     }
+  }
+
+  // ─── Workspace turns (src/workspace-lock.ts) ─────────────────────────────
+
+  /**
+   * The session's lineage, itself first: the session it works for (an
+   * executor's orchestrated session, or the session that delegated to it), that
+   * one's, and then the ancestry this process was started under. `config` is the session's own, before it is in
+   * the session map.
+   */
+  private _lineage(name: string, config?: SessionConfig): string[] {
+    const locks = this._workspaceLocks;
+    const chain: string[] = [];
+    let at: string | undefined = name;
+    let cfg: SessionConfig | undefined = config ?? this.sessions.get(name)?.config;
+    while (at !== undefined && chain.length < 16 && !chain.includes(locks.sessionId(at))) {
+      chain.push(locks.sessionId(at));
+      at = cfg?.executorOf ?? cfg?.delegatedBy;
+      cfg = at === undefined ? undefined : this.sessions.get(at)?.config;
+    }
+    return [...chain, ...locks.inherited];
+  }
+
+  /**
+   * Hold the session's workspace for a turn that `writes`, waiting for the
+   * writing turns ahead of it; undefined when it needs no hold (read-only,
+   * `workspaceLock: 'off'`, a worktree of its own). Throws when the wait times
+   * out or is called off, and when the session was stopped meanwhile.
+   */
+  private async _holdWorkspace(
+    name: string,
+    managed: ManagedSession,
+    kind: HoldKind,
+    writes: boolean,
+  ): Promise<WorkspaceHold | undefined> {
+    if (!writes || managed.config.workspaceLock === 'off') return undefined;
+    const workspace = sessionWorkspace(managed.config, resolveWorkspace(managed.cwd));
+    if (!workspace) return undefined;
+    managed.workspace = workspace;
+    const hold = await this._workspaceLocks.acquire({
+      workspace,
+      name,
+      chain: this._lineage(name),
+      kind,
+      timeoutMs: managed.config.workspaceLockTimeoutMs ?? DEFAULT_WORKSPACE_WAIT_MS,
+    });
+    if (this.sessions.get(name) !== managed) {
+      hold.release();
+      throw new Error(`Session '${name}' was stopped while its turn waited for the workspace`);
+    }
+    if (hold.waitedMs) this.logger.info(`[SessionManager] ${name}: waited ${hold.waitedMs}ms for ${workspace}`);
+    return hold;
+  }
+
+  /**
+   * Let the workspace go once the session's engine is idle: a turn that timed
+   * out leaves its process stopping, and it can still write until it exits
+   * (at most the stop grace and the kill wait). A stopped session's holds are
+   * released with it.
+   */
+  private _releaseWhenIdle(managed: ManagedSession, hold: WorkspaceHold): void {
+    if (!managed.session.isBusy) return hold.release();
+    const until = Date.now() + STOPPED_ENGINE_GRACE_MS + STOPPED_ENGINE_KILL_WAIT_MS + 1_000;
+    const timer = setInterval(() => {
+      if (managed.session.isBusy && Date.now() < until) return;
+      clearInterval(timer);
+      hold.release();
+    }, 100);
+    timer.unref?.();
+  }
+
+  /** Whether an orchestrated send can write: its planner can, or its executor can. */
+  private _orchestrationWrites(managed: ManagedSession, spec: ExecutorSpec, executorName: string): boolean {
+    if (turnWritesWorkspace(managed.config)) return true;
+    const executor = this.sessions.get(executorName)?.config;
+    return turnWritesWorkspace(
+      executor ?? { engine: spec.engine, sandboxMode: spec.sandboxMode, permissionMode: spec.permissionMode },
+    );
+  }
+
+  /** The goal surface of `name`, holding its workspace while the goal is active. */
+  private _heldGoal(name: string, surface: GoalSession): WorkspaceHeldGoal {
+    const existing = this._heldGoals.get(name);
+    if (existing?.inner === surface) return existing;
+    existing?.detach();
+    const managed = this._getSession(name);
+    const held = new WorkspaceHeldGoal(
+      surface,
+      () => this._holdWorkspace(name, managed, 'goal', turnWritesWorkspace(managed.config)),
+      (fn) => runInLineage(this._lineage(name), fn),
+    );
+    this._heldGoals.set(name, held);
+    return held;
   }
 
   // ─── Handoff ───────────────────────────────────────────────────────────
@@ -1905,6 +2972,7 @@ export class SessionManager {
       maxChars?: number;
       customEngine?: SessionConfig['customEngine'];
       acpAgent?: SessionConfig['acpAgent'];
+      a2aAgent?: SessionConfig['a2aAgent'];
     },
   ): Promise<{
     name: string;
@@ -1936,7 +3004,14 @@ export class SessionManager {
       systemPrompt: source.config.systemPrompt,
       appendSystemPrompt: source.config.appendSystemPrompt,
       addDir: source.config.addDir,
+      mcpServers: source.config.mcpServers,
+      fallbackEngines: source.config.fallbackEngines,
     };
+    // A session that reads only reads on the engine it hands off to too, whatever way its own engine had.
+    if (readsOnly(source.config)) {
+      delete inherited.sandboxMode;
+      Object.assign(inherited, readOnlyOn(opts.engine));
+    }
     for (const k of Object.keys(inherited) as (keyof SessionConfig)[]) {
       if (inherited[k] === undefined) delete inherited[k];
     }
@@ -1954,6 +3029,7 @@ export class SessionManager {
       ...(opts.model ? { model: opts.model } : {}),
       ...(opts.customEngine ? { customEngine: opts.customEngine } : {}),
       ...(opts.acpAgent ? { acpAgent: opts.acpAgent } : {}),
+      ...(opts.a2aAgent ? { a2aAgent: opts.a2aAgent } : {}),
     });
     const target = this._getSession(targetName);
     // The new session's record starts as the source's, so a second handoff from
@@ -1989,13 +3065,22 @@ export class SessionManager {
   // getCost()/getStats() (unknown model pricing, engine already torn down)
   // must degrade to "no data" rather than fail the turn it is measuring.
 
-  /** Cumulative USD this session has spent, or 0 when the engine can't say. */
+  /** Cumulative USD this session has spent, its side questions included. */
   private _spentUsd(managed: ManagedSession): number {
+    return this._engineSpentUsd(managed) + (managed.sideSpendUsd ?? 0);
+  }
+
+  /**
+   * Cumulative USD the session's engines report — the one it runs on, and those
+   * it moved away from on usage limits — or 0 when they can't say.
+   */
+  private _engineSpentUsd(managed: ManagedSession): number {
+    const left = managed.failover?.retired.spentUsd ?? 0;
     try {
       const total = managed.session.getCost()?.totalUsd;
-      return Number.isFinite(total) ? total : 0;
+      return (Number.isFinite(total) ? total : 0) + left;
     } catch {
-      return 0;
+      return left;
     }
   }
 
@@ -2012,7 +3097,7 @@ export class SessionManager {
       refusalFallbacks: 0,
     };
     try {
-      const st = managed.session.getStats();
+      const st = withRetired(managed.session.getStats(), managed.failover?.retired);
       return {
         turns: st.turns || 0,
         turnsSucceeded: st.turnsSucceeded || 0,
@@ -2021,7 +3106,7 @@ export class SessionManager {
         cachedTokens: st.cachedTokens || 0,
         toolCalls: st.toolCalls || 0,
         toolErrors: st.toolErrors || 0,
-        costUsd: this._spentUsd(managed),
+        costUsd: this._engineSpentUsd(managed),
         refusalFallbacks: st.refusalFallbacks || 0,
       };
     } catch {
@@ -2043,7 +3128,14 @@ export class SessionManager {
     startedAt: number,
     error: string | undefined,
     parent: string | undefined,
-    dims: { nodeKind?: string; taskKind?: string; origin?: 'engine'; ok?: boolean; model?: string } = {},
+    dims: {
+      nodeKind?: string;
+      taskKind?: string;
+      origin?: 'engine';
+      ok?: boolean;
+      model?: string;
+      limited?: 'usage' | 'rate';
+    } = {},
   ): void {
     const after = this._statsSnapshot(managed);
     managed.ledgerMark = after;
@@ -2072,6 +3164,9 @@ export class SessionManager {
       ok: dims.ok ?? (!error && (after.turns > before.turns ? after.turnsSucceeded > before.turnsSucceeded : true)),
     };
     if (dims.origin) row.origin = dims.origin;
+    const engineVersion = knownEngineVersion(managed.versionCommand);
+    if (engineVersion) row.engineVersion = engineVersion;
+    if (dims.limited) row.limited = dims.limited;
     // A model given for this send alone is what the turn ran on. Otherwise fall
     // back to the engine's own reported model, so a session started without an
     // explicit `model` still records what actually answered. An alias
@@ -2088,6 +3183,7 @@ export class SessionManager {
       if (fallback) row.refusalFallback = fallback;
     }
     if (parent) row.parent = parent;
+    if (managed.config.delegatedBy) row.delegatedBy = managed.config.delegatedBy;
     if (dims.nodeKind) row.nodeKind = dims.nodeKind;
     if (dims.taskKind) row.taskKind = dims.taskKind;
     // Detected from a manifest, never guessed. `verified` is deliberately absent
@@ -2098,7 +3194,7 @@ export class SessionManager {
 
     appendRunRow(row, this.logger);
 
-    if (isBudgetExceeded(after.costUsd, managed.config.maxBudgetUsd)) {
+    if (isBudgetExceeded(this._spentUsd(managed), managed.config.maxBudgetUsd)) {
       managed.budgetExhausted = true;
     }
   }
@@ -2532,6 +3628,21 @@ export class SessionManager {
 
   async stopSession(name: string, opts: { keepPersisted?: boolean } = {}): Promise<void> {
     const managed = this._getSession(name);
+    // The sessions its agent delegated to stop with it, their own children first.
+    for (const child of this._delegatesOf(name)) {
+      await this.stopSession(child).catch((err: Error) =>
+        this.logger.warn(`[SessionManager] ${name}: its delegate ${child} did not stop cleanly: ${err.message}`),
+      );
+    }
+    this._retireWorker(name, managed);
+    this._delegation?.revoke(name);
+    // An orchestrated session's executor stops with it.
+    const executor = managed.config.executor ? this.sessions.get(executorSessionName(name)) : undefined;
+    if (executor?.config.executorOf === name) {
+      await this.stopSession(executorSessionName(name), opts).catch((err: Error) =>
+        this.logger.warn(`[SessionManager] ${name}: its executor did not stop cleanly: ${err.message}`),
+      );
+    }
     managed.session.stop();
     // Off the session forum. Its unread mail was for this conversation: a stop that ends it ends
     // the mail too, so a later session that takes the name does not receive it; a stop that keeps
@@ -2565,10 +3676,21 @@ export class SessionManager {
 
   getStatus(name: string): SessionInfo & { stats: ReturnType<ISession['getStats']>; engineTurns?: EngineTurn[] } {
     const managed = this._getSession(name);
+    const workspace = managed.workspace ? this._workspaceLocks.status(managed.workspace, name) : undefined;
     return {
       ...this._toSessionInfo(name, managed),
-      stats: managed.session.getStats(),
+      stats: withRetired(managed.session.getStats(), managed.failover?.retired),
       ...(managed.engineTurns?.length ? { engineTurns: managed.engineTurns.map((t) => ({ ...t })) } : {}),
+      ...(workspace
+        ? {
+            workspace: {
+              path: workspace.workspace,
+              holders: workspace.holders,
+              waiting: workspace.waiting,
+              ...(workspace.waitingSince ? { waitingSince: workspace.waitingSince } : {}),
+            },
+          }
+        : {}),
     };
   }
 
@@ -2612,6 +3734,30 @@ export class SessionManager {
    */
   async interruptSession(name: string): Promise<{ interrupted: boolean }> {
     const managed = this._getSession(name);
+    managed.interrupts = (managed.interrupts ?? 0) + 1;
+    // A task a delegate is running for this session stops too: the agent that asked for it is stopped.
+    for (const child of this._delegatesOf(name)) {
+      const task = this.sessions.get(child)?.delegateTask;
+      if (task && !task.done) await this.interruptSession(child).catch(() => undefined);
+    }
+    // A turn still waiting for its workspace is called off before it starts.
+    if (
+      this._workspaceLocks.cancelWaits(
+        name,
+        `Session '${name}' was interrupted while its turn waited for the workspace`,
+      )
+    ) {
+      return { interrupted: true };
+    }
+    // An orchestrated send stops after the step it is on: the executor's task, or the planner's turn.
+    const running = managed.orchestration;
+    if (running) {
+      running.aborted = true;
+      const executor = this.sessions.get(executorSessionName(name));
+      if (running.stage === 'executor' && executor) {
+        return interruptRunning(executor.session, executor.config.engine ?? 'claude');
+      }
+    }
     return interruptRunning(managed.session, managed.config.engine ?? 'claude');
   }
 
@@ -2623,6 +3769,8 @@ export class SessionManager {
   async compactSession(name: string, summary?: string): Promise<CompactOutcome> {
     const managed = this._getSession(name);
     return this._withSendChain(name, managed, async () => {
+      // A compaction runs a turn on most engines: only under the spend cap.
+      this._checkBudgets(name, managed);
       const outcome = await this._compact(name, managed, summary);
       // Compaction is not a turn: what it spent goes in no row.
       managed.ledgerMark = this._statsSnapshot(managed);
@@ -2633,13 +3781,87 @@ export class SessionManager {
   private async _compact(name: string, managed: ManagedSession, summary?: string): Promise<CompactOutcome> {
     const session = managed.session;
     if (session.compactDetailed) return session.compactDetailed(summary);
+    if (session.newConversation) return this._compactByNewConversation(name, managed, summary);
     const result = await session.compact(summary);
     if ('event' in result && (result.event as Record<string, unknown> | undefined)?.compacted === false) {
+      const engine = this._engineOf(managed);
+      const custom = engine === 'custom' ? resolveCustomEngine(managed.config.customEngine) : undefined;
+      // Nothing grows on an engine that starts every send without the conversation before it.
+      if (!engineHasNativeConversation(engine, custom)) {
+        return {
+          ok: true,
+          trigger: 'fallback',
+          note: `nothing to compact: ${engine} starts every send without the conversation before it`,
+        };
+      }
       throw new CapabilityUnsupportedError(
-        `compaction is not supported on ${this._engineOf(managed)} (session '${name}'): ${result.text}`,
+        `compaction is not supported on ${engine} (session '${name}'): ${result.text}`,
       );
     }
     return { ok: true, trigger: 'manual' };
+  }
+
+  /**
+   * Compaction on an engine that cannot compact: a turn writes a summary of the
+   * conversation, the session leaves that conversation (`newConversation`), and
+   * the next send starts a new one seeded with the summary. The summary turn has
+   * a ledger row (`nodeKind: 'compaction'`). A failed summary turn leaves the
+   * conversation as it was.
+   */
+  private async _compactByNewConversation(
+    name: string,
+    managed: ManagedSession,
+    instructions?: string,
+  ): Promise<CompactOutcome> {
+    const session = managed.session;
+    const engine = this._engineOf(managed);
+    if (managed.pendingHandoff) {
+      return { ok: true, trigger: 'fallback', note: 'nothing to compact: the conversation it carries is not sent yet' };
+    }
+    if (!managed.transcript?.entries.length) {
+      return { ok: true, trigger: 'fallback', note: 'nothing to compact: no turn yet' };
+    }
+    // The summary is a turn: it runs only under the spend cap.
+    this._checkBudgets(name, managed);
+    const pre = await session.contextBreakdown?.().catch(() => undefined);
+    const before = this._statsSnapshot(managed);
+    const startedAt = Date.now();
+    let summary = '';
+    let error: string | undefined;
+    try {
+      const r = await session.send(compactionSummaryPrompt(instructions), {
+        waitForComplete: true,
+        timeout: TURN_TIMEOUT_MS,
+      });
+      const turn = 'text' in r ? r : undefined;
+      const e = turn?.event as Record<string, unknown> | undefined;
+      summary = turn?.text.trim() ?? '';
+      if (e?.is_error || e?.stop_reason === 'process_exit') error = summary || 'the summary turn failed';
+      else if (!summary) error = 'the summary turn returned no text';
+    } catch (err) {
+      error = (err as Error).message;
+    } finally {
+      this._recordRunTurn(name, managed, before, startedAt, error, managed.config.ownerRunId, {
+        nodeKind: 'compaction',
+      });
+    }
+    if (error) {
+      return {
+        ok: false,
+        trigger: 'fallback',
+        note: `the summary turn failed, the conversation is unchanged: ${error}`,
+      };
+    }
+    await session.newConversation!();
+    managed.pendingHandoff = compactionSeed(summary);
+    const summaryTokens = Math.max(0, this._statsSnapshot(managed).tokensOut - before.tokensOut);
+    return {
+      ok: true,
+      trigger: 'fallback',
+      ...(pre?.totalTokens ? { preTokens: pre.totalTokens } : {}),
+      ...(summaryTokens > 0 ? { summaryTokens } : {}),
+      note: `summarized in a turn; the next send starts a new ${engine} conversation seeded with the summary`,
+    };
   }
 
   /** Record an effort for the session's next turns, without asking the engine (see `switchEffort`). */
@@ -2736,12 +3958,27 @@ export class SessionManager {
     }
     // Counted like a send when it holds the chain; one that runs beside a send
     // counts from the mark, as a turn the engine started would, so the two rows
-    // never count the same usage.
+    // never count the same usage. A command that may start a turn runs as a send
+    // does: under the spend cap, holding the workspace when the session writes.
     const run = async (held: boolean): Promise<CommandOutcome> => {
+      let hold: WorkspaceHold | undefined;
+      if (held) {
+        this._checkBudgets(name, managed);
+        hold = await this._holdWorkspace(name, managed, 'turn', turnWritesWorkspace(managed.config));
+      }
+      try {
+        return await runHeld(held);
+      } finally {
+        if (hold) this._releaseWhenIdle(managed, hold);
+      }
+    };
+    const runHeld = async (held: boolean): Promise<CommandOutcome> => {
       const before = this._statsSnapshot(managed);
       if (held) managed.ledgerMark = before;
       const startedAt = Date.now();
-      const outcome = await runCommand(cmd, argText, { timeout: opts.timeout || TURN_TIMEOUT_MS });
+      const outcome = await runInLineage(this._lineage(name), () =>
+        runCommand(cmd, argText, { timeout: opts.timeout || TURN_TIMEOUT_MS }),
+      );
       if (outcome.startedTurn) {
         this._recordRunTurn(
           name,
@@ -2762,9 +3999,104 @@ export class SessionManager {
   async askAside(name: string, question: string, opts: { timeout?: number } = {}): Promise<AsideOutcome> {
     const managed = this._getSession(name);
     if (typeof question !== 'string' || !question.trim()) throw new Error('question must not be empty');
-    if (!managed.session.askAside) throw this._unsupported(name, managed, 'a side question');
     managed.lastActivity = Date.now();
-    return managed.session.askAside(question, { timeout: opts.timeout || TURN_TIMEOUT_MS });
+    const timeout = opts.timeout || TURN_TIMEOUT_MS;
+    if (managed.session.askAside) {
+      // The engine's own side question is a turn of its: it runs only under the spend cap.
+      this._checkBudgets(name, managed);
+      return managed.session.askAside(question, { timeout });
+    }
+    return this._askAsideOnThrowaway(name, managed, question, timeout);
+  }
+
+  /**
+   * A side question on an engine with no way to answer one aside: a throwaway
+   * session of the same engine and model in the same directory, read-only
+   * (`asideSessionConfig`), takes the session's conversation record and the
+   * question in one message and is stopped after. The session's own
+   * conversation is not touched. What it spends counts toward the session's
+   * `maxBudgetUsd` and `costUsd`, in a ledger row of the session's (`nodeKind: 'aside'`).
+   */
+  private async _askAsideOnThrowaway(
+    name: string,
+    managed: ManagedSession,
+    question: string,
+    timeout: number,
+  ): Promise<AsideOutcome> {
+    const engine = this._engineOf(managed);
+    this._checkBudgets(name, managed);
+    const side = this._createSession(engine, { ...asideSessionConfig(managed.config, engine), name: `${name}-aside` });
+    side.on(SESSION_EVENT.LOG, (...args: unknown[]) => this.logger.info(`[Session:${name}-aside]`, ...args));
+    const startedAt = Date.now();
+    let text = '';
+    let error: string | undefined;
+    try {
+      await side.start();
+      const message = asideMessage(question, managed.transcript, {
+        engine,
+        model: managed.config.resolvedModel || managed.config.model,
+        cwd: managed.cwd,
+      });
+      const r = await side.send(message, { waitForComplete: true, timeout });
+      const turn = 'text' in r ? r : undefined;
+      const e = turn?.event as Record<string, unknown> | undefined;
+      text = turn?.text.trim() ?? '';
+      if (e?.is_error || e?.stop_reason === 'process_exit') error = text || 'the turn failed';
+      else if (!text) error = 'the answer was empty';
+    } catch (err) {
+      error = (err as Error).message;
+    } finally {
+      this._recordSideTurn(name, managed, side, startedAt, error, 'aside');
+      side.stop();
+    }
+    if (error) throw new Error(`the side question, on a read-only ${engine} session of its own, failed: ${error}`);
+    return { text };
+  }
+
+  /** The ledger row, and the session's spend, of a turn run on a session of its own (`_askAsideOnThrowaway`). */
+  private _recordSideTurn(
+    name: string,
+    managed: ManagedSession,
+    side: ISession,
+    startedAt: number,
+    error: string | undefined,
+    nodeKind: string,
+  ): void {
+    try {
+      const st = side.getStats();
+      const cost = side.getCost();
+      const costUsd = Number.isFinite(cost.totalUsd) ? cost.totalUsd : 0;
+      managed.sideSpendUsd = (managed.sideSpendUsd ?? 0) + costUsd;
+      // 'default' is getCost()'s placeholder for a model nobody named.
+      const reported = cost.model && cost.model !== 'default' ? cost.model : undefined;
+      const model = reported || managed.config.resolvedModel || managed.config.model;
+      const engineVersion = knownEngineVersion(managed.versionCommand);
+      const row: RunLedgerRow = {
+        ts: new Date().toISOString(),
+        session: name,
+        engine: this._engineOf(managed),
+        cwd: managed.cwd,
+        turn: (managed.ledgerTurns = (managed.ledgerTurns ?? 0) + 1),
+        tokensIn: st.tokensIn || 0,
+        tokensOut: st.tokensOut || 0,
+        cachedTokens: st.cachedTokens || 0,
+        costUsd: Math.round(costUsd * 10000) / 10000,
+        tokensEstimated: st.tokensEstimated === true,
+        durationMs: Date.now() - startedAt,
+        toolCalls: st.toolCalls || 0,
+        toolErrors: st.toolErrors || 0,
+        ok: !error && (st.turnsSucceeded || 0) > 0,
+        nodeKind,
+        ...(model ? { model } : {}),
+        ...(engineVersion ? { engineVersion } : {}),
+        ...(error ? { error: error.slice(0, 500) } : {}),
+        ...(managed.config.ownerRunId ? { parent: managed.config.ownerRunId } : {}),
+      };
+      appendRunRow(row, this.logger);
+      if (isBudgetExceeded(this._spentUsd(managed), managed.config.maxBudgetUsd)) managed.budgetExhausted = true;
+    } catch (err) {
+      this.logger.warn(`[SessionManager] ${name}: could not record a ${nodeKind} turn: ${(err as Error).message}`);
+    }
   }
 
   /**
@@ -2796,11 +4128,17 @@ export class SessionManager {
       }
     }
     return this._withSendChain(name, managed, async () => {
+      // Restoring files writes them: it takes the workspace's turn as a writing turn does.
+      const hold = await this._holdWorkspace(name, managed, 'rewind', !!target.files);
       let outcome: RewindOutcome;
-      if (session.rewind) outcome = await session.rewind(target);
-      else {
-        await codexApp.rollback!(turns as number);
-        outcome = { ok: true, turnsRemoved: turns, filesRestored: false };
+      try {
+        if (session.rewind) outcome = await session.rewind(target);
+        else {
+          await codexApp.rollback!(turns as number);
+          outcome = { ok: true, turnsRemoved: turns, filesRestored: false };
+        }
+      } finally {
+        hold?.release();
       }
       const removed = outcome.turnsRemoved ?? (outcome.ok ? turns : undefined);
       if (outcome.ok && removed && managed.transcript) dropLastTurns(managed.transcript, removed);
@@ -2812,6 +4150,34 @@ export class SessionManager {
   async contextBreakdown(name: string): Promise<ContextBreakdown | undefined> {
     const managed = this._getSession(name);
     return managed.session.contextBreakdown ? managed.session.contextBreakdown() : undefined;
+  }
+
+  /**
+   * What `engine` (every engine when none is named, `gemini` only by name) or the
+   * session `name` can do, and how (`engine-capabilities.ts`). An engine is read
+   * from a session its wrapper constructs and never starts, at the version of its
+   * installed CLI; a session is read live.
+   */
+  async engineCapabilities(opts: { engine?: EngineType; name?: string } = {}): Promise<EngineCapabilities[]> {
+    if (opts.name !== undefined) {
+      const managed = this._getSession(opts.name);
+      const engine = this._engineOf(managed);
+      return [
+        describeCapabilities(managed.session, {
+          engine,
+          customEngine: engine === 'custom' ? resolveCustomEngine(managed.config.customEngine) : undefined,
+          images: IMAGE_ENGINES.has(engine),
+          source: 'session',
+          session: opts.name,
+          version: knownEngineVersion(managed.versionCommand) ?? (await noteEngineVersion(managed.versionCommand)),
+        }),
+      ];
+    }
+    return probeEngineCapabilities(opts.engine, {
+      createSession: (engine, config) => this._createSession(engine, config),
+      permissionMode: this.pluginConfig.defaultPermissionMode,
+      images: (engine) => IMAGE_ENGINES.has(engine),
+    });
   }
 
   /** The quota of the account the session's engine runs under. Throws on an engine with no quota reader. */
@@ -2891,11 +4257,15 @@ export class SessionManager {
     // codex-mini-latest — every one of which `_createSession` can dispatch and
     // this guard rejected. A provider-qualified string stays accepted because
     // the error message below offers it.
-    const resolvedModel = this._resolveModel(model, managed.config.modelOverrides);
+    // An ACP agent's models are the ones it lists, by its own names: no registry aliases, and it refuses the rest.
+    const acpAgent = managed.config.engine === 'acp';
+    const resolvedModel = acpAgent
+      ? (managed.config.modelOverrides?.[model] ?? model)
+      : this._resolveModel(model, managed.config.modelOverrides);
     // agy and Cursor name their models their own way (an effort suffix, orchestrators, other vendors' models
     // they serve), mostly not in the registry: `agy models` / `cursor-agent models` know them, and the engine
     // refuses at the next turn a name it doesn't
-    const ownNames = managed.config.engine === 'agy' || managed.config.engine === 'cursor';
+    const ownNames = acpAgent || managed.config.engine === 'agy' || managed.config.engine === 'cursor';
     const looksValid = ownNames || !!lookupModel(resolvedModel) || resolvedModel.includes('/');
     if (!looksValid) {
       throw new Error(
@@ -3129,6 +4499,184 @@ export class SessionManager {
     const command = processCommand(session.pid);
     if (command) this._pidCommands.set(session.pid, command);
     this._savePids();
+  }
+
+  // ─── Engine failover ───────────────────────────────────────────────────
+
+  /**
+   * The usage or rate limit a turn failed on, when the session has another
+   * engine to go to. A turn that came back is read only when it failed (Claude
+   * Code answers a refused turn itself, `is_error`); one that threw, by its error.
+   */
+  private _turnLimit(
+    managed: ManagedSession,
+    outcome: { result?: unknown; error?: unknown },
+    since: number,
+  ): UsageLimit | undefined {
+    if (!managed.failover || managed.failover.ring.length < 2) return undefined;
+    let text: string;
+    let event: Record<string, unknown> | undefined;
+    if ('error' in outcome) {
+      text = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+    } else {
+      const r = outcome.result as { text?: unknown; event?: Record<string, unknown> } | undefined;
+      event = r?.event;
+      if (!event?.is_error) return undefined;
+      text = String(event.result || r?.text || '');
+    }
+    return classifyUsageLimit(this._engineOf(managed), { text, event, session: managed.session, since });
+  }
+
+  /**
+   * Move a session whose turn hit `limit` to the next engine of its
+   * `fallbackEngines`, under the same name: a session on that engine starts in
+   * the same directory and takes the place of the engine session that refused
+   * the turn — the way `_switchAccount` replaces an account — and the
+   * conversation goes with it as the handoff record (`renderHandoff`), in front
+   * of the message the caller sends again. The refused turn keeps its own ledger
+   * row, on the engine that refused it. An engine that does not start is set
+   * aside like one that hit a limit, and the next is tried. Undefined when no
+   * engine is left: then the send fails with the last limit.
+   */
+  private async _failOver(
+    name: string,
+    managed: ManagedSession,
+    limit: UsageLimit,
+    ctx: {
+      startedAt: number;
+      parent?: string;
+      dims: { nodeKind?: string; taskKind?: string; model?: string };
+      moves: { tried: Set<number>; records: FailoverRecord[]; tokensIn: number; tokensOut: number; costUsd: number };
+      /** The turn carries images: only an engine that takes them can answer it. */
+      images: boolean;
+      /** The conversation to carry, when it is not the session's record (an orchestrated send in progress). */
+      handoff?: Transcript;
+    },
+  ): Promise<FailoverRecord | undefined> {
+    const state = managed.failover;
+    if (!state) return undefined;
+    const now = Date.now();
+    const leaving = state.current;
+    ctx.moves.tried.add(leaving);
+    setAside(state, leaving, limit, now);
+    const fromEngine = this._engineOf(managed);
+    const fromModel = managed.config.resolvedModel || managed.config.model;
+    const conversation = ctx.handoff ?? managed.transcript;
+    const carried = conversation?.entries.length
+      ? renderHandoff(conversation, { engine: fromEngine, model: fromModel, cwd: managed.cwd }).text
+      : undefined;
+
+    for (let next = nextTarget(state, ctx.moves.tried, now); next !== undefined; ) {
+      ctx.moves.tried.add(next);
+      const target = state.ring[next];
+      const label = fallbackLabel(target);
+      try {
+        if (ctx.images && !IMAGE_ENGINES.has(target.engine)) {
+          throw new Error(`the message has images, which ${target.engine} cannot take`);
+        }
+        const config = failoverConfig(managed.config, target);
+        // A planner reads and does not write on every engine; the engine it moves to
+        // makes it read-only in its own way, as when the session started.
+        if (
+          managed.config.executor &&
+          (config.sandboxMode === 'read-only' ||
+            config.permissionMode === 'dontAsk' ||
+            config.permissionMode === 'plan')
+        ) {
+          delete config.sandboxMode;
+          delete config.permissionMode;
+        }
+        // An orchestrated session's executor runs before its planner moves, so a
+        // failed executor start fails this move and not the session.
+        if (managed.config.executor) await this._executorSession(name, managed);
+        // The registry entry is the old engine's: its model and resume id must not
+        // reach the new one. The new engine's entry replaces it.
+        const saved = this.persistedSessions.get(name);
+        if (saved) this.persistedSessions.delete(name);
+        const oldPid = managed.session.pid;
+        try {
+          await this._startReservedSession(
+            name,
+            config,
+            () => undefined,
+            (fresh) => {
+              const old = managed.session;
+              // The refused turn's own row, on the engine that refused it, and its spend in the send's usage.
+              const before = managed.ledgerMark ?? this._statsSnapshot(managed);
+              const at = this._statsSnapshot(managed);
+              ctx.moves.tokensIn += Math.max(0, at.tokensIn - before.tokensIn);
+              ctx.moves.tokensOut += Math.max(0, at.tokensOut - before.tokensOut);
+              ctx.moves.costUsd += Math.max(0, at.costUsd - before.costUsd);
+              this._recordRunTurn(name, managed, before, ctx.startedAt, limit.message, ctx.parent, {
+                ...ctx.dims,
+                limited: limit.kind,
+              });
+              let spent = 0;
+              try {
+                const total = old.getCost()?.totalUsd;
+                spent = Number.isFinite(total) ? total : 0;
+              } catch {
+                // An engine that cannot price its turns has spent nothing we can count.
+              }
+              retire(state.retired, old.getStats(), spent);
+              old.stop();
+              managed.session = fresh.session;
+              managed.config = fresh.config;
+              managed.claudeSessionId = fresh.claudeSessionId;
+              managed.lastActivity = fresh.lastActivity;
+              managed.cannotCompact = undefined;
+              // The ledger's `engineVersion` is the new engine's.
+              if (fresh.versionCommand) managed.versionCommand = fresh.versionCommand;
+              else delete managed.versionCommand;
+              if (fresh.account) managed.account = fresh.account;
+              else delete managed.account;
+              return managed;
+            },
+          );
+        } catch (err) {
+          if (saved && !this.persistedSessions.has(name)) this.persistedSessions.set(name, saved);
+          throw err;
+        }
+        if (saved && !this.persistedSessions.has(name)) {
+          // No entry for the new engine yet (it has no id before its first turn): the old one goes.
+          this._persistDirty.add(name);
+          this._debouncedSave();
+        }
+        if (oldPid !== undefined && oldPid !== managed.session.pid) this._pidCommands.delete(oldPid);
+        const record: FailoverRecord = {
+          from: fallbackLabel(state.ring[leaving]),
+          to: label,
+          at: new Date().toISOString(),
+          reason: limit.message,
+          ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}),
+        };
+        state.current = next;
+        pushRecord(state, record);
+        ctx.moves.records.push(record);
+        managed.pendingHandoff = carried;
+        this.logger.info(
+          `[SessionManager] ${name}: ${record.from} hit a usage limit (${limit.message}); moved to ${label}` +
+            `${limit.resetsAt ? `, ${record.from} resets ${limit.resetsAt}` : ''}`,
+        );
+        if (!managed.config.ownerRunId && !managed.config.executorOf) {
+          await this._inbox
+            .note(
+              `INFO: ${name} moved from ${record.from} to ${label}`,
+              `Session ${name} hit a usage limit on ${record.from} (${limit.message}) and goes on on ${label}, with its conversation carried over.`,
+              { kind: 'failover', session: name, from: record.from, to: label },
+            )
+            .catch((err: Error) =>
+              this.logger.warn(`[SessionManager] failover of ${name} not recorded: ${err.message}`),
+            );
+        }
+        return record;
+      } catch (err) {
+        setAside(state, next, undefined);
+        this.logger.warn(`[SessionManager] ${name}: could not move to ${label}: ${(err as Error).message}`);
+        next = nextTarget(state, ctx.moves.tried, Date.now());
+      }
+    }
+    return undefined;
   }
 
   /**
@@ -3463,6 +5011,11 @@ export class SessionManager {
     this._claudeGoals.clear();
     for (const { adapter } of this._nativeGoals.values()) adapter.detach?.();
     this._nativeGoals.clear();
+    for (const held of this._heldGoals.values()) held.detach();
+    this._heldGoals.clear();
+    this._workspaceLocks.dispose();
+    this._delegation?.close();
+    this._delegation = undefined;
     // Clear PID tracking
     this._activePids.clear();
     this._pidCommands.clear();
@@ -3498,6 +5051,12 @@ export class SessionManager {
    * any other engine without one throws.
    */
   goalSession(name: string, open?: ClaudeGoalOpen, opts: { native?: boolean } = {}): GoalSession | undefined {
+    const surface = this._goalSurface(name, open, opts);
+    // Its workspace is held while the goal is active: the goal's turns do not pass through a send.
+    return surface ? this._heldGoal(name, surface) : undefined;
+  }
+
+  private _goalSurface(name: string, open?: ClaudeGoalOpen, opts: { native?: boolean } = {}): GoalSession | undefined {
     const managed = this.sessions.get(name);
     const session = managed?.session;
     if (!managed || !session) return undefined;
@@ -3561,19 +5120,23 @@ export class SessionManager {
       | { action: 'set'; objective: string; tokenBudget?: number | null }
       | { action: 'pause' | 'resume' | 'clear' | 'get' },
   ): Promise<{ ok: true; goal: ThreadGoal | null }> {
-    const session = this._getCodexAppSession(name, '/goal');
+    // Through the surface that holds the workspace while the goal is active.
+    const goal = this._heldGoal(name, this._getCodexAppSession(name, '/goal') as unknown as GoalSession);
     switch (op.action) {
       case 'set':
-        return { ok: true, goal: await session.setGoal({ objective: op.objective, tokenBudget: op.tokenBudget }) };
+        return {
+          ok: true,
+          goal: (await goal.setGoal({ objective: op.objective, tokenBudget: op.tokenBudget })) as ThreadGoal,
+        };
       case 'pause':
-        return { ok: true, goal: await session.setGoal({ status: 'paused' }) };
+        return { ok: true, goal: (await goal.setGoal({ status: 'paused' })) as ThreadGoal };
       case 'resume':
-        return { ok: true, goal: await session.setGoal({ status: 'active' }) };
+        return { ok: true, goal: (await goal.setGoal({ status: 'active' })) as ThreadGoal };
       case 'clear':
-        await session.clearGoal();
+        await goal.clearGoal();
         return { ok: true, goal: null };
       case 'get':
-        return { ok: true, goal: await session.getGoal() };
+        return { ok: true, goal: (await goal.getGoal()) as ThreadGoal | null };
     }
   }
 
@@ -4377,6 +5940,12 @@ export class SessionManager {
       autoCompactPercent: managed.config.autoCompactPercent,
       chrome: managed.config.chrome,
       claudeAccount: managed.config.claudeAccount,
+      ...(managed.config.executor ? { executor: managed.config.executor as ExecutorSpec } : {}),
+      ...(managed.config.delegation ? { delegation: managed.config.delegation as DelegationSpec } : {}),
+      ...(managed.config.fallbackEngines?.length ? { fallbackEngines: managed.config.fallbackEngines } : {}),
+      ...(managed.failover && managed.failover.current !== 0
+        ? { failoverPrimary: fallbackLabel(managed.failover.ring[0]) }
+        : {}),
       originalCreated: existing?.originalCreated || managed.created,
       lastResumed: new Date().toISOString(),
       lastActivity: managed.lastActivity,
@@ -4390,6 +5959,10 @@ export class SessionManager {
 
   /** Take a session out of memory, with the goal adapter listening to it. */
   private _removeSession(name: string): void {
+    // Its waits called off and its holds released, whatever its turn is doing.
+    this._heldGoals.get(name)?.detach();
+    this._heldGoals.delete(name);
+    this._workspaceLocks.releaseSession(name);
     this._claudeGoals.get(name)?.detach();
     this._claudeGoals.delete(name);
     this._nativeGoals.get(name)?.adapter.detach?.();
@@ -4582,7 +6155,7 @@ export class SessionManager {
   }
 
   private _toSessionInfo(name: string, managed: ManagedSession): SessionInfo {
-    const stats = managed.session.getStats();
+    const stats = withRetired(managed.session.getStats(), managed.failover?.retired);
     const resumeSessionId = this._managedResumeId(managed);
     if (resumeSessionId) managed.claudeSessionId = resumeSessionId;
     const costUsd = this._spentUsd(managed);
@@ -4605,8 +6178,35 @@ export class SessionManager {
     };
     if (managed.config.maxBudgetUsd) {
       info.budgetUsd = managed.config.maxBudgetUsd;
-      info.budgetExhausted = managed.budgetExhausted || isBudgetExceeded(costUsd, managed.config.maxBudgetUsd);
+      info.budgetExhausted =
+        managed.budgetExhausted || isBudgetExceeded(this._treeSpentUsd(name, managed), managed.config.maxBudgetUsd);
     }
+    const spec = managed.config.executor as ExecutorSpec | undefined;
+    if (spec) {
+      const session = executorSessionName(name);
+      const executor = this.sessions.get(session);
+      const model = executor ? executor.config.resolvedModel || executor.config.model : spec.model;
+      info.executor = {
+        session,
+        engine: spec.engine,
+        ...(model ? { model } : {}),
+        ...(executor ? { costUsd: Math.round(this._spentUsd(executor) * 10000) / 10000 } : {}),
+      };
+    }
+    if (managed.config.executorOf) info.executorOf = managed.config.executorOf;
+    if (managed.config.delegatedBy) info.delegatedBy = managed.config.delegatedBy;
+    const delegates = this._delegatesOf(name).map((child) => this._delegateInfo(name, child));
+    if (delegates.length) {
+      info.delegates = delegates.map((d) => ({
+        agent: d.agent,
+        session: d.session,
+        engine: d.engine,
+        ...(d.model ? { model: d.model } : {}),
+        running: d.status === 'running',
+        costUsd: d.costUsd,
+      }));
+    }
+    if (managed.failover?.records.length) info.failovers = managed.failover.records.map((r) => ({ ...r }));
     return info;
   }
 
@@ -4645,6 +6245,10 @@ export class SessionManager {
     if (engine === 'acp') {
       return (session as { agentSessionId?: string }).agentSessionId;
     }
+    // An A2A session's conversation is the remote agent's context.
+    if (engine === 'a2a') {
+      return (session as { a2aContextId?: string }).a2aContextId;
+    }
     return session.sessionId;
   }
 
@@ -4654,6 +6258,7 @@ export class SessionManager {
     if (engine === 'grok') return id && !/^grok-\d+-/.test(id) ? id : undefined;
     if (engine === 'codex-app') return id && !id.startsWith('codex-app-') ? id : undefined;
     if (engine === 'acp') return id && !id.startsWith('acp-') ? id : undefined;
+    if (engine === 'a2a') return id && !id.startsWith('a2a-') ? id : undefined;
     return id;
   }
 
@@ -4697,6 +6302,8 @@ export class SessionManager {
         return new PersistentCustomSession(config);
       case 'acp':
         return new PersistentAcpSession(config);
+      case 'a2a':
+        return new PersistentA2aSession(config);
       case 'claude':
       default:
         return new PersistentClaudeSession(config, this.pluginConfig.claudeBin);
@@ -4914,11 +6521,13 @@ export class SessionManager {
         synthesisEngine: config.synthesisEngine,
         synthesisModel: config.synthesisModel,
         synthesisAcpAgent: config.synthesisAcpAgent,
+        synthesisA2aAgent: config.synthesisA2aAgent,
         synthesisPermissionMode: config.synthesisPermissionMode,
         maxTurnsPerAgent: config.maxTurnsPerAgent,
         maxBudgetUsd: config.maxBudgetUsd,
         timeoutMs: config.agentTimeoutMs,
         ...(config.forum ? { forum: config.forum } : {}),
+        ...(config.workspaceLock ? { workspaceLock: normalizeWorkspaceLock(config.workspaceLock) } : {}),
       }),
       { runId, cwd: config.projectDir, secrets: { agentCustomEngines: secrets } },
     );
@@ -4993,7 +6602,7 @@ export class SessionManager {
   private _deliverInboxTurn(name: string, text: string, replyTo?: string): Promise<void> {
     return new Promise((resolve, reject) => {
       let dispatched = false;
-      this._sendTurn(
+      this._sendOrOrchestrate(
         name,
         text,
         {},
@@ -5152,6 +6761,11 @@ export class SessionManager {
     }
     if ((opts?.engines ?? []).includes('acp')) {
       throw new Error('ultrareview cannot use acp: reviewers run read-only, which an ACP agent cannot be held to');
+    }
+    if ((opts?.engines ?? []).includes('a2a')) {
+      throw new Error(
+        'ultrareview cannot use a2a: reviewers run read-only, which a remote agent cannot be held to here',
+      );
     }
     const id = `ultrareview-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const agentCount = Math.min(20, Math.max(1, opts?.agentCount || 5));
@@ -6306,13 +7920,23 @@ export class SessionManager {
     let pidsChanged = false;
     for (const [name, managed] of this.sessions) {
       if (now - managed.lastActivity > ttlMs) {
+        // Not idle while it, or a session working for it, is doing something.
+        if (this._busy(name, managed)) continue;
         this.logger.info(`Cleaning up idle in-memory session: ${name}`);
+        // What a worker spent stays with the session it worked for; a session's delegates go with it.
+        this._retireWorker(name, managed);
+        for (const child of this._delegatesOf(name)) {
+          void this.stopSession(child).catch((err: Error) =>
+            this.logger.warn(`[SessionManager] ${name}: its delegate ${child} did not stop cleanly: ${err.message}`),
+          );
+        }
         try {
           managed.session.stop();
         } catch {
           // Best-effort — session may already be dead; must not block TTL cleanup
         }
         this._removeSession(name);
+        this._delegation?.revoke(name);
         // The child is gone, so its PID must go too — `stopSession` does this
         // and the TTL path did not, so `_activePids` only ever grew and the
         // next `_savePids()` rewrote those dead PIDs to disk under the current

@@ -495,7 +495,7 @@ function ensureIncarnationLocked(runId: string): Incarnation {
   return fresh;
 }
 
-function processAlive(pid: number): boolean {
+export function processAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -506,7 +506,7 @@ function processAlive(pid: number): boolean {
 }
 
 /** This host's boot id, or undefined where the kernel does not expose one. */
-function currentBootId(): string | undefined {
+export function currentBootId(): string | undefined {
   try {
     const id = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
     return id || undefined;
@@ -516,7 +516,7 @@ function currentBootId(): string | undefined {
 }
 
 /** A process's start time in clock ticks since boot, or undefined where `/proc` cannot tell. */
-function processStartTime(pid: number): string | undefined {
+export function processStartTime(pid: number): string | undefined {
   try {
     const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
     // The command name is parenthesised and may contain spaces or parentheses;

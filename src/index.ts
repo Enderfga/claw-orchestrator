@@ -12,6 +12,7 @@
 import { SessionManager } from './session-manager.js';
 import {
   ACP_AGENT_SCHEMA,
+  A2A_AGENT_SCHEMA,
   CUSTOM_ENGINE_OR_PRESET_SCHEMA,
   CUSTOM_ENGINE_SCHEMA,
   SESSION_START_PROPERTIES,
@@ -44,6 +45,7 @@ import { runReport } from './kernel/projections.js';
 import { GOAL_ENGINES, type RunState, type WorkflowSpec } from './kernel/types.js';
 import { AUTOLOOP_TIMEOUT_SCHEMA, validateAutoloopTimeoutConfig } from './autoloop/types.js';
 import type { ForumConfig } from './kernel/forum.js';
+import { partialResults, type ToolUpdate } from './turn-stream.js';
 
 // ─── Standalone Export ───────────────────────────────────────────────────────
 
@@ -83,8 +85,17 @@ export * from './types.js';
 
 // ─── Plugin Entry ────────────────────────────────────────────────────────────
 
-/** OpenClaw Plugin SDK interface (minimal typing for what we use) */
-type ToolExecute = (toolCallId: string, params: Record<string, unknown>) => Promise<unknown>;
+/**
+ * OpenClaw Plugin SDK interface (minimal typing for what we use). `onUpdate` is
+ * the host's callback for partial results while a tool runs (OpenClaw's
+ * `AgentToolUpdateCallback`; the MCP entry turns it into progress notifications).
+ */
+type ToolExecute = (
+  toolCallId: string,
+  params: Record<string, unknown>,
+  signal?: AbortSignal,
+  onUpdate?: ToolUpdate,
+) => Promise<unknown>;
 
 interface ToolDefinition {
   name: string;
@@ -110,7 +121,7 @@ interface PluginAPI {
     match?: string;
     handler: (...args: unknown[]) => Promise<boolean>;
   }): void;
-  registerService(def: { id: string; start: () => void; stop: () => void }): void;
+  registerService(def: { id: string; start: () => void; stop: () => void | Promise<void> }): void;
   /**
    * A host that already runs a SessionManager (`clawo serve`) hands it in: the
    * tools act on its sessions and runs, and no second manager or server starts.
@@ -216,11 +227,17 @@ const CHECK_ITEM_SCHEMA = {
   required: ['type'],
 };
 
-const AUTOLOOP_ENGINES = ENGINE_TYPES.filter((e) => e !== 'acp');
+const AUTOLOOP_ENGINES = ENGINE_TYPES.filter((e) => e !== 'acp' && e !== 'a2a');
 
 const ACP_AGENT_ID_SCHEMA = {
   type: 'string',
   description: 'With engine "acp": the id of a bundled ACP agent preset (`clawo engines`), such as kimi-code or dsh.',
+};
+
+/** `a2aAgent` where a stored run spec holds it: a preset id or the agent's URL, never an inline config. */
+const A2A_AGENT_ID_SCHEMA = {
+  type: 'string',
+  description: 'With engine "a2a": the remote A2A agent, a bundled preset id (`clawo engines`) or its URL.',
 };
 
 /**
@@ -265,7 +282,8 @@ const plugin = {
     const registerTool = (definition: ToolDefinition): void => {
       const tool: ToolDefinition = {
         ...definition,
-        execute: async (toolCallId, params) => normalizeToolResult(await definition.execute(toolCallId, params)),
+        execute: async (toolCallId, params, signal, onUpdate) =>
+          normalizeToolResult(await definition.execute(toolCallId, params, signal, onUpdate)),
       };
       tools.set(definition.name, tool);
       api.registerTool(tool);
@@ -316,11 +334,12 @@ const plugin = {
     api.registerService({
       id: 'claw-orchestrator',
       start: () => api.logger.info('[claw-orchestrator] Plugin registered (lazy init — will activate on first use)'),
-      stop: () => {
-        if (server) server.stop().catch(() => {});
-        if (manager) manager.shutdown().catch(() => {});
+      // Settles once the server and the sessions have stopped, for a host that waits (`clawo-mcp`).
+      stop: async () => {
+        const stopping = [server?.stop().catch(() => {}), manager?.shutdown().catch(() => {})];
         server = null;
         manager = null;
+        await Promise.all(stopping);
       },
     });
 
@@ -380,12 +399,12 @@ const plugin = {
             type: 'string',
             enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
             description:
-              'Effort for this message. claude, codex, codex-app, agy, grok, cursor and opencode pass it to the engine for this turn (claude sets it in place and puts the session effort back after the turn); a persistent custom engine prefixes the message with `ultrathink` for high and max. Other engines ignore it.',
+              "Effort for this message. claude, codex, codex-app, agy, grok, cursor and opencode pass it to the engine for this turn (claude sets it in place and puts the session effort back after the turn); an acp agent sets its thought level for the turn (the nearest it offers; not passed to an agent with none); a persistent custom engine prefixes the message with `ultrathink` for high and max; an a2a agent is sent it in clawo's session extension, and one without the extension refuses the message. Other engines ignore it.",
           },
           plan: {
             type: 'boolean',
             description:
-              'Ask for a plan only, for this turn. claude, codex-app, agy, grok, cursor and opencode run the turn in their plan mode and return to the session mode after it; codex and persistent custom engines prefix the message with a plan-only instruction, the permission mode unchanged (start with sandboxMode read-only to enforce it). Other engines ignore this flag.',
+              "Ask for a plan only, for this turn. claude, codex-app, agy, grok, cursor, opencode and an acp agent with a plan mode run the turn in their plan mode and return to the session mode after it; an a2a agent whose card declares clawo's session extension is sent plan in it. Every other engine gets a plan-only instruction in front of the message, the permission mode unchanged: codex, custom engines, an acp agent with no plan mode, an a2a agent without the extension (on codex and custom engines, start with sandboxMode read-only to enforce it).",
           },
           images: {
             type: 'array',
@@ -402,12 +421,12 @@ const plugin = {
           stream: {
             type: 'boolean',
             description:
-              'Collect text chunks as they arrive and include them in result.chunks[] (default false). Note: OpenClaw plugin SDK does not yet support mid-tool streaming to the caller, so chunks are buffered and returned with the final result.',
+              'Also return the text chunks, in the order they arrived, as result.chunks[] (default false). The turn reaches the caller as it runs regardless of this flag: as MCP progress notifications when the call carries a progressToken, as partial results on a host that takes them.',
           },
         },
         required: ['name', 'message'],
       },
-      execute: async (_id, args) => {
+      execute: async (_id, args, _signal, onUpdate) => {
         const wantChunks = args.stream as boolean | undefined;
         const chunks: string[] = [];
 
@@ -417,13 +436,13 @@ const plugin = {
           images: args.images as string[] | undefined,
           model: args.model as string | undefined,
           timeout: args.timeout as number | undefined,
-          // When stream:true, collect chunks into array for caller.
-          // True mid-tool streaming requires SDK-level support (not yet available).
           onChunk: wantChunks
             ? (chunk: string) => {
                 chunks.push(chunk);
               }
             : undefined,
+          // The turn as it runs, to a host that takes partial results.
+          onEvent: onUpdate ? partialResults(onUpdate) : undefined,
         });
         return {
           // A turn that failed (an error result, or an engine that exited mid-turn)
@@ -464,6 +483,7 @@ const plugin = {
           },
           customEngine: CUSTOM_ENGINE_OR_PRESET_SCHEMA,
           acpAgent: ACP_AGENT_SCHEMA,
+          a2aAgent: A2A_AGENT_SCHEMA,
         },
         required: ['name', 'engine'],
       },
@@ -476,6 +496,7 @@ const plugin = {
           maxChars: args.maxChars as number | undefined,
           customEngine: args.customEngine as Parameters<SessionManager['handoffSession']>[1]['customEngine'],
           acpAgent: args.acpAgent as Parameters<SessionManager['handoffSession']>[1]['acpAgent'],
+          a2aAgent: args.a2aAgent as Parameters<SessionManager['handoffSession']>[1]['a2aAgent'],
         });
         return { ok: true, ...result };
       },
@@ -580,7 +601,7 @@ const plugin = {
     registerTool({
       name: 'session_compact',
       description:
-        'Compact a session to reclaim context window space, after any message in flight. Returns when the compaction is done, with the token counts before and after where the engine reports them. Fails on an engine that cannot compact.',
+        "Compact a session to reclaim context window space, after any message in flight. Returns when the compaction is done, with the token counts before and after where the engine reports them. On an engine that cannot compact, a turn summarizes the conversation and the next send starts a fresh conversation seeded with the summary (trigger 'fallback').",
       parameters: {
         type: 'object',
         properties: {
@@ -772,12 +793,34 @@ const plugin = {
       },
     });
 
+    // ─── Tool: engine_capabilities ────────────────────────────────────────
+
+    registerTool({
+      name: 'engine_capabilities',
+      description:
+        "What each engine can do and how: engine commands (text/rpc), quota, side questions, rewinds, compaction, structured output and plan per send (native, or clawo's fallback built from what every engine has), per-send model, live model and effort switches, images, native goal, mid-turn steering, resume and fork, read-only enforcement. For one engine, every engine, or a live session. Read from the engine wrappers themselves.",
+      parameters: {
+        type: 'object',
+        properties: {
+          engine: { type: 'string', enum: ENGINE_TYPES, description: 'The engine (default: every engine)' },
+          name: { type: 'string', description: 'A session: what its live session can do' },
+        },
+      },
+      execute: async (_id, args) => {
+        const engines = await getManager().engineCapabilities({
+          ...(typeof args.engine === 'string' ? { engine: args.engine as EngineType } : {}),
+          ...(typeof args.name === 'string' && args.name ? { name: args.name } : {}),
+        });
+        return { ok: true, engines };
+      },
+    });
+
     // ─── Tool: session_aside ──────────────────────────────────────────────
 
     registerTool({
       name: 'session_aside',
       description:
-        "Ask a session a side question: answered from its conversation's context without adding to the conversation, and without tools. Fails on an engine that cannot answer one aside.",
+        "Ask a session a side question: answered from its conversation's context without adding to the conversation. On an engine with no side questions of its own, a throwaway read-only session of the same engine and model answers it from the conversation record, and is stopped after.",
       parameters: {
         type: 'object',
         properties: {
@@ -1184,7 +1227,7 @@ const plugin = {
     registerTool({
       name: 'fanout_start',
       description:
-        "Run one task across N engine/model agents IN PARALLEL and collect their answers (optional synthesis): the way to have Claude Code, Codex, Antigravity and others review, analyse or compare the same thing at once. Each agent can have its own engine, model (the engine's own id, e.g. gpt-6.2-astra, gemini-4-neon-high), effort, cwd and sandboxMode. No rounds, votes, or worktrees — use council for isolated parallel edits. Runs in background; poll with fanout_status, whose results name each answer's file (outputFile) for reading long reports whole.",
+        "Run one task across N engine/model agents IN PARALLEL and collect their answers (optional synthesis): the way to have Claude Code, Codex, Antigravity and others review, analyse or compare the same thing at once. Each agent can have its own engine, model (the engine's own id, e.g. gpt-6.2-astra, gemini-4-neon-high), effort, cwd and sandboxMode. No rounds, votes, or worktrees — use council for isolated parallel edits; agents that can write and share a directory take turns (workspaceLock), read-only ones run at once. Runs in background; poll with fanout_status, whose results name each answer's file (outputFile) for reading long reports whole.",
       parameters: {
         type: 'object',
         properties: {
@@ -1201,7 +1244,7 @@ const plugin = {
             type: 'array',
             maxItems: 64,
             description:
-              "Agent specs: { name, engine?, model?, effort?, prompt?, persona?, cwd?, baseUrl?, permissionMode?, sandboxMode?, customEngine?, acpAgent? }. cwd gives an agent its own working directory (absolute, or relative to projectDir); agents that all write code need one each, or they edit the same files. permissionMode uses each engine's own permission handling as in session_start; workers that must not write should set sandboxMode to read-only. sandboxMode uses the same values and per-engine behavior as session_start.",
+              "Agent specs: { name, engine?, model?, effort?, prompt?, persona?, cwd?, baseUrl?, permissionMode?, sandboxMode?, customEngine?, acpAgent?, a2aAgent? }. cwd gives an agent its own working directory (absolute, or relative to projectDir); agents that all write code need one each, or they edit the same files. permissionMode uses each engine's own permission handling as in session_start; workers that must not write should set sandboxMode to read-only. sandboxMode uses the same values and per-engine behavior as session_start.",
             items: {
               type: 'object',
               properties: {
@@ -1264,6 +1307,13 @@ const plugin = {
                     'Same values and per-engine behavior as session_start. Use read-only for workers that must not write.',
                 },
                 acpAgent: ACP_AGENT_ID_SCHEMA,
+                fallbackEngines: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description:
+                    'Engines the agent goes on on when its turn, or its goal, hits a usage limit, as session_start fallbackEngines.',
+                },
+                a2aAgent: A2A_AGENT_ID_SCHEMA,
               },
               required: ['name'],
             },
@@ -1287,6 +1337,11 @@ const plugin = {
             ...ACP_AGENT_ID_SCHEMA,
             description: 'With synthesisEngine "acp": the ACP agent preset the synthesis pass starts.',
           },
+          synthesisA2aAgent: {
+            ...A2A_AGENT_ID_SCHEMA,
+            description:
+              'With synthesisEngine "a2a": the A2A agent (a preset id or its URL) the synthesis pass talks to.',
+          },
           agentTimeoutMs: {
             type: 'number',
             description:
@@ -1294,6 +1349,12 @@ const plugin = {
           },
           maxTurnsPerAgent: { type: 'number', description: 'Max agent loop turns (default 30).' },
           maxBudgetUsd: { type: 'number', description: 'Per-agent spend cap (USD).' },
+          workspaceLock: {
+            type: 'string',
+            enum: ['serialize', 'off'],
+            description:
+              "serialize (default): agents that can write and share a workspace (one git work tree, or one directory outside git) take turns, so they never edit the same files at once; read-only agents (sandboxMode read-only) and agents each in a directory of their own run in parallel. off: writable agents in one workspace run in parallel too, and may overwrite each other's edits.",
+          },
         },
         required: ['task', 'projectDir', 'agents'],
       },
@@ -1306,10 +1367,12 @@ const plugin = {
           synthesisModel: args.synthesisModel as string | undefined,
           synthesisEngine: args.synthesisEngine as FanoutConfig['synthesisEngine'],
           synthesisAcpAgent: args.synthesisAcpAgent as string | undefined,
+          synthesisA2aAgent: args.synthesisA2aAgent as string | undefined,
           agentTimeoutMs: args.agentTimeoutMs as number | undefined,
           maxTurnsPerAgent: args.maxTurnsPerAgent as number | undefined,
           maxBudgetUsd: args.maxBudgetUsd as number | undefined,
           ...(args.forum ? { forum: args.forum as FanoutConfig['forum'] } : {}),
+          ...(args.workspaceLock ? { workspaceLock: args.workspaceLock as FanoutConfig['workspaceLock'] } : {}),
         });
         return { ok: true, ...session, note: 'Fan-out running in background. Poll with fanout_status.' };
       },
@@ -1365,7 +1428,7 @@ const plugin = {
           agents: {
             type: 'array',
             maxItems: 64,
-            description: 'Agents for the template: { name, engine?, model?, effort?, persona?, acpAgent? }.',
+            description: 'Agents for the template: { name, engine?, model?, effort?, persona?, acpAgent?, a2aAgent? }.',
             items: {
               type: 'object',
               properties: {
@@ -1375,6 +1438,7 @@ const plugin = {
                 effort: { type: 'string', enum: EFFORT_LEVELS },
                 persona: { type: 'string' },
                 acpAgent: ACP_AGENT_ID_SCHEMA,
+                a2aAgent: A2A_AGENT_ID_SCHEMA,
               },
               required: ['name'],
             },
@@ -1392,6 +1456,7 @@ const plugin = {
                 effort: { type: 'string', enum: EFFORT_LEVELS },
                 persona: { type: 'string' },
                 acpAgent: ACP_AGENT_ID_SCHEMA,
+                a2aAgent: A2A_AGENT_ID_SCHEMA,
               },
               required: ['name'],
             },
@@ -1404,6 +1469,7 @@ const plugin = {
               engine: { type: 'string', enum: ENGINE_TYPES },
               model: { type: 'string' },
               acpAgent: ACP_AGENT_ID_SCHEMA,
+              a2aAgent: A2A_AGENT_ID_SCHEMA,
             },
           },
           humanGate: { type: 'boolean', description: '`solve` only: park for approval before writing anything.' },
@@ -1432,9 +1498,13 @@ const plugin = {
             type: 'string',
             enum: GOAL_ENGINES.filter((e) => e !== 'codex-app'),
             description:
-              "`goal` only: who runs the goal. Codex and Claude Code run their own goal loop; on agy, grok, cursor, opencode and acp clawo runs it turn by turn, or the engine's own loop with nativeGoal. Default: the configured default engine.",
+              "`goal` only: who runs the goal. Codex and Claude Code run their own goal loop; on agy, grok, cursor, opencode, acp and a2a clawo runs it turn by turn, or the engine's own loop with nativeGoal. Default: the configured default engine.",
           },
           acpAgent: { ...ACP_AGENT_ID_SCHEMA, description: '`goal` with engine acp: the ACP agent preset.' },
+          a2aAgent: {
+            ...A2A_AGENT_ID_SCHEMA,
+            description: '`goal` with engine a2a: the A2A agent, a preset id or its URL.',
+          },
           model: { type: 'string', description: "`goal` only: model (default: the engine's own)." },
           claudeAccount: {
             type: 'string',
@@ -1446,6 +1516,12 @@ const plugin = {
             type: 'boolean',
             description:
               "`goal` only: run the engine's own goal loop instead of clawo's turn loop, on an engine that has one (agy, grok, cursor, opencode 2); refused where it has none. Claude Code and Codex run their own loop either way.",
+          },
+          fallbackEngines: {
+            type: 'array',
+            items: { type: 'string' },
+            description:
+              '`goal` only: engines the goal goes on on, in order, when it stops on a usage limit — "codex", "agy:gemini-4-neon", "acp:<preset>". The objective continues there in the same node with what the engine before handed over; the spend of every engine is counted.',
           },
           launcher: {
             type: 'array',
@@ -1532,10 +1608,12 @@ const plugin = {
               contract: args.contract as never,
               engine: args.engine as GoalArgs['engine'],
               acpAgent: args.acpAgent as string | undefined,
+              a2aAgent: args.a2aAgent as string | undefined,
               model: args.model as string | undefined,
               ...(typeof args.claudeAccount === 'string' ? { claudeAccount: args.claudeAccount } : {}),
               tokenBudget: args.tokenBudget as number | undefined,
               ...(args.nativeGoal === true ? { nativeGoal: true } : {}),
+              ...(Array.isArray(args.fallbackEngines) ? { fallbackEngines: args.fallbackEngines as string[] } : {}),
               launcher: args.launcher as string[] | undefined,
               maxRepairs: args.maxRepairs as number | undefined,
               ...(args.isolation ? { isolation: args.isolation as 'worktree' } : {}),
@@ -1884,6 +1962,13 @@ const plugin = {
                 baseUrl: { type: 'string', description: 'Custom API endpoint (for proxy)' },
                 customEngine: CUSTOM_ENGINE_OR_PRESET_SCHEMA,
                 acpAgent: ACP_AGENT_ID_SCHEMA,
+                fallbackEngines: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description:
+                    "Engines the seat's session goes on on when a turn hits a usage limit, as session_start fallbackEngines.",
+                },
+                a2aAgent: A2A_AGENT_ID_SCHEMA,
                 effort: {
                   type: 'string',
                   enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'auto'],
@@ -2183,11 +2268,11 @@ const plugin = {
           engines: {
             type: 'array',
             // Excluded: 'custom', because ultrareview spawns reviewers without a
-            // customEngine config, and 'acp', because an ACP agent cannot be held
-            // to the read-only sandbox every reviewer runs in.
-            items: { type: 'string', enum: ENGINE_TYPES.filter((e) => e !== 'custom' && e !== 'acp') },
+            // customEngine config, and 'acp' / 'a2a', because an ACP or A2A agent cannot
+            // be held to the read-only sandbox every reviewer runs in.
+            items: { type: 'string', enum: ENGINE_TYPES.filter((e) => e !== 'custom' && e !== 'acp' && e !== 'a2a') },
             description:
-              'Engines to round-robin reviewers across (default ["claude"]). Every reviewer runs read-only (sandboxMode read-only), so custom and acp are not accepted. Reviewers fan out in parallel; per-agent failures are isolated.',
+              'Engines to round-robin reviewers across (default ["claude"]). Every reviewer runs read-only (sandboxMode read-only), so custom, acp and a2a are not accepted. Reviewers fan out in parallel; per-agent failures are isolated.',
           },
           forum: {
             type: ['boolean', 'object'],
@@ -2246,7 +2331,7 @@ const plugin = {
             description: 'Stable run identifier (used to address subsequent chat / status calls)',
           },
           workspace: { type: 'string', description: 'Path to the git workspace where the run lives' },
-          // No 'acp': a role is configured by engine name alone and cannot name the ACP agent.
+          // No 'acp' / 'a2a': a role is configured by engine name alone and cannot name the agent.
           planner_engine: { type: 'string', enum: AUTOLOOP_ENGINES, description: 'Planner engine (default: claude)' },
           planner_model: {
             type: 'string',

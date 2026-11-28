@@ -116,6 +116,7 @@
       "session_switch_model",
       "session_command",
       "engine_quota",
+      "engine_capabilities",
       "session_aside",
       "session_rewind",
       "project_purge",

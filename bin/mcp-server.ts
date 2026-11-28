@@ -14,6 +14,9 @@
  *
  * Stdout is reserved for the MCP protocol — every log line goes to stderr.
  *
+ * The server ends when the host closes its stdin or sends SIGTERM or SIGINT,
+ * after stopping the sessions it started.
+ *
  * Environment variables read at startup:
  *   CLAWO_MCP_TOOLS         comma-separated allowlist of tool names. Unlisted
  *                            tools are not exposed. Useful when the host has a
@@ -29,6 +32,8 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 
 import { TOOL_ANNOTATIONS } from '../src/mcp-annotations.js';
+import { progressUpdates } from '../src/mcp-progress.js';
+import type { ToolUpdate } from '../src/turn-stream.js';
 
 // The plugin lazily starts EmbeddedServer on first tool call unless this is
 // set. Set before importing so the env is seen on the very first invocation.
@@ -50,7 +55,12 @@ type ToolDef = {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
-  execute: (toolCallId: string, params: Record<string, unknown>) => Promise<AgentToolResult>;
+  execute: (
+    toolCallId: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+    onUpdate?: ToolUpdate,
+  ) => Promise<AgentToolResult>;
 };
 
 const log = {
@@ -60,6 +70,8 @@ const log = {
 };
 
 const captured: ToolDef[] = [];
+/** The plugin's service: its `stop` stops the sessions this server started. */
+let service: { stop: () => void | Promise<void> } | undefined;
 
 const shim = {
   pluginConfig: {},
@@ -69,7 +81,9 @@ const shim = {
   },
   on: () => {},
   registerHttpRoute: () => {},
-  registerService: () => {},
+  registerService: (def: { stop: () => void | Promise<void> }) => {
+    service = def;
+  },
 };
 
 plugin.register(shim as unknown as Parameters<typeof plugin.register>[0]);
@@ -121,7 +135,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
   })),
 }));
 
-server.setRequestHandler(CallToolRequestSchema, async (req) => {
+server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
   const tool = tools.find((t) => t.name === req.params.name);
   if (!tool) {
     return {
@@ -130,7 +144,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     };
   }
   try {
-    const result = await tool.execute(`mcp-${Date.now()}`, (req.params.arguments ?? {}) as Record<string, unknown>);
+    // A call that carries a progressToken gets the tool's partial results (session_send: its
+    // turn as it runs) as progress notifications. See src/mcp-progress.ts.
+    const onUpdate = progressUpdates(req.params._meta?.progressToken, (n) => extra.sendNotification(n));
+    const result = await tool.execute(
+      `mcp-${Date.now()}`,
+      (req.params.arguments ?? {}) as Record<string, unknown>,
+      undefined,
+      onUpdate,
+    );
     // The plugin entry already formatted the payload as MCP-shaped text blocks,
     // so hand them straight over. Stringifying `result` here instead would ship
     // the data twice — once escaped inside `content[0].text`, once again under
@@ -147,5 +169,24 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
+
+// The host ends this server by closing its stdin, or by a signal: the sessions
+// it started stop first, their engine processes and temporary files with them.
+let shuttingDown = false;
+const shutdown = async (): Promise<void> => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    await service?.stop();
+  } catch (err) {
+    log.error(`shutdown: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    process.exit(0);
+  }
+};
+process.stdin.once('end', () => void shutdown());
+process.stdin.once('close', () => void shutdown());
+process.on('SIGTERM', () => void shutdown());
+process.on('SIGINT', () => void shutdown());
 
 log.info(`mcp server ready — exposing ${tools.length} of ${captured.length} tools over stdio`);

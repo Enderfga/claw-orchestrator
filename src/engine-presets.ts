@@ -34,7 +34,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import type { AcpAgentConfig, CustomEngineConfig } from './types.js';
+import { bareOrigin } from './a2a/client.js';
+import type { A2aAgentConfig, AcpAgentConfig, CustomEngineConfig } from './types.js';
 
 /** Who attests that a preset works, against what, and when. */
 export interface EnginePresetProvenance {
@@ -58,8 +59,10 @@ export interface EnginePreset {
   provenance: EnginePresetProvenance;
   /** The custom-engine configuration this preset expands to (`engine: 'custom'`). */
   engine?: CustomEngineConfig;
-  /** Or: the ACP agent this preset starts (`engine: 'acp'`). Exactly one of the two. */
+  /** Or: the ACP agent this preset starts (`engine: 'acp'`). */
   acp?: AcpAgentConfig;
+  /** Or: the remote A2A agent this preset reaches (`engine: 'a2a'`). Exactly one of the three. */
+  a2a?: A2aAgentConfig;
 }
 
 const ID_RE = /^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/;
@@ -100,7 +103,14 @@ export function validatePreset(raw: unknown, source: string): EnginePreset {
     fail('`provenance.verifiedOn` must be an ISO date (YYYY-MM-DD)');
   }
 
-  if ((p.engine === undefined) === (p.acp === undefined)) fail('exactly one of `engine` and `acp` is required');
+  if ([p.engine, p.acp, p.a2a].filter((b) => b !== undefined).length !== 1) {
+    fail('exactly one of `engine`, `acp` and `a2a` is required');
+  }
+
+  if (p.a2a !== undefined) {
+    validateA2aBlock(p.a2a, fail);
+    return p as unknown as EnginePreset;
+  }
 
   // An absolute path is one machine's layout, not a preset. `binEnv` /
   // `commandEnv` is how a preset stays portable across the people who install
@@ -127,6 +137,37 @@ export function validatePreset(raw: unknown, source: string): EnginePreset {
   if (!eng!.args || typeof eng!.args !== 'object') fail('`engine.args` is required (may be empty)');
 
   return p as unknown as EnginePreset;
+}
+
+/**
+ * An `a2a` block. A preset is shared, so its agent is reached over HTTPS, and its
+ * token is named by a variable, never written in.
+ */
+function validateA2aBlock(raw: unknown, fail: (why: string) => never): void {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('`a2a` must be an object');
+  const a = raw as Record<string, unknown>;
+  if (typeof a.name !== 'string' || !a.name.trim()) fail('`a2a.name` is required');
+  let url: URL | undefined;
+  try {
+    url = typeof a.url === 'string' ? new URL(a.url) : undefined;
+  } catch {
+    url = undefined;
+  }
+  if (!url || url.protocol !== 'https:') fail('`a2a.url` must be an absolute https URL');
+  if (a.tokenEnv !== undefined && (typeof a.tokenEnv !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(a.tokenEnv))) {
+    fail('`a2a.tokenEnv` must be an environment variable name');
+  }
+  if (
+    a.interfaceOrigins !== undefined &&
+    (!Array.isArray(a.interfaceOrigins) ||
+      !a.interfaceOrigins.every((o) => typeof o === 'string' && bareOrigin(o)?.startsWith('https://')))
+  ) {
+    fail('`a2a.interfaceOrigins` must be a list of https origins');
+  }
+  if (a.skill !== undefined && (typeof a.skill !== 'string' || !a.skill.trim())) fail('`a2a.skill` must be a string');
+  if (a.session !== undefined && (!a.session || typeof a.session !== 'object' || Array.isArray(a.session))) {
+    fail('`a2a.session` must be an object');
+  }
 }
 
 let _cache: Map<string, EnginePreset> | null = null;
@@ -175,7 +216,7 @@ export function listEnginePresets(): EnginePreset[] {
 export function resolveCustomEngine(value: CustomEngineConfig | string | undefined): CustomEngineConfig | undefined {
   if (value === undefined || typeof value === 'object') return value;
   const preset = findPreset(value);
-  if (!preset.engine) throw new Error(`Engine preset '${value}' is an ACP agent: start it with engine 'acp'.`);
+  if (!preset.engine) throw new Error(`Engine preset '${value}' is ${presetKind(preset)}.`);
   return preset.engine;
 }
 
@@ -183,8 +224,37 @@ export function resolveCustomEngine(value: CustomEngineConfig | string | undefin
 export function resolveAcpAgent(value: AcpAgentConfig | string | undefined): AcpAgentConfig | undefined {
   if (value === undefined || typeof value === 'object') return value;
   const preset = findPreset(value);
-  if (!preset.acp) throw new Error(`Engine preset '${value}' is a custom engine: start it with engine 'custom'.`);
+  if (!preset.acp) throw new Error(`Engine preset '${value}' is ${presetKind(preset)}.`);
   return preset.acp;
+}
+
+/**
+ * Expand an `a2aAgent`: a preset id, or the agent's URL (`http(s)://…`, named
+ * after its host). An inline config is checked and returned as it is.
+ */
+export function resolveA2aAgent(value: A2aAgentConfig | string | undefined): A2aAgentConfig | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === 'object') {
+    if (!value || typeof value.url !== 'string') throw new Error('an inline a2aAgent needs `url`');
+    if (value.tokenEnv !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(value.tokenEnv)) {
+      throw new Error('a2aAgent.tokenEnv must be an environment variable name');
+    }
+    return value;
+  }
+  if (/^https?:\/\//i.test(value.trim())) {
+    const url = new URL(value.trim());
+    return { name: url.host, url: url.toString() };
+  }
+  const preset = findPreset(value);
+  if (!preset.a2a) throw new Error(`Engine preset '${value}' is ${presetKind(preset)}.`);
+  return preset.a2a;
+}
+
+/** What a preset starts, and the engine that starts it. */
+function presetKind(preset: EnginePreset): string {
+  if (preset.acp) return "an ACP agent: start it with engine 'acp'";
+  if (preset.a2a) return "an A2A agent: start it with engine 'a2a'";
+  return "a custom engine: start it with engine 'custom'";
 }
 
 function findPreset(id: string): EnginePreset {

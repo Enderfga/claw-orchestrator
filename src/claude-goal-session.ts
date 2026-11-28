@@ -47,6 +47,7 @@
 import { EventEmitter } from 'node:events';
 import { SESSION_EVENT } from './constants.js';
 import type { GoalSession, GoalSnapshot, GoalStatus } from './kernel/nodes/goal.js';
+import { usageLimitKind } from './usage-limit.js';
 
 /** What the adapter needs from a `claude` session. `PersistentClaudeSession` provides it. */
 export interface ClaudeGoalHost {
@@ -99,9 +100,7 @@ export function classifyClaudeError(text: string, apiStatus?: unknown): string |
   ) {
     return 'unauthorized';
   }
-  if (status === 429 || /usage limit|rate limit|limit reached|hit your limit|\b429\b/i.test(text)) {
-    return 'usageLimitExceeded';
-  }
+  if (status === 429 || usageLimitKind(text)) return 'usageLimitExceeded';
   if (status === 529 || /overloaded|\b529\b/i.test(text)) return 'serverOverloaded';
   if (
     (status >= 500 && status < 600) ||

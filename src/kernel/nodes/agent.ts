@@ -274,9 +274,12 @@ async function runAgentNode(
       model: spec.model,
       effort: spec.effort as never,
       ...(spec.acpAgent === undefined ? {} : { acpAgent: spec.acpAgent }),
+      ...(spec.a2aAgent === undefined ? {} : { a2aAgent: spec.a2aAgent }),
       ...(spec.appendSystemPrompt ? { appendSystemPrompt: spec.appendSystemPrompt } : {}),
       ...(spec.disallowedTools?.length ? { disallowedTools: spec.disallowedTools } : {}),
       ...(spec.sandboxMode ? { sandboxMode: spec.sandboxMode } : {}),
+      ...(spec.fallbackEngines?.length ? { fallbackEngines: spec.fallbackEngines } : {}),
+      ...(spec.workspaceLock ? { workspaceLock: spec.workspaceLock } : {}),
       // What is left of the run's cap, as the session's own: the session
       // manager refuses a turn once its spend reaches it.
       ...(ctx.budgetUsd !== undefined ? { maxBudgetUsd: ctx.budgetUsd } : {}),

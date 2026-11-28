@@ -5,7 +5,7 @@
  * so a field exists in all three or in none.
  */
 
-import { ENGINE_TYPES } from './types.js';
+import { EFFORT_LEVELS, ENGINE_TYPES } from './types.js';
 
 export const ACP_AGENT_SCHEMA = {
   description:
@@ -22,6 +22,25 @@ export const ACP_AGENT_SCHEMA = {
         env: { type: 'object', additionalProperties: { type: 'string' } },
       },
       required: ['name', 'command'],
+    },
+  ],
+};
+
+export const A2A_AGENT_SCHEMA = {
+  description:
+    'The remote A2A agent (required when engine is "a2a"): the id of a bundled preset (`clawo engines`), the agent\'s URL (its token, if it takes one, from CLAWO_A2A_TOKEN_<HOST>_<PORT> on the orchestrator host), or, from a local caller only, an inline config.',
+  oneOf: [
+    { type: 'string', description: 'Preset id, or the agent URL, e.g. "https://agent.example.com"' },
+    {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: "The agent's base URL, or its agent card's URL" },
+        name: { type: 'string', description: 'Display name' },
+        tokenEnv: { type: 'string', description: 'Env var holding the token, sent as the agent card asks' },
+        skill: { type: 'string', description: "The agent's skill id (needs clawo's session extension)" },
+        session: { type: 'object', description: "Session fields for the agent's own session (a clawo agent)" },
+      },
+      required: ['url'],
     },
   ],
 };
@@ -70,6 +89,21 @@ export const CUSTOM_ENGINE_SCHEMA = {
     contextWindow: { type: 'number' },
     env: { type: 'object', description: 'Extra environment variables' },
     sanitizePatterns: { type: 'array', maxItems: 100, items: { type: 'string' } },
+    commandStyle: {
+      type: 'string',
+      enum: ['text'],
+      description: 'text: a "/name args" message runs a CLI command, so session_command and turnCommand work',
+    },
+    commands: {
+      type: 'array',
+      maxItems: 200,
+      description: 'The commands the CLI takes (session_command list); a name not listed is refused',
+      items: {
+        type: 'object',
+        properties: { name: { type: 'string' }, description: { type: 'string' }, args: { type: 'string' } },
+        required: ['name'],
+      },
+    },
   },
   required: ['name', 'bin', 'args'],
 } as const;
@@ -87,7 +121,7 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
     type: 'string',
     enum: ENGINE_TYPES,
     description:
-      'Engine to use (default: the configured default engine — `clawo config set defaults.engine <engine>`; claude out of the box). codex = `codex exec` per send (no /goal). codex-app = long-running `codex app-server` with /goal support. agy = Google Antigravity CLI (stream-json output with reported token usage; the conversation is resumed by its id on each send). grok = xAI Grok Build CLI (reports its own per-turn cost). cursor = Cursor Agent CLI (`cursor-agent -p`; the models of a Cursor subscription — Composer, Claude, GPT, Grok, Gemini — by the model ids Cursor lists, `auto` by default). opencode = sst/opencode CLI (provider-agnostic; pass model as `provider/model`). acp = any Agent Client Protocol agent, chosen with acpAgent. Use "custom" with customEngine config for any CLI. gemini is legacy, kept for existing callers: use agy instead.',
+      'Engine to use (default: the configured default engine — `clawo config set defaults.engine <engine>`; claude out of the box). codex = `codex exec` per send (no /goal). codex-app = long-running `codex app-server` with /goal support. agy = Google Antigravity CLI (stream-json output with reported token usage; the conversation is resumed by its id on each send). grok = xAI Grok Build CLI (reports its own per-turn cost). cursor = Cursor Agent CLI (`cursor-agent -p`; the models of a Cursor subscription — Composer, Claude, GPT, Grok, Gemini — by the model ids Cursor lists, `auto` by default). opencode = sst/opencode CLI (provider-agnostic; pass model as `provider/model`). acp = any Agent Client Protocol agent, chosen with acpAgent. a2a = a remote Agent2Agent (A2A 1.0) agent, chosen with a2aAgent. Use "custom" with customEngine config for any CLI. gemini is legacy, kept for existing callers: use agy instead.',
   },
   model: { type: 'string', description: 'Model to use (opus, sonnet, haiku, gpt-5.5, agy-pro, etc.)' },
   claudeAccount: {
@@ -133,6 +167,46 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
     description:
       'An engine command every message of the session goes through, e.g. "/boost" or "/teamwork" on agy, "/best-of-n" on Cursor. A message that is itself a command (starts with "/") is sent as it is. Refused at start on an engine whose sessions take no commands (session_command lists what an engine has).',
   },
+  executor: {
+    type: ['string', 'object'],
+    description:
+      'Orchestrate the session: its own model talks with you and plans, and an executor — a session of its own, on any engine, named <name>-executor — does the work, e.g. "codex:gpt-5.5" or {"engine":"codex","model":"gpt-5.5","effort":"high"}. The planner hands it tasks, checks what it did, and answers you. The planner reads but does not change the workspace — read-only, permissionMode dontAsk on Claude Code, plan on an ACP agent — unless sandboxMode or permissionMode says otherwise. Refused with jsonSchema or worktree. Object fields: engine, model, effort, permissionMode, sandboxMode, turnCommand, acpAgent, a2aAgent, customEngine, maxRounds (executor rounds per message, default 3), fallbackEngines (the executor\'s own, as on a session).',
+    properties: {
+      engine: { type: 'string', enum: ENGINE_TYPES },
+      model: { type: 'string' },
+      effort: { type: 'string', enum: EFFORT_LEVELS },
+      permissionMode: { type: 'string' },
+      sandboxMode: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
+      turnCommand: { type: 'string' },
+      acpAgent: { type: 'string' },
+      a2aAgent: { type: 'string' },
+      customEngine: { type: 'string' },
+      maxRounds: { type: 'number' },
+      fallbackEngines: { type: 'array', items: { type: 'string' } },
+    },
+  },
+  delegation: {
+    type: ['boolean', 'object'],
+    description:
+      'Let the session\'s agent hand work to other engines itself, mid-turn: it gets clawo\'s delegation tools (delegate, delegate_wait, delegate_send, delegate_list, delegate_stop) as an MCP server. Each child is a session of its own, <name>-d<n> or the name the agent gives it, in the same directory, with this session\'s permissions (read-only stays read-only); it keeps its conversation, stops with this session, and this session\'s maxBudgetUsd covers what the children spend. true, or {"engines":["codex","agy:gemini-4-neon"],"maxDepth":2,"maxChildren":4}: the engines a child may run on (all, if absent; "engine" allows any of its models), how deep delegation goes (a child of a child …, default 2, at most 5) and how many children one session has at a time (default 4, at most 16). Refused at start on an engine that takes no MCP servers, on a read-only Cursor or OpenCode session, and with worktree.',
+    properties: {
+      engines: { type: 'array', items: { type: 'string' } },
+      maxDepth: { type: 'number' },
+      maxChildren: { type: 'number' },
+    },
+  },
+  fallbackEngines: {
+    type: 'array',
+    items: { type: 'string' },
+    description:
+      'Engines to go on on, in order, when a turn hits a usage or rate limit: "engine", "engine:model", "acp:<preset>", "custom:<preset>" or "a2a:<preset|url>", e.g. ["codex", "agy:gemini-4-neon"]. On a limit (after Claude Code has tried its other accounts) the session moves to the next engine under the same name, in the same directory, with the conversation carried over, and the message is sent again — at most once per engine; when every engine is spent the send fails with the last limit. An engine that could never take the session (its mcpServers, its delegation) fails the start. coding_session_status and the send result list the moves (failovers).',
+  },
+  orchestratorRoles: {
+    type: 'object',
+    description:
+      'Antigravity only: the Planner and Executor of agy\'s Orchestrator model, e.g. {"planner":"gemini-4-neon-high","executor":"claude-sonnet-5-5-high"} (ids from `agy models`, or their labels). The session runs on gemini-pro-orchestrator unless its model is another orchestrator. agy takes only some models as executor and runs its default in place of any other; coding_session_status says what ran.',
+    properties: { planner: { type: 'string' }, executor: { type: 'string' } },
+  },
   systemPrompt: { type: 'string', description: 'Replace system prompt' },
   appendSystemPrompt: {
     type: 'string',
@@ -153,6 +227,22 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
     type: ['string', 'array'],
     items: { type: 'string' },
     description: 'MCP server config file(s)',
+  },
+  mcpServers: {
+    type: 'object',
+    description:
+      'MCP servers for this session, by name, given to the engine for this session only, beside the user\'s own MCP configuration and never written into it. A stdio server: {"probe": {"command": "node", "args": ["server.js"], "env": {"K": "v"}}}; a remote one: {"docs": {"url": "https://host/mcp", "headers": {"Authorization": "Bearer …"}, "transport": "http" | "sse"}}. Their tools are approved for the session; read-only, Claude Code and Codex run only the tools a server marks read-only, Cursor and OpenCode 2 none. Claude Code, Codex, codex-app, Cursor, OpenCode and ACP agents take them (Codex and OpenCode have no SSE; an ACP agent takes what its mcpCapabilities list); agy, grok and custom engines refuse the session — engine "acp" with the agy-acp or grok preset takes them.',
+    additionalProperties: {
+      type: 'object',
+      properties: {
+        command: { type: 'string' },
+        args: { type: 'array', items: { type: 'string' } },
+        env: { type: 'object', additionalProperties: { type: 'string' } },
+        url: { type: 'string' },
+        headers: { type: 'object', additionalProperties: { type: 'string' } },
+        transport: { type: 'string', enum: ['http', 'sse'] },
+      },
+    },
   },
   settings: { type: 'string', description: 'Settings.json path or inline JSON' },
   pluginUrl: {
@@ -184,7 +274,19 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
     type: 'string',
     enum: ['read-only', 'workspace-write', 'danger-full-access'],
     description:
-      'Sandbox policy. Codex supports all values (default workspace-write). read-only is enforced on claude, agy, grok, cursor and opencode through their own plan/read-only modes (Cursor: Ask mode behind a permission config that denies writes and shell commands); a custom engine must map it via permissionModes or the session refuses to start. The acp engine refuses read-only, because the agent runs its own tools; its permission answers follow permissionMode.',
+      'Sandbox policy. Codex supports all values (default workspace-write). read-only is enforced on claude, agy, grok, cursor and opencode through their own plan/read-only modes (Cursor: Ask mode behind a permission config that denies writes and shell commands); a custom engine must map it via permissionModes.plan or the session refuses to start. The acp engine refuses read-only, because the agent runs its own tools; its permission answers follow permissionMode.',
+  },
+  workspaceLock: {
+    type: 'string',
+    enum: ['serialize', 'off'],
+    description:
+      "Writing sessions in one workspace — one git work tree, or one directory outside git — take turns, so two agents never edit the same files at once. serialize (default): a writing turn waits for the one running in its workspace to end, first come first served, across every clawo process on the machine. A read-only session (sandboxMode read-only, or permissionMode plan on an engine with a plan mode) never waits, and a session in a worktree of its own is a workspace of its own. An orchestrated session's executor works under the orchestrated send's turn. off: this session's turns neither wait nor hold the workspace.",
+  },
+  workspaceLockTimeoutMs: {
+    type: 'number',
+    minimum: 1,
+    description:
+      'How long a writing turn waits for its workspace before the send fails with who holds it (default 3600000, one hour).',
   },
   launcher: {
     type: 'array',
@@ -215,7 +317,7 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
   strictMcpConfig: {
     type: 'boolean',
     description:
-      "Claude engine only (`--strict-mcp-config`): use only the MCP servers in mcpConfig, not the user's and project's; with no mcpConfig, none.",
+      "Claude engine only (`--strict-mcp-config`): use only the MCP servers in mcpConfig and mcpServers, not the user's and project's; with neither, none.",
   },
   settingSources: {
     type: 'array',
@@ -355,9 +457,15 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
   },
   customEngine: CUSTOM_ENGINE_OR_PRESET_SCHEMA,
   acpAgent: ACP_AGENT_SCHEMA,
+  acpMode: {
+    type: 'string',
+    description:
+      'ACP engine only: the session mode to start in, by the id or name the agent lists (agy-acp: default, accept-edits, auto, plan; cursor: agent, plan, ask). session_command run mode lists and switches modes later.',
+  },
+  a2aAgent: A2A_AGENT_SCHEMA,
   resumeSessionId: {
     type: 'string',
     description:
-      "Resume an earlier conversation by the engine's own id instead of starting fresh: a Claude Code session id (`--resume`), a Codex or codex-app thread id, an Antigravity conversation id, a Cursor chat id, a Grok or OpenCode session id, an ACP agent's session id, or a custom engine's id when its config maps a resume flag.",
+      "Resume an earlier conversation by the engine's own id instead of starting fresh: a Claude Code session id (`--resume`), a Codex or codex-app thread id, an Antigravity conversation id, a Cursor chat id, a Grok or OpenCode session id, an ACP agent's session id, an A2A agent's context id, or a custom engine's id when its config maps a resume flag.",
   },
 };

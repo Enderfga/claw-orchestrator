@@ -72,6 +72,7 @@ import type {
   AsideOutcome,
   CommandOutcome,
   CompactOutcome,
+  ContextBreakdown,
   EffortLevel,
   EngineCommand,
   RewindOutcome,
@@ -103,6 +104,7 @@ import { OpencodeGoalSession, type OpencodeGoalState } from './opencode-goal-ses
 import type { ClaudeGoalOpen } from './claude-goal-session.js';
 import type { GoalSession } from './kernel/nodes/goal.js';
 import { parseUsageLimits, readUsageLimitsStandalone, type OpencodeUsageLimits } from './opencode-quota.js';
+import { opencodeMcpConfig, refuseConfiguredMcpNames } from './mcp-servers.js';
 
 /**
  * Read-only enforcement for opencode.
@@ -454,13 +456,20 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
   readonly commandStyle = 'rpc' as const;
   /** A send's `model` runs that turn only: every turn names its model. */
   readonly perSendModel = true;
+  /** A `plan` send runs OpenCode's `plan` agent. */
+  readonly planPerSend = true;
+  /** `--fork` with `--session` on the first turn. */
+  readonly forksConversation = true;
+  readonly readOnlyMode = "clawo's read-only OpenCode agent (--agent clawo-readonly)";
 
-  // Capabilities that only OpenCode 2's server has; set by start() on a 2.x binary.
+  // Capabilities that only OpenCode 2's server has; set by start() on a 2.x binary (`applyEngineVersion`).
   compactDetailed?: (summary?: string) => Promise<CompactOutcome>;
   askAside?: (question: string, opts?: { timeout?: number }) => Promise<AsideOutcome>;
   rewind?: (target: RewindTarget) => Promise<RewindOutcome>;
+  rewindTargets?: ReadonlyArray<'turns' | 'messageId' | 'files'>;
   listCommands?: () => Promise<EngineCommand[]>;
   nativeGoalSession?: (open?: ClaudeGoalOpen) => GoalSession | undefined;
+  deliverMidTurn?: (text: string) => Promise<boolean>;
 
   protected override _continuesConversation(): boolean {
     return !!this.opencodeSessionId;
@@ -480,21 +489,50 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
           'Install an OpenCode 2 release or OpenCode 1.x.',
       );
     }
-    this._v2 = isOpencodeV2(version);
     // OpenCode 2's session ids are checked to start with "ses" (2.3.2); any other
     // fails the turn after the process has started.
     const customId = this.options.customSessionId;
-    if (this._v2 && customId && !this.opencodeSessionId && !customId.startsWith('ses')) {
+    if (isOpencodeV2(version) && customId && !this.opencodeSessionId && !customId.startsWith('ses')) {
       throw new Error(`OpenCode 2 session ids start with "ses"; customSessionId '${customId}' would be refused`);
     }
-    if (this._v2) {
-      this.compactDetailed = (summary) => this._compactOnServer(summary);
-      this.askAside = (question, opts) => this._askAside(question, opts);
-      this.rewind = (target) => this._rewind(target);
-      this.listCommands = () => this._listCommands();
-      this.nativeGoalSession = (open) => new OpencodeGoalSession(this, open);
+    // OpenCode 1's read-only agent allows by tool name, and an MCP server's tools are not among its
+    // rules: they would run in a read-only session. OpenCode 2's agent refuses every tool it does not list.
+    if (!isOpencodeV2(version) && this.options.sandboxMode === 'read-only' && this.options.mcpServers) {
+      throw new Error(
+        "mcpServers on a read-only OpenCode 1 session are refused: its read-only agent does not hold an MCP server's tools to read-only. Use OpenCode 2, or drop one of them.",
+      );
     }
+    // OpenCode 1 merges OPENCODE_CONFIG_CONTENT into its config files, a server of the same name included.
+    // The listing sees the files alone: the session's own variable takes the place of the user's.
+    if (!isOpencodeV2(version)) {
+      const env = { ...process.env };
+      delete env.OPENCODE_CONFIG_CONTENT;
+      await refuseConfiguredMcpNames('opencode1', this.options.mcpServers, {
+        bin: this.engineBin,
+        cwd: this.options.cwd,
+        launcher: this.options.launcher,
+        env,
+      });
+    }
+    this.applyEngineVersion(version);
     return super.start();
+  }
+
+  /**
+   * Take the capabilities of the installed `opencode` (`--version`): OpenCode 2's
+   * held server compacts, answers side questions, rewinds, lists commands, runs
+   * its own `/goal` and takes steers; OpenCode 1 has none of those.
+   */
+  applyEngineVersion(version: string | undefined): void {
+    this._v2 = isOpencodeV2(version);
+    if (!this._v2) return;
+    this.compactDetailed = (summary) => this._compactOnServer(summary);
+    this.askAside = (question, opts) => this._askAside(question, opts);
+    this.rewind = (target) => this._rewind(target);
+    this.rewindTargets = ['turns', 'messageId', 'files'];
+    this.listCommands = () => this._listCommands();
+    this.nativeGoalSession = (open) => new OpencodeGoalSession(this, open);
+    this.deliverMidTurn = (text) => this._deliverMidTurn(text);
   }
 
   /** The OpenCode session id this session continues, once there is one. */
@@ -555,6 +593,11 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
   override stop(): void {
     super.stop();
     this._dropServer();
+    this._releaseOwnedConversation();
+  }
+
+  /** Delete, after a grace period, the OpenCode session an ephemeral session created. Never throws. */
+  private _releaseOwnedConversation(): void {
     try {
       const id = this.opencodeSessionId;
       if (!id || !this._ownsSession || !this._ephemeral || pendingDeletes.has(id)) return;
@@ -574,6 +617,31 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
     } catch {
       // stop() must not throw.
     }
+  }
+
+  /**
+   * The next turn creates a new OpenCode session instead of continuing this one
+   * (which an ephemeral session deletes, as on stop). The caller's
+   * `customSessionId` named the old one, so it is not used again.
+   */
+  async newConversation(): Promise<void> {
+    this._releaseOwnedConversation();
+    this.opencodeSessionId = undefined;
+    this.sessionId = `opencode-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    this.options.customSessionId = undefined;
+    this._forkPending = false;
+    this._ownsSession = false;
+    this._modelAfterOverride = undefined;
+    this._agentAfterPlan = undefined;
+    this._lastPromptTokens = 0;
+    this._resetContextReading();
+  }
+
+  /** The prompt of the last model call, against the model's window. */
+  async contextBreakdown(): Promise<ContextBreakdown | undefined> {
+    if (this._lastPromptTokens <= 0) return undefined;
+    const window = this._effectiveContextWindow();
+    return { totalTokens: this._lastPromptTokens, ...(window ? { windowTokens: window } : {}) };
   }
 
   protected override _cleanupProc(): void {
@@ -1069,11 +1137,20 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
     this._updateCost();
   }
 
-  /** The environment OpenCode runs in: the read-only agent's definition on a read-only session. */
+  /**
+   * The environment OpenCode runs in: `OPENCODE_CONFIG_CONTENT` with the
+   * read-only agent's definition on a read-only session and the session's MCP
+   * servers, each a top-level key of its own.
+   */
   private _engineEnv(): NodeJS.ProcessEnv {
-    return this.options.sandboxMode === 'read-only'
-      ? { ...process.env, OPENCODE_CONFIG_CONTENT: this._v2 ? READ_ONLY_AGENT_CONFIG_V2 : READ_ONLY_AGENT_CONFIG }
-      : { ...process.env };
+    const readOnly = this.options.sandboxMode === 'read-only';
+    const servers = this.options.mcpServers;
+    if (!readOnly && !servers) return { ...process.env };
+    const content = {
+      ...(readOnly ? JSON.parse(this._v2 ? READ_ONLY_AGENT_CONFIG_V2 : READ_ONLY_AGENT_CONFIG) : {}),
+      ...(servers ? opencodeMcpConfig(servers, this._v2) : {}),
+    };
+    return { ...process.env, OPENCODE_CONFIG_CONTENT: JSON.stringify(content) };
   }
 
   /** The agent a turn names: read-only first, then a plan turn's, the session's, or the one a plan turn left. */
@@ -1238,9 +1315,9 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
   /**
    * Hand `text` to the turn in flight on the held server (`/prompt`, delivery
    * `steer`): the agent reads it before its next model call. False when no turn
-   * runs there, as on `--standalone` or OpenCode 1, whose turns cannot be reached.
+   * runs there, as on `--standalone`. OpenCode 1 has no server, so no `deliverMidTurn`.
    */
-  async deliverMidTurn(text: string): Promise<boolean> {
+  private async _deliverMidTurn(text: string): Promise<boolean> {
     const server = this._server;
     const id = this.opencodeSessionId;
     if (!server?.alive || !id || !(this._turnOnServer || this._serverWork > 0)) return false;

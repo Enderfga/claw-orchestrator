@@ -310,6 +310,11 @@ export class PersistentAgySession extends BaseOneShotSession {
 
   /** Each turn is its own process, so a turn takes its own `--model`. */
   readonly perSendModel = true;
+  /** A `plan` send runs as `/plan <message>`. */
+  readonly planPerSend = true;
+  /** `--json-schema`: the result carries the value as `structured_output`. */
+  readonly nativeJsonSchema = true;
+  readonly readOnlyMode = 'agy plan mode (--mode plan)';
 
   /** The model agy reported on the last turn's `init` event. */
   private _reportedModel: string | undefined;
@@ -346,6 +351,17 @@ export class PersistentAgySession extends BaseOneShotSession {
 
   /** The checked `--json-schema` value, set by start(). */
   private _jsonSchemaArg: string | undefined;
+
+  /**
+   * `orchestratorRoles` as agy's settings take them — labels (`Gemini 4 Neon
+   * (High)`), which is what agy reads there; a model id is ignored — and the
+   * model ids they name, to check what the Orchestrator ran. Set by start().
+   */
+  private _orchestrator:
+    | { labels: { planner?: string; executor?: string }; ids: { planner?: string; executor?: string } }
+    | undefined;
+  /** The models the last Orchestrator turn planned and executed on, from agy's transcript. */
+  private _orchestratorRan: { planner?: string; executor?: string } | undefined;
 
   constructor(config: SessionConfig, agyBin?: string) {
     super(config, agyBin || process.env.AGY_BIN || 'agy', {
@@ -394,7 +410,77 @@ export class PersistentAgySession extends BaseOneShotSession {
     if (this.options.jsonSchema !== undefined) {
       this._jsonSchemaArg = agyJsonSchemaArg(this.options.jsonSchema, path.resolve(this.options.cwd || '.'));
     }
+    if (this.options.orchestratorRoles) this._orchestrator = await this._resolveOrchestratorRoles();
     return super.start();
+  }
+
+  /**
+   * `orchestratorRoles` named as agy's settings read them. agy's `orchestrator`
+   * setting takes the labels `agy models` prints (measured on 1.5.19: a model id
+   * there is ignored, and the Orchestrator runs its defaults); a role given as an
+   * id, or as a family without its effort (`gemini-4-neon`, read as `-high`),
+   * is looked up in that list.
+   */
+  private async _resolveOrchestratorRoles(): Promise<NonNullable<PersistentAgySession['_orchestrator']>> {
+    const roles = this.options.orchestratorRoles ?? {};
+    const unknown = Object.keys(roles).filter((k) => k !== 'planner' && k !== 'executor');
+    if (unknown.length) throw new Error(`orchestratorRoles takes planner and executor, not ${unknown.join(', ')}`);
+    const listed = await this._listModels();
+    const byLabel = new Map([...listed].map(([id, label]) => [label.toLowerCase(), id]));
+    const labels: { planner?: string; executor?: string } = {};
+    const ids: { planner?: string; executor?: string } = {};
+    for (const role of ['planner', 'executor'] as const) {
+      const given = roles[role]?.trim();
+      if (!given) continue;
+      const id = listed.has(given)
+        ? given
+        : listed.has(`${given}-high`)
+          ? `${given}-high`
+          : byLabel.get(given.toLowerCase());
+      if (!id) {
+        throw new Error(
+          `orchestratorRoles.${role}: agy lists no model '${given}' (agy models: ${[...listed.keys()].join(', ')})`,
+        );
+      }
+      labels[role] = listed.get(id)!;
+      ids[role] = id;
+    }
+    return { labels, ids };
+  }
+
+  /** `agy models`: each model id with its label. */
+  private _listModels(): Promise<Map<string, string>> {
+    return new Promise((resolve, reject) => {
+      const proc = spawnEngine(this.engineBin, ['models'], {
+        launcher: this.options.launcher,
+        cwd: this.options.cwd || process.cwd(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      let err = '';
+      const timer = setTimeout(() => {
+        killEngineTree(proc);
+        reject(new Error('agy models did not answer in time'));
+      }, 60_000);
+      timer.unref?.();
+      proc.stdout?.on('data', (d: Buffer) => (out += d.toString()));
+      proc.stderr?.on('data', (d: Buffer) => (err += d.toString()));
+      proc.on('error', (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+      proc.on('close', (code) => {
+        clearTimeout(timer);
+        const models = new Map<string, string>();
+        for (const line of out.split('\n')) {
+          const [id, label] = line.split('\t').map((x) => x?.trim());
+          if (id && label) models.set(id, label);
+        }
+        if (models.size) resolve(models);
+        else
+          reject(new Error(`agy models listed nothing (exit ${code}): ${sanitizeSecrets(err.trim()).slice(0, 300)}`));
+      });
+    });
   }
 
   protected override _continuesConversation(): boolean {
@@ -458,7 +544,15 @@ export class PersistentAgySession extends BaseOneShotSession {
   /** The model a turn runs on: this send's, or the session's (aliases resolved, `agy/` dropped). */
   private _turnModel(turn: AgyTurnOptions): string | undefined {
     const configured = turn.model || this.options.resolvedModel || this.options.model;
-    return configured ? this.resolveModel(configured.replace(/^agy\//, '')) : undefined;
+    const model = configured ? this.resolveModel(configured.replace(/^agy\//, '')) : undefined;
+    // Roles are the Orchestrator's: a session that names them runs on it.
+    if (this._orchestrator && !(model && AGY_ORCHESTRATOR_MODELS.test(model))) {
+      if (model) {
+        this._warnOnce('orchestrator-model', `[agy] orchestratorRoles run on gemini-pro-orchestrator, not ${model}`);
+      }
+      return 'gemini-pro-orchestrator';
+    }
+    return model;
   }
 
   private _buildArgs(text: string, timeoutMs: number, turn: AgyTurnOptions = {}): string[] {
@@ -575,14 +669,19 @@ export class PersistentAgySession extends BaseOneShotSession {
    */
   private _settingsArg(agentMode: string | undefined): string | undefined {
     const given = this.options.settings;
-    if (agentMode === undefined) return given;
+    const added: Record<string, unknown> = {};
+    if (agentMode !== undefined) added.agentMode = agentMode;
+    if (this._orchestrator) added.orchestrator = this._orchestrator.labels;
+    if (!Object.keys(added).length) return given;
     let base: Record<string, unknown> = {};
     if (given) {
       const trimmed = given.trim();
       // The reason is not repeated: a JSON parse error quotes the text it read,
       // which for a file path is the start of whatever file it names.
       const refused = new Error(
-        `agy settings must be a JSON object, inline or in a file, for permissionMode '${this.options.permissionMode}'`,
+        agentMode !== undefined
+          ? `agy settings must be a JSON object, inline or in a file, for permissionMode '${this.options.permissionMode}'`
+          : 'agy settings must be a JSON object, inline or in a file, beside orchestratorRoles',
       );
       let parsed: unknown;
       try {
@@ -593,7 +692,7 @@ export class PersistentAgySession extends BaseOneShotSession {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw refused;
       base = parsed as Record<string, unknown>;
     }
-    return JSON.stringify({ ...base, agentMode });
+    return JSON.stringify({ ...base, ...added });
   }
 
   /**
@@ -1171,6 +1270,7 @@ export class PersistentAgySession extends BaseOneShotSession {
     }
     const transcript = readAgyTranscript(agyTranscriptPath(this.agyConversationId, agyBrainDir()));
     const requests = (transcript?.requests ?? []).filter((r) => r.step >= firstStep);
+    this._noteOrchestratorRoles(requests);
     const seen = requests.reduce(
       (t, r) => ({
         input: t.input + r.inputTokens,
@@ -1188,6 +1288,29 @@ export class PersistentAgySession extends BaseOneShotSession {
         Math.max(0, output - seen.output),
       )
     );
+  }
+
+  /**
+   * What an Orchestrator turn ran on: its first request is the plan, the last
+   * one on another model the execution. agy runs its default executor in place
+   * of a model it does not take there, without a word, so that is said here.
+   */
+  private _noteOrchestratorRoles(requests: ReadonlyArray<{ model?: string }>): void {
+    const planner = requests[0]?.model;
+    if (!planner) return;
+    const executor = [...requests].reverse().find((r) => r.model && r.model !== planner)?.model ?? planner;
+    this._orchestratorRan = { planner, executor };
+    const asked = this._orchestrator?.ids;
+    for (const role of ['planner', 'executor'] as const) {
+      const want = asked?.[role];
+      const ran = this._orchestratorRan[role];
+      if (want && ran && ran !== want) {
+        this._warnOnce(
+          `orchestrator-${role}-${want}-${ran}`,
+          `[agy] the Orchestrator's ${role} ran on ${ran}, not ${want}: agy runs its default in place of a model it does not take for that role`,
+        );
+      }
+    }
   }
 
   protected override _billedModel(): string | undefined {
@@ -1434,7 +1557,11 @@ export class PersistentAgySession extends BaseOneShotSession {
   /** Override getStats to expose the captured conversation ID. */
   getStats(): ReturnType<BaseOneShotSession['getStats']> {
     const base = super.getStats();
-    return { ...base, agyConversationId: this.agyConversationId };
+    return {
+      ...base,
+      agyConversationId: this.agyConversationId,
+      ...(this._orchestratorRan ? { orchestratorRoles: { ...this._orchestratorRan } } : {}),
+    };
   }
 }
 

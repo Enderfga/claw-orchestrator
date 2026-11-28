@@ -72,7 +72,8 @@ function execProc() {
     },
   };
   proc.kill = vi.fn();
-  proc.pid = 4242;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.exitCode = null;
   return proc;
 }
@@ -111,7 +112,8 @@ function appServer(answer: (m: Rpc) => unknown, after?: (m: Rpc) => Array<{ meth
   proc.stdout = new Readable({ read() {} });
   proc.stderr = new EventEmitter();
   proc.kill = vi.fn();
-  proc.pid = 5151;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.exitCode = null;
   proc.written = written;
   proc.stdin = Object.assign(new EventEmitter(), {

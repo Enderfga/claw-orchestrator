@@ -195,8 +195,8 @@ describe('plugin tool registration', () => {
     const properties = (tool!.parameters.properties ?? {}) as Record<string, Record<string, unknown>>;
 
     for (const role of ['planner', 'coder', 'reviewer'] as const) {
-      // Every engine but acp: a role cannot name the ACP agent an acp engine starts.
-      expect(properties[`${role}_engine`]?.enum).toEqual(ENGINE_TYPES.filter((e) => e !== 'acp'));
+      // Every engine but acp and a2a: a role cannot name the agent such an engine needs.
+      expect(properties[`${role}_engine`]?.enum).toEqual(ENGINE_TYPES.filter((e) => e !== 'acp' && e !== 'a2a'));
       expect(properties[`${role}_model`]?.type).toBe('string');
       expect(properties[`${role}_effort`]?.enum).toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'auto']);
       expect(properties[`${role}_custom_engine`]?.type).toBe('object');
@@ -464,9 +464,20 @@ describe('plugin tool registration', () => {
     expect((props('workflow_start').implementer as unknown as { properties: Props }).properties.acpAgent).toBeDefined();
 
     expect(props('ultrareview_start').engines!.items!.enum).not.toContain('acp');
+    expect(props('ultrareview_start').engines!.items!.enum).not.toContain('a2a');
     for (const role of ['planner_engine', 'coder_engine', 'reviewer_engine']) {
       expect(props('autoloop_start')[role]!.enum, role).not.toContain('acp');
+      expect(props('autoloop_start')[role]!.enum, role).not.toContain('a2a');
     }
+    // An A2A agent goes where an ACP agent goes: a preset id or its URL.
+    expect(items('fanout_start', 'agents').a2aAgent).toMatchObject({ type: 'string' });
+    expect(props('fanout_start').synthesisA2aAgent).toMatchObject({ type: 'string' });
+    expect(items('council_start', 'agents').a2aAgent).toMatchObject({ type: 'string' });
+    expect(items('workflow_start', 'agents').a2aAgent).toMatchObject({ type: 'string' });
+    expect(items('workflow_start', 'reviewers').a2aAgent).toMatchObject({ type: 'string' });
+    expect((props('workflow_start').implementer as unknown as { properties: Props }).properties.a2aAgent).toBeDefined();
+    expect(props('workflow_start').a2aAgent).toMatchObject({ type: 'string' });
+    expect(props('session_handoff').a2aAgent).toBeDefined();
   });
 
   // These three reach `_createSession`, which expands a string through

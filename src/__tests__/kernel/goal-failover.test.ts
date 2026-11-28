@@ -1,0 +1,419 @@
+/**
+ * A goal that stops on a usage limit goes on on the next of its
+ * `fallbackEngines`, in the same node: a goal there with the objective and what
+ * the engine before handed over, the spend of every engine counted. The goal
+ * loop is the real `TurnGoalSession`; the engines are fake one-shot hosts that
+ * answer from a script, grok's with its refusal as grok 1.0.92 words it.
+ */
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { RunKernel, validateSpec } from '../../kernel/engine.js';
+import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
+import type { GoalNodeData } from '../../kernel/nodes/goal.js';
+import { goalWorkflow } from '../../kernel/templates/index.js';
+import { loadRun } from '../../kernel/store.js';
+import { TurnGoalSession } from '../../turn-goal-session.js';
+import { readRunOutcomes } from '../../run-ledger.js';
+import type { WorkflowSpec } from '../../kernel/types.js';
+
+const GROK_LIMIT =
+  'You’ve reached your free Grok Build usage limit for now. Get SuperGrok for much higher limits, or try again later: https://grok.com/supergrok?referrer=grok-build';
+
+let tmp: string;
+const saved = { wf: process.env.CLAWO_WF_DIR, runs: process.env.CLAWO_RUNS_DIR };
+
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-goal-failover-'));
+  process.env.CLAWO_WF_DIR = path.join(tmp, 'wf');
+  process.env.CLAWO_RUNS_DIR = path.join(tmp, 'runs');
+  process.env.CLAWO_FORUM_SPOOL_ROOT = path.join(tmp, 'spool');
+});
+
+afterEach(() => {
+  for (const [k, v] of [
+    ['CLAWO_WF_DIR', saved.wf],
+    ['CLAWO_RUNS_DIR', saved.runs],
+  ] as const) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  delete process.env.CLAWO_FORUM_SPOOL_ROOT;
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+type Reply = string | Error;
+
+/** A one-shot engine session: each send is one turn, answered from its script; each turn costs $0.10. */
+class FakeHost extends EventEmitter {
+  prompts: string[] = [];
+  tokensIn = 0;
+  tokensOut = 0;
+  costUsd = 0;
+  conversation: string | undefined;
+  constructor(
+    readonly engine: string,
+    private readonly script: Reply[],
+  ) {
+    super();
+  }
+  async send(message: string): Promise<{ text: string }> {
+    this.prompts.push(message);
+    await new Promise((r) => setTimeout(r, 1));
+    const next = this.script.shift() ?? 'still working';
+    this.tokensIn += 100;
+    this.tokensOut += 10;
+    this.costUsd += 0.1;
+    // A refused turn hands out no conversation id; the engine has one once a turn ran.
+    if (next instanceof Error) throw next;
+    this.conversation ??= `${this.engine}-conv`;
+    this.emit('text', next);
+    this.emit('result', { result: next });
+    return { text: next };
+  }
+  getStats() {
+    return { tokensIn: this.tokensIn, tokensOut: this.tokensOut };
+  }
+}
+
+/** Hands out a fake host per session, scripted by engine. */
+function fakeManager(scripts: Record<string, Reply[][]>, failStart: string[] = []) {
+  const starts: Array<Record<string, unknown>> = [];
+  const hosts = new Map<string, FakeHost>();
+  const adapters = new Map<string, TurnGoalSession>();
+  const stopped: string[] = [];
+  return {
+    starts,
+    hosts,
+    stopped,
+    async startSession(config: Record<string, unknown>) {
+      starts.push(config);
+      const engine = String(config.engine);
+      if (failStart.includes(engine)) throw new Error(`${engine}: command not found`);
+      const host = new FakeHost(engine, scripts[engine]?.shift() ?? ['GOAL COMPLETE']);
+      // A resumed conversation keeps its id, and so does one started under an id of the caller's (Claude's).
+      const id = config.resumeSessionId ?? config.customSessionId;
+      if (typeof id === 'string') host.conversation = id;
+      hosts.set(String(config.name), host);
+      return { name: config.name } as never;
+    },
+    async sendMessage() {
+      throw new Error('the goal node never sends a chat turn');
+    },
+    async stopSession(name: string) {
+      stopped.push(name);
+    },
+    getStatus(name: string) {
+      const host = hosts.get(name)!;
+      return { model: `${host.engine}-model`, stats: { costUsd: host.costUsd } } as never;
+    },
+    goalSession(name: string, open?: Record<string, unknown>) {
+      let a = adapters.get(name);
+      if (!a) {
+        const host = hosts.get(name)!;
+        a = new TurnGoalSession(host as never, () => host.conversation, open as never);
+        adapters.set(name, a);
+      }
+      return a as never;
+    },
+    /** The hosts in the order they were started. */
+    order(): FakeHost[] {
+      return starts.map((c) => hosts.get(String(c.name))!);
+    },
+  };
+}
+
+function kernelWith(manager: ReturnType<typeof fakeManager>) {
+  return registerDefaultExecutors(new RunKernel({ manager: manager as never, nodeTimeoutMs: 20_000 }));
+}
+
+const oneGoal = (over: Record<string, unknown> = {}): WorkflowSpec => ({
+  name: 'goal-failover',
+  cwd: tmp,
+  nodes: [{ id: 'goal', kind: 'goal', objective: 'make the tests pass', engine: 'grok', ...over } as never],
+});
+
+describe('a goal with fallbackEngines', () => {
+  it('goes on on the next engine when grok stops on its usage limit, carrying where it got to', async () => {
+    const m = fakeManager({
+      grok: [['Wrote src/a.ts; the tests are next.', new Error(GROK_LIMIT)]],
+      agy: [['Ran the tests; they pass.\nGOAL COMPLETE']],
+    });
+    const kernel = kernelWith(m);
+    const done = await kernel.wait(
+      (
+        await kernel.start(
+          oneGoal({ fallbackEngines: ['agy'], tokenBudget: 10_000, capacityRetry: { max: 3, backoffMs: 5 } }),
+        )
+      ).runId,
+    );
+
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    expect(m.starts.map((s) => s.engine)).toEqual(['grok', 'agy']);
+    const [grok, agy] = m.order();
+    // agy's goal: what grok handed over, then the objective.
+    const first = agy.prompts[0];
+    expect(first).toContain('another coding agent, grok (grok-model)');
+    expect(first).toContain('usage limit');
+    expect(first).toContain('<previous-agent-reply>\nWrote src/a.ts; the tests are next.\n</previous-agent-reply>');
+    expect(first).toContain('make the tests pass');
+    expect(grok.prompts).toHaveLength(2);
+
+    const data = done!.nodes.goal.data as GoalNodeData;
+    expect(data.failovers).toEqual([{ from: 'grok', to: 'agy', at: expect.any(String), reason: GROK_LIMIT }]);
+    expect(data).toMatchObject({ fallback: 1, engine: 'agy', threadId: 'agy-conv', status: 'complete', resumes: 0 });
+    // One node, both engines' spend: two grok turns and one agy turn.
+    expect(data.costUsd).toBeCloseTo(0.3);
+    expect(data.spentBefore).toEqual([{ engine: 'grok', model: 'grok-model', costUsd: expect.closeTo(0.2, 5) }]);
+    expect(data.tokensUsed).toBe(330);
+    // The run's spend is the node's, every engine's included.
+    expect(done!.costUsd).toBeCloseTo(0.3);
+    // The run's ledger row splits the spend by the engine that spent it.
+    const outcome = readRunOutcomes().find((r) => r.runId === done!.runId)!;
+    expect(
+      outcome.agents
+        .map((a) => [a.engine, Math.round(a.costUsd * 100) / 100])
+        .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+    ).toEqual([
+      ['agy', 0.1],
+      ['grok', 0.2],
+    ]);
+  });
+
+  it('waits out the limit as before when every engine is spent, then resumes', async () => {
+    const m = fakeManager({
+      grok: [[new Error(GROK_LIMIT)]],
+      agy: [[new Error('You have exhausted your quota on this model.'), 'GOAL COMPLETE']],
+    });
+    const kernel = kernelWith(m);
+    const done = await kernel.wait(
+      (await kernel.start(oneGoal({ fallbackEngines: ['agy'], capacityRetry: { max: 3, backoffMs: 5 } }))).runId,
+    );
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    // grok is set aside after its limit, so agy's limit is waited out on agy's own conversation.
+    expect(m.starts.map((s) => s.engine)).toEqual(['grok', 'agy']);
+    const data = done!.nodes.goal.data as GoalNodeData;
+    expect(data.failovers?.map((f) => `${f.from}>${f.to}`)).toEqual(['grok>agy']);
+    expect(data.resumes).toBe(1);
+  });
+
+  it('goes back to its own engine, on a new thread, when no engine it could move to starts', async () => {
+    // grok refuses the very first turn, so there is no thread to go back to.
+    const m = fakeManager({ grok: [[new Error(GROK_LIMIT)], ['GOAL COMPLETE']] }, ['agy']);
+    const kernel = kernelWith(m);
+    const done = await kernel.wait(
+      (await kernel.start(oneGoal({ fallbackEngines: ['agy'], capacityRetry: { max: 3, backoffMs: 5 } }))).runId,
+    );
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    expect(m.starts.map((s) => s.engine)).toEqual(['grok', 'agy', 'grok']);
+    const data = done!.nodes.goal.data as GoalNodeData;
+    expect(data.failovers).toBeUndefined();
+    expect(data).toMatchObject({ engine: 'grok', status: 'complete' });
+    expect(data.fallback ?? 0).toBe(0);
+    expect(m.order()[2].prompts[0]).toContain('make the tests pass');
+  });
+
+  it('without fallbackEngines, resumes the same engine as before', async () => {
+    const m = fakeManager({ grok: [[new Error(GROK_LIMIT), 'GOAL COMPLETE']] });
+    const kernel = kernelWith(m);
+    const done = await kernel.wait((await kernel.start(oneGoal({ capacityRetry: { max: 3, backoffMs: 5 } }))).runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    expect(m.starts.map((s) => s.engine)).toEqual(['grok']);
+    expect((done!.nodes.goal.data as GoalNodeData).failovers).toBeUndefined();
+  });
+
+  it('is set from the goal template, and only to goal engines that hold what the goal asks', () => {
+    const spec = goalWorkflow({ task: 'x', cwd: tmp, engine: 'grok', fallbackEngines: ['codex', 'acp:kimi-code'] });
+    expect(spec.nodes[0]).toMatchObject({ kind: 'goal', fallbackEngines: ['codex', 'acp:kimi-code'] });
+    expect(() => validateSpec(spec)).not.toThrow();
+    expect(() => validateSpec(oneGoal({ fallbackEngines: ['custom:zcode'] }))).toThrow(/a goal runs on engine/);
+    expect(() => validateSpec(oneGoal({ fallbackEngines: ['acp'] }))).toThrow(/names its preset/);
+    expect(() => validateSpec(oneGoal({ fallbackEngines: ['codex'], disallowedTools: ['web_fetch'] }))).toThrow(
+      /disallowedTools is not supported on engine 'codex'/,
+    );
+    expect(() =>
+      validateSpec({
+        name: 'f',
+        nodes: [
+          {
+            id: 'fan',
+            kind: 'fanout',
+            prompt: 'p',
+            agents: [{ name: 'a', engine: 'grok', objective: 'o', fallbackEngines: ['gpt'] }],
+          } as never,
+        ],
+      }),
+    ).toThrow(/agent 'a' runs a goal, and fallbackEngines/);
+  });
+});
+
+describe('a goal that moves to another engine, after a crash', () => {
+  /** `m` with the goal on `engine` set only through `hook`: it may hold the set, or refuse it. */
+  function hookSetGoal(
+    m: ReturnType<typeof fakeManager>,
+    hooks: Record<string, () => Promise<void>>,
+  ): ReturnType<typeof fakeManager> {
+    const goalSession = m.goalSession;
+    m.goalSession = (name: string, open?: Record<string, unknown>) => {
+      const a = goalSession(name, open) as unknown as TurnGoalSession & { hooked?: boolean };
+      const hook = hooks[m.hosts.get(name)!.engine];
+      if (hook && !a.hooked) {
+        a.hooked = true;
+        const set = a.setGoal.bind(a);
+        a.setGoal = async (p) => (await hook(), set(p));
+      }
+      return a as never;
+    };
+    return m;
+  }
+  const gate = () => {
+    let reached!: () => void;
+    let open!: () => void;
+    const at = new Promise<void>((r) => (reached = r));
+    const held = new Promise<void>((r) => (open = r));
+    return { at, open, hold: () => (reached(), held) };
+  };
+  /** Stop the process at this point, as a crash would: the checkpoint is frozen, then the executors stop. */
+  async function crash(kernel: RunKernel, release: () => void): Promise<void> {
+    const stopped = kernel.shutdown();
+    release();
+    await stopped;
+  }
+  const grokThenLimit = (): Reply[] => ['Wrote src/a.ts; the tests are next.', new Error(GROK_LIMIT)];
+
+  it("resumes on the engine it was moving from, on that engine's thread, when it dies while the next one takes the goal", async () => {
+    const g = gate();
+    const m = hookSetGoal(fakeManager({ grok: [grokThenLimit()] }), { claude: g.hold });
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal({ fallbackEngines: ['claude'], capacityRetry: { max: 3, backoffMs: 5 } }));
+    await g.at;
+    // Claude's session is open and its goal is being set: the checkpoint is still grok's.
+    expect(m.starts.map((c) => c.engine)).toEqual(['grok', 'claude']);
+    const during = loadRun(run.runId)!.nodes.goal.data as GoalNodeData;
+    expect(during).toMatchObject({ engine: 'grok', threadId: 'grok-conv', status: 'usageLimited' });
+    expect(during.fallback).toBeUndefined();
+    expect(during.carried).toBeUndefined();
+    expect(during.handedOver).toBeUndefined();
+    await crash(kernel, g.open);
+
+    // The resumed process: grok's thread is reopened, refuses again, and the move is made again.
+    const m2 = fakeManager({ grok: [[new Error(GROK_LIMIT)]], claude: [['Ran the tests; they pass.\nGOAL COMPLETE']] });
+    const kernel2 = kernelWith(m2);
+    await kernel2.resume(run.runId);
+    const done = await kernel2.wait(run.runId);
+    expect(m2.starts.map((c) => [c.engine, c.resumeSessionId])).toEqual([
+      ['grok', 'grok-conv'],
+      ['claude', undefined],
+    ]);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    const data = done!.nodes.goal.data as GoalNodeData;
+    expect(data.failovers?.map((f) => `${f.from}>${f.to}`)).toEqual(['grok>claude']);
+    expect(data).toMatchObject({ fallback: 1, engine: 'claude', status: 'complete' });
+  });
+
+  it('resumes on the engine it was moving from when it dies while a later engine takes the goal', async () => {
+    const g = gate();
+    const m = hookSetGoal(fakeManager({ grok: [grokThenLimit()] }), {
+      // Claude does not take the goal; agy is taking it when the process dies.
+      claude: async () => {
+        throw new Error('claude: not logged in');
+      },
+      agy: g.hold,
+    });
+    const kernel = kernelWith(m);
+    const run = await kernel.start(
+      oneGoal({ fallbackEngines: ['claude', 'agy'], capacityRetry: { max: 3, backoffMs: 5 } }),
+    );
+    await g.at;
+    expect(m.starts.map((c) => c.engine)).toEqual(['grok', 'claude', 'agy']);
+    const during = loadRun(run.runId)!.nodes.goal.data as GoalNodeData;
+    expect(during).toMatchObject({ engine: 'grok', threadId: 'grok-conv' });
+    expect(during.fallback).toBeUndefined();
+    await crash(kernel, g.open);
+
+    const m2 = fakeManager({ grok: [['GOAL COMPLETE']] });
+    const kernel2 = kernelWith(m2);
+    await kernel2.resume(run.runId);
+    const done = await kernel2.wait(run.runId);
+    expect(m2.starts.map((c) => [c.engine, c.resumeSessionId])).toEqual([['grok', 'grok-conv']]);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    expect((done!.nodes.goal.data as GoalNodeData).failovers).toBeUndefined();
+  });
+
+  it('resumes on the engine it moved to, on its thread, once that engine has the goal', async () => {
+    const m = fakeManager({ grok: [grokThenLimit()] });
+    // Claude's first turn never ends: the goal is set there, and the process dies during the turn.
+    const kernel = kernelWith({
+      ...m,
+      async startSession(config: Record<string, unknown>) {
+        const r = await m.startSession(config);
+        if (config.engine === 'claude') m.hosts.get(String(config.name))!.send = () => new Promise(() => undefined);
+        return r;
+      },
+    });
+    const run = await kernel.start(oneGoal({ fallbackEngines: ['claude'], capacityRetry: { max: 3, backoffMs: 5 } }));
+    let moved: GoalNodeData | undefined;
+    for (let i = 0; i < 400 && !moved; i++) {
+      const data = loadRun(run.runId)?.nodes.goal.data as GoalNodeData | undefined;
+      if (data?.fallback === 1) moved = data;
+      else await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(moved).toMatchObject({ engine: 'claude', fallback: 1, status: 'active' });
+    const thread = moved!.threadId;
+    expect(thread).toMatch(/^[0-9a-f-]{36}$/);
+    await kernel.shutdown();
+
+    const m2 = fakeManager({ claude: [['GOAL COMPLETE']] });
+    const kernel2 = kernelWith(m2);
+    await kernel2.resume(run.runId);
+    const done = await kernel2.wait(run.runId);
+    expect(m2.starts.map((c) => [c.engine, c.resumeSessionId])).toEqual([['claude', thread]]);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    expect((done!.nodes.goal.data as GoalNodeData).failovers?.map((f) => `${f.from}>${f.to}`)).toEqual(['grok>claude']);
+  });
+});
+
+describe('the nodes that start sessions', () => {
+  it('give an agent, a fan-out agent and a fan-out goal agent the fallbackEngines their spec names', async () => {
+    const m = fakeManager({ grok: [['GOAL COMPLETE']] });
+    const kernel = kernelWith({
+      ...m,
+      async sendMessage() {
+        return { output: 'done', events: [] } as never;
+      },
+      getStatus(name: string) {
+        const host = m.hosts.get(name);
+        return { model: 'm', stats: { turns: 1, turnsSucceeded: 1, costUsd: host?.costUsd ?? 0 } } as never;
+      },
+    } as never);
+    const done = await kernel.wait(
+      (
+        await kernel.start({
+          name: 'mode-sessions',
+          cwd: tmp,
+          nodes: [
+            { id: 'impl', kind: 'agent', engine: 'grok', prompt: 'p', fallbackEngines: ['codex'] },
+            {
+              id: 'fan',
+              kind: 'fanout',
+              prompt: 'p',
+              agents: [
+                { name: 'turn', engine: 'grok', fallbackEngines: ['agy'] },
+                { name: 'goal', engine: 'grok', objective: 'o', fallbackEngines: ['opencode'] },
+              ],
+            },
+          ],
+        } as never)
+      ).runId,
+    );
+    expect(done!.state).toBe('completed');
+    const byName = (needle: string) => m.starts.find((s) => String(s.name).includes(needle));
+    expect(byName('impl')?.fallbackEngines).toEqual(['codex']);
+    expect(byName('-turn')?.fallbackEngines).toEqual(['agy']);
+    // The goal agent runs as a child goal run: the field is on its goal node.
+    const child = loadRun((done!.nodes.fan.data as { goalRuns: Record<string, string> }).goalRuns.goal);
+    expect(child?.spec.nodes[0]).toMatchObject({ kind: 'goal', fallbackEngines: ['opencode'] });
+  });
+});

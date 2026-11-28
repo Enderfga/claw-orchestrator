@@ -1627,16 +1627,19 @@ async function handleStreaming(
     }
   }, 30_000);
 
-  // When tools are present, buffer the full response to parse for tool_calls.
-  // Without tools, stream text chunks directly for low latency.
+  // Without tools, text chunks stream as they arrive. With tools, the text before
+  // the reply's first `<` streams as well — no `<tool_calls>` block, nor an echoed
+  // block of ours, can start before it — and from that `<` on the text is held, so
+  // the tool calls can be parsed out of it when the turn ends.
   let bufferedText = '';
+  let holding = false;
   // `sendMessage` reports the whole answer as its return value AND streams it
-  // through `onChunk` for engines that have a delta channel. Engines without one
-  // — opencode, agy, the per-send codex/cursor wrappers, one-shot custom engines
-  // — never call it, and this path then emitted the role chunk and the stop
-  // chunk with the reply nowhere in between: an empty 200. Counting what
-  // streamed is what lets the fallback below fire without doubling the answer
-  // for engines that do stream. Same shape as the ACP adapter's.
+  // through `onChunk` for engines that report their text as they go. An engine
+  // that reports none through it leaves the reply in the return value alone, and
+  // this path would then send the role chunk and the stop chunk with nothing in
+  // between: an empty 200. Counting what streamed is what lets the fallback below
+  // fire without doubling the answer for engines that do stream. Same shape as
+  // the ACP adapter's.
   let streamedChars = 0;
 
   try {
@@ -1644,13 +1647,19 @@ async function handleStreaming(
     const result = await manager.sendMessage(sessionName, userMessage, {
       timeout: compatTurnTimeoutMs(),
       onChunk: (chunk: string) => {
-        if (hasTools) {
+        if (hasTools && holding) {
           bufferedText += chunk;
-          // Send keepalive comments during buffering to prevent timeouts
-        } else {
-          streamedChars += chunk.length;
-          writeSSE(JSON.stringify(formatCompletionChunk(completionId, model, { content: chunk }, null)));
+          return;
         }
+        const cut = hasTools ? chunk.indexOf('<') : -1;
+        const now = cut < 0 ? chunk : chunk.slice(0, cut);
+        if (cut >= 0) {
+          holding = true;
+          bufferedText = chunk.slice(cut);
+        }
+        if (!now) return;
+        streamedChars += now.length;
+        writeSSE(JSON.stringify(formatCompletionChunk(completionId, model, { content: now }, null)));
       },
       onEvent: (event: { type: string; tool?: { name?: string; input?: Record<string, unknown> } }) => {
         if (event.type === 'tool_use' && event.tool?.name) {
@@ -1675,9 +1684,10 @@ async function handleStreaming(
       total_tokens: result.usage.tokensIn + result.usage.tokensOut,
     };
 
-    // An engine with no delta channel left the buffer empty; its reply is the return value.
-    const toolText = bufferedText || result.output;
-    if (!hasTools) recordIssuedToolCalls(sessionName, []);
+    // What is left to parse: the held text, or, from an engine with no delta channel
+    // (nothing streamed, nothing held), its reply as the return value.
+    const toolText = holding || streamedChars > 0 ? bufferedText : result.output;
+    if (!hasTools || !toolText) recordIssuedToolCalls(sessionName, []);
     if (hasTools && toolText) {
       const parsed = parseToolCallsFromText(toolText);
       recordIssuedToolCalls(sessionName, parsed.toolCalls);
@@ -1727,8 +1737,9 @@ async function handleStreaming(
         writeSSE(JSON.stringify(finalChunk));
       }
     } else {
-      // No tools — standard finish. An engine with no delta channel gets its
-      // answer emitted here, once, because nothing streamed it.
+      // Nothing to parse (no tools, or a reply that streamed whole) — standard finish.
+      // An engine with no delta channel gets its answer emitted here, once, because
+      // nothing streamed it.
       if (streamedChars === 0 && result.output) {
         writeSSE(JSON.stringify(formatCompletionChunk(completionId, model, { content: result.output }, null)));
       }

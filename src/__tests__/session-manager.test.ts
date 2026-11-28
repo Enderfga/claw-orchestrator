@@ -27,6 +27,8 @@ import type {
 // ─── Mock ISession ──────────────────────────────────────────────────────────
 
 class MockSession extends EventEmitter implements ISession {
+  /** Its sends take `plan`. */
+  readonly planPerSend = true;
   sessionId?: string;
   conversationId?: string;
   threadId?: string;
@@ -668,6 +670,46 @@ describe('SessionManager', () => {
       expect(chunks).toEqual(['chunk1']);
       // onEvent should receive text, tool_use, and tool_result events
       expect(events.length).toBe(3);
+    });
+
+    // Each message's text arrives with nothing between it and the one before.
+    it('starts the text after a tool call on a paragraph of its own, for every stream consumer', async () => {
+      await mgr.startSession({ name: 'joined', cwd: '/tmp' });
+      const mock = lastMock();
+      mock.send = async (message, options) => {
+        mock.sendCalls.push({ message, options });
+        options?.callbacks?.onText?.('Checking the file.');
+        options?.callbacks?.onToolUse?.({ tool: { name: 'Bash', input: {} } });
+        options?.callbacks?.onText?.('Done.');
+        return { text: 'Done.', event: { type: 'result' } };
+      };
+      const chunks: string[] = [];
+      const texts: unknown[] = [];
+      const out = await mgr.sendMessage('joined', 'test', {
+        onChunk: (c) => chunks.push(c),
+        onEvent: (e) => e.type === 'text' && texts.push(e.result),
+      });
+      expect(chunks).toEqual(['Checking the file.', '\n\nDone.']);
+      expect(texts).toEqual(chunks);
+      expect(out.output).toBe('Done.');
+    });
+
+    // Codex and Grok hand over their own events, each with a `type` of its own.
+    it('says tool_use / tool_result on an engine event that has a type of its own', async () => {
+      await mgr.startSession({ name: 'typed-events', cwd: '/tmp' });
+      const mock = lastMock();
+      mock.send = async (message, options) => {
+        mock.sendCalls.push({ message, options });
+        options?.callbacks?.onToolUse?.({ type: 'item.completed', item: { id: 'i1', type: 'command_execution' } });
+        options?.callbacks?.onToolResult?.({ type: 'tool_call_update', toolCallId: 'c1', status: 'completed' });
+        return { text: 'done', event: { type: 'result' } };
+      };
+      const events: Array<Record<string, unknown>> = [];
+      await mgr.sendMessage('typed-events', 'test', { onEvent: (e) => events.push(e) });
+      expect(events).toEqual([
+        { type: 'tool_use', item: { id: 'i1', type: 'command_execution' } },
+        { type: 'tool_result', toolCallId: 'c1', status: 'completed' },
+      ]);
     });
 
     it('serializes concurrent sendMessage calls on the same session', async () => {

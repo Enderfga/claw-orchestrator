@@ -7,6 +7,11 @@
  * engine is picked one way at a time.
  */
 import { describe, it, expect } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import plugin from '../index.js';
 import { SESSION_START_PROPERTIES } from '../session-params.js';
@@ -100,6 +105,38 @@ describe('the session flags', () => {
       turnCommand: '/boost',
     });
     expect(() => sessionBody(parse(['--max-turns', 'lots']))).toThrow(/needs a number/);
+  });
+
+  it('read a JSON value from @<file> or stdin (-), so a credential in it need not be an argument', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-flags-'));
+    try {
+      const servers = { docs: { url: 'https://mcp.example.com/mcp', headers: { Authorization: 'Bearer t' } } };
+      const file = path.join(dir, 'servers.json');
+      fs.writeFileSync(file, JSON.stringify(servers));
+      expect(sessionBody(parse(['--mcp-servers', `@${file}`])).mcpServers).toEqual(servers);
+      expect(() => sessionBody(parse(['--mcp-servers', `@${path.join(dir, 'none.json')}`]))).toThrow(
+        /--mcp-servers needs JSON: ENOENT/,
+      );
+      // `-` is stdin, read here by a process of its own.
+      const flags = fileURLToPath(new URL('../../bin/session-flags.ts', import.meta.url));
+      const out = execFileSync(
+        process.execPath,
+        [
+          '--import',
+          'tsx',
+          '--input-type=module',
+          '-e',
+          `import { sessionBody } from ${JSON.stringify(flags)};` +
+            "process.stdout.write(JSON.stringify(sessionBody({ mcpServers: '-' })));",
+        ],
+        { input: JSON.stringify(servers), encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], timeout: 30_000 },
+      );
+      expect(JSON.parse(out).mcpServers).toEqual(servers);
+      // Inline JSON still works.
+      expect(sessionBody(parse(['--mcp-servers', JSON.stringify(servers)])).mcpServers).toEqual(servers);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('pick the engine one way: -e or one shorthand, none for the default', () => {

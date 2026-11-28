@@ -48,6 +48,8 @@ export interface CodexAppClientOptions {
   launcher?: readonly string[];
   /** Extra `codex app-server` arguments: `-c key=value`, `--enable`/`--disable` feature switches. */
   args?: string[];
+  /** Variables the app-server needs beside this process's environment (the session's MCP header values). */
+  env?: Record<string, string>;
   /** How long `initialize` may take. */
   startTimeoutMs?: number;
 }
@@ -103,7 +105,7 @@ export class CodexAppClient extends EventEmitter implements CodexRpc {
     const proc = spawnEngine(bin, ['app-server', '--listen', 'stdio://', ...(opts.args ?? [])], {
       launcher: opts.launcher,
       cwd: opts.cwd,
-      env: { ...process.env },
+      env: { ...process.env, ...opts.env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const client = new CodexAppClient(proc);

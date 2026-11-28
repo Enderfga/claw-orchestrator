@@ -32,7 +32,15 @@ import {
 } from '../acp-server.js';
 import { SessionManager } from '../session-manager.js';
 import { nullLogger } from '../logger.js';
-import type { CostBreakdown, EffortLevel, ISession, SessionSendOptions, SessionStats, TurnResult } from '../types.js';
+import type {
+  CostBreakdown,
+  CouncilConfig,
+  EffortLevel,
+  ISession,
+  SessionSendOptions,
+  SessionStats,
+  TurnResult,
+} from '../types.js';
 
 describe('ACP modes', () => {
   it('advertises the default mode among the available ones', () => {
@@ -591,6 +599,221 @@ describe('council mode, event by event', () => {
     emit({ type: 'complete', status: 'max_rounds' });
     await expect(turn).resolves.toMatchObject({ stopReason: 'end_turn' });
     expect(updates).toContainEqual(expect.objectContaining({ sessionUpdate: 'tool_call_update', status: 'failed' }));
+    conn.close();
+  });
+});
+
+// ── Plan (read-only) on every engine the agent starts ──────────────────────
+
+// The selector promises that `plan` never writes. Claude Code, agy, grok and
+// Cursor hold that through their plan modes; Codex and the legacy gemini engine
+// take no permission mode, so their read-only sandbox has to be asked for.
+describe('the plan permission', () => {
+  const recordingManager = () => {
+    const starts: Array<Record<string, unknown>> = [];
+    const councils: CouncilConfig[] = [];
+    const manager = {
+      async startSession(config: Record<string, unknown>) {
+        starts.push(config);
+        return { name: String(config.name) };
+      },
+      async sendMessage() {
+        return { output: '' };
+      },
+      async stopSession() {},
+      async councilStart(task: string, config: CouncilConfig) {
+        councils.push(config);
+        throw new Error('not run here');
+      },
+      getCouncil: () => undefined,
+      councilStatus: () => undefined,
+    };
+    return { manager, starts, councils };
+  };
+
+  const open = async (manager: object, defaultModel: string, defaultPermissionMode?: 'plan' | 'acceptEdits') => {
+    const conn = acp
+      .client({ name: 'test-editor' })
+      .onNotification('session/update', () => {})
+      .connect(createAcpAgent(manager as never, { defaultModel, defaultPermissionMode }));
+    await conn.agent.request('initialize', { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
+    const { sessionId } = await conn.agent.request('session/new', { cwd: '/repo', mcpServers: [] });
+    return { conn, sessionId };
+  };
+
+  it('starts a Codex or gemini session read-only, and leaves the plan modes of the others to them', async () => {
+    const cases: Array<[string, string | undefined]> = [
+      ['gpt-5.5', 'read-only'],
+      ['gemini-3.1-pro-preview', 'read-only'],
+      ['claude-sonnet-4-6', undefined],
+      ['gemini-4-neon', undefined],
+      ['grok-4.7', undefined],
+      ['composer-2.5', undefined],
+    ];
+    for (const [model, sandboxMode] of cases) {
+      const { manager, starts } = recordingManager();
+      const { conn } = await open(manager, model, 'plan');
+      expect(starts[0], model).toMatchObject({ permissionMode: 'plan' });
+      expect(starts[0].sandboxMode, model).toBe(sandboxMode);
+      conn.close();
+    }
+    const { manager, starts } = recordingManager();
+    const { conn } = await open(manager, 'gpt-5.5', 'acceptEdits');
+    expect(starts[0].sandboxMode).toBeUndefined();
+    conn.close();
+  });
+
+  it('holds the engine a model switch moves to, and lets go when the permission changes', async () => {
+    const { manager, starts } = recordingManager();
+    const { conn, sessionId } = await open(manager, 'claude-sonnet-4-6', 'plan');
+    await conn.agent.request('session/set_config_option', {
+      sessionId,
+      configId: ACP_CONFIG_MODEL,
+      value: 'gpt-5.5',
+    } as never);
+    expect(starts.at(-1)).toMatchObject({ engine: 'codex', permissionMode: 'plan', sandboxMode: 'read-only' });
+    await conn.agent.request('session/set_config_option', {
+      sessionId,
+      configId: ACP_CONFIG_PERMISSION,
+      value: 'acceptEdits',
+    } as never);
+    expect(starts.at(-1)).toMatchObject({ engine: 'codex', permissionMode: 'acceptEdits' });
+    expect(starts.at(-1)!.sandboxMode).toBeUndefined();
+    conn.close();
+  });
+
+  it('holds the council’s Codex seat read-only', async () => {
+    for (const [permissionMode, critic] of [
+      ['plan', 'read-only'],
+      ['acceptEdits', undefined],
+    ] as const) {
+      const { manager, councils } = recordingManager();
+      const { conn, sessionId } = await open(manager, 'claude-sonnet-4-6', permissionMode);
+      await conn.agent
+        .request('session/prompt', { sessionId, prompt: [{ type: 'text', text: '/council add a greeting' }] })
+        .catch(() => undefined);
+      const seats = Object.fromEntries(councils[0].agents.map((a) => [a.name, a]));
+      expect(seats.Critic).toMatchObject({ engine: 'codex', permissionMode });
+      expect(seats.Critic.sandboxMode, permissionMode).toBe(critic);
+      expect(seats.Builder.sandboxMode, permissionMode).toBeUndefined();
+      conn.close();
+    }
+  });
+});
+
+// ── A single-engine turn, as it runs ────────────────────────────────────────
+
+describe('a single-engine turn on the real session manager', () => {
+  const managers: SessionManager[] = [];
+  const dirs: string[] = [];
+  afterEach(async () => {
+    for (const m of managers.splice(0)) await m.shutdown();
+    for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+  });
+
+  // Text, then a pause the test controls, then tool calls in Grok's and Claude Code's shapes.
+  class StreamingSession extends ScriptedSession {
+    constructor(private readonly gate: Promise<void>) {
+      super('Hello');
+    }
+    async send(_message: string | unknown[], options?: SessionSendOptions): Promise<TurnResult> {
+      const cb = options?.callbacks;
+      cb?.onText?.('Hel');
+      await this.gate;
+      cb?.onToolUse?.({ type: 'tool_call', toolCallId: 'c1', title: 'run_terminal_cmd', status: 'pending' });
+      cb?.onToolResult?.({ type: 'tool_call_update', toolCallId: 'c1', status: 'completed' });
+      cb?.onToolUse?.({ tool: { id: 'toolu_1', name: 'Bash', input: { command: 'false' } } });
+      cb?.onToolResult?.({ tool_use_id: 'toolu_1', is_error: true, content: 'exit 1' });
+      cb?.onText?.('lo');
+      return { text: 'Hello', event: { type: 'result', result: 'Hello' } };
+    }
+  }
+
+  it('streams the text before the turn ends, and opens and closes each tool call', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const mgr = new SessionManager({ maxConcurrentSessions: 8 }, nullLogger);
+    (mgr as unknown as { _createSession: () => ISession })._createSession = () => new StreamingSession(gate);
+    managers.push(mgr);
+    const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'clawo-acp-single-'));
+    dirs.push(dir);
+
+    const { conn, updates, prompt } = await connectAgent(mgr, dir);
+    const turn = prompt('hi');
+    await vi.waitFor(() =>
+      expect(updates).toContainEqual(
+        expect.objectContaining({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hel' } }),
+      ),
+    );
+    release();
+    await expect(turn).resolves.toMatchObject({ stopReason: 'end_turn' });
+
+    const texts = updates
+      .filter((u) => u.sessionUpdate === 'agent_message_chunk')
+      .map((u) => (u.content as { text: string }).text);
+    expect(texts).toEqual(['Hel', '\n\nlo']);
+    const calls = updates.filter((u) => u.sessionUpdate === 'tool_call');
+    expect(calls.map((u) => [u.title, u.rawInput])).toEqual([
+      ['run_terminal_cmd', {}],
+      ['Bash', { command: 'false' }],
+    ]);
+    const ends = updates.filter((u) => u.sessionUpdate === 'tool_call_update');
+    expect(ends.map((u) => [u.toolCallId, u.status])).toEqual([
+      [calls[0].toolCallId, 'completed'],
+      [calls[1].toolCallId, 'failed'],
+    ]);
+    conn.close();
+  });
+});
+
+describe("the ACP client's MCP servers on the real session manager", () => {
+  const managers: SessionManager[] = [];
+  afterEach(async () => {
+    for (const m of managers.splice(0)) await m.shutdown();
+  });
+
+  const newSession = async (defaultModel: string, mcpServers: acp.McpServer[]) => {
+    const mgr = new SessionManager({ maxConcurrentSessions: 8 }, nullLogger);
+    managers.push(mgr);
+    const made: Array<Record<string, unknown>> = [];
+    (mgr as unknown as { _createSession: (e: string, c: Record<string, unknown>) => ISession })._createSession = (
+      _engine,
+      config,
+    ) => {
+      made.push(config);
+      return new ScriptedSession('ok');
+    };
+    const conn = acp
+      .client({ name: 'test-editor' })
+      .onNotification('session/update', () => {})
+      .connect(createAcpAgent(mgr as never, { defaultModel }));
+    await conn.agent.request('initialize', { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
+    const cwd = fs.realpathSync(os.tmpdir());
+    const result = conn.agent.request('session/new', { cwd, mcpServers });
+    return { conn, made, result };
+  };
+
+  it('starts the session with them, checked like any session field', async () => {
+    const { conn, made, result } = await newSession('claude-sonnet-4-6', [
+      { name: 'db', command: '/usr/bin/db-mcp', args: [], env: [{ name: 'DB_TOKEN', value: 't' }] },
+      { type: 'http', name: 'docs', url: 'https://mcp.example.com/mcp', headers: [] },
+    ]);
+    await result;
+    expect(made[0].mcpServers).toEqual({
+      db: { command: '/usr/bin/db-mcp', env: { DB_TOKEN: 't' } },
+      docs: { url: 'https://mcp.example.com/mcp', transport: 'http' },
+    });
+    conn.close();
+  });
+
+  it('fails session/new with the engine’s reason where the engine cannot take them', async () => {
+    const { conn, made, result } = await newSession('agy/gemini-3.5-flash', [
+      { name: 'db', command: '/usr/bin/db-mcp', args: [], env: [] },
+    ]);
+    await expect(result).rejects.toMatchObject({
+      data: { details: expect.stringMatching(/mcpServers is not supported on agy/) },
+    });
+    expect(made).toEqual([]);
     conn.close();
   });
 });

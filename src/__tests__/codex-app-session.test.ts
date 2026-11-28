@@ -10,12 +10,17 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Readable } from 'node:stream';
 
 const mockSpawn = vi.fn();
+// `codex mcp list --json`, which a session with mcpServers runs at start: none configured unless a test says so.
+const mockExec = vi.fn(async (..._args: unknown[]) => ({ stdout: '[]', stderr: '' }));
 vi.mock('../engine-spawn.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../engine-spawn.js')>()),
   spawnEngine: (...args: unknown[]) => mockSpawn(...args),
+  execEngine: (...args: unknown[]) => mockExec(...args),
 }));
 
 const { PersistentCodexAppServerSession } = await import('../persistent-codex-app-session.js');
@@ -39,7 +44,8 @@ function createMockProc(responder: (msg: WrittenMsg) => Record<string, unknown> 
   proc.stdout = new Readable({ read() {} });
   proc.stderr = new EventEmitter();
   proc.kill = vi.fn();
-  proc.pid = 7777;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.written = written;
   proc.stdin = Object.assign(new EventEmitter(), {
     writable: true,
@@ -116,6 +122,86 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
   it('thread/start handshake captures the thread id', async () => {
     const session = await startSession(createMockProc(defaultResponder()));
     expect(session.codexThreadId).toBe('t1');
+  });
+
+  // Measured on 0.172.0: `codex app-server -c mcp_servers.<name>.…` gives the
+  // thread the server, and its tool runs on a turn.
+  it('gives the app-server the session’s mcpServers as -c overrides, approved', async () => {
+    const proc = createMockProc(defaultResponder());
+    mockSpawn.mockReturnValue(proc);
+    const session = new PersistentCodexAppServerSession({
+      name: 't',
+      cwd: '/tmp',
+      engine: 'codex-app',
+      mcpServers: { probe: { command: 'node', env: { K: 'v' } } },
+    });
+    await session.start();
+    const args = mockSpawn.mock.calls[0][1] as string[];
+    expect(args.slice(0, 3)).toEqual(['app-server', '--listen', 'stdio://']);
+    // The server's env is in a launch file: the app-server starts it through clawo's launcher.
+    expect(args.join(' ')).not.toContain('"K"="v"');
+    for (const v of [
+      `mcp_servers.probe.command=${JSON.stringify(process.execPath)}`,
+      'mcp_servers.probe.default_tools_approval_mode="approve"',
+    ]) {
+      expect(args[args.indexOf(v) - 1]).toBe('-c');
+    }
+    session.stop();
+  });
+
+  // No one stops a session whose start failed: the start ends its app-server and
+  // removes the launch files that carry the servers' env. So does the process ending.
+  it('removes the files of its MCP servers’ env when the start fails or the app-server exits', async () => {
+    const launchFile = (args: string[]): string => {
+      const a = args.find((x) => x.startsWith('mcp_servers.probe.args='))!;
+      return (JSON.parse(a.slice('mcp_servers.probe.args='.length)) as string[])[1];
+    };
+    const config = {
+      name: 't',
+      cwd: '/tmp',
+      engine: 'codex-app' as const,
+      mcpServers: { probe: { command: 'node', env: { K: 'v' } } },
+    };
+
+    const refusing = createMockProc((msg) =>
+      msg.method === 'thread/start' ? { __rpcError: 'model is not supported' } : {},
+    );
+    // No pid: the stop signals the mock alone, never a process group of this machine.
+    (refusing as { pid?: number }).pid = undefined;
+    mockSpawn.mockReturnValue(refusing);
+    const failed = new PersistentCodexAppServerSession(config);
+    await expect(failed.start()).rejects.toThrow(/model is not supported/);
+    const file = launchFile(mockSpawn.mock.calls[0][1] as string[]);
+    expect(fs.existsSync(path.dirname(file))).toBe(false);
+    expect(refusing.kill).toHaveBeenCalledWith('SIGTERM');
+
+    const proc = createMockProc(defaultResponder());
+    mockSpawn.mockReturnValue(proc);
+    const session = new PersistentCodexAppServerSession(config);
+    await session.start();
+    const live = launchFile(mockSpawn.mock.calls[1][1] as string[]);
+    expect(fs.existsSync(live)).toBe(true);
+    proc.emit('exit', 1);
+    expect(fs.existsSync(path.dirname(live))).toBe(false);
+  });
+
+  it('refuses, before the app-server starts, an MCP server named like one of Codex’s own configuration', async () => {
+    mockSpawn.mockReset();
+    mockExec.mockResolvedValueOnce({ stdout: JSON.stringify([{ name: 'probe' }]), stderr: '' });
+    const session = new PersistentCodexAppServerSession({
+      name: 't',
+      cwd: '/tmp',
+      engine: 'codex-app',
+      mcpServers: { probe: { command: 'node' } },
+    });
+    await expect(session.start()).rejects.toThrow(/mcpServers\.probe: Codex's own configuration has an MCP server/);
+    expect(mockExec).toHaveBeenLastCalledWith(
+      'codex',
+      ['mcp', 'list', '--json'],
+      expect.objectContaining({ cwd: '/tmp' }),
+    );
+    expect(mockSpawn).not.toHaveBeenCalled();
+    session.stop();
   });
 
   // With no model param the app-server runs the model in ~/.codex/config.toml
@@ -315,6 +401,27 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
     // The notification counts the turn and reports that it failed, in the same payload.
     expect(session.getStats().turns).toBe(1);
     expect(session.getStats().turnsSucceeded).toBe(0);
+  });
+
+  it("says why a turn failed when the server said, and keeps the server's code", async () => {
+    const proc = createMockProc(defaultResponder());
+    const session = await startSession(proc);
+    const p = session.send('do it', { waitForComplete: true });
+    const message = "You've hit your usage limit. Upgrade to Plus to continue using Codex, or try again at 3:05 PM.";
+    setTimeout(() => {
+      proc.stdout.push(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'turn/completed',
+          params: {
+            threadId: 't1',
+            turn: { id: 'turnY', status: 'failed', error: { message, codexErrorInfo: 'usageLimitExceeded' } },
+          },
+        }) + '\n',
+      );
+    }, 5);
+    await expect(p).rejects.toThrow(`Codex app-server turn failed: ${message}`);
+    expect(session.lastError).toMatchObject({ message, code: 'usageLimitExceeded' });
   });
 
   // The engine's TurnStatus is `completed | interrupted | failed | inProgress`, and

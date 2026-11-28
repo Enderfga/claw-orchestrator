@@ -749,6 +749,8 @@ export class Council extends EventEmitter {
           maxBudgetUsd: this.config.maxBudgetUsd,
           customEngine: agent.customEngine,
           ...(agent.acpAgent === undefined ? {} : { acpAgent: agent.acpAgent }),
+          ...(agent.fallbackEngines?.length ? { fallbackEngines: agent.fallbackEngines } : {}),
+          ...(agent.a2aAgent === undefined ? {} : { a2aAgent: agent.a2aAgent }),
           effort: agent.effort,
           ultracode: agent.ultracode,
           // The run's own session: its messages go through the run's forum.

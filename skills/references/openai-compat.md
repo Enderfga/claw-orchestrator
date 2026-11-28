@@ -26,10 +26,12 @@ validated (it must be a positive number) but does not limit the reply; `temperat
 ignored — the CLI runs with its own settings.
 
 A streamed reply opens with a `role` chunk, sends a `: keepalive` comment every 30 seconds while the turn runs,
-ends with a chunk carrying `finish_reason` (and `usage`, when available), then `data: [DONE]`. When
-the request carries `tools`, the reply is held back until the turn finishes, so the tool calls can be parsed out of
-it, and then sent as `tool_calls` chunks (finish reason `tool_calls`) or as one content chunk — on every engine,
-whether or not it streams deltas.
+ends with a chunk carrying `finish_reason` (and `usage`, when available), then `data: [DONE]`. Content
+deltas go out as the engine writes them; a message that follows a tool call starts a new paragraph when the text
+before it ends mid-line. When the request carries `tools`, the reply's text streams up to its first `<` — no
+`<tool_calls>` block can start before it — and the rest is held until the turn finishes, so the tool calls can be
+parsed out of it, and then sent as `tool_calls` chunks (finish reason `tool_calls`) or, with no tool calls in it,
+as one content chunk. An engine that sends no deltas has its whole reply handled that way.
 
 ## Model routing
 

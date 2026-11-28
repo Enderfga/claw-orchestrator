@@ -36,7 +36,8 @@ function mockProcess() {
   proc.stdout = new Readable({ read() {} });
   proc.stderr = new EventEmitter();
   proc.kill = vi.fn();
-  proc.pid = 4242;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.exitCode = null;
   return proc;
 }
@@ -622,5 +623,111 @@ describe('member spend', () => {
     expect(stats.costUsd).toBeCloseTo(1.5 + 0.75 + 0.0225 + 0.001125, 4);
     await s.send('next', { waitForComplete: true });
     expect(s.getStats().tokensIn).toBe(2_031_000);
+  });
+});
+
+describe('Orchestrator roles', () => {
+  let home: string;
+  let savedHome: string | undefined;
+  const MODELS = {
+    lines: [
+      'gemini-4-neon-high\tGemini 4 Neon (High)',
+      'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)',
+      'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)',
+      'gemini-pro-orchestrator\tOrchestrator (Carbon)',
+    ],
+  };
+  const transcriptOf = (requests: Array<[number, string]>) => {
+    const file = path.join(
+      home,
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      CONV,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const lines = requests.map(([step_index, model]) => ({
+      step_index,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      model,
+      input_tokens: 1_000,
+      cache_read_tokens: 0,
+      output_tokens: 10,
+    }));
+    fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  };
+  const orchestratorTurn = (text: string) => {
+    const usage = { input_tokens: 3_000, output_tokens: 30, cache_read_tokens: 0 };
+    return {
+      lines: [
+        init({ model: 'gemini-pro-orchestrator' }),
+        step(0, 'user_input'),
+        step(1, 'agent_response', usage),
+        result(text, usage),
+      ],
+    };
+  };
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orch-'));
+    savedHome = process.env.HOME;
+    process.env.HOME = home;
+  });
+  afterEach(() => {
+    process.env.HOME = savedHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it("go into --settings as agy's labels, beside the permission mode's, and run on the Orchestrator", async () => {
+    script(MODELS, orchestratorTurn('done'));
+    const s = await started({
+      orchestratorRoles: { planner: 'gemini-4-neon-high', executor: 'claude-sonnet-5-5' },
+      permissionMode: 'default',
+    });
+    expect(argsOf(0)).toEqual(['models']);
+    await s.send('build it', { waitForComplete: true });
+    const args = argsOf(1);
+    expect(args[args.indexOf('--model') + 1]).toBe('gemini-pro-orchestrator');
+    expect(JSON.parse(args[args.indexOf('--settings') + 1])).toEqual({
+      agentMode: '',
+      orchestrator: { planner: 'Gemini 4 Neon (High)', executor: 'Claude Sonnet 5.5 (High)' },
+    });
+  });
+
+  it('take a label as it is, and refuse at start a model agy does not list', async () => {
+    script(MODELS, orchestratorTurn('done'));
+    const s = await started({ orchestratorRoles: { executor: 'Claude Sonnet 5.5 (High)' } });
+    await s.send('go', { waitForComplete: true });
+    const args = argsOf(1);
+    expect(JSON.parse(args[args.indexOf('--settings') + 1])).toEqual({
+      orchestrator: { executor: 'Claude Sonnet 5.5 (High)' },
+    });
+    script(MODELS);
+    await expect(started({ orchestratorRoles: { executor: 'gpt-5.5' } })).rejects.toThrow(
+      /agy lists no model 'gpt-5.5'/,
+    );
+  });
+
+  it('say what the turn ran on, and that agy put its own executor in place of the one asked for', async () => {
+    script(MODELS, orchestratorTurn('done'));
+    const s = await started({
+      orchestratorRoles: { planner: 'gemini-4-neon-high', executor: 'claude-sonnet-5-5-high' },
+    });
+    const logs: string[] = [];
+    s.on('log', (m: unknown) => logs.push(String(m)));
+    transcriptOf([
+      [1, 'gemini-4-neon-high'],
+      [2, 'gemini-4-hydrogen-high'],
+      [3, 'gemini-4-hydrogen-high'],
+    ]);
+    await s.send('go', { waitForComplete: true });
+    expect(s.getStats().orchestratorRoles).toEqual({
+      planner: 'gemini-4-neon-high',
+      executor: 'gemini-4-hydrogen-high',
+    });
+    expect(logs.some((l) => /executor ran on gemini-4-hydrogen-high, not claude-sonnet-5-5-high/.test(l))).toBe(true);
   });
 });
