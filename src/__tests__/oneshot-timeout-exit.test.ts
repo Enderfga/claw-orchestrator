@@ -15,7 +15,9 @@ import { join } from 'node:path';
 
 import { EngineProcessSet } from '../engine-spawn.js';
 import { PersistentCodexSession } from '../persistent-codex-session.js';
+import { PersistentCursorSession } from '../persistent-cursor-session.js';
 import { PersistentCustomSession } from '../persistent-custom-session.js';
+import { PersistentGeminiSession } from '../persistent-gemini-session.js';
 
 const posix = process.platform !== 'win32';
 
@@ -158,6 +160,78 @@ describe.runIf(posix)('one-shot turn timeout waits for the engine process to exi
     expect(startB).toBeGreaterThan(rest.indexOf(`exit ${pidA}`));
     session.stop();
   }, 30_000);
+});
+
+describe.runIf(posix)('a timed-out turn stops the commands its engine started', () => {
+  const alive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  /** An engine that starts a long command (a build, a dev server), records its pid, and never answers. */
+  function writeCommandEngine(pidFile: string): void {
+    writeFileSync(
+      bin,
+      `#!${process.execPath}\n` +
+        `import { spawn } from 'node:child_process';\n` +
+        `import { writeFileSync } from 'node:fs';\n` +
+        `const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });\n` +
+        `writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));\n` +
+        `setInterval(() => {}, 1000);\n`,
+    );
+    chmodSync(bin, 0o755);
+  }
+
+  async function expectCommandEnded(session: Pick<PersistentCursorSession, 'send' | 'stop'>): Promise<void> {
+    const pidFile = join(dir, 'command.pid');
+    writeCommandEngine(pidFile);
+    const turn = session.send('hello', { waitForComplete: true, timeout: 4_000 });
+    let command = 0;
+    for (let i = 0; i < 160 && !command; i++) {
+      await sleep(25);
+      try {
+        command = Number(readFileSync(pidFile, 'utf8'));
+      } catch {
+        // Not started yet.
+      }
+    }
+    try {
+      expect(command, 'the engine never started its command').toBeGreaterThan(0);
+      await expect(turn).rejects.toThrow(/Timeout/);
+      for (let i = 0; i < 60 && alive(command); i++) await sleep(50);
+      expect(alive(command), 'the command the engine started outlived the timed-out turn').toBe(false);
+    } finally {
+      session.stop();
+      if (command && alive(command)) process.kill(command, 'SIGKILL');
+    }
+  }
+
+  it('on Cursor', async () => {
+    // A config directory that does not exist: the session then mirrors nothing of the user's.
+    const saved = process.env.CURSOR_CONFIG_DIR;
+    process.env.CURSOR_CONFIG_DIR = join(dir, 'no-cursor-config');
+    try {
+      const session = new PersistentCursorSession(
+        { name: 'timeout-cursor', cwd: dir, permissionMode: 'bypassPermissions' },
+        bin,
+      );
+      await session.start();
+      await expectCommandEnded(session);
+    } finally {
+      if (saved === undefined) delete process.env.CURSOR_CONFIG_DIR;
+      else process.env.CURSOR_CONFIG_DIR = saved;
+    }
+  }, 20_000);
+
+  it('on the legacy Gemini engine', async () => {
+    const session = new PersistentGeminiSession({ name: 'timeout-gemini', cwd: dir }, bin);
+    await session.start();
+    await expectCommandEnded(session);
+  }, 20_000);
 });
 
 describe.runIf(posix)('EngineProcessSet', () => {

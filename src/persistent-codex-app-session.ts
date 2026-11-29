@@ -343,6 +343,8 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   private turnStreamedItems = new Set<string>();
   /** A delta arrived without an item id, so items cannot be told apart by id. */
   private turnUntaggedDeltas = false;
+  /** Tool items of the turn already streamed as started (`item/started`). */
+  private turnStartedTools = new Set<string>();
   /** Images saved by `imageGeneration` items in the current turn. */
   private turnImages: GeneratedImage[] = [];
   /** A plan-mode turn's plan: it answers with a `plan` item and no agent message. */
@@ -881,6 +883,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     this.turnMessages = [];
     this.turnStreamedItems = new Set();
     this.turnUntaggedDeltas = false;
+    this.turnStartedTools = new Set();
     this.turnImages = [];
     this.turnPlan = '';
     this.turnReview = undefined;
@@ -1018,15 +1021,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
 
   private async _runTurn(input: unknown[], options: SessionSendOptions): Promise<TurnResult> {
     const timeout = options.timeout || 600_000;
-    // Wire up text streaming for this turn
-    const onText = (chunk: string) => {
-      try {
-        options.callbacks?.onText?.(chunk);
-      } catch {
-        // User callback errors are not fatal.
-      }
-    };
-    this.on(SESSION_EVENT.TEXT, onText);
+    const unforward = this._forwardStream(options.callbacks);
     try {
       const id = await this._startTurn(this._turnStartParams(input, options));
       const turn = await this._awaitTurn(id, 'send', timeout);
@@ -1039,8 +1034,30 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       }
       return { text: turn.text, event: this._resultEvent(turn) };
     } finally {
-      this.removeListener(SESSION_EVENT.TEXT, onText);
+      unforward();
     }
+  }
+
+  /** Pass the thread's text and tool activity to a caller's callbacks, until the returned function is called. */
+  private _forwardStream(callbacks: StreamCallbacks | undefined): () => void {
+    const call = (fn: () => void) => {
+      try {
+        fn();
+      } catch {
+        // User callback errors are not fatal.
+      }
+    };
+    const onText = (chunk: string) => call(() => callbacks?.onText?.(chunk));
+    const onToolUse = (event: unknown) => call(() => callbacks?.onToolUse?.(event));
+    const onToolResult = (event: unknown) => call(() => callbacks?.onToolResult?.(event));
+    this.on(SESSION_EVENT.TEXT, onText);
+    this.on(SESSION_EVENT.TOOL_USE, onToolUse);
+    this.on(SESSION_EVENT.TOOL_RESULT, onToolResult);
+    return () => {
+      this.removeListener(SESSION_EVENT.TEXT, onText);
+      this.removeListener(SESSION_EVENT.TOOL_USE, onToolUse);
+      this.removeListener(SESSION_EVENT.TOOL_RESULT, onToolResult);
+    };
   }
 
   /** The `result` event for a finished turn. */
@@ -1242,6 +1259,16 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
         if (typeof p.delta === 'string' && p.delta.length > 0) this.emit(SESSION_EVENT.TEXT, p.delta);
         break;
       }
+      case 'item/started': {
+        const p = params as ItemCompletedNotification;
+        const type = p.item?.type;
+        // Not a sub-agent's, and not `thread/shellCommand`'s: that is the user's command, no model tool call.
+        if (!this._ours(p.threadId) || !type || NON_TOOL_ITEMS.has(type)) break;
+        if (type === 'commandExecution' && p.item.source === 'userShell') break;
+        if (p.item.id) this.turnStartedTools.add(p.item.id);
+        this.emit(SESSION_EVENT.TOOL_USE, p);
+        break;
+      }
       case 'item/completed': {
         const p = params as ItemCompletedNotification;
         const type = p.item?.type;
@@ -1286,6 +1313,9 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
           if (type === 'commandExecution' && typeof p.item.exitCode === 'number' && p.item.exitCode !== 0) {
             this._stats.toolErrors++;
           }
+          // An item with no `item/started` starts and ends here.
+          if (!p.item.id || !this.turnStartedTools.has(p.item.id)) this.emit(SESSION_EVENT.TOOL_USE, p);
+          this.emit(SESSION_EVENT.TOOL_RESULT, p);
         }
         break;
       }
@@ -1993,14 +2023,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   ): Promise<CommandOutcome> {
     if (this.currentTurnId) throw new Error('review: a turn is in flight on the thread; wait for it or interrupt it');
     const since = Date.now();
-    const onText = (chunk: string) => {
-      try {
-        callbacks?.onText?.(chunk);
-      } catch {
-        // User callback errors are not fatal.
-      }
-    };
-    this.on(SESSION_EVENT.TEXT, onText);
+    const unforward = this._forwardStream(callbacks);
     this._isBusy = true;
     try {
       const id = await this._startTurn({ threadId: this.threadId, target: codexReviewTarget(args) }, 'review/start');
@@ -2016,7 +2039,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       };
     } finally {
       this._isBusy = false;
-      this.removeListener(SESSION_EVENT.TEXT, onText);
+      unforward();
     }
   }
 

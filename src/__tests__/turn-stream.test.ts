@@ -121,6 +121,22 @@ describe('turnStreamEvent', () => {
       data: { name: 'command_execution', id: 'item_3', input: { command: 'npm test', exit_code: 1 } },
     });
 
+    // codex-app: the app-server's camelCase item, and a call it declined.
+    const codexApp = turnStreamEvent({
+      type: 'tool_result',
+      threadId: 't1',
+      item: { id: 'c1', type: 'commandExecution', command: 'npm test', status: 'completed', exitCode: 2 },
+    });
+    expect(codexApp).toMatchObject({
+      event: 'tool_result',
+      data: { name: 'commandExecution', id: 'c1', isError: true },
+    });
+    const declined = turnStreamEvent({
+      type: 'tool_result',
+      item: { id: 'c2', type: 'commandExecution', status: 'declined' },
+    });
+    expect(declined).toMatchObject({ event: 'tool_result', data: { id: 'c2', isError: true } });
+
     const grok = turnStreamEvent({
       type: 'tool_result',
       toolCallId: 'call_9',

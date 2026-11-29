@@ -68,6 +68,16 @@ const app = acp
       answer = ` permission=${r.outcome.outcome === 'selected' ? r.outcome.optionId : 'cancelled'}`;
     }
 
+    // A call reported once, already over.
+    if (text.includes('FAILED_TOOL')) {
+      await emit({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'f1',
+        title: 'run tests',
+        status: 'failed',
+        rawInput: { command: 'npm test' },
+      });
+    }
     await emit({
       sessionUpdate: 'tool_call',
       toolCallId: `t${state.turns}`,

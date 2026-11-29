@@ -583,7 +583,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
-          proc.kill('SIGTERM');
+          killEngineTree(proc);
           reject(new Error('Timeout waiting for Cursor response'));
         }
       }, timeout);

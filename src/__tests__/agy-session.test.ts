@@ -12,6 +12,7 @@ import { Readable } from 'node:stream';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { toolStream } from './helpers/tool-stream.js';
 
 // Mock child_process before importing the session
 const mockSpawn = vi.fn();
@@ -777,6 +778,40 @@ describe('PersistentAgySession', () => {
       }, 10);
       await sendPromise;
       expect(session.getStats().toolCalls).toBe(4);
+    });
+
+    it('streams each tool step to the send: its start once, its end once', async () => {
+      const session = new PersistentAgySession({ name: 'test', cwd: '/tmp', permissionMode: 'bypassPermissions' });
+      await session.start();
+      const tools = toolStream();
+      const sendPromise = session.send('list the files', { waitForComplete: true, callbacks: tools.callbacks });
+      setTimeout(() => {
+        feedText(mockProc, JSON.stringify({ event: 'init', conversation_id: CONV }) + '\n');
+        const ls = { name: 'run_command', parameters: { CommandLine: 'ls -A' } };
+        const lsStep = { step_index: 2, step_type: 'tool', tool_name: 'run_command' };
+        feedText(mockProc, stepLine({ ...lsStep, state: 'ACTIVE', tool_info: ls }));
+        feedText(mockProc, stepLine({ ...lsStep, state: 'ACTIVE', tool_info: ls }));
+        feedText(mockProc, stepLine({ ...lsStep, state: 'DONE', tool_info: { ...ls, output: 'b.txt' } }));
+        // Reported once, already over; and one that did not finish.
+        const view = { name: 'view_file', parameters: { Path: '/tmp/b.txt' } };
+        feedText(mockProc, stepLine({ step_index: 3, state: 'DONE', step_type: 'tool', tool_info: view }));
+        feedText(mockProc, stepLine({ step_index: 4, state: 'CANCELED', step_type: 'tool', tool_info: view }));
+        feedText(
+          mockProc,
+          JSON.stringify({ event: 'result', result: { conversation_id: CONV, status: 'SUCCESS', response: 'b.txt' } }) +
+            '\n',
+        );
+        closeProc(mockProc, 0);
+      }, 10);
+      await sendPromise;
+      expect(tools.streamed()).toEqual([
+        { event: 'tool_use', name: 'run_command', id: `${CONV}#2`, input: { CommandLine: 'ls -A' } },
+        { event: 'tool_result', name: 'run_command', id: `${CONV}#2` },
+        { event: 'tool_use', name: 'view_file', id: `${CONV}#3`, input: { Path: '/tmp/b.txt' } },
+        { event: 'tool_result', name: 'view_file', id: `${CONV}#3` },
+        { event: 'tool_use', name: 'view_file', id: `${CONV}#4`, input: { Path: '/tmp/b.txt' } },
+        { event: 'tool_result', name: 'view_file', id: `${CONV}#4`, isError: true },
+      ]);
     });
 
     it('adds up across turns', async () => {

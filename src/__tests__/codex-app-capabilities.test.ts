@@ -10,6 +10,7 @@ import { Readable } from 'node:stream';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { toolStream } from './helpers/tool-stream.js';
 
 // Rollouts are read from here: nothing of the user's.
 process.env.CODEX_HOME = '/nonexistent/clawo-test-codex-home';
@@ -208,7 +209,8 @@ describe('codex-app — sub-agent threads', () => {
       responder((msg) => (msg.method === 'review/start' ? { turn: { id: 'rev', rootTurnId: null } } : undefined)),
     );
     const session = await start(proc);
-    const run = session.runCommand('review', 'base main');
+    const tools = toolStream();
+    const run = session.runCommand('review', 'base main', { callbacks: tools.callbacks });
     await tick();
     const reviewStart = proc.written.find((m) => m.method === 'review/start');
     expect(reviewStart?.params).toEqual({ threadId: 'T', target: { type: 'baseBranch', branch: 'main' } });
@@ -216,6 +218,12 @@ describe('codex-app — sub-agent threads', () => {
     // The reviewer's inner turn: never completes on its own.
     notify(proc, 'turn/started', { threadId: 'T', turn: { id: 'inner', rootTurnId: 'rev' } });
     expect(session.activeTurnId).toBe('rev');
+    // The reviewer's commands stream to the caller like a send's.
+    notify(proc, 'item/completed', {
+      threadId: 'T',
+      turnId: 'inner',
+      item: { type: 'commandExecution', id: 'rc1', command: 'git diff main', status: 'completed', exitCode: 0 },
+    });
     notify(proc, 'item/completed', {
       threadId: 'T',
       turnId: 'rev',
@@ -231,6 +239,15 @@ describe('codex-app — sub-agent threads', () => {
     expect(outcome).toMatchObject({ name: 'review', ok: true, text: '[P1] add subtracts', startedTurn: true });
     expect(session.turnActive).toBe(false);
     expect(session.getStats().turnsSucceeded).toBe(1);
+    expect(tools.streamed()).toEqual([
+      {
+        event: 'tool_use',
+        name: 'commandExecution',
+        id: 'rc1',
+        input: { command: 'git diff main', status: 'completed', exitCode: 0 },
+      },
+      { event: 'tool_result', name: 'commandExecution', id: 'rc1' },
+    ]);
   });
 });
 

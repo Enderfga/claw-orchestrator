@@ -490,8 +490,9 @@ export class PersistentGrokSession extends BaseOneShotSession {
       args.push('--agents', json);
     }
 
-    // Not on a plan turn: auto-approving every tool is the opposite of planning.
-    if (this.options.dangerouslySkipPermissions && !options.plan) args.push('--always-approve');
+    // Not in plan mode, the session's or a plan turn's: grok keeps always-approve
+    // armed under plan mode, where it still runs shell commands unasked.
+    if (this.options.dangerouslySkipPermissions && mode !== 'plan') args.push('--always-approve');
 
     // `--session-id` names a NEW conversation, so it is only valid on a first
     // turn — or on a resumed one that is being forked, which is what grok's own
