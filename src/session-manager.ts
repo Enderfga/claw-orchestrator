@@ -6780,11 +6780,19 @@ export class SessionManager {
     const runId = `ultraplan-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
     const cwd = opts?.cwd || process.cwd();
     const forum = this._ultraForumConfig(opts?.forum);
+    // The engine the defaults file names. Plan mode alone does not hold every engine
+    // (codex and opencode take none), so the planner also runs in a read-only sandbox
+    // on every engine that has one; an ACP or A2A agent has none, and plan mode refuses
+    // its permission requests. `opus` goes only to an engine that runs it.
+    const engine = defaultEngine();
+    const model = opts?.model || defaultModelFor(engine, 'opus');
     const record = await this.kernel.start(
       legacyUltraplanWorkflow({
         task,
         cwd,
-        model: opts?.model || 'opus',
+        engine,
+        ...(model ? { model } : {}),
+        ...(engine === 'acp' || engine === 'a2a' ? {} : { sandboxMode: 'read-only' as const }),
         timeoutMs: opts?.timeout || ULTRAPLAN_TIMEOUT_MS,
         ...(forum ? { forum } : {}),
       }),

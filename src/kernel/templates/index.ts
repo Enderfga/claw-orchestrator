@@ -646,6 +646,8 @@ export interface LegacyUltraplanArgs {
   cwd: string;
   model?: string;
   engine?: EngineType;
+  /** The planner's sandbox: read-only on every engine that has one, beside plan mode. */
+  sandboxMode?: 'read-only';
   timeoutMs: number;
   /** The run's forum; omitted, the planner has none. */
   forum?: WorkflowSpec['forum'];
@@ -664,6 +666,7 @@ export function legacyUltraplanWorkflow(args: LegacyUltraplanArgs): WorkflowSpec
         engine: args.engine,
         model: args.model,
         permissionMode: 'plan' as PermissionMode,
+        ...(args.sandboxMode ? { sandboxMode: args.sandboxMode } : {}),
         effort: 'max' as EffortLevel,
         appendSystemPrompt: ULTRAPLAN_SYSTEM_PROMPT,
         timeoutMs: args.timeoutMs,

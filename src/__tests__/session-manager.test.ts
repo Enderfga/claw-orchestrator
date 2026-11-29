@@ -1302,6 +1302,23 @@ describe('SessionManager', () => {
       expect(started[0]).toMatchObject({ kind: 'agent', permissionMode: 'plan', effort: 'max' });
     });
 
+    it('plans read-only on the engine the defaults file names, with that engine’s own model', async () => {
+      await mgr.ultraplanStart('plan task', { cwd: '/tmp' });
+      expect(started[0]).toMatchObject({ engine: 'claude', model: 'opus', sandboxMode: 'read-only' });
+      const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-sm-ultraplan-'));
+      process.env.CLAWO_CONFIG = path.join(cfgDir, 'config.json');
+      try {
+        // codex and opencode take no plan mode: the sandbox is what keeps the planner from writing.
+        fs.writeFileSync(process.env.CLAWO_CONFIG, JSON.stringify({ defaults: { engine: 'codex' } }));
+        await mgr.ultraplanStart('plan task', { cwd: '/tmp' });
+        expect(started[1]).toMatchObject({ engine: 'codex', permissionMode: 'plan', sandboxMode: 'read-only' });
+        expect(started[1].model).toBeUndefined();
+      } finally {
+        delete process.env.CLAWO_CONFIG;
+        fs.rmSync(cfgDir, { recursive: true, force: true });
+      }
+    });
+
     it('ultraplanStatus returns undefined for unknown id', () => {
       expect(mgr.ultraplanStatus('nonexistent')).toBeUndefined();
     });
