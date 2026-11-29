@@ -21,8 +21,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ultraplan_start` plans on the default engine in a read-only sandbox where the engine has one. On Codex and
   OpenCode, which take no plan mode, the planner could write to the project, and it was handed the `opus` model on
   engines that do not run it.
-- A session that reads only leaves `dangerouslySkipPermissions` behind when it moves to another engine at a usage
-  limit or is handed off.
+- A session that reads only never skips permission checks. A read-only or `plan` Claude Code session no longer gets
+  `--dangerously-skip-permissions`, which Claude Code applies ahead of `--permission-mode`; a `plan` Grok session
+  runs without `--always-approve`; a `plan` Antigravity session stays in `--mode plan`; an orchestrated session's
+  Claude Code planner under `dontAsk` starts without `dangerouslySkipPermissions`; and a session that reads only
+  leaves it behind when it moves to another engine at a usage limit or is handed off.
+- A read-only goal never goes on on Claude Code, whose goal loop runs with permissions bypassed, also when its
+  `fallbackEngines` come from the defaults file: it is refused at start, and fails before opening a session when
+  the defaults file names Claude Code only by the time the run starts or resumes.
+- A workflow's `maxBudgetUsd` holds a fan-out's goal agents, whose child runs now get what is left of it, and a
+  verifier's fix rounds: each fixer session is capped at what is left, and no round starts once it is spent.
+- A goal's `tokenBudget` holds across resumes and reopened sessions. An OpenCode goal started its budget over on
+  each resume, and a session reopened after its process exited, or by a resumed run, lost the budget on Claude
+  Code, agy, Cursor, OpenCode and clawo's own goal loop.
+- A Cursor turn that times out stops the commands `cursor-agent` started, as on every other engine.
+- A streamed send (`clawo session-send --stream`, the streamed `/session/send`, MCP progress) shows the tool calls of
+  ACP agents, codex-app and Antigravity sessions as they start and end, as on the other engines; a declined or
+  failed codex-app command streams as failed.
+- `engine_capabilities` reports `plan` as `fallback` on Codex and a persistent custom engine, which ask for a plan
+  in the message, and `aside` as `unsupported` on an A2A agent without clawo's session extension and on a custom
+  engine whose config maps no read-only mode. `session_aside` refuses those at once, with the reason, where it
+  started a session that could never answer.
+- An A2A error about a session field that a later message of the context changes names the field, not the value
+  the context's first message set.
+- `clawo goal -e` lists `a2a`, and the error for a default engine that runs no goals names `--cursor`.
 - A delegating planner's `fallbackEngines` are checked at start as the planner would run on each engine, so one
   that cannot take the delegation tools in its read-only mode (Cursor, OpenCode) is refused at start rather than
   at the usage limit that would have moved it there.
