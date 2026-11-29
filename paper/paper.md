@@ -139,9 +139,11 @@ each change. Before major releases, AI agents (Claude models, and Gemini 4 Neon 
 code for defects, and each defect they reported was reproduced before it was fixed.
 
 The author set the requirements, made the architectural and design decisions described above, and decided which
-changes to accept and release, but did not read every line of AI-generated code. AI-generated changes were validated
-by the automated test suite (3,940 unit tests) and continuous integration on every change, by live runs against the
-real command-line tools in the weekly sweep, and by the reviews described above. The author reviewed all release
+changes to accept and release. The author reviewed the code of the core paths, including the locking and atomic
+commits of the run store and the read-only boundary of each engine, but did not read every line of AI-generated code
+elsewhere. All AI-generated changes were validated by the automated test suite (3,940 unit tests) and continuous
+integration on every change, by live runs against the real command-line tools in the weekly sweep, and by the
+reviews described above. The author reviewed all release
 notes and changelog entries before publication. This paper was drafted with Claude Opus 5.5 and reviewed by the
 author.
 
