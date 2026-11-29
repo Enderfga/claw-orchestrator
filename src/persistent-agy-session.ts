@@ -175,6 +175,9 @@ const AGY_PLAN_FILE_RE = /(?:^|[\\/])[\w.-]*plan[\w.-]*\.md$/i;
 /** The commands a session lists are read again after this long (skills come and go). */
 const COMMANDS_TTL_MS = 10 * 60_000;
 
+/** A model given as a URL, the form agy's custom models take (`gemini-api://<model>`). */
+export const AGY_MODEL_URL = /^[a-z][a-z0-9+.-]*:\/\//i;
+
 /** agy models with a reasoning tier above `high`; `agy models` lists them with a `-xhigh` slug. */
 export const AGY_XHIGH_MODELS = /^gemini-4-(?:hydrogen|neon)(?:-|$)/;
 
@@ -672,10 +675,17 @@ export class PersistentAgySession extends BaseOneShotSession {
     // effort, strip the suffix first: agy rejects conflicting --model/--effort pairs.
     let model = this._turnModel(turn);
     const requestedEffort = turn.effort ?? this.options.effort;
+    // A model URL (`gemini-api://…`, agy's custom models) takes xhigh and max since agy 1.5.20; the registered
+    // models keep the tiers `agy models` lists for them.
+    const customModel = !!model && AGY_MODEL_URL.test(model);
     const topTier = model && AGY_XHIGH_MODELS.test(model) ? 'xhigh' : 'high';
     const explicitEffort =
       requestedEffort === 'max' || requestedEffort === 'xhigh' || requestedEffort === 'ultra'
-        ? topTier
+        ? customModel
+          ? requestedEffort === 'xhigh'
+            ? 'xhigh'
+            : 'max'
+          : topTier
         : requestedEffort === 'auto'
           ? undefined
           : requestedEffort;

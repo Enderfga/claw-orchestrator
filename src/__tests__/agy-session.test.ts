@@ -388,6 +388,9 @@ describe('PersistentAgySession', () => {
       ['gemini-4-neon', 'xhigh', 'xhigh'],
       ['gemini-4-neon', 'max', 'xhigh'],
       ['gemini-4-argon', 'xhigh', 'high'],
+      // A model URL is one of agy's custom models, which take xhigh and max since agy 1.5.20.
+      ['gemini-api://gemini-4-carbon', 'xhigh', 'xhigh'],
+      ['gemini-api://gemini-4-carbon', 'max', 'max'],
     ] as const)('gives %s %s effort as agy %s', async (model, effort, expected) => {
       const session = new PersistentAgySession({
         name: 'test',

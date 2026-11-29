@@ -726,7 +726,14 @@ export function resolveEngineAndModel(model: string): { engine: EngineType; mode
   const known = lookupModel(model);
   if (known) return { engine: known.engine, model: known.id };
 
-  // 2. Pattern-based fallback for unknown models
+  // 2. agy's own forms, which the `gemini` pattern below would send to the legacy Gemini CLI: a model URL
+  // (`gemini-api://…`, agy's custom models) and a registered agy model with its effort in the slug, as
+  // `agy models` lists them (`gemini-4-neon-high`).
+  if (model.startsWith('gemini-api://')) return { engine: 'agy', model };
+  const tierless = model.replace(/-(?:low|medium|high|xhigh|max)$/, '');
+  if (tierless !== model && lookupModel(tierless)?.engine === 'agy') return { engine: 'agy', model };
+
+  // 3. Pattern-based fallback for unknown models
   if (model.startsWith('gemini') || model.includes('gemini')) return { engine: 'gemini', model };
   if (model.startsWith('gpt') || model.startsWith('o3') || model.startsWith('o4') || model.startsWith('codex'))
     return { engine: 'codex', model };
@@ -734,7 +741,7 @@ export function resolveEngineAndModel(model: string): { engine: EngineType; mode
     return { engine: 'cursor', model };
   if (model.startsWith('grok')) return { engine: 'grok', model };
 
-  // 3. Default: claude engine passthrough
+  // 4. Default: claude engine passthrough
   return { engine: 'claude', model };
 }
 

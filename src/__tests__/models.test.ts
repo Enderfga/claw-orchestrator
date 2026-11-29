@@ -138,6 +138,14 @@ describe('resolveEngineAndModel', () => {
 
   it('uses pattern fallback for unknown models', () => {
     expect(resolveEngineAndModel('gemini-future')).toEqual({ engine: 'gemini', model: 'gemini-future' });
+    // agy's own forms go to agy, not to the legacy Gemini CLI: a custom-model URL, and a registered agy model
+    // with its effort in the slug, as `agy models` lists them.
+    expect(resolveEngineAndModel('gemini-api://gemini-4-carbon')).toEqual({
+      engine: 'agy',
+      model: 'gemini-api://gemini-4-carbon',
+    });
+    expect(resolveEngineAndModel('gemini-4-neon-high')).toEqual({ engine: 'agy', model: 'gemini-4-neon-high' });
+    expect(resolveEngineAndModel('gemini-future-high')).toEqual({ engine: 'gemini', model: 'gemini-future-high' });
     expect(resolveEngineAndModel('gpt-6')).toEqual({ engine: 'codex', model: 'gpt-6' });
     expect(resolveEngineAndModel('composer-3')).toEqual({ engine: 'cursor', model: 'composer-3' });
   });

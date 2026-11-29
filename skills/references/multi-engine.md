@@ -481,7 +481,10 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.17
 - **Reasoning effort**: session `effort` and per-turn `session_send` overrides map
   to `--effort`. agy accepts `low`, `medium` and `high`, and `xhigh` on
   `gemini-4-hydrogen` and `gemini-4-neon`; anything above a model's top tier (`xhigh`, `max`,
-  `ultra`) clamps to that tier. agy requires an effort with unsuffixed base
+  `ultra`) clamps to that tier. A model URL (`gemini-api://<model>`, agy's custom models) takes
+  `xhigh` and `max` (`ultra` becomes `max`), as agy 1.5.20 does. Without an engine, such a URL
+  and a registered agy model with its effort in the slug (`gemini-4-neon-high`) start agy, not
+  the legacy Gemini CLI. agy requires an effort with unsuffixed base
   slugs such as `gemini-3.8-flash`, so `auto` resolves those to `high`; a model
   already ending in `-low`, `-medium`, `-high` or `-xhigh` keeps that qualified effort.
   Per-turn overrides also work with qualified slugs: the adapter removes a
