@@ -7,7 +7,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { SESSION_EVENT } from '../constants.js';
-import type { CustomEngineConfig, SessionConfig } from '../types.js';
+import type { CustomEngineConfig, ISession, SessionConfig } from '../types.js';
 
 const mockSpawn = vi.fn();
 const mockKillTree = vi.fn();
@@ -168,7 +168,8 @@ describe('PersistentCustomSession — plan', () => {
     const started = session.start();
     proc.stdout.push(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's1' }) + '\n');
     await started;
-    expect(session.planPerSend).toBeFalsy();
+    // The session manager reads it off the ISession: none here, so it asks for the plan in the message.
+    expect((session as ISession).planPerSend).toBeFalsy();
     await session.send(withPlanInstruction('hi'), { plan: true });
     await session.send('again', { plan: true });
     const texts = proc.written.map(
