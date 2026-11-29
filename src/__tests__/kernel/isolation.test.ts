@@ -12,6 +12,7 @@ import path from 'node:path';
 import { RunKernel } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
 import { loadRun } from '../../kernel/store.js';
+import { createRunWorktree, finalizeRunWorktree } from '../../kernel/isolation.js';
 import type { WorkflowSpec } from '../../kernel/types.js';
 
 let tmp: string;
@@ -143,5 +144,29 @@ describe('the worktree directory', () => {
     const root = path.dirname(done!.isolation!.worktree);
     expect(fs.existsSync(done!.isolation!.worktree)).toBe(false);
     expect(fs.readdirSync(root)).toEqual([]);
+  });
+});
+
+describe('a run whose worktree was removed by hand', () => {
+  it('ends with the commit its branch holds, not the one it started from', () => {
+    const { isolation } = createRunWorktree(repo, 'gone-wt', path.join(tmp, 'wt-gone'), {} as never);
+    // The run committed work on its branch, then its worktree was deleted without git knowing.
+    fs.writeFileSync(path.join(isolation.worktree, 'src', 'a.js'), 'module.exports = 2;\n');
+    git(isolation.worktree, 'add', '-A');
+    git(isolation.worktree, 'commit', '-qm', 'work');
+    const tip = git(isolation.worktree, 'rev-parse', 'HEAD');
+    fs.rmSync(isolation.worktree, { recursive: true, force: true });
+    expect(tip).not.toBe(isolation.baseSha);
+    expect(finalizeRunWorktree(isolation, 'end')).toBe(tip);
+    // Nothing was written: the branch still points where the run left it.
+    expect(git(repo, 'rev-parse', isolation.branch)).toBe(tip);
+  });
+
+  it('falls back to the base when the branch is gone too', () => {
+    const { isolation } = createRunWorktree(repo, 'gone-br', path.join(tmp, 'wt-gone-br'), {} as never);
+    fs.rmSync(isolation.worktree, { recursive: true, force: true });
+    git(repo, 'worktree', 'prune');
+    git(repo, 'branch', '-D', isolation.branch);
+    expect(finalizeRunWorktree(isolation, 'end')).toBe(isolation.baseSha);
   });
 });
