@@ -591,8 +591,8 @@ stream-json mode:
 - `tokensUsed` counts the session's input, output and cache-write tokens, and is
   carried across reopened processes. Cache reads are not counted: every turn
   re-reads the whole cached conversation, which would spend a budget on re-reading. `tokenBudget` counts from when the current
-  objective was set, across pauses; a session reopened after its process exits, or by a resumed run,
-  counts the thread's tokens from its start. Past it the turn is interrupted and the goal ends
+  objective was set, across pauses, and also in a session reopened after its process exits or by a
+  resumed run: the node keeps where on the thread the objective was set and hands it back. Past it the turn is interrupted and the goal ends
   `budgetLimited`. The loop runs with permissions bypassed, so a goal on Claude Code with
   `sandboxMode: 'read-only'` fails at start, as does a read-only goal whose `fallbackEngines` (its own,
   or the defaults file's for its engine) name Claude Code; put the boundary in `launcher`, or run a

@@ -33,7 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   verifier's fix rounds: each fixer session is capped at what is left, and no round starts once it is spent.
 - A goal's `tokenBudget` holds across resumes and reopened sessions. An OpenCode goal started its budget over on
   each resume, and a session reopened after its process exited, or by a resumed run, lost the budget on Claude
-  Code, agy, Cursor, OpenCode and clawo's own goal loop.
+  Code, agy, Cursor, OpenCode and clawo's own goal loop. A reopened session now counts it from where on the thread
+  the objective was set, as a live one does.
 - A Cursor turn that times out stops the commands `cursor-agent` started, as on every other engine.
 - A streamed send (`clawo session-send --stream`, the streamed `/session/send`, MCP progress) shows the tool calls of
   ACP agents, codex-app and Antigravity sessions as they start and end, as on the other engines; a declined or
