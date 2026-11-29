@@ -487,6 +487,18 @@ describe('a session with fallbackEngines', () => {
     await expect(
       start({ fallbackEngines: ['agy'], delegation: true, engine: 'claude', model: 'opus' }),
     ).rejects.toThrow(/fallbackEngines: agy: delegation needs MCP servers/);
+    // A planner plans under dontAsk on Claude Code, and on Cursor it would be held by Cursor's
+    // read-only mode, which runs no MCP tools: the check sees the planner as Cursor would run it.
+    await expect(
+      start({
+        fallbackEngines: ['cursor'],
+        delegation: true,
+        engine: 'claude',
+        model: 'opus',
+        permissionMode: undefined,
+        executor: 'codex',
+      }),
+    ).rejects.toThrow(/fallbackEngines: cursor: delegation is not supported on a read-only cursor session/);
     await expect(start({ engine: 'claude', model: 'opus', worktree: true })).rejects.toThrow(
       /fallbackEngines and worktree cannot be combined/,
     );

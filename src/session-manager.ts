@@ -291,6 +291,39 @@ function readsOnly(config: Partial<SessionConfig>): boolean {
 }
 
 /**
+ * The configuration a session starts with on `target` when it moves there at a
+ * usage limit: what it keeps, with a planner's read-only way left to the engine
+ * it moves to, which makes it read-only in its own way, as when the session started.
+ */
+function failoverStartConfig(config: SessionConfig, target: FallbackTarget): Partial<SessionConfig> {
+  const next = failoverConfig(config, target);
+  if (
+    config.executor &&
+    (next.sandboxMode === 'read-only' || next.permissionMode === 'dontAsk' || next.permissionMode === 'plan')
+  ) {
+    delete next.sandboxMode;
+    delete next.permissionMode;
+  }
+  return next;
+}
+
+/**
+ * How that start runs it, for a check made before any move: the defaults file's
+ * fields for the engine under what it keeps, and a planner that names no way of
+ * working held to reading as a start holds it.
+ */
+function failoverRunConfig(config: SessionConfig, target: FallbackTarget): Partial<SessionConfig> {
+  const run: Partial<SessionConfig> = {
+    ...sessionDefaults(target.engine).fields,
+    ...failoverStartConfig(config, target),
+  };
+  if (config.executor && run.sandboxMode === undefined && run.permissionMode === undefined) {
+    Object.assign(run, plannerReadOnly(target.engine, target.customEngine));
+  }
+  return run;
+}
+
+/**
  * Why `delegation` cannot work on a session so configured: an engine that takes
  * no MCP servers per session, or a read-only Cursor or OpenCode session, whose
  * read-only mode runs no MCP tool at all. Undefined when it can.
@@ -428,6 +461,7 @@ import {
   sumRetired,
   withRetired,
   emptyRetired,
+  type FallbackTarget,
   type FailoverRecord,
   type FailoverState,
   type RetiredTotals,
@@ -1759,7 +1793,7 @@ export class SessionManager {
           );
         const delegating =
           fullConfig.delegation &&
-          delegationUnsupported(target.engine, failoverConfig(fullConfig as SessionConfig, target));
+          delegationUnsupported(target.engine, failoverRunConfig(fullConfig as SessionConfig, target));
         if (delegating) throw new CapabilityUnsupportedError(`fallbackEngines: ${label}: ${delegating}`);
       }
       // The worktree is one its engine made: another engine would work outside it.
@@ -4583,18 +4617,7 @@ export class SessionManager {
         if (ctx.images && !IMAGE_ENGINES.has(target.engine)) {
           throw new Error(`the message has images, which ${target.engine} cannot take`);
         }
-        const config = failoverConfig(managed.config, target);
-        // A planner reads and does not write on every engine; the engine it moves to
-        // makes it read-only in its own way, as when the session started.
-        if (
-          managed.config.executor &&
-          (config.sandboxMode === 'read-only' ||
-            config.permissionMode === 'dontAsk' ||
-            config.permissionMode === 'plan')
-        ) {
-          delete config.sandboxMode;
-          delete config.permissionMode;
-        }
+        const config = failoverStartConfig(managed.config, target);
         // An orchestrated session's executor runs before its planner moves, so a
         // failed executor start fails this move and not the session.
         if (managed.config.executor) await this._executorSession(name, managed);
