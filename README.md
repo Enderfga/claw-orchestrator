@@ -1,6 +1,13 @@
 <p align="center"><img src="./assets/teaser.webp" alt="Claw Orchestrator: one runtime over Claude Code, Codex, Antigravity, Grok Build, Cursor, OpenCode, ACP and A2A agents, where agents on different engines work together inside one task" width="100%"></p>
 
-<h1 align="center">Claw Orchestrator: A Unified Runtime for Coding Agent CLIs</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-dark.svg">
+    <img src="./assets/logo.svg" alt="Claw Orchestrator" width="420">
+  </picture>
+</p>
+
+<h3 align="center">A Unified Runtime for Coding Agent CLIs</h3>
 
 <p align="center">
   📦 <a href="https://www.npmjs.com/package/@enderfga/claw-orchestrator">npm</a> •
