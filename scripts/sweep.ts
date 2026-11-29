@@ -191,7 +191,7 @@ const ENGINES: Engine[] = [
     bin: 'agy',
     wrapper: 'src/persistent-agy-session.ts',
     helpArgv: ['--help'],
-    upstream: null, // `agy update` upgrades in place; there is no check-only form.
+    upstream: agyLatest,
     session: { file: 'persistent-agy-session.js', cls: 'PersistentAgySession' },
     liveCwd: 'repo',
     modules: 'agy',
@@ -402,6 +402,27 @@ async function cursorLatest(): Promise<string | null> {
     const res = await fetch('https://cursor.com/install', { signal: AbortSignal.timeout(30_000) });
     if (!res.ok) return null;
     return (await res.text()).match(/lab\/(\d{4}\.\d{2}\.\d{2})-[0-9a-f]+\//)?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The release agy's official installer (antigravity.google/cli/install.sh) downloads: its manifest for this
+ * platform names the version. `agy update` has no check-only form, so this is the only upstream read.
+ */
+async function agyLatest(): Promise<string | null> {
+  const os = process.platform === 'darwin' ? 'darwin' : process.platform === 'linux' ? 'linux' : null;
+  const arch = process.arch === 'arm64' ? 'arm64' : process.arch === 'x64' ? 'amd64' : null;
+  if (!os || !arch) return null;
+  try {
+    const res = await fetch(
+      `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${os}_${arch}.json`,
+      { signal: AbortSignal.timeout(30_000) },
+    );
+    if (!res.ok) return null;
+    const v = safeJson(await res.text())?.version;
+    return typeof v === 'string' && /^\d+\.\d+\.\d+$/.test(v) ? v : null;
   } catch {
     return null;
   }
