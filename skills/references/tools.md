@@ -1303,7 +1303,10 @@ changed after it or an abandoned attempt was still running, in which case
   `contract` (and `nodeContracts`, by verifier node id) declare the rules as you hold them now: never
   applied, and when they differ from the run's the result carries `contractDrift` (see
   [verification.md](./verification.md#which-rules-a-verdict-was-reached-under)).
-- `workflow_cancel({ runId })` → `{ cancelled }`.
+- `workflow_cancel({ runId })` → `{ cancelled }` — ends a run this process is running, or one no process holds
+  (suspended by a shutdown, or left by a process that ended without stopping it); `false` for a finished run
+  and for one another live process holds. `workflow_status` reports a run no process holds as
+  `execution: suspended`, and `workflow_list` gives it `detached: true`.
 - `workflow_steer({ runId, text })` → `{ steered }` — the text is **prepended** to the next agent
   or goal node's prompt, and a goal that is running gets it in its turn. It is also posted on the
   run's forum as the user's (`FIX: <first line>`, the whole text as its body), so agents running on

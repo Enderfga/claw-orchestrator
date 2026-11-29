@@ -895,12 +895,21 @@ program
       if (opts.json) return console.log(JSON.stringify(r.runs, null, 2));
       const runs = r.runs as Array<Record<string, string>>;
       if (runs.length === 0) return console.log('No workflow runs recorded.');
+      let detached = false;
       for (const run of runs) {
         // Three outcomes, printed as three things: `unverified` is not a
         // failure, it means no contract was declared and nothing checked it.
         const mark = run.outcome === 'verified' ? 'verified' : run.outcome === 'refuted' ? 'REFUTED' : 'unchecked';
+        // A run no process holds reads `running` on its record; the star says it is waiting, not working.
+        const state = (run as Record<string, unknown>).detached ? `${run.state}*` : String(run.state);
+        if (state !== String(run.state)) detached = true;
         console.log(
-          `${run.runId.padEnd(26)} ${String(run.workflow).padEnd(12)} ${String(run.state).padEnd(15)} ${mark.padEnd(10)} ${run.createdAt}`,
+          `${run.runId.padEnd(26)} ${String(run.workflow).padEnd(12)} ${state.padEnd(15)} ${mark.padEnd(10)} ${run.createdAt}`,
+        );
+      }
+      if (detached) {
+        console.log(
+          '* no process is running it: `clawo workflow resume <runId>` continues it, `clawo workflow cancel <runId>` ends it',
         );
       }
       return;
@@ -919,7 +928,7 @@ program
       if (run.error) console.log(`error: ${String(run.error)}`);
       // Execution, resumes and verification, reported apart.
       const { runReport } = await import('../src/kernel/projections.js');
-      const report = runReport(run as never);
+      const report = runReport(run as never, { detached: r.detached === true });
       const v = report.verification;
       console.log(
         `execution ${report.execution}  ·  resumed ${report.resume.count}x  ·  verification ${v.outcome}` +

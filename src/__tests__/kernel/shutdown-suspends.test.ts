@@ -16,7 +16,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { RunKernel, type NodeExecutor } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
-import { loadRun, readLease } from '../../kernel/store.js';
+import { spawnSync } from 'node:child_process';
+import { atomicWriteJson, listRuns, loadRun, readLease, runDir, runIsDetached } from '../../kernel/store.js';
 import { runReport, toCouncilSession, toFanoutSession } from '../../kernel/projections.js';
 import type { WorkflowSpec } from '../../kernel/types.js';
 
@@ -114,5 +115,93 @@ describe('a kernel that shuts down', () => {
     expect(done.state).toBe('cancelled');
     expect(done.execution).toBe('cancelled');
     expect(done.suspended).toBeUndefined();
+  });
+});
+
+describe('a run no process holds', () => {
+  it('is cancelled from another kernel after a shutdown suspended it', async () => {
+    const first = kernelWith(untilAborted);
+    const runId = await runningInWork(first);
+    await first.shutdown();
+    expect(runIsDetached(loadRun(runId)!)).toBe(true);
+
+    const second = kernelWith(untilAborted);
+    expect(second.cancel(runId)).toBe(true);
+    const done = loadRun(runId)!;
+    expect(done.state).toBe('cancelled');
+    expect(done.execution).toBe('cancelled');
+    expect(done.suspended).toBeUndefined();
+    expect(done.nodes.work.state).toBe('cancelled');
+    expect(runIsDetached(done)).toBe(false);
+    // Nothing ran on the second kernel, and a second cancel has nothing left to end.
+    expect(second.cancel(runId)).toBe(false);
+  });
+
+  it('reads suspended when its process ended without stopping it, and is cancelled', async () => {
+    const owner = kernelWith(untilAborted);
+    const runId = await runningInWork(owner);
+    // The owner's process dies: its lease names a pid that no longer runs.
+    const gone = spawnSync(process.execPath, ['-e', '']).pid;
+    const lease = readLease(runId)!;
+    atomicWriteJson(path.join(runDir(runId), 'lease.json'), { ...lease, pid: gone, pidStartTime: undefined });
+    const left = loadRun(runId)!;
+    expect(left.state).toBe('running');
+    expect(left.suspended).toBeUndefined();
+    expect(runIsDetached(left)).toBe(true);
+    expect(runReport(left, { detached: runIsDetached(left) }).execution).toBe('suspended');
+    expect(runReport(left).execution).toBe('running');
+    expect(listRuns().find((r) => r.runId === runId)?.detached).toBe(true);
+
+    const other = kernelWith(untilAborted);
+    expect(other.cancel(runId)).toBe(true);
+    expect(loadRun(runId)).toMatchObject({ state: 'cancelled', execution: 'cancelled' });
+    expect(listRuns().find((r) => r.runId === runId)?.detached).toBeUndefined();
+    // The old owner's in-memory run stops; its claim was taken, so it writes nothing over the cancel.
+    owner.cancel(runId);
+    await owner.wait(runId);
+    expect(loadRun(runId)?.state).toBe('cancelled');
+  });
+
+  it("counts a goal's unreported spend in the run's cost when it is cancelled", async () => {
+    const owner = registerDefaultExecutors(new RunKernel({ nodeTimeoutMs: 20_000 }));
+    owner.setExecutor('goal', async (_node, ctx) => {
+      // What a goal checkpoints as it runs: its spend so far, none of it reported to the run yet.
+      ctx.publish?.({ costUsd: 1.5, reportedCostUsd: 0.25 });
+      while (!ctx.signal.aborted) await new Promise((r) => setTimeout(r, 5));
+      return { ok: false, error: 'cancelled' } as never;
+    });
+    const run = await owner.start({
+      name: 'goal',
+      cwd: tmp,
+      nodes: [{ id: 'goal', kind: 'goal', objective: 'x' }],
+    } as never);
+    for (let i = 0; i < 200 && (loadRun(run.runId)?.nodes.goal.data as { costUsd?: number })?.costUsd !== 1.5; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const gone = spawnSync(process.execPath, ['-e', '']).pid;
+    atomicWriteJson(path.join(runDir(run.runId), 'lease.json'), {
+      ...readLease(run.runId)!,
+      pid: gone,
+      pidStartTime: undefined,
+    });
+    expect(loadRun(run.runId)?.costUsd ?? 0).toBe(0);
+
+    expect(kernelWith(untilAborted).cancel(run.runId)).toBe(true);
+    const done = loadRun(run.runId)!;
+    expect(done.costUsd).toBeCloseTo(1.25);
+    expect((done.nodes.goal.data as { reportedCostUsd?: number }).reportedCostUsd).toBe(1.5);
+    owner.cancel(run.runId);
+    await owner.wait(run.runId);
+    expect(loadRun(run.runId)?.costUsd).toBeCloseTo(1.25);
+  });
+
+  it('is not cancelled from here while another live process holds it', async () => {
+    const owner = kernelWith(untilAborted);
+    const runId = await runningInWork(owner);
+    expect(runIsDetached(loadRun(runId)!)).toBe(false);
+    expect(kernelWith(untilAborted).cancel(runId)).toBe(false);
+    expect(loadRun(runId)?.state).toBe('running');
+    owner.cancel(runId);
+    expect((await owner.wait(runId))?.state).toBe('cancelled');
   });
 });

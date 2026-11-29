@@ -39,7 +39,7 @@ import {
   type GoalArgs,
   type SolveArgs,
 } from './kernel/templates/index.js';
-import { isValidRunId, readEvents as readKernelEvents } from './kernel/store.js';
+import { isValidRunId, readEvents as readKernelEvents, runIsDetached } from './kernel/store.js';
 import { resolveSecretRefs } from './kernel/secrets.js';
 import { runReport } from './kernel/projections.js';
 import { GOAL_ENGINES, type RunState, type WorkflowSpec } from './kernel/types.js';
@@ -1686,7 +1686,7 @@ const plugin = {
           nodes: record.nodes,
           consensusVotes: record.consensusVotes,
           // The same run, answered three ways that are kept apart.
-          ...runReport(record),
+          ...runReport(record, { detached: runIsDetached(record) }),
           events: limit ? readKernelEvents(record.runId, limit) : undefined,
         };
       },

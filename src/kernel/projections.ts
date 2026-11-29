@@ -85,7 +85,10 @@ export interface CouncilForumLedger {
  * ran under, and saying so is the only honest report.
  */
 export interface RunReport {
-  /** `suspended`: its process stopped while it was live, and it waits for a resume. */
+  /**
+   * `suspended`: its process stopped while it was live, by a shutdown or by ending without stopping it (a crash),
+   * and it waits for a resume or a cancel.
+   */
   execution: 'completed' | 'failed' | 'cancelled' | 'running' | 'suspended' | 'unknown';
   resume: { count: number; last?: RunResume };
   verification: {
@@ -103,7 +106,11 @@ export interface RunReport {
   };
 }
 
-export function runReport(record: RunRecord): RunReport {
+/**
+ * `detached` is the caller's reading of `runIsDetached` on the store that holds the run: a run left by a process
+ * that ended without suspending it carries no mark on its record, and reads `suspended` only through it.
+ */
+export function runReport(record: RunRecord, opts: { detached?: boolean } = {}): RunReport {
   const resumes = record.resumes ?? [];
   const drift = [...resumes].reverse().find((r) => r.contractDrift)?.contractDrift;
   const verifierNodes = (record.spec?.nodes ?? []).filter(
@@ -111,7 +118,8 @@ export function runReport(record: RunRecord): RunReport {
   );
   return {
     execution:
-      record.execution ?? (isTerminalRunState(record.state) ? 'unknown' : record.suspended ? 'suspended' : 'running'),
+      record.execution ??
+      (isTerminalRunState(record.state) ? 'unknown' : record.suspended || opts.detached ? 'suspended' : 'running'),
     resume: { count: resumes.length, ...(resumes.length ? { last: resumes[resumes.length - 1] } : {}) },
     verification: {
       outcome: record.outcome,

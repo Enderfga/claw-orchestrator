@@ -15,7 +15,7 @@ import * as crypto from 'node:crypto';
 import { SessionManager } from './session-manager.js';
 import { sanitizeCwd, validateRegex } from './validation.js';
 import { resolveSecretRefs } from './kernel/secrets.js';
-import { summarize, type RunSummary } from './kernel/store.js';
+import { runIsDetached, summarize, type RunSummary } from './kernel/store.js';
 import type { RunRecord } from './kernel/types.js';
 import {
   asForumPost,
@@ -1417,9 +1417,11 @@ export class EmbeddedServer {
 
         try {
           switch (verb) {
-            case 'state':
-              json(200, { ok: true, run: this.manager.workflowStatus(runId) });
+            case 'state': {
+              const run = this.manager.workflowStatus(runId);
+              json(200, { ok: true, run, detached: runIsDetached(run) });
               return;
+            }
             case 'cancel':
               json(200, { ok: true, ...this.manager.workflowCancel(runId) });
               return;

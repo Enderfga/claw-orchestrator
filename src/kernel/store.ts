@@ -40,7 +40,14 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Logger } from '../logger.js';
 import { withFileLock, type LockResult } from './file-lock.js';
-import type { KernelEvent, NodeRecord, RunRecord, RunState, WorkflowSpec } from './types.js';
+import {
+  isTerminalRunState,
+  type KernelEvent,
+  type NodeRecord,
+  type RunRecord,
+  type RunState,
+  type WorkflowSpec,
+} from './types.js';
 
 export function wfDir(): string {
   return process.env.CLAWO_WF_DIR || path.join(os.homedir(), '.claw-orchestrator', 'wf');
@@ -559,6 +566,15 @@ export function leaseIsStale(lease: RunLease | undefined, now = Date.now()): boo
   return Number.isNaN(age) || age > LEASE_TTL_MS;
 }
 
+/**
+ * A run no process holds: not finished, and either suspended by a shutdown or left by a process that ended
+ * without stopping it (its lease is stale). It runs again only when someone resumes it; `cancel` can end it.
+ */
+export function runIsDetached(record: RunRecord): boolean {
+  if (isTerminalRunState(record.state)) return false;
+  return Boolean(record.suspended) || leaseIsStale(readLease(record.runId));
+}
+
 // ─── The transaction ────────────────────────────────────────────────────────
 
 interface TxManifest {
@@ -959,6 +975,8 @@ export interface RunSummary {
   evidenceId?: string;
   error?: string;
   costUsd?: number;
+  /** Present on a run no process holds (`runIsDetached`): it waits for a resume or a cancel. */
+  detached?: true;
 }
 
 export interface ListRunsQuery {
@@ -981,6 +999,7 @@ export function summarize(record: RunRecord): RunSummary {
     evidenceId: record.evidenceId,
     error: record.error,
     costUsd: record.costUsd,
+    ...(runIsDetached(record) ? { detached: true as const } : {}),
   };
 }
 

@@ -470,14 +470,16 @@ goes into the running turn.
 clawo workflow list [--state <s>] [--workflow <name>] [--limit N] [--json]
 clawo workflow show <runId> [--json]
 clawo workflow resume <runId> [--contract <file>]   # re-attach to a run whose process died
-clawo workflow cancel <runId>
+clawo workflow cancel <runId>                       # also a run no process holds any more
 clawo workflow steer <runId> "<text>"  # a correction for the next agent node, or into a running goal
 clawo workflow approve <runId> [reject] [--comment "<text>"]
 ```
 
 `list` prints one row per run (default limit 25) with its outcome as `verified` /
 `REFUTED` / `unchecked`. `unchecked` means no acceptance contract was declared — it
-is not a failure.
+is not a failure. A state marked `*` (`running*`) is a run no process is running:
+suspended by a shutdown, or left by a process that ended. `resume` continues it,
+`cancel` ends it.
 
 `approve` answers the gate a run is parked on: it approves unless the last
 argument is `reject`, `false` or `no`. The answer is posted on the run's forum as

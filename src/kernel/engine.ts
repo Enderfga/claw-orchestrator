@@ -114,6 +114,7 @@ import {
   nodeArtifactPath,
   readEvents,
   runDir,
+  runIsDetached,
   summarize,
   type CommitBatch,
   type CommitOutcome,
@@ -1291,7 +1292,7 @@ export class RunKernel extends EventEmitter {
 
   cancel(runId: string): boolean {
     const handle = this.live.get(runId);
-    if (!handle) return false;
+    if (!handle) return this._cancelDetached(runId);
     handle.signal.aborted = true;
     handle.gate?.resolve(false);
     // Reach the engines too. Setting a flag only works for runners that check
@@ -1311,6 +1312,63 @@ export class RunKernel extends EventEmitter {
       if (node.childRunId) this.cancel(node.childRunId);
     }
     return true;
+  }
+
+  /**
+   * Cancel a run this kernel is not running: one a shutdown suspended, or one whose process ended without
+   * stopping it. Such a run runs again only when resumed, so a cancel has to end it here: the run is claimed
+   * (refused while another live process holds it, which must cancel it itself), read again under the claim, its
+   * interrupted nodes and the run are marked cancelled, and the claim is handed back. Nothing is executed.
+   */
+  private _cancelDetached(runId: string): boolean {
+    let record = loadRun(runId);
+    if (!record || isTerminalRunState(record.state) || !runIsDetached(record)) return false;
+    let guard: RunGuard;
+    try {
+      guard = acquireLease(runId, this.ownerId);
+    } catch {
+      return false;
+    }
+    // Another process may have resumed or finished it between the read and the claim.
+    record = loadRun(runId);
+    if (!record || isTerminalRunState(record.state)) {
+      releaseLease(guard);
+      return false;
+    }
+    const { txn, signal } = this._open(guard, record);
+    signal.aborted = true;
+    const handle: RunHandle = {
+      txn,
+      signal,
+      steer: [],
+      inflight: new Set(),
+      secrets: {},
+      handles: new Map(),
+      done: Promise.resolve(txn.record),
+    };
+    for (const node of Object.values(record.nodes)) {
+      if (node.state === 'running') this._setNodeState(handle, node.id, 'cancelled');
+    }
+    txn.apply((draft) => {
+      draft.suspended = undefined;
+      // A goal node reports its spend to the run when it returns, the part of its checkpoint's `costUsd` not yet
+      // in `reportedCostUsd`. One that will never return reports it here, or the run's cost leaves it out.
+      for (const node of Object.values(draft.nodes)) {
+        if (draft.spec.nodes.find((n) => n.id === node.id)?.kind !== 'goal') continue;
+        const data = node.data as { costUsd?: number; reportedCostUsd?: number } | undefined;
+        const unreported = (data?.costUsd ?? 0) - (data?.reportedCostUsd ?? 0);
+        if (!data || !(unreported > 0)) continue;
+        draft.costUsd = (draft.costUsd ?? 0) + unreported;
+        node.data = { ...data, reportedCostUsd: data.costUsd };
+      }
+    });
+    // Writes the terminal state, saves an isolated run's worktree, records the outcome and hands the claim back.
+    const ended = this._setRunState(handle, 'cancelled');
+    if (!ended) releaseLease(guard);
+    for (const node of Object.values(txn.record.nodes)) {
+      if (node.childRunId) this.cancel(node.childRunId);
+    }
+    return ended;
   }
 
   /**

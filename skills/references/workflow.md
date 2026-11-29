@@ -59,6 +59,16 @@ with its running node to be run again, exactly as after a crash, and the next
 resume clears the mark and copies it onto the resume entry. A shutdown is not a
 cancel: only `workflow_cancel` ends a run as `cancelled`.
 
+A run whose process ended without stopping it — killed, or gone with the host —
+has no mark, but no process holds it either: its lease names a process that is
+gone. `workflow_status` reports it `execution: suspended` like a suspended run,
+and `workflow_list` flags it `detached`. Either kind runs again only when
+resumed, and `workflow_cancel` ends either from any process: it claims the run,
+marks its interrupted nodes and the run `cancelled` without running anything,
+counts the spend a goal node checkpointed but never reported in the run's cost,
+and hands the claim back. A run another live process holds is cancelled only
+there (`cancelled: false` here).
+
 Steers survive a restart. They are logged when they arrive and recorded as
 consumed when the node that took them finishes, so on resume every steer no
 finished node consumed is queued again — including one a node was holding when
