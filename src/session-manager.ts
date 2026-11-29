@@ -1802,6 +1802,12 @@ export class SessionManager {
       }
     }
 
+    // A session that reads only never skips permission checks: on an engine where reading
+    // only and approval run on one switch (Claude Code, agy), skipping them would undo it.
+    if (fullConfig.dangerouslySkipPermissions && readsOnly({ ...fullConfig, engine })) {
+      delete fullConfig.dangerouslySkipPermissions;
+    }
+
     normalizeWorkspaceLock(fullConfig.workspaceLock);
     normalizeWorkspaceWait(fullConfig.workspaceLockTimeoutMs);
 

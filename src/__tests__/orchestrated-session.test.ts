@@ -276,6 +276,18 @@ describe('an orchestrated session', () => {
     await mgr.startSession({ name: 'c', cwd: tmpDir, engine: 'claude', executor: 'codex', noSessionPersistence: true });
     expect(live('c').config).toMatchObject({ permissionMode: 'dontAsk' });
     expect(live('c').config.sandboxMode).toBeUndefined();
+
+    // Skipping permission checks would undo dontAsk: a planner that reads only never skips them.
+    await mgr.startSession({
+      name: 'd',
+      cwd: tmpDir,
+      engine: 'claude',
+      executor: 'codex',
+      dangerouslySkipPermissions: true,
+      noSessionPersistence: true,
+    });
+    expect(live('d').config).toMatchObject({ permissionMode: 'dontAsk' });
+    expect(live('d').config.dangerouslySkipPermissions).toBeUndefined();
   });
 
   it('answers on the planner alone when it hands out no task', async () => {
