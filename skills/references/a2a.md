@@ -290,7 +290,9 @@ first message carries `skill` (from `a2aAgent.skill`), `a2aAgent.session`, the s
 agent without the extension, a `skill`, `a2aAgent.session`, `model` or `sandboxMode` fails the start, and a
 per-send `model` or `effort` fails the send, and a `plan` send asks for a plan in the message instead (the plan-only
 instruction clawo puts in front of it on every engine whose sends take no `plan`). `engine_capabilities` on such a
-session reads `plan: fallback` and `perSendModel: false`; with the extension, `native` and `true`. The session's
+session reads `plan: fallback` and `perSendModel: false`; with the extension, `native` and `true`. A side
+question (`session_aside`) runs on a read-only session of the agent, so it needs the extension too: on an agent
+without it, it is refused and `engine_capabilities` reads `aside: unsupported`. The session's
 own `effort`, when not `auto`, is not sent, and the session logs that. A `skill` the card does not list fails the
 start. `compact` is left to the agent; the session's `permissionMode` is not sent (put it in `a2aAgent.session` for
 a clawo agent).

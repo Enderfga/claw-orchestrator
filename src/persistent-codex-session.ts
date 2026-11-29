@@ -58,6 +58,7 @@ import { SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
 import { getModelPricing } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
+import { withPlanInstruction } from './capability-fallbacks.js';
 import { codexConfigArgs, codexFeatureArgs } from './codex-config.js';
 import { McpSecretFiles, codexMcp, refuseConfiguredMcpNames } from './mcp-servers.js';
 import { CodexAppClient, withCodexAppClient } from './codex-app-client.js';
@@ -145,10 +146,6 @@ export function codexReasoningEffort(effort: EffortLevel | undefined): string | 
 
 // ─── PersistentCodexSession ─────────────────────────────────────────────────
 
-/** The planning prefix the engines without a plan mode take (as Claude Code's and the custom engines'). */
-const PLAN_PREFIX =
-  '[Planning Mode] Analyze the request and create a detailed plan only. Do not write code or make changes yet.';
-
 /** How long a compaction, review or shell command on the short-lived app-server may take. */
 const THREAD_JOB_TIMEOUT_MS = 600_000;
 /** How long the skills list is reused. */
@@ -161,8 +158,6 @@ export class PersistentCodexSession extends BaseOneShotSession {
   readonly commandStyle = 'rpc' as const;
   /** Each turn is its own process, so `--model` can be this turn's alone. */
   readonly perSendModel = true;
-  /** A `plan` send is asked for a plan only, in its message. */
-  readonly planPerSend = true;
   /** The session's MCP server secrets, kept off the command line; removed at stop. */
   private readonly _mcpSecrets = new McpSecretFiles();
   /** The variables a turn's process needs for the session's MCP servers. */
@@ -300,7 +295,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
   applyTurnCommand(_command: string, message: string): string {
     const tc = codexTurnCommand(this.options.turnCommand);
     if (!tc) return message;
-    return 'plan' in tc ? `${PLAN_PREFIX}\n\n${message}` : `$${tc.skill} ${message}`;
+    return 'plan' in tc ? withPlanInstruction(message) : `$${tc.skill} ${message}`;
   }
 
   protected override _continuesConversation(): boolean {
@@ -573,7 +568,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
       tmpdir(),
       `claw-codex-last-${this.sessionId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`,
     );
-    if (options.plan && !message.startsWith(PLAN_PREFIX)) message = `${PLAN_PREFIX}\n\n${message}`;
+    // SessionManager asks for a plan in the message itself (codex exec has no plan mode); a direct caller passes `plan`.
+    if (options.plan) message = withPlanInstruction(message);
     this._turnModel = options.model;
     const args = this._buildArgs(options.images, lastMessagePath, { model: options.model, effort: options.effort });
     const timeout = options.timeout || 300_000;

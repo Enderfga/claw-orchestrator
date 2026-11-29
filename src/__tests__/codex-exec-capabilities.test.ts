@@ -18,6 +18,7 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
 }));
 
 const { PersistentCodexSession } = await import('../persistent-codex-session.js');
+const { PLAN_INSTRUCTION, withPlanInstruction } = await import('../capability-fallbacks.js');
 
 const codexHome = mkdtempSync(join(tmpdir(), 'clawo-codex-exec-cap-'));
 const originalCodexHome = process.env.CODEX_HOME;
@@ -239,6 +240,27 @@ describe('codex exec — per-send model, effort and plan', () => {
         turnCommand: '/compact',
       }).start(),
     ).rejects.toThrow(/turnCommand on Codex/);
+  });
+
+  it('takes a message that already asks for a plan without asking twice', async () => {
+    // What SessionManager sends for a plan send: codex exec has no plan mode, so the plan is asked for in the message.
+    const asked = withPlanInstruction('fix it');
+    const one = execProc();
+    mockSpawn.mockReturnValueOnce(one);
+    const session = new PersistentCodexSession({ permissionMode: 'bypassPermissions', name: 't', cwd: '/tmp' });
+    await session.start();
+    const p = session.send(asked, { waitForComplete: true, plan: true });
+    setTimeout(() => finishTurn(one, 'th-p', 10), 5);
+    await p;
+    expect(one.stdin.written.split(PLAN_INSTRUCTION)).toHaveLength(2);
+    const planned = new PersistentCodexSession({
+      permissionMode: 'bypassPermissions',
+      name: 'p',
+      cwd: '/tmp',
+      turnCommand: '/plan',
+    });
+    await planned.start();
+    expect(planned.applyTurnCommand('plan', asked)).toBe(asked);
   });
 
   it('switches model and effort live: the next process takes them', async () => {

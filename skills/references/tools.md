@@ -378,10 +378,14 @@ nativeGoal, midTurnSteering, resume, fork, readOnly?, contextBreakdown, mcpServe
 - `commands`: `text` (`/name args` in a message), `rpc` (through `session_command` only) or `none`;
   `commandList`: `session_command list` works. `quota`: `engine_quota` has a reader.
 - `aside`, `structuredOutput`, `plan`: `native` (the engine's own) or `fallback` (clawo's, see `session_aside`,
-  `jsonSchema` and `plan` on `session_send`). `compact`: `native`, `fallback`, `not-needed` (an engine that keeps
-  no conversation) or `unsupported`. An A2A agent's `plan` and `perSendModel` depend on its card: `native` and
-  `true` for a live session whose agent declares clawo's session extension, `fallback` and `false` otherwise and
-  when read without a live session.
+  `jsonSchema` and `plan` on `session_send`); `aside` is `unsupported` on a live session that cannot have the
+  read-only session clawo's side question runs on. `plan` is `native` only where the engine runs a plan send in
+  a plan mode of its own; on `codex` and a persistent custom engine it is `fallback` (a plan-only instruction in
+  the message). `compact`: `native`, `fallback`, `not-needed` (an engine that keeps no conversation) or
+  `unsupported`. An A2A agent's `plan`, `perSendModel` and `aside` depend on its card: `native`, `true` and
+  `fallback` for a live session whose agent declares clawo's session extension; `fallback`, `false` and
+  `unsupported` for a live session whose agent declares none; `fallback`, `false` and `fallback` when read
+  without a live session.
 - `rewind`: what `session_rewind` takes (`turns`, `messageId`, `files`); empty where the engine cannot rewind.
 - `perSendModel`, `liveModelSwitch`, `liveEffortSwitch`, `images`, `nativeGoal`, `midTurnSteering`
   (`deliverMidTurn`), `resume`, `fork` (`forkSession`), `contextBreakdown`: booleans.
@@ -410,10 +414,11 @@ flight included), `codex` (`thread/sample` on a short-lived app-server; refused 
 round with every tool removed, on a fork of the conversation that stays in grok's session store) and OpenCode 2
 (its server's `generate`), each without tools; what it spends is in the session's totals.
 
-On every other engine — Antigravity, Cursor, OpenCode 1, `acp`, custom engines — a throwaway session of the
+On every other engine — Antigravity, Cursor, OpenCode 1, `acp`, `a2a`, custom engines — a throwaway session of the
 same engine and model, in the same directory, answers it: started read-only (`sandboxMode: 'read-only'`; an ACP
 agent, which cannot be sandboxed, under `permissionMode: 'plan'`; a custom engine both, so its config must map
-`plan` to its CLI's read-only flag or the question is refused), given the session's conversation record (as
+`plan` to its CLI's read-only flag or the question is refused; an A2A agent through clawo's session extension, so
+one whose card declares none is refused), given the session's conversation record (as
 `session_handoff` carries it, up to 120,000 characters) and the question in one message, and stopped after. It
 may read files to answer. The session's own conversation is not touched, and nothing about the throwaway is
 persisted by clawo; Antigravity and Cursor keep it in their own conversation history. Its spend is a run-ledger
