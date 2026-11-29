@@ -21,7 +21,7 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
 }));
 
 // Import after mocking
-const { PersistentAgySession } = await import('../persistent-agy-session.js');
+const { PersistentAgySession, AGY_DENIAL_CONTINUATIONS } = await import('../persistent-agy-session.js');
 
 // ─── Mock Process Helper ────────────────────────────────────────────────────
 
@@ -884,12 +884,13 @@ describe('PersistentAgySession', () => {
       const session = new PersistentAgySession({
         name: 'test',
         cwd: '/tmp',
-        // A manual (Default mode) session: denied too, and not continued as a read-only one is.
+        // A manual (Default mode) session: agy refuses tools there too.
         permissionMode: 'manual',
       });
       await session.start();
 
-      const firstSend = session.send('first turn', { waitForComplete: true });
+      // Too little of the timeout is left for a continuation (30 s), so the denial is the error.
+      const firstSend = session.send('first turn', { waitForComplete: true, timeout: 20_000 });
       const logFile = logPathFromSpawn();
       tmpLogs.push(logFile);
       fs.writeFileSync(
@@ -970,21 +971,165 @@ describe('PersistentAgySession', () => {
       );
       const prompt = args[args.indexOf('-p') + 1];
       expect(prompt).toContain(
-        '`Bash` is refused in this read-only session, and that ended your turn without an answer',
+        '`Bash` was refused in this read-only session, and the refusal ended the turn, yours and that of any agent ' +
+          'working for you, before it was done.',
       );
-      expect(prompt).toContain('using only view_file, grep_search, list_dir and find_by_name');
+      expect(prompt).toContain('using only file tools that read (view_file, grep_search, list_dir, find_by_name)');
+    });
+
+    it('continues a turn agy ended on a refused tool after the agent had replied, as when an agent it started ran a command', async () => {
+      const session = new PersistentAgySession({ name: 'test', cwd: '/tmp', sandboxMode: 'read-only' });
+      await session.start();
+      const second = createMockProcess();
+      mockSpawn.mockReturnValueOnce(mockProc).mockReturnValueOnce(second);
+
+      const sendPromise = session.send('/boost review the lock', { waitForComplete: true, timeout: 120_000 });
+      const logFile = logPathFromSpawn(0);
+      tmpLogs.push(logFile);
+      // Measured on agy 1.5.19: the coordinator handed the work on and said it was
+      // waiting; a worker's `git log` was refused and agy ended the run, SUCCESS.
+      fs.writeFileSync(
+        logFile,
+        'I1129 11:12:27.795232 1060 subagent_manager.go:989] updatePendingApprovalsQueue: print mode, soft-denying: ' +
+          '15d383c3-8913-47ad-b03a-8f4e6f7e2f7b step 2\n',
+      );
+      feedText(
+        mockProc,
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+            status: 'SUCCESS',
+            response: 'Waiting for the subagent.\n',
+            denied_actions: [{ action: 'command', display_name: 'Bash' }],
+          },
+        }) + '\n',
+      );
+      setTimeout(() => closeProc(mockProc, 0), 10);
+      for (let i = 0; i < 200 && mockSpawn.mock.calls.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+      feedText(
+        second,
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+            status: 'SUCCESS',
+            response: 'a.txt says: fox\n',
+          },
+        }) + '\n',
+      );
+      setTimeout(() => closeProc(second, 0), 10);
+
+      const result = await sendPromise;
+      if (!('text' in result)) throw new Error('expected a completed turn');
+      expect(result.text).toBe('Waiting for the subagent.\n\na.txt says: fox');
+      expect(result.event.result).toBe(result.text);
+      expect(result.event.permission_denials).toEqual([{ tool_name: 'Bash' }]);
+      const args = mockSpawn.mock.calls[1][1] as string[];
+      expect(args).toEqual(expect.arrayContaining(['--conversation', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee']));
+      const prompt = args[args.indexOf('-p') + 1];
+      expect(prompt).toContain('`Bash` was refused in this read-only session');
+      // A continuation is plain text: the command went out with the first message.
+      expect(prompt.startsWith('/')).toBe(false);
+      expect(session.getStats()).toMatchObject({ turns: 2 });
+    });
+
+    it('continues a writable session the same way, without the read-only instructions', async () => {
+      const session = new PersistentAgySession({ name: 'test', cwd: '/tmp', permissionMode: 'acceptEdits' });
+      await session.start();
+      const second = createMockProcess();
+      mockSpawn.mockReturnValueOnce(mockProc).mockReturnValueOnce(second);
+
+      const sendPromise = session.send('fix the lock and run the tests', { waitForComplete: true, timeout: 120_000 });
+      const logFile = logPathFromSpawn(0);
+      tmpLogs.push(logFile);
+      fs.writeFileSync(
+        logFile,
+        'E0904 tool_confirmation_manager.go:188] mode: soft-denying tool confirmation "RunCommand"\n',
+      );
+      feedText(
+        mockProc,
+        JSON.stringify({ event: 'init', conversation_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }) + '\n',
+      );
+      setTimeout(() => closeProc(mockProc, 0), 10);
+      for (let i = 0; i < 200 && mockSpawn.mock.calls.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+      feedText(
+        second,
+        JSON.stringify({
+          event: 'result',
+          result: { conversation_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', status: 'SUCCESS', response: 'Fixed.' },
+        }) + '\n',
+      );
+      setTimeout(() => closeProc(second, 0), 10);
+
+      const result = await sendPromise;
+      if (!('text' in result)) throw new Error('expected a completed turn');
+      expect(result.text).toBe('Fixed.');
+      // The first part ended with no reply; the tool it was refused is still reported.
+      expect(result.event.permission_denials).toEqual([{ tool_name: 'RunCommand' }]);
+      const args = mockSpawn.mock.calls[1][1] as string[];
+      expect(args).toEqual(expect.arrayContaining(['--mode', 'accept-edits']));
+      const prompt = args[args.indexOf('-p') + 1];
+      expect(prompt).toContain('`RunCommand` was refused in this session');
+      expect(prompt).toContain('Continue the same task from where it stopped without it');
+      expect(prompt).not.toContain('read-only');
+    });
+
+    it('reads a refusal agy logged for an agent the turn started, and none from an ordinary line', async () => {
+      const { hasAgyToolPermissionDenial } = await import('../agy-conversation.js');
+      expect(
+        hasAgyToolPermissionDenial(
+          'I1129 11:12:27.795232 1060 subagent_manager.go:989] updatePendingApprovalsQueue: print mode, soft-denying: ' +
+            '15d383c3-8913-47ad-b03a-8f4e6f7e2f7b step 2\n',
+        ),
+      ).toBe(true);
+      expect(hasAgyToolPermissionDenial('I1129 subagent_manager.go:412] subagent 15d383c3 finished\n')).toBe(false);
+    });
+
+    it(`continues at most ${AGY_DENIAL_CONTINUATIONS} times, then replies with what the parts said`, async () => {
+      const session = new PersistentAgySession({ name: 'test', cwd: '/tmp', sandboxMode: 'read-only' });
+      await session.start();
+      const procs = [mockProc, createMockProcess(), createMockProcess(), createMockProcess()];
+      for (const p of procs) mockSpawn.mockReturnValueOnce(p);
+
+      const sendPromise = session.send('review', { waitForComplete: true, timeout: 120_000 });
+      for (let n = 0; n <= AGY_DENIAL_CONTINUATIONS; n++) {
+        for (let i = 0; i < 200 && mockSpawn.mock.calls.length < n + 1; i++) await new Promise((r) => setTimeout(r, 5));
+        feedText(
+          procs[n],
+          JSON.stringify({
+            event: 'result',
+            result: {
+              conversation_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+              status: 'SUCCESS',
+              response: `part ${n}`,
+              denied_actions: [{ action: 'command', display_name: 'Bash' }],
+            },
+          }) + '\n',
+        );
+        setTimeout(() => closeProc(procs[n], 0), 10);
+      }
+
+      const result = await sendPromise;
+      if (!('text' in result)) throw new Error('expected a completed turn');
+      expect(mockSpawn).toHaveBeenCalledTimes(AGY_DENIAL_CONTINUATIONS + 1);
+      expect(result.text).toBe(
+        Array.from({ length: AGY_DENIAL_CONTINUATIONS + 1 }, (_, n) => `part ${n}`).join('\n\n'),
+      );
+      expect(result.event.permission_denials).toEqual([{ tool_name: 'Bash' }]);
     });
 
     it('uses the generic denial diagnosis when the denied tool name is not an identifier', async () => {
       const session = new PersistentAgySession({
         name: 'test',
         cwd: '/tmp',
-        // A manual (Default mode) session: denied too, and not continued as a read-only one is.
+        // A manual (Default mode) session: agy refuses tools there too.
         permissionMode: 'manual',
       });
       await session.start();
 
-      const sendPromise = session.send('first turn', { waitForComplete: true });
+      // Too little of the timeout is left for a continuation (30 s), so the denial is the error.
+      const sendPromise = session.send('first turn', { waitForComplete: true, timeout: 20_000 });
       const logFile = logPathFromSpawn();
       tmpLogs.push(logFile);
       const invalidToolName = 'not a tool';
@@ -1006,7 +1151,7 @@ describe('PersistentAgySession', () => {
       expect((error as Error).message).not.toContain(invalidToolName);
     });
 
-    it('emits an agy 1.2.2 soft-denied tool on a successful turn with a non-empty reply', async () => {
+    it('emits an agy 1.2.2 soft-denied tool on a non-empty reply that no continuation fits after', async () => {
       const session = new PersistentAgySession({
         name: 'test',
         cwd: '/tmp',
@@ -1015,7 +1160,7 @@ describe('PersistentAgySession', () => {
       });
       await session.start();
 
-      const sendPromise = session.send('run the command', { waitForComplete: true });
+      const sendPromise = session.send('run the command', { waitForComplete: true, timeout: 20_000 });
       const logFile = logPathFromSpawn();
       tmpLogs.push(logFile);
       fs.writeFileSync(

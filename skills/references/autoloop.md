@@ -66,10 +66,11 @@ start rather than silently running write-enabled.
 
 Antigravity's read-only boundary is `--mode plan` on every Planner turn,
 including recovery. An empty or whitespace-only agy reply is a failed turn, not
-an empty Planner reply. When agy's log for that turn shows a soft-denied tool
-confirmation, the caller receives a fixed diagnosis (native log content is never
-returned); when agy instead returns a non-empty reply for a soft denial, the
-reply is kept and the refused tool names are reported in
+an empty Planner reply. A turn agy ended on a refused tool is first continued in
+the same conversation ([multi-engine.md](./multi-engine.md), Refused tools). When
+it still ends empty and agy's log shows a soft-denied tool confirmation, the
+caller receives a fixed diagnosis (native log content is never returned); when it
+ends with a reply, the reply is kept and the refused tool names are reported in
 `SendResult.permissionDenials`. The Planner's conversation id stays resumable,
 the failed message is not retried automatically, and permissions are not
 relaxed. A failed reply never reaches the control parser, so it cannot change

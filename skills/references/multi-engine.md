@@ -451,13 +451,23 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.17
   externally via `resumeSessionId` (bare UUID only); read it back from
   `getStats().agyConversationId`.
 - **Empty responses fail**: an exit-0 model turn with a missing or blank response
-  is treated as a failed turn, not a successful empty reply, and is not retried.
+  is treated as a failed turn, not a successful empty reply, and is not retried
+  unless a refused tool ended it (below).
   An info command's answer and a `/compact` are judged otherwise (below).
   A conversation id already received from `init` is kept for the next send. When
   the failure follows a tool confirmation refused in plan mode, the error says so
   (a fixed message; native log content is not exposed).
-- **Refused tools**: when agy refuses tools but still replies, the refused tool
-  names are exposed as `SendResult.permissionDenials` alongside the reply.
+- **Refused tools**: a headless agy run cannot ask, so it refuses a tool the
+  session's permission mode does not allow, and the refusal ends the whole turn:
+  the agent's own and that of every agent it started, a `/boost` or `/teamwork`
+  worker's included (measured on agy 1.5.19). clawo continues such a turn in the
+  same conversation, naming the refused tool and telling the agent to go on without
+  it (in a read-only session, with the file tools that read) and to tell the agents
+  it hands work to the same, at most twice within the send's timeout. The reply is
+  the text of every part, in order; the refused tool names are exposed as
+  `SendResult.permissionDenials`. Without a conversation id, or with less than 30
+  seconds of the timeout left, the turn ends as agy ended it: empty, it fails as
+  above; with a reply, that is the reply.
 - `appendSystemPrompt`: agy has no system-prompt flag, so it is placed at the top
   of the first message of each new conversation — after the command, when that
   message is one (`/goal <instructions> --- <objective>`), since agy reads a command
@@ -492,8 +502,8 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.17
     only adds content;
   - `sandboxMode: 'read-only'` → `--mode plan` (takes precedence). Plan mode refuses shell commands and edits, and
     a headless agy turn whose tool is refused ends with no reply (measured on 1.5.16). So every read-only turn tells
-    the agent to read with its file tools, and a turn a refused tool ended empty is continued in the same
-    conversation, at most twice within the turn's timeout, naming the refused tool. Allowing commands instead is not
+    the agent to read with its file tools, and a turn a refused tool ended is continued as described under
+    **Refused tools** above. Allowing commands instead is not
     read-only: an allow rule such as `command(*)` also approves a command's request to run outside agy's terminal
     sandbox, which then wrote to the workspace, the home directory and git (measured).
 
@@ -610,10 +620,10 @@ The session's `commandStyle` is `text`: a message `/name args` is a command.
   `/plugin list` since a bare `/plugin` is interactive.
 - **System commands** — `/goal`, `/compact`, `/plan`, `/boost`, `/teamwork`,
   `/schedule`, `/browser`, `/learn`, `/grill-me` (agy's ACP server lists these; print
-  mode has no listing of them). They start a turn. A print-mode turn ends when the
-  agent that runs it stops, so a `/boost` or `/teamwork` pipeline whose coordinator
-  hands the work to its workers and stops to wait ends there; what the workers had
-  reported stays in agy's own conversation files (measured on agy 1.5.19). `/teamwork` gets
+  mode has no listing of them). They start a turn. A print-mode turn waits for the
+  agents a command starts (measured on agy 1.5.19: a `/boost` review went on for 12
+  minutes after its coordinator handed the work to its workers); a tool refused to
+  one of them ends the whole turn, and clawo continues it (see **Refused tools**). `/teamwork` gets
   `[skip-interview]`, since print mode cannot answer its interview. `/grill-me` is
   listed as needing a person: print mode skips its questions and the agent answers
   them itself. `/schedule` timers fire within the turn, which waits for them up to

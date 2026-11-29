@@ -141,6 +141,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `maxBudgetUsd` holds every turn a session runs: an engine command that starts one (`session_command`), the engine's
   own side question, a compaction and the retry of a reply that missed its schema are refused once the cap is reached.
   An engine command that starts a turn waits for the workspace and holds it, as a send does.
+- An Antigravity turn that agy ended on a refused tool is continued in the same conversation, told what was refused,
+  in every permission mode and even when the agent had already replied; only a read-only turn that ended empty was
+  continued before. A refusal ends the turn of every agent the turn started too, so a `/boost` or `/teamwork` turn
+  whose worker ran a command the session does not allow came back with the coordinator's "waiting for the workers"
+  line as its reply. The reply now holds the text of each part.
 - A read-only session handed off to another engine (`session_handoff`) is read-only there too, whatever way its own
   engine held it.
 - A read-only custom-engine session (`sandboxMode: 'read-only'`) runs the CLI's `permissionModes.plan` value whatever

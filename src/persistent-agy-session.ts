@@ -148,6 +148,9 @@ interface AgyTurnOptions extends SessionSendOptions {
   agyCompact?: boolean;
 }
 
+/** One agy process's turn, and the tools agy refused on it (named when the name is a plain identifier). */
+type AgyTurnResult = TurnResult & { agyToolDenial?: string[] };
+
 /**
  * agy's orchestrator models (`gemini-pro-orchestrator`, `-neon`, `-argon`): two
  * phases, planner and executor, each on a model of agy's choosing. They take no
@@ -259,12 +262,73 @@ function agyPrintTimeoutSec(timeoutMs: number): number {
  * run outside the terminal sandbox (`BypassSandbox`), which then wrote to the
  * workspace, the home directory and git.
  */
-/** Continuations a read-only turn gets after a refused tool ended it empty. */
-export const AGY_READ_ONLY_CONTINUATIONS = 2;
-
 export const AGY_READ_ONLY_NOTE =
   'This session is read-only: shell commands and file edits are refused, and a refused tool ends your turn with no ' +
   'answer. Read with your file tools (view_file, grep_search, list_dir, find_by_name) and give your answer as text.';
+
+/**
+ * Continuations a turn gets after agy ended it on a refused tool. A headless run
+ * cannot ask, so agy refuses a tool the session's mode does not allow, and the
+ * refusal ends the whole turn: the agent's own, and those of the agents it
+ * started. Measured on 1.5.19: a `/boost` review in a read-only session ran 12
+ * minutes after its coordinator handed the work on and said it was waiting, until
+ * one worker ran `git log`; agy then cancelled every worker and ended the run,
+ * `SUCCESS` with the coordinator's "waiting" line as the reply. Continued in the
+ * same conversation and told what was refused, the agent finished the task.
+ */
+export const AGY_DENIAL_CONTINUATIONS = 2;
+
+/**
+ * The message that continues a turn agy ended on a refused tool. It names the
+ * agents working for this one, since the refusal ended their turns too and the
+ * same tool would end the next one.
+ */
+export function agyDenialContinuation(denied: string[], readOnly: boolean): string {
+  const tools = denied.length ? denied.map((t) => `\`${t}\``).join(', ') : 'The tool you called';
+  return readOnly
+    ? `${tools} was refused in this read-only session, and the refusal ended the turn, yours and that of any agent ` +
+        'working for you, before it was done. Continue the same task from where it stopped, using only file tools ' +
+        'that read (view_file, grep_search, list_dir, find_by_name); tell any agent you hand work to that the same ' +
+        'holds; and give your answer as text.'
+    : `${tools} was refused in this session, and the refusal ended the turn, yours and that of any agent working ` +
+        'for you, before it was done. Continue the same task from where it stopped without it; tell any agent you ' +
+        'hand work to that the same holds; and give your answer as text.';
+}
+
+/** The tool names a part's result event lists as refused. */
+function agyRefusedTools(event: StreamEvent): string[] {
+  const list = event.permission_denials;
+  if (!Array.isArray(list)) return [];
+  return (list as Array<{ tool_name?: unknown }>)
+    .map((d) => d?.tool_name)
+    .filter((n): n is string => typeof n === 'string');
+}
+
+/**
+ * A turn that ran as several agy processes, as one: the text of each part that
+ * replied, in order, the last part's event, and every tool refused on the way —
+ * `refused` also holds those of a part that ended with no reply.
+ */
+function agyJoinedTurn(parts: AgyTurnResult[], refused: ReadonlySet<string>, continued: boolean): TurnResult {
+  const last = parts[parts.length - 1];
+  if (!continued) {
+    const turn: AgyTurnResult = { ...last };
+    delete turn.agyToolDenial;
+    return turn;
+  }
+  const text = parts
+    .map((p) => p.text.replace(/\s+$/, ''))
+    .filter(Boolean)
+    .join('\n\n');
+  const plan = [...parts].reverse().find((p) => p.event.plan !== undefined)?.event.plan;
+  const event: StreamEvent = {
+    ...last.event,
+    result: text,
+    ...(refused.size ? { permission_denials: [...refused].map((tool_name) => ({ tool_name })) } : {}),
+    ...(plan !== undefined ? { plan } : {}),
+  };
+  return { text, event, ...(last.localCommand ? { localCommand: true } : {}) };
+}
 
 /** The smallest compaction window accepted, as on Claude Code: below it a turn has too little room to run. */
 const MIN_AGY_AUTOCOMPACT_WINDOW = 100_000;
@@ -724,41 +788,47 @@ export class PersistentAgySession extends BaseOneShotSession {
   }
 
   /**
-   * One turn, continued when a read-only session's turn ended on a refused tool.
-   *
-   * Plan mode refuses shell commands and edits, and agy then ends the turn with
-   * no reply. The conversation is kept, so it is told which tool was refused and
-   * continues from where it stopped, with its file tools — at most
-   * `AGY_READ_ONLY_CONTINUATIONS` times, within the turn's own timeout.
+   * One turn, continued when agy ended it on a refused tool, with or without a
+   * reply so far (see `AGY_DENIAL_CONTINUATIONS`). The conversation is kept, so it
+   * is told which tool was refused and continues from where it stopped — at most
+   * `AGY_DENIAL_CONTINUATIONS` times, within the turn's own timeout. The reply is
+   * every part's text, in order. A compaction is not continued.
    */
   protected async _run(message: string, options: AgyTurnOptions): Promise<TurnResult> {
     const deadline = Date.now() + (options.timeout || 300_000);
+    const parts: AgyTurnResult[] = [];
+    const refused = new Set<string>();
     let next = message;
     for (let attempt = 0; ; attempt++) {
+      // A continuation is plain text: `/plan` went out with the turn's first message.
+      const turn = attempt === 0 ? options : { ...options, plan: false };
+      let denied: string[] | undefined;
+      let failure: unknown;
       try {
-        // A continuation is plain text: `/plan` went out with the turn's first message.
-        const turn = attempt === 0 ? options : { ...options, plan: false };
-        return await this._runOnce(next, { ...turn, timeout: Math.max(1, deadline - Date.now()) });
+        const part = await this._runOnce(next, { ...turn, timeout: Math.max(1, deadline - Date.now()) });
+        parts.push(part);
+        denied = part.agyToolDenial;
+        for (const tool of agyRefusedTools(part.event)) refused.add(tool);
       } catch (err) {
-        const denied = (err as { agyToolDenial?: string[] }).agyToolDenial;
-        const room = deadline - Date.now();
-        const retry =
-          denied !== undefined &&
-          this.options.sandboxMode === 'read-only' &&
-          !!this.agyConversationId &&
-          attempt < AGY_READ_ONLY_CONTINUATIONS &&
-          room > 30_000;
-        if (!retry) throw err;
-        const tools = denied.length ? denied.map((t) => `\`${t}\``).join(', ') : 'the tool you called';
-        next =
-          `${tools} is refused in this read-only session, and that ended your turn without an answer. Continue the ` +
-          'same task from where you stopped, using only view_file, grep_search, list_dir and find_by_name, and give ' +
-          'your answer as text.';
+        failure = err;
+        denied = (err as { agyToolDenial?: string[] }).agyToolDenial;
+        for (const tool of denied ?? []) refused.add(tool);
       }
+      const continues =
+        denied !== undefined &&
+        !options.agyCompact &&
+        !!this.agyConversationId &&
+        attempt < AGY_DENIAL_CONTINUATIONS &&
+        deadline - Date.now() > 30_000;
+      if (!continues) {
+        if (failure !== undefined) throw failure;
+        return agyJoinedTurn(parts, refused, attempt > 0);
+      }
+      next = agyDenialContinuation(denied!, this.options.sandboxMode === 'read-only');
     }
   }
 
-  private _runOnce(message: string, options: AgyTurnOptions): Promise<TurnResult> {
+  private _runOnce(message: string, options: AgyTurnOptions): Promise<AgyTurnResult> {
     const timeout = options.timeout || 300_000;
     const text = this._turnPrompt(message, options);
     const args = this._buildArgs(text, timeout, options);
@@ -776,7 +846,7 @@ export class PersistentAgySession extends BaseOneShotSession {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') mayReadTurnLog = false;
     }
 
-    return new Promise<TurnResult>((resolve, reject) => {
+    return new Promise<AgyTurnResult>((resolve, reject) => {
       let resultText = '';
       let stderr = '';
       let settled = false;
@@ -1128,6 +1198,9 @@ export class PersistentAgySession extends BaseOneShotSession {
         const replyText = options.plan && plan?.text.trim() ? plan.text.replace(/\n$/, '') : text;
 
         const permissionDenials = [...new Set([...deniedActions, ...extractAgyToolPermissionDenials(turnLog ?? '')])];
+        // Named back to the agent only when the name is a plain identifier.
+        const echoableDenials = permissionDenials.filter((name) => AGY_ECHOABLE_TOOL_NAME_RE.test(name));
+        const denied = permissionDenials.length > 0 || hasAgyToolPermissionDenial(turnLog ?? '');
         const event: StreamEvent = {
           type: 'result',
           result: replyText,
@@ -1167,8 +1240,6 @@ export class PersistentAgySession extends BaseOneShotSession {
         } else if (code !== 0) {
           reject(new Error(stderr || `Antigravity exited with code ${code}`));
         } else if (emptyResponse && !compact) {
-          const echoableDenials = permissionDenials.filter((name) => AGY_ECHOABLE_TOOL_NAME_RE.test(name));
-          const denied = echoableDenials.length > 0 || hasAgyToolPermissionDenial(turnLog ?? '');
           const emptyResponseError =
             echoableDenials.length > 0
               ? `Antigravity returned an empty response after denying tool confirmation for ${echoableDenials.map((name) => `"${name}"`).join(', ')}; the turn failed but the session remains available for retry`
@@ -1179,7 +1250,7 @@ export class PersistentAgySession extends BaseOneShotSession {
           if (denied) err.agyToolDenial = echoableDenials;
           reject(err);
         } else {
-          resolve({ text: replyText, event });
+          resolve({ text: replyText, event, ...(denied && !compact ? { agyToolDenial: echoableDenials } : {}) });
         }
       });
 
