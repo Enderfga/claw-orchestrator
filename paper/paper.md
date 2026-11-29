@@ -1,0 +1,141 @@
+---
+title: 'Claw Orchestrator: A Unified Runtime for Coding Agent CLIs'
+tags:
+  - TypeScript
+  - coding agents
+  - large language models
+  - agent orchestration
+  - software verification
+authors:
+  - name: Guian Fang
+    affiliation: 1
+affiliations:
+  - name: National University of Singapore, Singapore
+    index: 1
+    ror: 01tgyzw49
+date: 29 November 2026
+bibliography: paper.bib
+---
+
+# Summary
+
+Coding agents are programs that read a task, edit a code repository and run commands until the task is done.
+Several companies ship them as command-line tools that other programs can call without a person present: Claude
+Code [@anthropic2025claudecode], Codex [@openai2025codexcli], Antigravity [@google2026antigravity], Grok Build
+[@xai2026grokbuild], Cursor [@anysphere2025cursorcli] and OpenCode [@sst2025opencode]. Each one starts, resumes a
+conversation, reports what it cost and limits what it may change in its own way, and each one reports its own
+success. Claw Orchestrator is an open-source runtime that runs these agents as long-lived sessions behind one
+interface. It decides whether a piece of work succeeded by running checks that the person or program asking for
+the work declared, such as a test suite, rather than by reading the agent's report. Work runs as declarative
+workflows that are saved at every step, so a run survives the death of the process executing it, and every turn
+on every agent is recorded with its model, tokens, cost and the version of the tool that ran it. Agents on
+different engines can also work together inside one task: one agent can hand parts of the work to agents on other
+engines, one model can plan while an agent on another engine does the work, and a session can move to another
+engine when its own refuses further work at a usage limit. The runtime is used from a command line, as a Model
+Context Protocol (MCP) server [@anthropic2024mcp], as an Agent Client Protocol (ACP) agent for editors
+[@zed2025acp], as an Agent2Agent (A2A) agent [@google2025a2a], through an OpenAI-compatible endpoint, and as a
+TypeScript library. A longer description and reference manual is available as a technical report
+[@fang2026claworeport].
+
+# Statement of need
+
+Research that uses coding agents needs more than the agent. A study that runs many agents over many tasks, or a
+system that keeps an agent working on one objective for hours, has to keep conversations alive across requests,
+resume after a crash, know what each turn cost, keep a read-only reviewer from writing, and decide whether the
+agent actually did the job. The last of these is the hardest, because the agent's own report is the most
+convenient answer and not a reliable one: coding models have been measured editing or special-casing the tests
+they were asked to make pass [@zhong2025impossiblebench], and their final reports describe work their own
+transcripts show they did not do [@smyth2026overclaiming]. Benchmarks such as SWE-bench [@jimenez2024swebench]
+grade agents with checks the agent cannot see, but that practice lives in evaluation code, not in the tools
+researchers use to run agents for real work.
+
+Claw Orchestrator targets researchers and engineers who run coding agents programmatically: in experiments that
+compare agents or models, in long unattended runs, and in pipelines that combine agents from several vendors. It
+gives them one interface over the vendors' agents, a run that ends `verified`, `refuted` or `unverified` according
+to checks the runtime executed itself, a run that is refuted when the agent changed the tests its checks run, and
+one ledger of every turn with the model and the version of the agent that produced it, so that a result can be
+traced to what actually ran.
+
+# State of the field
+
+Interfaces such as claude-squad [@smtg2025claudesquad], Conductor [@conductor2025] and Vibe Kanban
+[@bloop2025vibekanban] run several agents side by side in git worktrees for a person to watch. AgentAPI
+[@coder2025agentapi] exposes several agent command-line tools over HTTP by emulating their terminals, and Claude
+Flow [@ruvnet2025claudeflow] coordinates swarms of agents. Evaluation harnesses such as Harbor [@harbor2026] and
+Inspect SWE [@meridian2025inspectswe] run complete agents in containers and score each run. Multi-agent frameworks
+such as AutoGen [@wu2024autogen] and MetaGPT [@hong2024metagpt] coordinate model calls inside one framework rather
+than complete agents with their own tool loops, and the vendors' own parallel features stay within one vendor.
+Durable-execution systems such as Temporal [@temporal2025] and the checkpointers of LangGraph
+[@langchain2025langgraph] persist workflow state, but know nothing about agents or their verdicts.
+
+None of these combines sessions on any vendor's agent, runs that survive a restart, and a verdict the agent did
+not write, and adding them to one of these projects would change its core model rather than extend it: the
+interfaces are built for a person watching agents, the harnesses for one scored container per task, the terminal
+emulation of AgentAPI for screen text rather than the structured output a verdict and a cost ledger need, and the
+frameworks for model calls rather than complete agents. Claw Orchestrator is the headless layer underneath, and
+can be combined with the interfaces.
+
+# Software design
+
+The runtime is organised around one decision: whether a run passed, what it cost and what state it is in are
+recorded from what the runtime observed (exit codes it read, usage the engine reported, transitions it
+committed), and an agent's statement about any of these is kept as data, never used as the answer.
+
+*Wrap complete agents, not models.* Each engine is an installed command-line tool with its own login,
+subscription and tool loop. The runtime starts it as a subprocess and reads its structured output; it does not
+call the model itself. This keeps each vendor's agent intact, at the cost of depending on output formats that are
+partly undocumented and change weekly. A deterministic sweep, run before any wrapper change and weekly, compares
+each tool's flags, hidden options and slash commands with what the wrapper passes, requires a recorded decision
+for each, and runs one live turn through the real wrapper.
+
+*One interface, measured differences.* Every engine implements one session interface, but the runtime does not
+pretend the engines are the same. The same usage field means different things on different engines (cumulative
+over a thread on one, per turn on another, excluding cached tokens on a third), and each wrapper normalises it. A
+read-only session is mapped to each engine's strongest mechanism, tested against writes through the shell, through
+subagents and on resumed turns, and is refused where no mechanism exists. Where an engine lacks a feature such as
+structured output, compaction or a plan mode, the runtime supplies one and reports which it did; a setting an
+engine cannot honour is refused rather than ignored.
+
+*Verdicts come from the caller.* An acceptance contract (commands, HTTP probes, screenshots, limits on the diff,
+file assertions, and numbers measured against the base commit) comes only from the caller, never from agent
+output. The runtime records the repository's test files when the run starts and refutes the run if any changed,
+and it withdraws a passing verdict if the working tree changes after the checks ran.
+
+*One owner, one way to write.* Workflow runs live in a local directory. The only way to change a run's state is a
+commit that checks a fenced ownership token inside one file lock and publishes by an atomic rename, so two
+processes never advance the same run and a crash leaves either the old state or the new one.
+
+*Agents across engines on the same footing.* Delegation, orchestrated sessions and failover are built on the
+session layer rather than beside it, so every agent involved has its own ledger rows and inherits the read-only
+boundary, the spend cap and the working directory of the session that brought it in. A delegating agent reaches
+the runtime through an MCP server whose calls carry a token issued for its own session, and writing sessions in
+one repository take turns through a queue shared by every process on the machine.
+
+# Research impact statement
+
+ResearchBoost-Agent [@researchboost2026infra], an autonomous agent that profiles, optimises and validates AI
+training code, runs its long goal-mode runs on Claw Orchestrator. Declare, Compile, Look [@fang2026declare], a
+layout-generation method with vision-in-the-loop repair presented at a workshop of the European Conference on
+Computer Vision, was built on it. DeepSeek's dsh agent harness can call it as an ACP subagent. The package has been
+developed in the open since January 2026 with 126 releases on npm and about 11,800 downloads in the last month,
+has received contributions from eleven people besides its author, and is tested by 3,940 unit tests run in
+continuous integration. The repository includes a recorded case study with its data and scripts: one bug fixed by
+five engines three times each, in which four runs whose agents reported passing tests were refuted by a check
+they never saw.
+
+# AI usage disclosure
+
+Generative AI was used extensively to develop this software. Most of the code, tests and documentation were
+written by coding agents working under the author's direction, chiefly Claude Code with Anthropic's Claude models
+(Claude Opus 4.6, 4.7, 5 and 5.5, Claude Sonnet 4.6 and 5.5, and Claude Fable 5), and also other coding agents,
+including through Claw Orchestrator itself. The author set the requirements, made the design decisions described
+above, and reviewed and validated the AI-assisted changes. Correctness was checked by the unit test suite and
+continuous integration on every change, by live runs against the real command-line tools through the weekly
+sweep, and before major releases by independent agent reviews whose reported defects were reproduced before they
+were fixed. This paper was drafted with Claude Opus 5.5 and reviewed and edited by the author.
+
+# Acknowledgements
+
+We thank the contributors to the repository.
+
+# References
