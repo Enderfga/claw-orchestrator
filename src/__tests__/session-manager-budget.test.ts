@@ -357,6 +357,27 @@ describe('budget cap', () => {
     await mgr.shutdown();
   });
 
+  it('keeps what a session spent across a restart for a new tool list or a model switch', async () => {
+    const mgr = makeManager();
+    await mgr.startSession({ name: 'r', engine: 'claude', model: 'opus', cwd: tmpDir, maxBudgetUsd: 0.75 });
+    await mgr.sendMessage('r', 'one');
+    await mgr.sendMessage('r', 'two');
+    await expect(mgr.sendMessage('r', 'three')).rejects.toBeInstanceOf(BudgetExceededError);
+
+    // A new tool list restarts the engine process: the session, and what it spent, stay.
+    await mgr.updateTools('r', { allowedTools: ['Read'] });
+    expect(mgr.getStatus('r').costUsd).toBeCloseTo(1.0);
+    expect(mgr.getStatus('r').stats.turns).toBe(2);
+    await expect(mgr.sendMessage('r', 'four')).rejects.toBeInstanceOf(BudgetExceededError);
+
+    // So does a model switch the engine can only make by restarting.
+    await mgr.switchModel('r', 'sonnet');
+    expect(mgr.getCost('r').totalUsd).toBeCloseTo(1.0);
+    await expect(mgr.sendMessage('r', 'five')).rejects.toBeInstanceOf(BudgetExceededError);
+    expect(engines.map((e) => e.turns)).toEqual([2, 0, 0]);
+    await mgr.shutdown();
+  });
+
   it('does not cap a session that configured no budget', async () => {
     const mgr = makeManager();
     await mgr.startSession({ name: 'uncapped', engine: 'codex', cwd: tmpDir });

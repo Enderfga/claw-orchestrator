@@ -168,6 +168,15 @@ export function retire(into: RetiredTotals, stats: Partial<Counters>, spentUsd: 
 }
 
 /** `stats` with the sessions left before it added in, so the session's totals run on across a move. */
+/** Two sets of retired totals as one; either may be absent. */
+export function sumRetired(a: RetiredTotals | undefined, b: RetiredTotals | undefined): RetiredTotals | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  const out = emptyRetired();
+  for (const k of Object.keys(out) as Array<keyof RetiredTotals>) out[k] = a[k] + b[k];
+  return out;
+}
+
 export function withRetired<T extends Partial<Counters>>(stats: T, retired: RetiredTotals | undefined): T {
   if (!retired) return stats;
   const out = { ...stats };

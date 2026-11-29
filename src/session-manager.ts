@@ -425,9 +425,12 @@ import {
   pushRecord,
   retire,
   setAside,
+  sumRetired,
   withRetired,
+  emptyRetired,
   type FailoverRecord,
   type FailoverState,
+  type RetiredTotals,
 } from './failover.js';
 import { Council } from './council.js';
 import { Fanout, type FanoutConfig, type FanoutSession, type FanoutAgentSpec } from './fanout.js';
@@ -575,6 +578,12 @@ interface ManagedSession {
   versionCommand?: string;
   /** The engines it moves between on usage limits (`fallbackEngines`), and the spend of those it left. */
   failover?: FailoverState;
+  /**
+   * What the engine processes it restarted in place counted before they stopped
+   * (a new tool list, a model the engine switches only by restarting): the
+   * session's spend, turns and tokens, kept as the failover's are.
+   */
+  restarted?: RetiredTotals;
 }
 
 /** The counters a ledger row is the difference of. */
@@ -3067,6 +3076,11 @@ export class SessionManager {
   // must degrade to "no data" rather than fail the turn it is measuring.
 
   /** Cumulative USD this session has spent, its side questions included. */
+  /** The counters of the engine processes the session no longer runs: those it moved away from, and those it restarted. */
+  private _retiredOf(managed: ManagedSession): RetiredTotals | undefined {
+    return sumRetired(managed.failover?.retired, managed.restarted);
+  }
+
   private _spentUsd(managed: ManagedSession): number {
     return this._engineSpentUsd(managed) + (managed.sideSpendUsd ?? 0);
   }
@@ -3076,7 +3090,7 @@ export class SessionManager {
    * it moved away from on usage limits — or 0 when they can't say.
    */
   private _engineSpentUsd(managed: ManagedSession): number {
-    const left = managed.failover?.retired.spentUsd ?? 0;
+    const left = this._retiredOf(managed)?.spentUsd ?? 0;
     try {
       const total = managed.session.getCost()?.totalUsd;
       return (Number.isFinite(total) ? total : 0) + left;
@@ -3098,7 +3112,7 @@ export class SessionManager {
       refusalFallbacks: 0,
     };
     try {
-      const st = withRetired(managed.session.getStats(), managed.failover?.retired);
+      const st = withRetired(managed.session.getStats(), this._retiredOf(managed));
       return {
         turns: st.turns || 0,
         turnsSucceeded: st.turnsSucceeded || 0,
@@ -3680,7 +3694,7 @@ export class SessionManager {
     const workspace = managed.workspace ? this._workspaceLocks.status(managed.workspace, name) : undefined;
     return {
       ...this._toSessionInfo(name, managed),
-      stats: withRetired(managed.session.getStats(), managed.failover?.retired),
+      stats: withRetired(managed.session.getStats(), this._retiredOf(managed)),
       ...(managed.engineTurns?.length ? { engineTurns: managed.engineTurns.map((t) => ({ ...t })) } : {}),
       ...(workspace
         ? {
@@ -4290,25 +4304,17 @@ export class SessionManager {
     }
 
     const oldConfig = { ...managed.config };
-    managed.session.stop();
-    this._removeSession(name);
-
+    const resume = sessionId ? { resumeSessionId: sessionId } : {};
     try {
-      const info = await this.startSession({
-        ...oldConfig,
+      const info = await this._restartEngine(
         name,
-        model,
-        ...(sessionId ? { resumeSessionId: sessionId } : {}),
-      });
+        managed,
+        { ...oldConfig, name, model, ...resume },
+        { ...oldConfig, name, ...resume },
+      );
       return { ...info, live: false };
     } catch (err) {
-      // Rollback: restart with original config
-      this.logger.error(`switchModel failed for '${name}', attempting rollback:`, err);
-      try {
-        await this.startSession({ ...oldConfig, name, ...(sessionId ? { resumeSessionId: sessionId } : {}) });
-      } catch (rollbackErr) {
-        this.logger.error(`Rollback also failed for '${name}':`, rollbackErr);
-      }
+      this.logger.error(`switchModel failed for '${name}':`, err);
       throw new Error(`Failed to switch model for '${name}': ${(err as Error).message}`);
     }
   }
@@ -4740,24 +4746,16 @@ export class SessionManager {
       if (newDisallowed) newDisallowed = newDisallowed.filter((t) => !removeSet.has(t));
     }
 
-    managed.session.stop();
-    this._removeSession(name);
-
+    const resume = sessionId ? { resumeSessionId: sessionId } : {};
     try {
-      return await this.startSession({
-        ...oldConfig,
+      return await this._restartEngine(
         name,
-        allowedTools: newAllowed,
-        disallowedTools: newDisallowed,
-        ...(sessionId ? { resumeSessionId: sessionId } : {}),
-      });
+        managed,
+        { ...oldConfig, name, allowedTools: newAllowed, disallowedTools: newDisallowed, ...resume },
+        { ...oldConfig, name, ...resume },
+      );
     } catch (err) {
-      this.logger.error(`updateTools failed for '${name}', attempting rollback:`, err);
-      try {
-        await this.startSession({ ...oldConfig, name, ...(sessionId ? { resumeSessionId: sessionId } : {}) });
-      } catch (rollbackErr) {
-        this.logger.error(`Rollback also failed for '${name}':`, rollbackErr);
-      }
+      this.logger.error(`updateTools failed for '${name}':`, err);
       throw new Error(`Failed to update tools for '${name}': ${(err as Error).message}`);
     }
   }
@@ -4770,7 +4768,7 @@ export class SessionManager {
   getCost(name: string): CostBreakdown {
     const managed = this._getSession(name);
     const base = managed.session.getCost();
-    const retired = managed.failover?.retired;
+    const retired = this._retiredOf(managed);
     return {
       ...base,
       tokensIn: base.tokensIn + (retired?.tokensIn ?? 0),
@@ -5976,7 +5974,14 @@ export class SessionManager {
 
   /** Take a session out of memory, with the goal adapter listening to it. */
   private _removeSession(name: string): void {
-    // Its waits called off and its holds released, whatever its turn is doing.
+    this._detachEngine(name);
+    this.sessions.delete(name);
+    // Off the session forum; its mail waits for a session under the name (a restart, a resume).
+    this._inbox.leave(name);
+  }
+
+  /** What is bound to the session's engine process: its goals, and its workspace waits and holds, whatever its turn is doing. */
+  private _detachEngine(name: string): void {
     this._heldGoals.get(name)?.detach();
     this._heldGoals.delete(name);
     this._workspaceLocks.releaseSession(name);
@@ -5984,9 +5989,60 @@ export class SessionManager {
     this._claudeGoals.delete(name);
     this._nativeGoals.get(name)?.adapter.detach?.();
     this._nativeGoals.delete(name);
-    this.sessions.delete(name);
-    // Off the session forum; its mail waits for a session under the name (a restart, a resume).
-    this._inbox.leave(name);
+  }
+
+  /**
+   * Starts the session's engine again under the same session: a new tool list, or
+   * a model its engine switches to only by restarting. The old process stops first
+   * and the new one resumes its conversation. What the old one counted stays the
+   * session's (the spend its cap reads, its turns and tokens), as do its
+   * conversation record, its executor and delegates, and its failover state. When
+   * the new start fails, the old configuration is started again the same way.
+   */
+  private async _restartEngine(
+    name: string,
+    managed: ManagedSession,
+    config: Partial<SessionConfig> & { name?: string },
+    rollback: Partial<SessionConfig> & { name?: string },
+  ): Promise<SessionInfo> {
+    const old = managed.session;
+    const oldPid = old.pid;
+    let spent = 0;
+    try {
+      const total = old.getCost()?.totalUsd;
+      spent = Number.isFinite(total) ? total : 0;
+    } catch {
+      // An engine that cannot price its turns has spent nothing we can count.
+    }
+    managed.restarted ??= emptyRetired();
+    retire(managed.restarted, old.getStats(), spent);
+    this._detachEngine(name);
+    old.stop();
+    const adopt = (fresh: ManagedSession): ManagedSession => {
+      managed.session = fresh.session;
+      managed.config = fresh.config;
+      managed.claudeSessionId = fresh.claudeSessionId;
+      managed.lastActivity = fresh.lastActivity;
+      managed.cannotCompact = undefined;
+      if (fresh.versionCommand) managed.versionCommand = fresh.versionCommand;
+      else delete managed.versionCommand;
+      if (fresh.account) managed.account = fresh.account;
+      else delete managed.account;
+      return managed;
+    };
+    try {
+      return await this._startReservedSession(name, config, () => undefined, adopt);
+    } catch (err) {
+      try {
+        await this._startReservedSession(name, rollback, () => undefined, adopt);
+      } catch (rollbackErr) {
+        this.logger.error(`Rollback also failed for '${name}':`, rollbackErr);
+        this._removeSession(name);
+      }
+      throw err;
+    } finally {
+      if (oldPid !== undefined && oldPid !== managed.session.pid) this._pidCommands.delete(oldPid);
+    }
   }
 
   private _forgetPid(name: string): void {
@@ -6172,7 +6228,7 @@ export class SessionManager {
   }
 
   private _toSessionInfo(name: string, managed: ManagedSession): SessionInfo {
-    const stats = withRetired(managed.session.getStats(), managed.failover?.retired);
+    const stats = withRetired(managed.session.getStats(), this._retiredOf(managed));
     const resumeSessionId = this._managedResumeId(managed);
     if (resumeSessionId) managed.claudeSessionId = resumeSessionId;
     const costUsd = this._spentUsd(managed);
