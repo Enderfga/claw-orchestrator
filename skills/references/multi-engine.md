@@ -570,14 +570,15 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.17
   report `status: ERROR` with no usable response. The adapter rejects result
   errors, non-success statuses, and empty responses. `agy-flash` and the engine
   default resolve to `gemini-3.8-flash`; `agy-pro` resolves to `gemini-4-argon`,
-  the Pro-class Gemini 4 model every agy sign-in offers. `gemini-4-hydrogen` and,
-  with a `GEMINI_API_KEY` (or, for Neon, Application Default Credentials),
-  `gemini-4-carbon` and `gemini-4-neon` are registered too. The registry also
-  describes the 3.5/3.6/3.7 Flash and 3.1 Pro API models for pricing and routing,
-  but agy's own `agy models` output decides which slugs are executable (agy 1.5.8
-  dropped `gemini-3.1-pro`). agy also proxies Claude and GPT-OSS models, which
-  pass through unregistered. The `agy/` prefix forces Antigravity routing for
-  provider-like model strings.
+  the Pro-class Gemini 4 model every agy sign-in offers. `gemini-4-hydrogen`,
+  `gemini-4-carbon` and `gemini-4-neon` are registered too; agy offers Carbon
+  and Neon with a `GEMINI_API_KEY`, with Application Default Credentials, and on
+  a sign-in whose plan includes them (`agy models` lists what the account has).
+  The registry also describes the 3.5/3.6/3.7 Flash and 3.1 Pro API models for
+  pricing and routing, but agy's own `agy models` output decides which slugs are
+  executable (agy 1.5.8 dropped `gemini-3.1-pro`). agy also proxies Claude and
+  GPT-OSS models, which pass through unregistered. The `agy/` prefix forces
+  Antigravity routing for provider-like model strings.
 - Consumer auth is a one-time `agy` Google OAuth login (subscription quotas, no
   per-token billing — registry pricing mirrors Gemini API rates as a value proxy).
   An effort-qualified slug such as `gemini-4-argon-high` is priced as its base model

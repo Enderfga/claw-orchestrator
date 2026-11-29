@@ -471,15 +471,17 @@ const MODELS: ModelDef[] = [
   // Argon and Carbon, $2/$10 until 2026-11-30 and $4/$20 from 2026-12-01.
   //
   // Gemini 4 (agy 1.5.8, `agy models` on 1.5.9): Carbon is the strongest
-  // reasoning model and is offered only with a GEMINI_API_KEY; Argon is the
-  // efficient Pro-class model every sign-in gets, so `agy-pro` names it; Hydrogen
+  // reasoning model, offered with a GEMINI_API_KEY and on sign-ins whose plan
+  // includes it; Argon is the efficient Pro-class model every sign-in gets, so
+  // `agy-pro` names it; Hydrogen
   // is the general-purpose fast model and the only one with an `xhigh` tier.
   // gemini-3.1-pro left agy's list in the same release — agy now refuses it as
   // an unknown model — and stays registered only as a real API model with a
   // real price.
-  // Gemini 4 Neon (agy 1.5.12 with a GEMINI_API_KEY, 1.5.13 also with ADC):
-  // $3/$15, cached $0.15, 1M, no dated change announced. Not offered on a plain
-  // Google sign-in, so `agy-pro` stays on Argon.
+  // Gemini 4 Neon (agy 1.5.12 with a GEMINI_API_KEY, 1.5.13 also with ADC; on
+  // 1.5.20 a subscription sign-in lists it too, 2026-11-30): $3/$15, cached
+  // $0.15, 1M, no dated change announced. Not every sign-in's plan offers it,
+  // so `agy-pro` stays on Argon.
   {
     id: 'gemini-4-neon',
     engine: 'agy',
