@@ -21,20 +21,14 @@ bibliography: paper.bib
 # Summary
 
 Coding agents are programs that read a task, edit a code repository and run commands until the task is done.
-Several companies ship them as command-line tools that other programs call with no person present: Claude Code
+Several companies ship them as command-line tools that programs can call unattended: Claude Code
 [@anthropic2025claudecode], Codex [@openai2025codexcli], Antigravity [@google2026antigravity], Grok Build
 [@xai2026grokbuild], Cursor [@anysphere2025cursorcli] and OpenCode [@sst2025opencode]. Each tool starts,
 resumes, reports cost and limits what it may change in its own way, and each one reports its own success. Claw Orchestrator is an open-source runtime that runs these agents as long-lived sessions
-behind one interface. Whether a piece of work succeeded is decided by checks that the person or program requesting
-the work declared, such as a test suite, which the runtime executes itself. Work runs as declarative workflows that
-are saved at every step, so a run survives the death of the process executing it, and every turn on every agent is recorded with its model, tokens, cost and the
-version of the tool that ran it. Agents on different engines also work together inside one task: an agent hands
-parts of the work to agents on other engines, one model plans while an agent on another engine does the work, and a
-session moves to another engine when its own refuses further work at a usage limit. The runtime is used from a
+behind one interface. Success is decided by checks the caller declared, such as a test suite, which the runtime executes itself. Work runs as declarative workflows saved at every step, so a run survives the death of its process, and every turn is recorded with its model, tokens, cost and tool version. Agents on different engines also work together inside one task: an agent delegates parts of the work to other engines, one model plans while another engine executes, and a session moves to another engine when its own hits a usage limit. The runtime is used from a
 command line, as a Model Context Protocol (MCP) server [@anthropic2024mcp], as an Agent Client Protocol (ACP)
 agent for editors [@zed2025acp], as an Agent2Agent (A2A) agent [@a2a2026spec], through an OpenAI-compatible
-endpoint, and as a TypeScript library. A technical report describes the design in more detail and serves as the
-reference manual [@fang2026claworeport].
+endpoint, and as a TypeScript library. A technical report describes the design in detail [@fang2026claworeport].
 
 # Statement of need
 
@@ -45,8 +39,7 @@ the agent actually did the job. The last of these is the hardest, because the ag
 convenient answer and not a reliable one. Coding models have been measured editing or special-casing the tests
 they were asked to make pass [@zhong2025impossiblebench], and their final reports describe work that their own
 transcripts show they did not do [@smyth2026overclaiming]. Benchmarks such as SWE-bench [@jimenez2024swebench]
-grade models and agents with tests they cannot see, but that practice lives in evaluation code and is absent from the
-tools researchers use to run agents for real work.
+grade models and agents with tests they cannot see, but that practice stays in evaluation code, absent from the tools researchers use for real work.
 
 Claw Orchestrator targets researchers and engineers who run coding agents programmatically: in experiments that
 compare agents or models, in long unattended runs, and in pipelines that combine agents from several vendors. It
@@ -67,8 +60,7 @@ AI [@ukaisi2024inspectai] with the agents of Inspect SWE [@meridian2025inspectsw
 and score each run. Multi-agent frameworks such as AutoGen [@wu2024autogen] and MetaGPT [@hong2024metagpt]
 coordinate model calls inside one framework, and the vendors' own SDKs and parallel features, such as the Claude
 Agent SDK [@anthropic2025agentsdk], stay within one vendor. Durable-execution systems such as Temporal
-[@temporal2025] and the checkpointers of LangGraph [@langchain2025langgraph] persist workflow state and leave the
-judgement of whether the work succeeded to the application.
+[@temporal2025] and the checkpointers of LangGraph [@langchain2025langgraph] persist workflow state and leave judging success to the application.
 
 The evaluation harnesses come closest: Inspect AI runs agents from several vendors and grades each sample with a
 scorer the agent does not control. They are built for benchmark runs, one scored sandbox per task, with no long-lived
@@ -91,10 +83,7 @@ kernel, which sends turns through the session layer to the engines and asks the 
 \label{fig:overview}](overview.png){ width=100% }
 
 **Wrap complete agents, not models.** Each engine is an installed command-line tool with its own login,
-subscription and tool loop. The runtime starts it as a subprocess and reads its structured output, and it never
-calls the model directly. This preserves each vendor's agent as its users run it, at the cost of depending on output
-formats that are partly undocumented and change weekly. A deterministic sweep, run before any wrapper change and
-weekly, compares each tool's flags, hidden options and slash commands with what the wrapper passes, requires a
+subscription and tool loop. The runtime runs it as a subprocess, reads its structured output and never calls the model directly. This preserves each vendor's agent as its users run it, at the cost of depending on output formats that are partly undocumented and change often. A deterministic sweep, run weekly and before any wrapper change, compares each tool's flags, hidden options and slash commands with what the wrapper passes, requires a
 recorded decision for each, and runs one live turn through the real wrapper.
 
 **One interface, measured differences.** Every engine implements one session interface, and the runtime normalises
@@ -110,22 +99,18 @@ file assertions, and numbers measured against the base commit) comes only from t
 By default the runtime records the repository's test files when the run starts and refutes the run if any of them
 changed, and it withdraws a passing verdict if the working tree changes after the checks ran.
 
-**One owner, one way to write.** Workflow runs live in a local directory. Every change to a run's state is a commit
-that verifies a fenced ownership token under a file lock and is published by an atomic rename, so two processes
+**One owner, one way to write.** Workflow runs live in a local directory. Every state change is a commit that verifies a fenced ownership token under a file lock and is published by an atomic rename, so two processes
 never advance the same run and a crash leaves either the old state or the new one.
 
 **Agents across engines on the same footing.** Delegation, orchestrated sessions and failover are built on the
 session layer, so every agent involved has its own ledger rows and inherits the read-only boundary, the spend cap
-and the working directory of the session that brought it in. A delegating agent reaches the runtime through an MCP
-server whose calls carry a token issued for its own session, and writing sessions in one repository take turns
-through a queue shared by every process on the machine.
+and the working directory of the session that brought it in. A delegating agent reaches the runtime through an MCP server with a token issued for its own session, and writing sessions in one repository take turns through a machine-wide queue.
 
 # Research impact statement
 
 ResearchBoost-Agent [@researchboost2026repo; @researchboost2026infra], an autonomous agent that profiles, optimises and validates AI
 training code, runs its long goal-mode runs on Claw Orchestrator. Declare, Compile, Look [@fang2026declare], a
-layout-generation method with vision-in-the-loop repair presented at a workshop of the European Conference on
-Computer Vision, was built on it. The package has been
+layout-generation method with vision-in-the-loop repair presented at an ECCV workshop, was built on it. The package has been
 developed in the open since January 2026, with 126 releases on npm and about 11,800 downloads in the last month. It
 has received contributions from twelve people besides its author and is tested by 3,940 unit tests in continuous
 integration. The repository includes a recorded case study with its data and scripts, in which five engines each
@@ -136,17 +121,13 @@ never saw.
 
 Generative AI was used extensively to develop this software. Most of the code, tests and documentation were written
 by coding agents working under the author's direction. The commit records name Claude Code with Anthropic's Claude
-Opus 4.6, 4.7, 5 and 5.5, Claude Sonnet 4.6 and 5.5, and Claude Fable 5. Some changes were made by agents run
-through Claw Orchestrator's own council and autoloop modes, whose engines and model versions were not recorded for
-each change. Before major releases, AI agents (Claude models, and Gemini 4 Neon through Antigravity) reviewed the
+Opus 4.6, 4.7, 5 and 5.5, Claude Sonnet 4.6 and 5.5, and Claude Fable 5. Some changes were made through Claw Orchestrator's own council and autoloop modes, whose engines and model versions were not recorded per change. Before major releases, AI agents (Claude models, and Gemini 4 Neon through Antigravity) reviewed the
 code for defects, and each defect they reported was reproduced before it was fixed.
 
 The author set the requirements, made the architectural and design decisions described above, and decided which
 changes to accept and release. The author reviewed the code of the core paths, including the locking and atomic
 commits of the run store and the read-only boundary of each engine, but did not read every line of AI-generated code
-elsewhere. All AI-generated changes were validated by the automated test suite (3,940 unit tests) and continuous
-integration on every change, by live runs against the real command-line tools in the weekly sweep, and by the
-reviews described above. The author reviewed all release
+elsewhere. All AI-generated changes were validated by the test suite in continuous integration on every change, by live runs in the weekly sweep, and by the reviews above. The author reviewed all release
 notes and changelog entries before publication. This paper was drafted with Claude Opus 5.5 and reviewed by the
 author.
 
