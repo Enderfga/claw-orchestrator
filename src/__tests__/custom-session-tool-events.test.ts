@@ -176,6 +176,23 @@ describe('PersistentCustomSession — plan', () => {
     );
     expect(texts).toEqual([`${PLAN_INSTRUCTION}\n\nhi`, `${PLAN_INSTRUCTION}\n\nagain`]);
   });
+
+  it('has no side question of clawo’s when its config maps no read-only mode, once started', async () => {
+    const make = (args: Record<string, string>, permissionModes?: Record<string, string>) =>
+      new PersistentCustomSession({
+        name: 'c',
+        cwd: process.cwd(),
+        customEngine: { name: 'one-shot-cli', bin: 'x', args, ...(permissionModes ? { permissionModes } : {}) },
+      });
+    const plain = make({});
+    // The capability listing's probe is never started: it names no config of the user's.
+    expect(plain.asideUnavailable).toBeUndefined();
+    await plain.start();
+    expect(plain.asideUnavailable).toMatch(/session_aside is not supported on custom engine 'one-shot-cli'/);
+    const mapped = make({ permissionMode: '--mode' }, { plan: 'read' });
+    await mapped.start();
+    expect(mapped.asideUnavailable).toBeUndefined();
+  });
 });
 
 // A plain kill ends only the direct child: under a launcher, or behind a

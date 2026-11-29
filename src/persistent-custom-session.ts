@@ -205,6 +205,20 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     return this.engineBin;
   }
   /**
+   * clawo's side question runs on a read-only session of the engine, which a config
+   * with no read-only mapping (`args.permissionMode` and `permissionModes.plan`)
+   * refuses. Read once started: the capability listing's probe has no config of the user's.
+   */
+  get asideUnavailable(): string | undefined {
+    if (!this._isReady) return undefined;
+    if (this.engineConfig.args.permissionMode && customPlanMode(this.engineConfig)) return undefined;
+    return (
+      `session_aside is not supported on custom engine '${this.engineConfig.name}': a side question runs on a ` +
+      `read-only session of the engine, and its config maps no read-only mode (args.permissionMode and permissionModes.plan)`
+    );
+  }
+
+  /**
    * Persistent mode: `/compact` as a message, waited for; the engine reports no
    * token counts. One-shot mode keeps no conversation, so it has none.
    */
