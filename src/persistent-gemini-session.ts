@@ -11,7 +11,7 @@
  *   - Consistent lifecycle semantics (start/stop/pause/resume)
  */
 
-import { spawnEngine } from './engine-spawn.js';
+import { killEngineTree, spawnEngine } from './engine-spawn.js';
 import * as readline from 'node:readline';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -133,7 +133,7 @@ export class PersistentGeminiSession extends BaseOneShotSession {
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
-          proc.kill('SIGTERM');
+          killEngineTree(proc);
           reject(new Error('Timeout waiting for Gemini response'));
         }
       }, timeout);
