@@ -202,6 +202,7 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
     status?: 'active' | 'paused';
     tokenBudget?: number | null;
     context?: string;
+    budgetFrom?: number;
   }): Promise<GoalSnapshot> {
     if (p.objective !== undefined) {
       this._epoch += 1;
@@ -212,7 +213,7 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
         tokensUsed: this._tokensUsed(),
         timeUsedSeconds: this._seconds(),
       };
-      this._budgetFrom = this._tokensUsed();
+      this._budgetFrom = p.budgetFrom ?? this._tokensUsed();
       this._undeclared = 0;
       const first = turnGoalPrompt(p.objective);
       this._startTurn(p.context?.trim() ? `${p.context.trim()}\n\n${first}` : first);
@@ -230,8 +231,10 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
           timeUsedSeconds: this._seconds(),
         };
       }
-      // A reopened conversation's budget, handed back by the node; it counts from the conversation's start.
+      // The budget the node hands back with a resume, and where it counts from: a reopened
+      // session has no figure of its own for when the objective was set.
       if (p.tokenBudget !== undefined) this._goal = { ...this._goal, tokenBudget: p.tokenBudget };
+      if (p.budgetFrom !== undefined) this._budgetFrom = p.budgetFrom;
       this._setStatus('active');
       this._undeclared = 0;
       if (!this._turnActive) this._startTurn(this._continuation());

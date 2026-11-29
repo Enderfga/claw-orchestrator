@@ -190,6 +190,7 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
     status?: 'active' | 'paused';
     tokenBudget?: number | null;
     context?: string;
+    budgetFrom?: number;
   }): Promise<GoalSnapshot> {
     if (p.objective !== undefined) {
       this._epoch += 1;
@@ -200,7 +201,7 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
         tokensUsed: this._tokensUsed(),
         timeUsedSeconds: this._seconds(),
       };
-      this._budgetFrom = this._tokensUsed();
+      this._budgetFrom = p.budgetFrom ?? this._tokensUsed();
       this._unmarked = 0;
       this._segments = 0;
       const context = p.context?.trim();
@@ -220,8 +221,10 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
           timeUsedSeconds: this._seconds(),
         };
       }
-      // A reopened conversation's budget, handed back by the node; it counts from the conversation's start.
+      // The budget the node hands back with a resume, and where it counts from: a reopened
+      // session has no figure of its own for when the objective was set.
       if (p.tokenBudget !== undefined) this._goal = { ...this._goal, tokenBudget: p.tokenBudget };
+      if (p.budgetFrom !== undefined) this._budgetFrom = p.budgetFrom;
       // `_unmarked` carries over: a loop that keeps ending without a marker is not fixed by resuming it.
       this._setStatus('active');
       if (!this._turnActive) this._start(this._resumePrompt(), true);

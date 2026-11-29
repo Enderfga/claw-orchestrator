@@ -322,7 +322,7 @@ describe('goal node', () => {
 
   it('hands a reopened session its token budget with the resume, on every engine whose budget is clawo’s', async () => {
     for (const [engine, resume] of [
-      ['agy', { status: 'active', tokenBudget: 1000 }],
+      ['agy', { status: 'active', tokenBudget: 1000, budgetFrom: 0 }],
       // Codex keeps the goal's budget on the thread.
       ['codex', { status: 'active' }],
     ] as const) {
@@ -632,8 +632,65 @@ describe('goal node after a crash', () => {
     await kernel2.resume(first.runId);
     const done = await kernel2.wait(first.runId);
     expect(m2.starts[0].resumeSessionId).toBe('thread-P');
-    expect([...m2.sessions.values()][0].sets).toEqual([{ status: 'active', tokenBudget: 1000 }]);
+    expect([...m2.sessions.values()][0].sets).toEqual([{ status: 'active', tokenBudget: 1000, budgetFrom: 0 }]);
     expect(done!.nodes.goal.state).toBe('succeeded');
+  });
+
+  it('counts a reopened goal’s budget from where its objective was set on the thread, also when it sets it again', async () => {
+    // The thread had used 400 tokens before the objective was set on it.
+    const m = fakeManager(() => {
+      const s = new FakeGoalSession('thread-Q');
+      s.goal = {
+        objective: 'earlier work',
+        status: 'complete',
+        tokenBudget: null,
+        tokensUsed: 400,
+        timeUsedSeconds: 1,
+      };
+      s.onSet = (_p, self) => self.move('complete', { tokensUsed: 450 });
+      return s;
+    });
+    const kernel = kernelWith(m);
+    const first = await kernel.start(oneGoal({ engine: 'agy', tokenBudget: 1000 }));
+    await kernel.wait(first.runId);
+    expect((loadRun(first.runId)!.nodes.goal.data as GoalNodeData).budgetFrom).toBe(400);
+
+    // Reopened with the goal paused: the resume says where the budget counts from.
+    await crashedInGoal(first.runId, (r) => {
+      (r.nodes.goal.data as GoalNodeData).status = 'paused';
+    });
+    const m2 = fakeManager(() => {
+      const s = new FakeGoalSession('thread-Q');
+      s.goal = {
+        objective: 'make it faster',
+        status: 'paused',
+        tokenBudget: null,
+        tokensUsed: 450,
+        timeUsedSeconds: 1,
+      };
+      s.onSet = (p, self) => p.status === 'active' && self.move('complete');
+      return s;
+    });
+    const kernel2 = kernelWith(m2);
+    await kernel2.resume(first.runId);
+    await kernel2.wait(first.runId);
+    expect([...m2.sessions.values()][0].sets).toEqual([{ status: 'active', tokenBudget: 1000, budgetFrom: 400 }]);
+
+    // Reopened with the goal gone: the same objective is set again, counted from the same place.
+    await crashedInGoal(first.runId, (r) => {
+      (r.nodes.goal.data as GoalNodeData).status = 'paused';
+    });
+    const m3 = fakeManager(() => {
+      const s = new FakeGoalSession('thread-Q');
+      s.onSet = (_p, self) => self.move('complete');
+      return s;
+    });
+    const kernel3 = kernelWith(m3);
+    await kernel3.resume(first.runId);
+    await kernel3.wait(first.runId);
+    expect([...m3.sessions.values()][0].sets).toEqual([
+      { objective: 'make it faster', tokenBudget: 1000, budgetFrom: 400 },
+    ]);
   });
 
   it('picks a goal blocked over capacity back up after a crash in the backoff', async () => {

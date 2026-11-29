@@ -98,6 +98,13 @@ export interface GoalSession {
     status?: 'active' | 'paused';
     tokenBudget?: number | null;
     context?: string;
+    /**
+     * The thread's `tokensUsed` the budget counts from, where the adapter holds the
+     * budget: the figure of the snapshot the objective was set with. A reopened
+     * session has no such figure of its own, so the node hands it back with each
+     * resume, and with the objective when it sets the same one again on its thread.
+     */
+    budgetFrom?: number;
   }): Promise<GoalSnapshot>;
   getGoal(): Promise<GoalSnapshot | null>;
   clearGoal(): Promise<void>;
@@ -153,6 +160,12 @@ export interface GoalNodeData {
   spentBefore?: Array<{ engine: string; model?: string; costUsd: number }>;
   /** What the engine it left handed over, set ahead of the objective on the engine it moved to. */
   handedOver?: string;
+  /**
+   * The current thread's `tokensUsed` when its objective was set: where its
+   * `tokenBudget` counts from (`GoalSession.setGoal` `budgetFrom`). Not on Codex,
+   * which keeps the budget on its thread.
+   */
+  budgetFrom?: number;
 }
 
 const TERMINAL: ReadonlySet<string> = new Set(['complete', 'budgetLimited', 'blocked']);
@@ -372,6 +385,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     ...(prior?.carried ? { carried: prior.carried } : {}),
     ...(prior?.spentBefore?.length ? { spentBefore: prior.spentBefore } : {}),
     ...(prior?.handedOver ? { handedOver: prior.handedOver } : {}),
+    ...(prior?.budgetFrom !== undefined ? { budgetFrom: prior.budgetFrom } : {}),
   };
   /** What the engines the goal left had used; zero until it moves. */
   const carried = () => data.carried ?? { tokensUsed: 0, timeUsedSeconds: 0, costUsd: 0 };
@@ -386,7 +400,26 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
    */
   const resumeGoal = (s: GoalSession): Promise<GoalSnapshot> => {
     const budget = budgetLeft();
-    return s.setGoal({ status: 'active', ...(!codex && budget !== null ? { tokenBudget: budget } : {}) });
+    return s.setGoal({
+      status: 'active',
+      ...(!codex && budget !== null ? { tokenBudget: budget } : {}),
+      ...(!codex && data.budgetFrom !== undefined ? { budgetFrom: data.budgetFrom } : {}),
+    });
+  };
+  /**
+   * Sets an objective, and notes where on its thread the objective's budget
+   * counts from. `again`: the same objective on the same thread, which a reopened
+   * session lost; it counts from where it was first set.
+   */
+  const setObjective = async (
+    s: GoalSession,
+    p: { objective: string; tokenBudget: number | null; context?: string },
+    again = false,
+  ): Promise<GoalSnapshot> => {
+    const from = again && !codex ? data.budgetFrom : undefined;
+    const goal = await s.setGoal({ ...p, ...(from !== undefined ? { budgetFrom: from } : {}) });
+    if (!codex) data.budgetFrom = from ?? goal.tokensUsed;
+    return goal;
   };
   const reported = prior?.reportedCostUsd ?? 0;
   let sessionName = '';
@@ -685,7 +718,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
           absorb(await resumeGoal(session!));
         }
       } else {
-        absorb(await session!.setGoal({ objective: data.objective, tokenBudget: budgetLeft() }));
+        absorb(await setObjective(session!, { objective: data.objective, tokenBudget: budgetLeft() }, true));
       }
     } else {
       // Any red verdict this node's objective was not set against: a repair on
@@ -722,8 +755,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       // never cut. Elsewhere they share the objective's 4,000 characters.
       const composed = claude ? undefined : composeObjectiveKept(preface, spec.objective);
       const goal = composed
-        ? await session!.setGoal({ objective: composed.objective, tokenBudget: budgetLeft() })
-        : await session!.setGoal({
+        ? await setObjective(session!, { objective: composed.objective, tokenBudget: budgetLeft() })
+        : await setObjective(session!, {
             objective: spec.objective,
             tokenBudget: budgetLeft(),
             ...(preface.length ? { context: preface.join('\n\n') } : {}),
@@ -828,12 +861,12 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
             const brief = red !== undefined ? goalRepairBrief(ctx, claude) : undefined;
             const preface = [carryOver, ...(brief ? [brief] : [])];
             goal = claude
-              ? await session!.setGoal({
+              ? await setObjective(session!, {
                   objective: spec.objective,
                   tokenBudget: budgetLeft(),
                   context: preface.join('\n\n'),
                 })
-              : await session!.setGoal({
+              : await setObjective(session!, {
                   objective: composeObjective(preface, spec.objective),
                   tokenBudget: budgetLeft(),
                 });
@@ -890,12 +923,15 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       const preface = [...(back.handedOver && back.index > 0 ? [back.handedOver] : []), ...(brief ? [brief] : [])];
       absorb(
         claude
-          ? await session!.setGoal({
+          ? await setObjective(session!, {
               objective: spec.objective,
               tokenBudget: budgetLeft(),
               ...(preface.length ? { context: preface.join('\n\n') } : {}),
             })
-          : await session!.setGoal({ objective: composeObjective(preface, spec.objective), tokenBudget: budgetLeft() }),
+          : await setObjective(session!, {
+              objective: composeObjective(preface, spec.objective),
+              tokenBudget: budgetLeft(),
+            }),
       );
       return false;
     };

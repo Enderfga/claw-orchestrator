@@ -200,6 +200,7 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
     status?: 'active' | 'paused';
     tokenBudget?: number | null;
     context?: string;
+    budgetFrom?: number;
   }): Promise<GoalSnapshot> {
     if (p.objective !== undefined) {
       // Everything after `/goal` is the condition the Stop hook's judge holds the
@@ -227,7 +228,7 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
         tokensUsed: this._tokensUsed(),
         timeUsedSeconds: this._seconds(),
       };
-      this._budgetFrom = this._tokensUsed();
+      this._budgetFrom = p.budgetFrom ?? this._tokensUsed();
       await this._startTurn(`/goal ${p.objective}`, true);
     } else if (p.status === 'paused') {
       if (this._turnActive) this._interrupt();
@@ -235,8 +236,10 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
     } else if (p.status === 'active') {
       await this._settling;
       if (!this._goal) throw new Error('no goal to resume: set an objective first');
-      // A reopened thread's budget, handed back by the node; it counts from the thread's start.
+      // The budget the node hands back with a resume, and where it counts from: a reopened
+      // session has no figure of its own for when the objective was set.
       if (p.tokenBudget !== undefined) this._goal = { ...this._goal, tokenBudget: p.tokenBudget };
+      if (p.budgetFrom !== undefined) this._budgetFrom = p.budgetFrom;
       this._setStatus('active');
       if (!this._turnActive) {
         // A failed turn or a restart may have cost the CLI its goal: set it again rather than chat.

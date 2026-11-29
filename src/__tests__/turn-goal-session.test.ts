@@ -143,6 +143,27 @@ describe('TurnGoalSession', () => {
     expect(host.prompts).toHaveLength(2);
   });
 
+  it('counts a reopened conversation’s budget from where the node says its objective was set', async () => {
+    const host = new FakeTurnHost([], { conversation: 'conv-1', tokensPerTurn: 100 });
+    // 90 tokens on the conversation, 60 of them before the objective was set: 30 of its 250 are spent.
+    const g = adapter(host, { threadId: 'conv-1', resumed: true, objective: 'x', tokensUsed: 90 });
+    await g.getGoal();
+    await g.setGoal({ status: 'active', tokenBudget: 250, budgetFrom: 60 });
+    await until(() => g.goal?.status !== 'active');
+    // 105 tokens a turn on top of the 30: the third turn crosses 250, where counting from the start the second would.
+    expect(g.goal?.status).toBe('budgetLimited');
+    expect(host.prompts).toHaveLength(3);
+
+    // Set again on its conversation, the objective counts from where it was first set: all 90 tokens are
+    // its own, so the second turn crosses 250, where counting from now the third would.
+    const again = new FakeTurnHost([], { conversation: 'conv-2', tokensPerTurn: 100 });
+    const h = adapter(again, { threadId: 'conv-2', resumed: true, tokensUsed: 90 });
+    await h.setGoal({ objective: 'x', tokenBudget: 250, budgetFrom: 0 });
+    await until(() => h.goal?.status !== 'active');
+    expect(h.goal?.status).toBe('budgetLimited');
+    expect(again.prompts).toHaveLength(2);
+  });
+
   it('turns a usage limit into usageLimited and a failed login into blocked; resuming continues the conversation', async () => {
     const host = new FakeTurnHost([new Error('429: rate limit reached, try later'), 'GOAL COMPLETE']);
     const g = adapter(host);

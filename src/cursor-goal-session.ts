@@ -171,6 +171,7 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
     status?: 'active' | 'paused';
     tokenBudget?: number | null;
     context?: string;
+    budgetFrom?: number;
   }): Promise<GoalSnapshot> {
     if (p.objective !== undefined) {
       if (!p.objective.trim()) throw new Error('a Cursor goal needs an objective');
@@ -182,7 +183,7 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
         tokensUsed: this._tokensUsed(),
         timeUsedSeconds: this._seconds(),
       };
-      this._budgetFrom = this._tokensUsed();
+      this._budgetFrom = p.budgetFrom ?? this._tokensUsed();
       this._undeclared = 0;
       const text = `/goal ${p.objective}`;
       if (this._running) {
@@ -204,8 +205,10 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
           timeUsedSeconds: this._seconds(),
         };
       }
-      // A reopened chat's budget, handed back by the node; it counts from the chat's start.
+      // The budget the node hands back with a resume, and where it counts from: a reopened
+      // session has no figure of its own for when the objective was set.
       if (p.tokenBudget !== undefined) this._goal = { ...this._goal, tokenBudget: p.tokenBudget };
+      if (p.budgetFrom !== undefined) this._budgetFrom = p.budgetFrom;
       this._setStatus('active');
       this._undeclared = 0;
       if (!this._running) this._launch(this._continuation());
