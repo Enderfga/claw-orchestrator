@@ -430,6 +430,15 @@ describe('asides and rewinds', () => {
     expect(mgr.getCost('p').totalUsd).toBeCloseTo(0.25);
   });
 
+  it('refuses a side question a session cannot have a read-only session of its engine for, starting nothing', async () => {
+    class NoAside extends PlainSession {
+      readonly asideUnavailable = 'session_aside is not supported on this agent';
+    }
+    await start(() => new NoAside(), 'n');
+    await expect(mgr.askAside('n', 'what file?')).rejects.toThrow('session_aside is not supported on this agent');
+    expect(made).toHaveLength(1);
+  });
+
   it('rewinds through the session and drops the turns from the handoff record', async () => {
     const s = await start(() => new CapableSession(), 'r');
     await mgr.sendMessage('r', 'one');

@@ -4057,6 +4057,9 @@ export class SessionManager {
       this._checkBudgets(name, managed);
       return managed.session.askAside(question, { timeout });
     }
+    // clawo's own way needs a read-only session of the same engine, which not every agent can be asked for.
+    const unavailable = managed.session.asideUnavailable;
+    if (unavailable) throw new CapabilityUnsupportedError(unavailable);
     return this._askAsideOnThrowaway(name, managed, question, timeout);
   }
 
