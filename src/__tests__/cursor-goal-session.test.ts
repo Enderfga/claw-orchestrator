@@ -162,6 +162,20 @@ describe('CursorGoalSession', () => {
     expect(host.procs[0].text).toBe(CURSOR_GOAL_CONTINUE);
   });
 
+  it('takes the token budget the node hands back with the resume of a reopened chat', async () => {
+    const host = new FakeHost();
+    host.stats.cursorChatId = 'chat-9';
+    const goal = new CursorGoalSession(host, { threadId: 'chat-9', resumed: true, objective: 'x', tokensUsed: 600 });
+    await goal.getGoal();
+    await goal.setGoal({ status: 'active', tokenBudget: 1_000 });
+    expect(goal.goal?.tokenBudget).toBe(1_000);
+    // 600 before this process and 500 in it: past the budget, so no continuation.
+    host.end(500);
+    await flush();
+    expect(goal.goal?.status).toBe('budgetLimited');
+    expect(host.procs).toHaveLength(1);
+  });
+
   it('ends a process a background shell holds open after completion, once the grace is over', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const host = new FakeHost();

@@ -240,6 +240,19 @@ describe('AgyGoalSession', () => {
     expect(host.sent).toEqual([`/goal x\n\n${AGY_GOAL_RESUME_NOTE}`]);
   });
 
+  it('takes the token budget the node hands back with the resume of a reopened conversation', async () => {
+    const host = new FakeHost();
+    const goal = new AgyGoalSession(host, { threadId: CONV, resumed: true, objective: 'x', tokensUsed: 500 });
+    await goal.getGoal();
+    await goal.setGoal({ status: 'active', tokenBudget: 1_000 });
+    expect(goal.goal?.tokenBudget).toBe(1_000);
+    // Counted from where the conversation was: 500 before this process, 510 in it.
+    host.emit(AGY_TURN_USAGE_EVENT, { tokensIn: 500, tokensOut: 10 });
+    expect(host.interrupts).toBe(1);
+    await tick();
+    expect(goal.goal?.status).toBe('budgetLimited');
+  });
+
   it('counts tokens from the session and the running process', async () => {
     const host = new FakeHost();
     const goal = new AgyGoalSession(host);

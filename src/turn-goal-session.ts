@@ -230,6 +230,8 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
           timeUsedSeconds: this._seconds(),
         };
       }
+      // A reopened conversation's budget, handed back by the node; it counts from the conversation's start.
+      if (p.tokenBudget !== undefined) this._goal = { ...this._goal, tokenBudget: p.tokenBudget };
       this._setStatus('active');
       this._undeclared = 0;
       if (!this._turnActive) this._startTurn(this._continuation());

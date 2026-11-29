@@ -259,6 +259,22 @@ describe('ClaudeGoalSession', () => {
     expect(seen.at(-1)?.status).toBe('budgetLimited');
   });
 
+  it('takes the token budget the node hands back with a resume, counted from where the thread was', async () => {
+    const host = new FakeClaudeHost();
+    host.probe = 'Goal active: x (not yet evaluated)';
+    // A new process on a thread whose goal had spent 5000 tokens of its 5500.
+    const s = new ClaudeGoalSession(host, { threadId: 'sess-r', resumed: true, objective: 'x', tokensUsed: 5000 });
+    const seen = updates(s);
+    expect(await s.getGoal()).toMatchObject({ status: 'paused', tokensUsed: 5000 });
+    await s.setGoal({ status: 'active', tokenBudget: 5500 });
+    expect(s.goal?.tokenBudget).toBe(5500);
+    expect(host.sent.at(-1)).toEqual({ text: CLAUDE_GOAL_CONTINUE, wait: false });
+    host.stats = { tokensIn: 600, tokensOut: 0, cachedTokens: 0 };
+    expect((await s.getGoal())?.tokensUsed).toBe(5600);
+    expect(host.interrupts).toBe(1);
+    expect(seen.at(-1)?.status).toBe('budgetLimited');
+  });
+
   it('does not count the cached conversation every turn re-reads', async () => {
     const host = new FakeClaudeHost();
     const s = new ClaudeGoalSession(host);

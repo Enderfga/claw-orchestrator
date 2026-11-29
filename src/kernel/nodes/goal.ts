@@ -378,6 +378,16 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   /** The token budget left for the current thread: the node's, less what the engines left used. */
   const budgetLeft = (): number | null =>
     spec.tokenBudget === undefined ? null : Math.max(1, spec.tokenBudget - carried().tokensUsed);
+  /**
+   * The goal back to `active`. Codex keeps a goal's budget on its thread; on
+   * every other engine clawo's adapter holds it, and the adapter of a reopened
+   * session (a new process, a resumed run) starts without it, so each resume
+   * hands it over.
+   */
+  const resumeGoal = (s: GoalSession): Promise<GoalSnapshot> => {
+    const budget = budgetLeft();
+    return s.setGoal({ status: 'active', ...(!codex && budget !== null ? { tokenBudget: budget } : {}) });
+  };
   const reported = prior?.reportedCostUsd ?? 0;
   let sessionName = '';
   // Codex reports thread totals, so the spend only ever grows; a reopened
@@ -672,7 +682,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
           goal.status === 'usageLimited' ||
           (goal.status === 'blocked' && capacityBlock)
         ) {
-          absorb(await session!.setGoal({ status: 'active' }));
+          absorb(await resumeGoal(session!));
         }
       } else {
         absorb(await session!.setGoal({ objective: data.objective, tokenBudget: budgetLeft() }));
@@ -916,7 +926,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
           const goal = await session!.getGoal();
           absorb(goal);
           if (goal && (goal.status === 'paused' || goal.status === 'usageLimited')) {
-            absorb(await session!.setGoal({ status: 'active' }));
+            absorb(await resumeGoal(session!));
           }
         }
         await nap(Math.min(TICK_MS, Math.max(0, (retryAt ?? 0) - Date.now())));
@@ -985,7 +995,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         data.accountSwitches = (data.accountSwitches ?? 0) + 1;
         ctx.logger.info(`[goal ${ctx.runId}/${spec.id}] usage limit: moved to the next Claude account; resuming now`);
         lastNews = Date.now();
-        absorb(await live.setGoal({ status: 'active' }).catch(() => live.goal));
+        absorb(await resumeGoal(live).catch(() => live.goal));
       } else if (retryAt === null && (status === 'usageLimited' || limitBlocked) && (await failOver())) {
         // On the next engine of `fallbackEngines`; nothing to wait for.
         retryAt = null;
@@ -998,7 +1008,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         retryAt = null;
         lastNews = Date.now();
         capacityError = false;
-        absorb(await live.setGoal({ status: 'active' }).catch(() => live.goal));
+        absorb(await resumeGoal(live).catch(() => live.goal));
       }
 
       const untilRetry = retryAt === null ? TICK_MS : retryAt - Date.now();

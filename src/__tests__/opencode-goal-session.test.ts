@@ -160,6 +160,37 @@ describe('OpencodeGoalSession', () => {
     }
   });
 
+  it('counts its token budget from the objective across resumes, and takes the budget a reopen hands back', async () => {
+    vi.useFakeTimers();
+    try {
+      const host = new FakeHost();
+      const g = new OpencodeGoalSession(host);
+      await g.setGoal({ objective: 'x', tokenBudget: 100 });
+      // A follow that ends in an error pauses the goal, and the node resumes it.
+      host.stats = { tokensIn: 90, tokensOut: 0 };
+      host.follow!({ name: 'goal', ok: false, text: '', startedTurn: true, error: 'socket hang up' });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(g.goal?.status).toBe('paused');
+      await g.setGoal({ status: 'active' });
+      host.stats = { tokensIn: 110, tokensOut: 0 };
+      await vi.advanceTimersByTimeAsync(3_100);
+      expect(g.goal?.status).toBe('budgetLimited');
+
+      // A new process on the conversation: the node hands the budget back with the resume.
+      const host2 = new FakeHost();
+      host2.state = { objective: 'x', status: 'paused' };
+      const reopened = new OpencodeGoalSession(host2, { resumed: true, objective: 'x', tokensUsed: 90 });
+      await reopened.getGoal();
+      await reopened.setGoal({ status: 'active', tokenBudget: 100 });
+      expect(reopened.goal?.tokenBudget).toBe(100);
+      host2.stats = { tokensIn: 20, tokensOut: 0 };
+      await vi.advanceTimersByTimeAsync(3_100);
+      expect(reopened.goal?.status).toBe('budgetLimited');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a reopened conversation reads its goal paused until the node resumes it', async () => {
     const host = new FakeHost();
     const g = new OpencodeGoalSession(host, {
