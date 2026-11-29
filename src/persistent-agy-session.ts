@@ -638,12 +638,12 @@ export class PersistentAgySession extends BaseOneShotSession {
     // ask. bypassPermissions stays the SessionConfig default for headless work.
     const mode = this.options.permissionMode;
     let agentMode: string | undefined;
-    if (this.options.sandboxMode === 'read-only') {
+    // Plan mode, the sandbox's or the session's own, comes before skipping permission
+    // checks: a session that reads only never skips them.
+    if (this.options.sandboxMode === 'read-only' || mode === 'plan') {
       args.push('--mode', 'plan');
     } else if (mode === 'bypassPermissions' || this.options.dangerouslySkipPermissions) {
       args.push('--dangerously-skip-permissions');
-    } else if (mode === 'plan') {
-      args.push('--mode', 'plan');
     } else if (mode === 'acceptEdits') {
       args.push('--mode', 'accept-edits');
     } else if (mode === 'auto') {

@@ -215,6 +215,12 @@ describe('PersistentAgySession', () => {
     const settingsOf = (args: string[]) =>
       args.includes('--settings') ? JSON.parse(args[args.indexOf('--settings') + 1]) : undefined;
 
+    it('keeps a plan-mode session in plan mode when dangerouslySkipPermissions is set', async () => {
+      const args = await argsFor({ permissionMode: 'plan', dangerouslySkipPermissions: true });
+      expect(args.join(' ')).toContain('--mode plan');
+      expect(args).not.toContain('--dangerously-skip-permissions');
+    });
+
     // agy 1.5.7 made Auto the default mode of a headless run, where its reviewer
     // lets commands run that the session was not given. Every mode is named, and
     // the ones that ask for permission pin agy's Default mode (agentMode "").
