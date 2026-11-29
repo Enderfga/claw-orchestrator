@@ -268,8 +268,8 @@ without the conversation before it, so it has nothing to compact either (`ok: tr
 
 ### `session_update_tools`
 
-Update tool permissions at runtime. Restarts session with `--resume`; refused while a turn is in
-flight.
+Update tool permissions at runtime. Restarts the engine with `--resume`, under the same session: its
+spend, turns, conversation record and fallback state stay. Refused while a turn is in flight.
 
 | Parameter         | Type     | Description                                                                        |
 | ----------------- | -------- | ---------------------------------------------------------------------------------- |
@@ -282,8 +282,8 @@ flight.
 ### `session_switch_model`
 
 Hot-swap model mid-conversation; refused while a turn is in flight. In place where the engine can
-(`live: true`: no restart, nothing reloaded); otherwise the session restarts with `--resume`
-(`live: false`, `restarted: true`).
+(`live: true`: no restart, nothing reloaded); otherwise the engine restarts with `--resume`
+(`live: false`, `restarted: true`), keeping the session's spend, turns and conversation record.
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |
@@ -379,7 +379,8 @@ nativeGoal, midTurnSteering, resume, fork, readOnly?, contextBreakdown, mcpServe
   `commandList`: `session_command list` works. `quota`: `engine_quota` has a reader.
 - `aside`, `structuredOutput`, `plan`: `native` (the engine's own) or `fallback` (clawo's, see `session_aside`,
   `jsonSchema` and `plan` on `session_send`); `aside` is `unsupported` on a live session that cannot have the
-  read-only session clawo's side question runs on. `plan` is `native` only where the engine runs a plan send in
+  read-only session clawo's side question runs on (a custom engine whose config maps no `plan`, and the A2A
+  agents below), and `session_aside` refuses it there with the reason. `plan` is `native` only where the engine runs a plan send in
   a plan mode of its own; on `codex` and a persistent custom engine it is `fallback` (a plan-only instruction in
   the message). `compact`: `native`, `fallback`, `not-needed` (an engine that keeps no conversation) or
   `unsupported`. An A2A agent's `plan`, `perSendModel` and `aside` depend on its card: `native`, `true` and
@@ -869,7 +870,7 @@ unread. Returns `{ ok, delivered }`, the number of messages handed over.
 
 ### `ultraplan_start`
 
-Start a dedicated Opus planning session (up to 30 min). Runs in background. The planner is `planner` on the
+Start a dedicated planning session (up to 30 min) on the default engine, read-only. Runs in background. The planner is `planner` on the
 run's forum: it posts `ASK @user: …` when something must be decided and `DONE: plan` when it has finished.
 Answer a question with `workflow_forum` `post` on the run; the answer reaches a planner on Claude or
 `codex-app` during its turn. See [ultra.md](./ultra.md#the-planners-forum).
@@ -878,7 +879,7 @@ Answer a question with `workflow_forum` `post` on the run; the answer reaches a 
 | --------- | ----------------- | -------- | ------------------------------------------------------------------------------- |
 | `task`    | string            | yes      | What to plan                                                                    |
 | `cwd`     | string            |          | Project directory                                                               |
-| `model`   | string            |          | Model (default: opus)                                                           |
+| `model`   | string            |          | Model (default: opus on Claude Code, the engine's own elsewhere)                |
 | `timeout` | number            |          | Timeout ms (default 1800000)                                                    |
 | `forum`   | boolean \| object |          | The run's forum (default on); `false` turns it off, an object is a forum config |
 

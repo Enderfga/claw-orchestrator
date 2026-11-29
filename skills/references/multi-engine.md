@@ -74,6 +74,9 @@ Default engine. Long-running subprocess with streaming JSON I/O. Tested with Cla
 - `restricted` → `--restricted`: removes the command- and code-running tools and `WebFetch` from
   the session, and ignores user/project/local settings files (including CLAUDE.md). It is separate
   from `sandboxMode: 'read-only'`, which maps to plan mode
+- `dangerouslySkipPermissions` → `--dangerously-skip-permissions`, never beside plan mode: Claude Code
+  resolves the flag to `bypassPermissions` ahead of `--permission-mode`, so a read-only or `plan`
+  session would run with every permission bypassed
 - `settingSources` → `--setting-sources`, comma-joined: the settings files to load (`user`,
   `project`, `local`). An empty list is passed as `''` and loads none of them, so the user's MCP
   servers, plugins, model and env are not loaded; `settings` still applies. Another value is
@@ -315,7 +318,7 @@ Wraps `codex app-server --listen stdio:// --enable goals` as a long-running JSON
   `codex exec`, a project's own `.codex/` configuration then loads only where the user trusts the project
 - `codexConfig` → merged into the thread's `config` on `thread/start`, `thread/resume` and `thread/fork`, beside `model_reasoning_effort`; `codexFeatures` → `--enable` / `--disable` on the `codex app-server` command line, after `--enable goals`. `ignoreRules` fails the session at start: `codex app-server` has no `--ignore-rules`
 - `mcpServers` → the same `-c mcp_servers.<name>.…` overrides as on `codex`, approval mode included, on the `codex app-server` command line, so the thread, a resume or fork of it, and the goal loop's turns all have them (measured on 0.172.0). No SSE, and no name `codex mcp list --json` shows, as on `codex`. The launch files go when the session stops, its app-server exits or its start fails (a failed start also stops the app-server), or the clawo process exits
-- `item/completed` items that are not messages, reasoning or the plan (`commandExecution`, `fileChange`, `mcpToolCall`, `webSearch`, …) count as `toolCalls`; a `commandExecution` with a non-zero `exitCode` counts as a `toolErrors`
+- `item/completed` items that are not messages, reasoning or the plan (`commandExecution`, `fileChange`, `mcpToolCall`, `webSearch`, …) count as `toolCalls`; a `commandExecution` with a non-zero `exitCode` counts as a `toolErrors`. Each tool item streams through `onToolUse` and the `tool_use` event when it starts (`item/started`, or `item/completed` for an item reported only once it is over) and through `onToolResult` and `tool_result` when it completes; a sub-agent thread's items and `thread/shellCommand` are left out
 - Reasoning effort: the session `effort` opens or resumes the thread with `config: { model_reasoning_effort }`, so the goal loop's own turns use it too, and each `turn/start` carries `effort` (the per-send override, else the session's), so `setEffort` reaches the next turn. The levels are the same as `codex`'s; `auto` passes nothing. `turn/start`'s model and effort stay on the thread for the turns after it, so a per-send one is undone on the next turn: the session's, else the one the thread opened with
 - Per-send model (`perSendModel`): `session_send` `model` → `turn/start` `model` for that turn, billed at that model, restored on the next turn
 - Live switches: `session_switch_model` and effort switches go through `thread/settings/update` (`live: true`), with no restart. `auto` has no value to set, so it waits for the next turn
@@ -491,7 +494,8 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.17
 - Permission modes are always passed explicitly, because agy's own default for a
   headless run is Auto mode (since 1.5.7), where its reviewer can let a command run
   that the session was not given:
-  - `bypassPermissions` (or `dangerouslySkipPermissions`) → `--dangerously-skip-permissions`;
+  - `bypassPermissions` (or `dangerouslySkipPermissions`) → `--dangerously-skip-permissions`, except on a
+    read-only or `plan` session, which runs `--mode plan` whatever else is set;
   - `default`, `manual` and `dontAsk` → `--sandbox` (terminal-restricted) in agy's
     Default mode (`"agentMode": ""` merged into `--settings`). A headless run cannot
     ask, so every tool call that needs permission is refused;
@@ -547,7 +551,11 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.17
   one of its flags as that flag (printing its version or help, or exiting 2).
 - Tool calls are counted in `stats.toolCalls` from the `tool_info` and
   `subagent_info` steps of the stream, once per step (agy reports a tool step when
-  it starts and again when it is done), including those of a subagent.
+  it starts and again when it is done), including those of a subagent. Each step
+  also streams: its first report through `onToolUse` and the `tool_use` event, its
+  end (the first report that is not `ACTIVE`) through `onToolResult` and
+  `tool_result`, failed when it ended other than `DONE`; the call's id is
+  `<conversation>#<step_index>`.
 - The engine always passes `--print-timeout`, set just inside the send timeout
   (10% earlier, at most 10s). Since agy 1.2.9 a headless run whose agent started a
   background task (a dev server, a watcher) stays open until that deadline and
@@ -777,7 +785,7 @@ the message on stdin, which prints one JSON object per line and exits: the reply
 - Session options that reach grok: `cwd` → `--cwd`, `appendSystemPrompt` → `--rules` (appends,
   unlike `systemPrompt` → `--system-prompt-override`, which replaces), `maxTurns` → `--max-turns`,
   `jsonSchema` → `--json-schema` (inline, and it implies the JSON output format already asked for),
-  `agent` → `--agent`, `agents` → `--agents`, `dangerouslySkipPermissions` → `--always-approve`,
+  `agent` → `--agent`, `agents` → `--agents`, `dangerouslySkipPermissions` → `--always-approve` (not in plan mode, the session's or a plan send's: grok keeps it armed under plan mode, where shell commands still run unasked),
   `forkSession` → `--fork-session` (on a resumed turn), `customSessionId` → `--session-id` (on a
   first turn, or a forked one), `trustProject` → `--trust`, `debug` → `--debug`, `debugFile` →
   `--debug-file`.

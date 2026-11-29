@@ -486,7 +486,9 @@ what an unattended run needs around that loop.
   only: `"codex"`, `"agy:gemini-4-neon"`, `"acp:<preset>"`; omitted, the defaults file's
   `fallbackEngines` for the goal's engine), a goal that stops `usageLimited` — or a Codex goal `blocked` on
   an account limit (`usageLimitExceeded`, `rateLimitExceeded`, a spend limit) — goes on on the next engine
-  in the list instead of waiting, after Claude Code's other accounts. A goal there starts on a new thread
+  in the list instead of waiting, after Claude Code's other accounts. A read-only goal whose list, its own
+  or the defaults file's, names Claude Code is refused at start, and fails before opening a session when
+  the defaults file names Claude Code only by the time it starts or resumes. A goal there starts on a new thread
   with the objective and, in front of it, what the engine before handed over: that it stopped on a usage
   limit and why, its last reply (at most about 3,000 characters), and to check the workspace before relying
   on it. The failing checks of a red verdict in force go with it. It is the same node: `tokensUsed`,
@@ -589,10 +591,12 @@ stream-json mode:
 - `tokensUsed` counts the session's input, output and cache-write tokens, and is
   carried across reopened processes. Cache reads are not counted: every turn
   re-reads the whole cached conversation, which would spend a budget on re-reading. `tokenBudget` counts from when the current
-  objective was set; past it the turn is interrupted and the goal ends
+  objective was set, across pauses; a session reopened after its process exits, or by a resumed run,
+  counts the thread's tokens from its start. Past it the turn is interrupted and the goal ends
   `budgetLimited`. The loop runs with permissions bypassed, so a goal on Claude Code with
-  `sandboxMode: 'read-only'` fails at start; put the boundary in `launcher`, or run a read-only
-  goal on another engine.
+  `sandboxMode: 'read-only'` fails at start, as does a read-only goal whose `fallbackEngines` (its own,
+  or the defaults file's for its engine) name Claude Code; put the boundary in `launcher`, or run a
+  read-only goal on another engine.
 
 ### On other engines
 
@@ -941,7 +945,8 @@ with a commit is refused at start.
 **`maxBudgetUsd`** (top level; `--max-budget <usd>` on `solve`, `goal` and `fanout`) caps the whole run's
 spend. Before each node the kernel compares what the run has spent with the cap and fails the run when it is
 reached (a verifier still runs, to say what state the run left); each node's sessions get what is left as their
-own cap, a fan-out's and council's agents too, and a goal stops, paused, once it has spent it.
+own cap, a fan-out's and council's agents too (a fan-out's goal agent runs its child run under it), a
+verifier's fix rounds stop once it is spent, and a goal stops, paused, once it has spent it.
 
 ## Control
 

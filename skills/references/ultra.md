@@ -8,7 +8,9 @@ A dedicated planning session that explores your project thoroughly (up to 30 min
 
 ### How It Works
 
-1. Starts an Opus session in **plan mode** with **max effort**
+1. Starts a session on the default engine (`clawo config`; Claude Code with Opus out of the box) in **plan mode**
+   with **max effort**, and in a read-only sandbox on every engine that has one, so a planner on an engine
+   without a plan mode (Codex, OpenCode) cannot change the project either
 2. Appends a system prompt instructing thorough exploration and plan-only output
 3. Sends the task description and waits for completion
 4. Returns the plan text when done
@@ -61,7 +63,7 @@ if (status?.status === 'completed') {
 
 | Parameter | Default               | Description                                                        |
 | --------- | --------------------- | ------------------------------------------------------------------ |
-| `model`   | `opus`                | Model to use for planning                                          |
+| `model`   | `opus` on Claude Code | Model to use for planning; on another engine, that engine's own    |
 | `cwd`     | `process.cwd()`       | Project directory to explore                                       |
 | `timeout` | 1,800,000 ms (30 min) | Maximum planning time                                              |
 | `forum`   | on (`{}`)             | The run's forum; `false` turns it off, an object is a forum config |

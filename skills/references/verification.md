@@ -212,7 +212,9 @@ Each round's fixer is a session in the checks' directory, given every failing re
 check and its output, framed as data, with a 20-minute turn. It runs as the verifier
 node's `fixer` says (engine, model, permissions, sandbox; `solve` gives it the
 implementer's), otherwise on the default engine with `bypassPermissions`. Its cost
-counts toward the run's. The verifier's node timeout includes the fix turns.
+counts toward the run's: under the run's `maxBudgetUsd` each fixer session is capped at what is left
+of it, and no further round starts once it is spent (the verdict is then the last run of the checks).
+The verifier's node timeout includes the fix turns.
 Fix-on-red runs only inside a workflow's verifier node: `verify_run` runs the checks
 once and ignores the field.
 
