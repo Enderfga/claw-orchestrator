@@ -11,11 +11,14 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           registry-url: 'https://registry.npmjs.org'
+          # No dependency cache in a publishing job: a poisoned cache would run
+          # code beside the OIDC token (setup-node's own advice for publishing).
+          package-manager-cache: false
       # Trusted publishing (OIDC) needs npm >= 11.5.1; node 22 ships npm 10.x.
       # Pinned to the 11.x line: `npm@latest` bit us on 2026-07-10 when npm
       # 12.0.0 shipped — the in-place major upgrade left libnpmpublish without
