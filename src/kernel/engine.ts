@@ -854,7 +854,7 @@ function configuredEngines(): EngineDefaults {
         return session as GoalEngine;
       }
       throw new Error(
-        `A goal cannot run on the default engine ${session}: give the goal an engine (--claude, --codex, --agy, --grok, --opencode, --acp <preset> or --a2a <agent>)`,
+        `A goal cannot run on the default engine ${session}: give the goal an engine (--claude, --codex, --agy, --grok, --cursor, --opencode, --acp <preset> or --a2a <agent>)`,
       );
     },
   };

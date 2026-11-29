@@ -231,10 +231,10 @@ What `session/cancel` does depends on the mode:
 
 A cancel with **nothing in flight does nothing**.
 
-The session layer has **no mid-turn cancel** — `stopSession()` is the only lever and
-it destroys the session rather than pausing the turn. So in `single` mode the ACP
-turn returns promptly while the engine subprocess may take a moment longer to die, and any
-partial work in that turn is lost.
+In `single` mode the adapter cancels by stopping the underlying session (`stopSession()`)
+and starting it again, not with `session_interrupt`: the engine process is destroyed
+rather than the turn stopped in place. So the ACP turn returns promptly while the engine
+subprocess may take a moment longer to die, and any partial work in that turn is lost.
 
 ## Use from `dsh`
 

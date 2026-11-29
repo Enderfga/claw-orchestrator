@@ -304,8 +304,8 @@ export interface AutoloopNode extends NodeBase {
 
 /**
  * A `/goal`: one thread working on one objective, turn after turn on its own,
- * until the goal leaves `active`. A Codex `codex-app` thread by default, or a
- * Claude Code session with `engine: 'claude'`.
+ * until the goal leaves `active`: a Codex `codex-app` thread, a Claude Code
+ * session, or a conversation on another goal engine (`GoalNode.engine`).
  *
  * The thread id is checkpointed on the node, so a resumed run reattaches the
  * same thread rather than starting the objective over. A revisit after a red
@@ -332,9 +332,10 @@ export interface GoalNode extends NodeBase {
   objective: string;
   /**
    * Who runs the goal: Codex (`codex`, a `codex-app` thread) or Claude Code run
-   * the goal loop themselves; on `agy`, `grok`, `opencode` and `acp` clawo runs
-   * it turn by turn (`TurnGoalSession`). Omitted, the configured default engine,
-   * fixed when the run starts.
+   * the goal loop themselves; on `agy`, `grok`, `cursor`, `opencode`, `acp` and
+   * `a2a` clawo runs it turn by turn (`TurnGoalSession`), unless `nativeGoal` runs
+   * the engine's own. Omitted, the configured default engine, fixed when the run
+   * starts.
    */
   engine?: GoalEngine;
   /** The ACP agent preset, for `engine: 'acp'`. */

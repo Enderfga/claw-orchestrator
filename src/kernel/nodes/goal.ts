@@ -1,7 +1,7 @@
 /**
  * `goal` node — a `/goal` run on one thread: a Codex `codex-app` thread, a
  * Claude Code session (`engine: 'claude'`), or a conversation on another engine
- * (`agy`, `grok`, `cursor`, `opencode`, `acp`), where `TurnGoalSession` runs the
+ * (`agy`, `grok`, `cursor`, `opencode`, `acp`, `a2a`), where `TurnGoalSession` runs the
  * loop turn by turn unless `nativeGoal` asks for the engine's own.
  *
  * Codex's app-server runs a goal itself: `thread/goal/set` starts its turn loop,
