@@ -135,6 +135,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A goal on Claude Code with `sandboxMode: 'read-only'` (a goal node, a fan-out goal agent, or a goal whose
   `fallbackEngines` include Claude Code) fails at start. Its loop runs with permissions bypassed, so the setting was
   not applied.
+- `examples/promo-video/` is now `examples/verification-demo/`: the record of one bug run on five engines and how to
+  re-run it. The film and its sources are gone from the repository, and the README leads with a new picture.
 
 ### Fixed
 

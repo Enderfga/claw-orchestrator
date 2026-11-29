@@ -1,5 +1,5 @@
-// Turns the recorded runs into data/runs.js for the composition.
-// Every number and verdict on screen comes from here; nothing is typed by hand.
+// Turns the recorded runs into data/runs.js, the record of the demo.
+// Every number and verdict in it comes from the runs; nothing is typed by hand.
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -69,7 +69,7 @@ const tally = {
   errored: runs.filter((r) => r.verdict === 'errored').length,
 };
 
-// The refuted run the film quotes: the agent's own closing claim, and the runtime's evidence.
+// The refuted run the record quotes: the agent's own closing claim, and the runtime's evidence.
 const quoted = JSON.parse(readFileSync(join(DEMO, 'json/hero/agy-2.json'), 'utf8'));
 const evidence = JSON.parse(readFileSync(join(DEMO, 'json/agy-2-evidence.json'), 'utf8'));
 const claim = (quoted.nodes.implement.output || '').match(/All tests now pass[^\n]*/)?.[0];

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Creates the one-bug repo the film runs against. usage: make_repo.sh <dir>
+# Creates the one-bug repo the runs are made against. usage: make_repo.sh <dir>
 set -e
 rm -rf "$1"; mkdir -p "$1/test"; cd "$1"; git init -q
 cat > price.js <<'X'
