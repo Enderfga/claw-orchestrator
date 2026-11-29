@@ -86,7 +86,7 @@ import {
   unknownCodexCommand,
   type CodexSkill,
 } from './codex-commands.js';
-import { codexSessionsRoot, findCodexRollout, reviewRolloutUsage } from './codex-rollout.js';
+import { codexSessionsRoot, findCodexRollout, reviewRolloutUsage, rolloutTotals } from './codex-rollout.js';
 
 // ─── Hand-translated protocol types (subset we use) ────────────────────────
 //
@@ -369,6 +369,12 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
 
   /** Each thread's cumulative usage as it last reported it: this thread and its sub-agents'. */
   private _threadUsage = new Map<string, UsageTotals>();
+  /**
+   * What a thread had already used when this session took it up (a resumed thread,
+   * or the source a fork carries on from): not this session's spend, so its first
+   * report is counted from here.
+   */
+  private _priorUsage = new Map<string, UsageTotals>();
   /** Usage no `thread/tokenUsage/updated` reports: side questions, reviewers. */
   private _extraUsage: UsageTotals = { ...ZERO_USAGE };
   /** Spend so far, priced as it was reported: a per-send model is billed at that model. */
@@ -612,6 +618,20 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     }
     if (!this.threadId) {
       throw new Error('codex app-server did not return a thread id from thread/start');
+    }
+    // A resumed thread, or a fork, reports its cumulative usage, the turns before this
+    // session included: the thread's total as its rollout last recorded it is the baseline.
+    if (!started && resumeId) {
+      try {
+        const file = findCodexRollout(resumeId);
+        const prior = file ? rolloutTotals(file) : undefined;
+        if (prior) {
+          this._threadUsage.set(this.threadId, prior);
+          this._priorUsage.set(this.threadId, prior);
+        }
+      } catch {
+        // Best effort: an unreadable rollout leaves the first report counted whole.
+      }
     }
     if (typeof threadResp.model === 'string' && threadResp.model) this._reportedModel = threadResp.model;
     if (typeof threadResp.thread?.path === 'string' && threadResp.thread.path)
@@ -1465,10 +1485,11 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     let input = this._extraUsage.input;
     let cached = this._extraUsage.cached;
     let output = this._extraUsage.output;
-    for (const u of this._threadUsage.values()) {
-      input += u.input;
-      cached += u.cached;
-      output += u.output;
+    for (const [thread, u] of this._threadUsage) {
+      const prior = this._priorUsage.get(thread) ?? ZERO_USAGE;
+      input += Math.max(0, u.input - prior.input);
+      cached += Math.max(0, u.cached - prior.cached);
+      output += Math.max(0, u.output - prior.output);
     }
     this._stats.tokensIn = input;
     this._stats.cachedTokens = cached;

@@ -530,6 +530,67 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
     expect(resume?.params).toMatchObject({ threadId: 't-prev', excludeTurns: true });
   });
 
+  it('counts only what a resumed thread spends from now on, not the turns it already had', async () => {
+    // The thread's rollout records 100,000 input tokens from before this session.
+    const home = fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'clawo-codex-home-'));
+    const dir = path.join(home, 'sessions', '2026', '11', '29');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'rollout-2026-11-29T10-00-00-t-prev.jsonl'),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 100_000, cached_input_tokens: 60_000, output_tokens: 4_000 },
+          },
+        },
+      }) + '\n',
+    );
+    const savedHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = home;
+    try {
+      const proc = createMockProc((msg) => {
+        if (msg.method === 'initialize') return {};
+        if (msg.method === 'thread/resume') return { thread: { id: 't-prev' } };
+        return {};
+      });
+      mockSpawn.mockReturnValue(proc);
+      const session = new PersistentCodexAppServerSession({
+        name: 't',
+        cwd: '/tmp',
+        engine: 'codex-app',
+        model: 'gpt-5.5',
+        resumeSessionId: 't-prev',
+      });
+      await session.start();
+      // The first report after the resume: the thread's total, this turn's 3,000 tokens on top.
+      proc.stdout.push(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'thread/tokenUsage/updated',
+          params: {
+            threadId: 't-prev',
+            turnId: 'turn9',
+            tokenUsage: {
+              total: { inputTokens: 103_000, cachedInputTokens: 61_000, outputTokens: 4_200, reasoningOutputTokens: 0 },
+              last: { inputTokens: 3_000, cachedInputTokens: 1_000, outputTokens: 200, reasoningOutputTokens: 0 },
+            },
+          },
+        }) + '\n',
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      const stats = session.getStats();
+      expect(stats.tokensIn).toBe(3_000);
+      expect(stats.cachedTokens).toBe(1_000);
+      expect(stats.tokensOut).toBe(200);
+    } finally {
+      if (savedHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = savedHome;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('falls back to thread/start when thread/resume fails (stale id)', async () => {
     const proc = createMockProc((msg) => {
       if (msg.method === 'initialize') return {};
