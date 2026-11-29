@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.0.3] - 2026-11-30
+
+### Fixed
+
+- `workflow_cancel` ends a run no process holds: one a shutdown suspended, or one left by a process that ended
+  without stopping it. Cancel reached only runs live in the process it was called on, so such a run returned
+  `cancelled: false` and stayed non-terminal for good. The run is now claimed, its interrupted nodes and the run are
+  marked `cancelled` without running anything, and the claim is handed back; a run another live process holds is
+  still cancelled only there.
+- A run whose lease names a process that is gone reports `execution: suspended` in `workflow_status` and
+  `detached: true` in `workflow_list` (`running*` in `clawo workflow list`), not `running`.
+- A cancelled run's cost includes what a goal node had checkpointed but never reported, because the node never
+  returned.
+- A run in a worktree of its own that ends after its worktree was removed by hand records the commit its branch
+  holds, not the commit it started from.
+
 ## [8.0.2] - 2026-11-30
 
 ### Fixed
