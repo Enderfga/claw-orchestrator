@@ -36,7 +36,14 @@
 
 import { randomUUID } from 'node:crypto';
 import { SESSION_EVENT } from '../../constants.js';
-import type { NodeContext, NodeResult, SteerEntry } from '../engine.js';
+import {
+  READ_ONLY_CLAUDE_GOAL,
+  goalFallbackEngines,
+  goalSessionEngine,
+  type NodeContext,
+  type NodeResult,
+  type SteerEntry,
+} from '../engine.js';
 import type { GoalNode, NodeSpec } from '../types.js';
 import type { EngineType } from '../../types.js';
 import { goalRepairBrief, interruptedNotice, steerEndInBrief } from './agent.js';
@@ -52,7 +59,6 @@ import {
   type ForumDeliveryVia,
 } from '../forum.js';
 import { openAsksNote, type OpenAsk } from '../handover.js';
-import { sessionDefaults } from '../../clawo-config.js';
 import {
   fallbackLabel,
   goalCarryOver,
@@ -209,27 +215,31 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   if (!manager?.goalSession && !manager?.codexGoalSession) {
     return { ok: false, error: 'goal node requires a session manager' };
   }
-  const goalEngine = (e: string | undefined): EngineType =>
-    !e || e === 'codex' || e === 'codex-app' ? 'codex-app' : (e as EngineType);
   // The goal's engines: its own, then those it goes on on when one hits a usage
   // limit (`fallbackEngines`, else the defaults file's for its engine).
+  const given = goalFallbackEngines(spec.engine, spec.fallbackEngines);
   let fallbacks: FallbackTarget[];
   try {
-    fallbacks = normalizeFallbackEngines(
-      spec.fallbackEngines ?? sessionDefaults(goalEngine(spec.engine)).fields.fallbackEngines,
-    );
+    fallbacks = normalizeFallbackEngines(given.fallbacks);
   } catch (err) {
     return { ok: false, error: `goal node '${spec.id}': ${(err as Error).message}` };
   }
   const own: FallbackTarget = {
-    engine: goalEngine(spec.engine),
+    engine: goalSessionEngine(spec.engine),
     ...(spec.model ? { model: spec.model } : {}),
     ...(spec.acpAgent ? { acpAgent: spec.acpAgent } : {}),
   };
   const ring: FallbackTarget[] = [own];
   for (const t of fallbacks) {
-    const target = { ...t, engine: goalEngine(t.engine) };
+    const target = { ...t, engine: goalSessionEngine(t.engine) };
     if (!ring.some((r) => fallbackLabel(r) === fallbackLabel(target))) ring.push(target);
+  }
+  // Refused at start too (`validateSpec`), but the defaults file can change
+  // between the start, a usage limit and a resume, and a Claude Code goal runs
+  // with permissions bypassed.
+  if (spec.sandboxMode === 'read-only' && ring.some((t) => t.engine === 'claude')) {
+    const where = ring[0].engine === 'claude' ? '' : `; the fallbackEngines are ${given.source ?? "the goal's own"}`;
+    return { ok: false, error: `goal node '${spec.id}': ${READ_ONLY_CLAUDE_GOAL}${where}` };
   }
   const prior = ctx.record.nodes[spec.id]?.data as GoalNodeData | undefined;
   let at = prior?.fallback !== undefined && prior.fallback < ring.length ? prior.fallback : 0;

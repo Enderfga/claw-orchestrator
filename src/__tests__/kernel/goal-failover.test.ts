@@ -375,6 +375,72 @@ describe('a goal that moves to another engine, after a crash', () => {
   });
 });
 
+describe("a read-only goal whose fallbackEngines are the defaults file's", () => {
+  const savedConfig = process.env.CLAWO_CONFIG;
+  beforeEach(() => {
+    process.env.CLAWO_CONFIG = path.join(tmp, 'config.json');
+  });
+  afterEach(() => {
+    if (savedConfig === undefined) delete process.env.CLAWO_CONFIG;
+    else process.env.CLAWO_CONFIG = savedConfig;
+  });
+  const writeDefaults = (config: Record<string, unknown>) =>
+    fs.writeFileSync(process.env.CLAWO_CONFIG!, JSON.stringify(config));
+  const fanoutGoal = (agent: Record<string, unknown>): WorkflowSpec => ({
+    name: 'ro-fan',
+    cwd: tmp,
+    nodes: [{ id: 'fan', kind: 'fanout', prompt: 'p', agents: [{ name: 'a', objective: 'o', ...agent }] } as never],
+  });
+
+  it('is refused at start when they name Claude Code, as its own list naming it is', async () => {
+    writeDefaults({ engines: { grok: { fallbackEngines: ['claude'] } } });
+    const readOnly = oneGoal({ sandboxMode: 'read-only' });
+    expect(() => validateSpec(readOnly)).toThrow(/read-only' is not supported on a Claude Code goal.*defaults file/);
+    const m = fakeManager({});
+    await expect(kernelWith(m).start(readOnly)).rejects.toThrow(/Claude Code goal/);
+    expect(m.starts).toEqual([]);
+    // The general defaults count too, and so does a fan-out agent that runs a goal.
+    writeDefaults({ defaults: { fallbackEngines: ['agy', 'claude'] } });
+    expect(() => validateSpec(readOnly)).toThrow(/Claude Code goal/);
+    expect(() => validateSpec(fanoutGoal({ engine: 'grok', sandboxMode: 'read-only' }))).toThrow(
+      /agent 'a' runs a goal, and sandboxMode 'read-only' is not supported on a Claude Code goal/,
+    );
+    // The goal's own list replaces the defaults file's; a goal that writes may go on on Claude Code.
+    expect(() => validateSpec(oneGoal({ sandboxMode: 'read-only', fallbackEngines: ['agy'] }))).not.toThrow();
+    expect(() =>
+      validateSpec(fanoutGoal({ engine: 'grok', sandboxMode: 'read-only', fallbackEngines: ['agy'] })),
+    ).not.toThrow();
+    expect(() => validateSpec(oneGoal())).not.toThrow();
+  });
+
+  it('never opens Claude Code when the defaults file names it after the start', async () => {
+    // Started with no defaults file; grok's first turn never ends, and the process dies during it.
+    const m = fakeManager({});
+    const kernel = kernelWith({
+      ...m,
+      async startSession(config: Record<string, unknown>) {
+        const r = await m.startSession(config);
+        m.hosts.get(String(config.name))!.send = () => new Promise(() => undefined);
+        return r;
+      },
+    });
+    const run = await kernel.start(oneGoal({ sandboxMode: 'read-only', capacityRetry: { max: 3, backoffMs: 5 } }));
+    for (let i = 0; i < 400 && m.starts.length === 0; i++) await new Promise((r) => setTimeout(r, 5));
+    expect(m.starts.map((s) => s.engine)).toEqual(['grok']);
+    await kernel.shutdown();
+
+    // The defaults file now sends grok's sessions on to Claude Code, and grok is at its limit.
+    writeDefaults({ engines: { grok: { fallbackEngines: ['claude'] } } });
+    const m2 = fakeManager({ grok: [[new Error(GROK_LIMIT)]], claude: [['GOAL COMPLETE']] });
+    const kernel2 = kernelWith(m2);
+    await kernel2.resume(run.runId);
+    const done = await kernel2.wait(run.runId);
+    expect(m2.starts.map((s) => s.engine)).not.toContain('claude');
+    expect(done!.nodes.goal.state).toBe('failed');
+    expect(done!.nodes.goal.error).toMatch(/read-only' is not supported on a Claude Code goal/);
+  });
+});
+
 describe('the nodes that start sessions', () => {
   it('give an agent, a fan-out agent and a fan-out goal agent the fallbackEngines their spec names', async () => {
     const m = fakeManager({ grok: [['GOAL COMPLETE']] });

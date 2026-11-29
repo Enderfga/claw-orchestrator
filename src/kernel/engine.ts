@@ -51,7 +51,7 @@ import { EventEmitter } from 'node:events';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { defaultEngine } from '../clawo-config.js';
+import { configPath, defaultEngine, sessionDefaults } from '../clawo-config.js';
 import { normalizeFallbackEngines } from '../failover.js';
 import { sanitizeCwd } from '../validation.js';
 import type { EngineType } from '../types.js';
@@ -688,6 +688,9 @@ function goalFallbackProblem(fallbacks: unknown, disallowedTools: unknown): stri
  * bypassed, and Claude Code's read-only mode, plan mode, holds a loop at its
  * first plan, so `sandboxMode: 'read-only'` there would be dropped.
  */
+export const READ_ONLY_CLAUDE_GOAL =
+  "sandboxMode 'read-only' is not supported on a Claude Code goal, which runs with permissions bypassed; put the boundary in launcher, or run the goal on another engine";
+
 function goalReadOnlyProblem(engine: unknown, fallbacks: unknown, sandboxMode: unknown): string | undefined {
   if (sandboxMode !== 'read-only') return undefined;
   let targets: string[] = [];
@@ -696,10 +699,41 @@ function goalReadOnlyProblem(engine: unknown, fallbacks: unknown, sandboxMode: u
   } catch {
     // Reported by goalFallbackProblem.
   }
-  if (engine === 'claude' || targets.includes('claude')) {
-    return "sandboxMode 'read-only' is not supported on a Claude Code goal, which runs with permissions bypassed; put the boundary in launcher, or run the goal on another engine";
-  }
-  return undefined;
+  return engine === 'claude' || targets.includes('claude') ? READ_ONLY_CLAUDE_GOAL : undefined;
+}
+
+/** The session engine a goal on `engine` runs on: a Codex goal is a `codex-app` thread. */
+export function goalSessionEngine(engine: unknown): EngineType {
+  return !engine || engine === 'codex' || engine === 'codex-app' ? 'codex-app' : (engine as EngineType);
+}
+
+/**
+ * The `fallbackEngines` a goal runs with: its own, else the defaults file's for
+ * its engine. `executeGoalNode` builds its engines from this list, so it is the
+ * list `validateSpec` checks. `source` names the defaults file when the list is its.
+ */
+export function goalFallbackEngines(engine: unknown, own: unknown): { fallbacks: unknown; source?: string } {
+  if (own !== undefined) return { fallbacks: own };
+  const session = goalSessionEngine(engine);
+  const fallbacks = sessionDefaults(session).fields.fallbackEngines;
+  return fallbacks === undefined
+    ? { fallbacks }
+    : { fallbacks, source: `the defaults file's fallbackEngines for engine '${session}' (${configPath()})` };
+}
+
+/** What is wrong with a goal's engines: its own under its sandbox, then the fallbacks it runs with. */
+function goalEnginesProblem(
+  engine: unknown,
+  own: unknown,
+  disallowedTools: unknown,
+  sandboxMode: unknown,
+): string | undefined {
+  const onItsEngine = goalReadOnlyProblem(engine, undefined, sandboxMode);
+  if (onItsEngine) return onItsEngine;
+  const { fallbacks, source } = goalFallbackEngines(engine, own);
+  const problem =
+    goalFallbackProblem(fallbacks, disallowedTools) ?? goalReadOnlyProblem(undefined, fallbacks, sandboxMode);
+  return problem && source ? `${problem}; the fallbackEngines are ${source}` : problem;
 }
 
 export function validateSpec(spec: WorkflowSpec): void {
@@ -738,9 +772,7 @@ export function validateSpec(spec: WorkflowSpec): void {
       if (problem) throw new Error(`Node '${node.id}': ${problem}`);
     }
     if (node.kind === 'goal') {
-      const problem =
-        goalFallbackProblem(node.fallbackEngines, node.disallowedTools) ??
-        goalReadOnlyProblem(node.engine, node.fallbackEngines, node.sandboxMode);
+      const problem = goalEnginesProblem(node.engine, node.fallbackEngines, node.disallowedTools, node.sandboxMode);
       if (problem) throw new Error(`Node '${node.id}': ${problem}`);
     }
     if (node.kind === 'fanout') {
@@ -749,10 +781,11 @@ export function validateSpec(spec: WorkflowSpec): void {
         if (typeof a.objective !== 'string' || !a.objective.trim()) {
           throw new Error(`Node '${node.id}': agent '${a.name}' has an empty objective`);
         }
+        // An empty list is not handed to the agent's goal run (`runGoalAgent`), which then runs the defaults file's.
+        const own = Array.isArray(a.fallbackEngines) && a.fallbackEngines.length === 0 ? undefined : a.fallbackEngines;
         const problem =
           goalEngineProblem(a.engine, a.acpAgent, a.a2aAgent) ??
-          goalFallbackProblem(a.fallbackEngines, undefined) ??
-          goalReadOnlyProblem(a.engine, a.fallbackEngines, a.sandboxMode);
+          goalEnginesProblem(a.engine, own, undefined, a.sandboxMode);
         if (problem) throw new Error(`Node '${node.id}': agent '${a.name}' runs a goal, and ${problem}`);
       }
       if (goals.length > 0 && node.synthesize) {
