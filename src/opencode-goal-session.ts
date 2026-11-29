@@ -188,8 +188,10 @@ export class OpencodeGoalSession extends EventEmitter implements GoalSession {
           timeUsedSeconds: this._seconds(),
         };
       }
+      // The budget counts from when the objective was set, across resumes; a
+      // reopened conversation counts from its start and gets the budget back here.
+      if (p.tokenBudget !== undefined) this._goal = { ...this._goal, tokenBudget: p.tokenBudget };
       this._budgetSpent = false;
-      this._budgetFrom = this._tokensUsed();
       this._setStatus('active');
       if (!this._turnActive) {
         // The plugin's own goal resumes; one it no longer holds (a new server keeps none) is set again.

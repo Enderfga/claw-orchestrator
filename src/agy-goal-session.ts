@@ -220,6 +220,8 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
           timeUsedSeconds: this._seconds(),
         };
       }
+      // A reopened conversation's budget, handed back by the node; it counts from the conversation's start.
+      if (p.tokenBudget !== undefined) this._goal = { ...this._goal, tokenBudget: p.tokenBudget };
       // `_unmarked` carries over: a loop that keeps ending without a marker is not fixed by resuming it.
       this._setStatus('active');
       if (!this._turnActive) this._start(this._resumePrompt(), true);

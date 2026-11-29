@@ -95,6 +95,65 @@ describe('the verifier fixer', () => {
     expect(done!.costUsd).toBeCloseTo(0.75);
   });
 
+  it("stops fixing once the run's spend cap is spent, and gives each fixer what is left of it", async () => {
+    const work = path.join(tmp, 'work');
+    fs.mkdirSync(work);
+    // Every turn costs $1.00, on the session that ran it.
+    const sessions = new Map<string, { config: Record<string, unknown>; turns: number }>();
+    const manager = {
+      async startSession(config: Record<string, unknown>) {
+        sessions.set(String(config.name), { config, turns: 0 });
+        return { name: config.name } as never;
+      },
+      async sendMessage(name: string) {
+        sessions.get(name)!.turns++;
+        return { output: 'tried', events: [] } as never;
+      },
+      async stopSession() {},
+      getStatus(name: string) {
+        const turns = sessions.get(name)?.turns ?? 0;
+        return { stats: { turns, turnsSucceeded: turns, costUsd: turns } } as never;
+      },
+    };
+    const fixers = () => [...sessions.entries()].filter(([name]) => name.includes('-fix-')).map(([, s]) => s.config);
+    const kernel = registerDefaultExecutors(new RunKernel({ manager: manager as never, nodeTimeoutMs: 20_000 }));
+    const red = { fixOnFailureRounds: 3, checks: [{ id: 'build', spec: { type: 'file', path: 'dist/out.js' } }] };
+
+    const capped = await kernel.wait(
+      (
+        await kernel.start({
+          name: 'fix-capped',
+          cwd: work,
+          maxBudgetUsd: 1.5,
+          nodes: [{ id: 'verify', kind: 'verifier', contract: red } as never],
+        })
+      ).runId,
+    );
+    // The first round spends $1.00 of $1.50; the second gets the $0.50 left; nothing is left for a third.
+    expect(fixers().map((c) => c.maxBudgetUsd)).toEqual([1.5, 0.5]);
+    expect(capped!.nodes.verify.data).toMatchObject({ rounds: 2 });
+    expect(capped!.costUsd).toBeCloseTo(2);
+
+    // A run that spent its cap before the verifier: the checks run, and no fixer does.
+    sessions.clear();
+    const spent = await kernel.wait(
+      (
+        await kernel.start({
+          name: 'fix-spent',
+          cwd: work,
+          maxBudgetUsd: 0.5,
+          nodes: [
+            { id: 'impl', kind: 'agent', engine: 'claude', prompt: 'p', next: 'verify' },
+            { id: 'verify', kind: 'verifier', contract: red } as never,
+          ],
+        })
+      ).runId,
+    );
+    expect(spent!.nodes.verify.state).toBe('failed');
+    expect(spent!.nodes.verify.data).toMatchObject({ rounds: 0, checks: 1 });
+    expect(fixers()).toEqual([]);
+  });
+
   it("is given the implementer's binding in solve, and the verifier a budget for its checks", () => {
     const spec = solveWorkflow({
       task: 't',

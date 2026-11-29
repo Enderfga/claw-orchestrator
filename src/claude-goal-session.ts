@@ -235,6 +235,8 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
     } else if (p.status === 'active') {
       await this._settling;
       if (!this._goal) throw new Error('no goal to resume: set an objective first');
+      // A reopened thread's budget, handed back by the node; it counts from the thread's start.
+      if (p.tokenBudget !== undefined) this._goal = { ...this._goal, tokenBudget: p.tokenBudget };
       this._setStatus('active');
       if (!this._turnActive) {
         // A failed turn or a restart may have cost the CLI its goal: set it again rather than chat.
@@ -271,7 +273,8 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
             tokensUsed: 0,
             timeUsedSeconds: 0,
           };
-      this._budgetFrom = this._budgetFrom || this._tokensUsed();
+      // The budget's start stays where the objective was set (a reopened thread's start): a fresh
+      // window here would give a goal its whole budget again with every pause and every reopen.
     } else if (probe && !probe.active) {
       // Gone, but not seen to be met (that is `_settle`'s call): met, or dropped by a failed turn.
       // Paused, so resuming re-arms it; a goal already met then ends in one turn.

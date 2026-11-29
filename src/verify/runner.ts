@@ -48,7 +48,8 @@ export interface FixerArgs {
   failures: Array<{ id: string; detail: string; tail: string }>;
 }
 
-export type FixerSpawner = (args: FixerArgs) => Promise<void>;
+/** `false`: no fixer ran (the run's budget is spent, say), so the rounds stop with the checks as they are. */
+export type FixerSpawner = (args: FixerArgs) => Promise<void | false>;
 
 export interface VerifyContext {
   cwd: string;
@@ -478,12 +479,14 @@ export async function runContract(
     const failed = failures[0];
     rounds++;
     ctx.logger?.info?.(`[verify] round ${rounds}/${maxRounds} — fixing: ${failed?.detail ?? 'unknown'}`);
-    await spawnFixer!({
+    const fixed = await spawnFixer!({
       cwd: ctx.cwd,
       failingCheck: failed?.detail ?? 'unknown',
       tail: failed?.tail ?? '',
       round: rounds,
       failures: failures.map((r) => ({ id: r.id, detail: r.detail, tail: r.tail ?? '' })),
     });
+    // No fixer ran, so nothing changed for the checks to judge again.
+    if (fixed === false) return { results, passed: false, rounds: rounds - 1 };
   }
 }

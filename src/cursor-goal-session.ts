@@ -204,6 +204,8 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
           timeUsedSeconds: this._seconds(),
         };
       }
+      // A reopened chat's budget, handed back by the node; it counts from the chat's start.
+      if (p.tokenBudget !== undefined) this._goal = { ...this._goal, tokenBudget: p.tokenBudget };
       this._setStatus('active');
       this._undeclared = 0;
       if (!this._running) this._launch(this._continuation());
