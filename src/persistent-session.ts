@@ -559,8 +559,12 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     if (this.options.maxBudgetUsd) args.push('--max-budget-usd', String(this.options.maxBudgetUsd));
     if (this.options.autoCompactWindow != null) args.push('--autocompact', String(this.options.autoCompactWindow));
 
-    // Permissions
-    if (this.options.dangerouslySkipPermissions) args.push('--dangerously-skip-permissions');
+    // Permissions. Never beside plan mode: Claude Code resolves the flag to
+    // bypassPermissions ahead of --permission-mode (2.1.332), so a read-only
+    // session would run with every permission bypassed.
+    if (this.options.dangerouslySkipPermissions && this._permissionMode !== 'plan') {
+      args.push('--dangerously-skip-permissions');
+    }
 
     // Agents
     if (this.options.agents) {

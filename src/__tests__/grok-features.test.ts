@@ -441,6 +441,16 @@ describe('PersistentGrokSession — per-send model and plan', () => {
     expect(procs[1].args).toContain('--always-approve');
   });
 
+  // grok keeps always-approve armed under plan mode: plan mode blocks the edit
+  // tools, while a shell command still runs unasked and can write.
+  it('runs a plan-mode session without auto-approval', async () => {
+    const s = await started({ permissionMode: 'plan', dangerouslySkipPermissions: true });
+    const procs = script((_a, p) => finish(p, modelTurn('plan')));
+    await s.send('look around', { waitForComplete: true });
+    expect(procs[0].args[procs[0].args.indexOf('--permission-mode') + 1]).toBe('plan');
+    expect(procs[0].args).not.toContain('--always-approve');
+  });
+
   it('switches the model in place', async () => {
     const s = await started({ model: 'grok-4.7' });
     expect(await s.setModelLive('grok-4.6')).toBe(true);
