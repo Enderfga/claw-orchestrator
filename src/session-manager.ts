@@ -4652,6 +4652,9 @@ export class SessionManager {
         };
         state.current = next;
         pushRecord(state, record);
+        // The new engine's entry was saved before `current` moved: save it again now, with
+        // the engine the session started on, so a re-sent turn that fails still resumes the ring.
+        if (!managed.skipPersistence) this._persistSession(name, managed);
         ctx.moves.records.push(record);
         managed.pendingHandoff = carried;
         this.logger.info(

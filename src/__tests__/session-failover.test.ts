@@ -398,6 +398,18 @@ describe('a session with fallbackEngines', () => {
     expect((mgr as any).sessions.get('s').failover.current).toBe(0);
   });
 
+  it('records the engine it started on as soon as it moves, before the re-sent turn ends', async () => {
+    await start({ fallbackEngines: ['codex:gpt-5.5'] });
+    behaviour.grok = () => ({ throw: GROK_LIMIT });
+    // The re-sent turn fails on codex, and not on a limit: the move is still the registry's.
+    behaviour.codex = () => ({ throw: 'connection reset by peer' });
+    await expect(mgr.sendMessage('s', 'q')).rejects.toThrow('connection reset by peer');
+    expect(mgr.listPersistedSessions().find((p) => p.name === 's')).toMatchObject({
+      engine: 'codex',
+      failoverPrimary: 'grok:grok-4.7',
+    });
+  });
+
   it('stays read-only and keeps its reply schema on the engine it moves to', async () => {
     await start({
       engine: 'claude',
