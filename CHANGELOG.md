@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.0.1] - 2026-11-29
+
+### Fixed
+
+- A session's spend cap holds across a restart of its engine: a new tool list (`session_update_tools`) or a model
+  its engine switches to only by restarting (`session_switch_model`) keeps the session's spend, turns, tokens,
+  conversation record and fallback state, where before the session started again from zero.
+- A codex-app session that resumes or forks a thread counts only what the thread spends from then on. Its first
+  usage report included every turn the thread had before, in its spend, its spend cap and its first ledger row.
+- The cost a session reports (`/session/cost`, an ACP client's usage) includes the engines it moved away from
+  at a usage limit and the side questions clawo answered for it, as its status and its spend cap already did.
+- A session that moves to another engine at a usage limit records the engine it started on at once, so a re-sent
+  turn that fails on the new engine still lets the session come back to the first one when it is resumed.
+- `ultraplan_start` plans on the default engine in a read-only sandbox where the engine has one. On Codex and
+  OpenCode, which take no plan mode, the planner could write to the project, and it was handed the `opus` model on
+  engines that do not run it.
+- A session that reads only leaves `dangerouslySkipPermissions` behind when it moves to another engine at a usage
+  limit or is handed off.
+- A delegating planner's `fallbackEngines` are checked at start as the planner would run on each engine, so one
+  that cannot take the delegation tools in its read-only mode (Cursor, OpenCode) is refused at start rather than
+  at the usage limit that would have moved it there.
+
 ## [8.0.0] - 2026-11-29
 
 ### Added
