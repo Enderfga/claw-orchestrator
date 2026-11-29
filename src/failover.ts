@@ -307,8 +307,11 @@ export function failoverConfig(config: SessionConfig, target: FallbackTarget): P
   };
   // A session that reads only reads on the engine it moves to too: its read-only way
   // (plan mode, say) may be one the new engine lacks.
+  // Skipping permission checks is a writer's setting, and would undo it on an engine
+  // where read-only and approval run on the same switch.
   if (!turnWritesWorkspace(config)) {
     delete kept.sandboxMode;
+    delete kept.dangerouslySkipPermissions;
     Object.assign(kept, readOnlyOn(target.engine));
   }
   for (const k of Object.keys(kept) as (keyof SessionConfig)[]) {

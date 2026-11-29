@@ -366,10 +366,19 @@ describe('handoffSession', () => {
   });
 
   it('keeps a session that reads only reading on the engine it hands off to', async () => {
-    await manager.startSession({ name: 'ro', cwd: FAKE_HOME, engine: 'claude', model: 'opus', permissionMode: 'plan' });
+    await manager.startSession({
+      name: 'ro',
+      cwd: FAKE_HOME,
+      engine: 'claude',
+      model: 'opus',
+      permissionMode: 'plan',
+      dangerouslySkipPermissions: true,
+    });
     await manager.sendMessage('ro', 'look around');
     await manager.handoffSession('ro', { engine: 'codex' });
     expect(configs.get('ro-codex')).toMatchObject({ engine: 'codex', sandboxMode: 'read-only' });
+    // Skipping permission checks is a writer's setting: it does not cross with a session that reads only.
+    expect(configs.get('ro-codex')!.dangerouslySkipPermissions).toBeUndefined();
     await manager.handoffSession('ro', { engine: 'acp', acpAgent: 'kimi-code', newName: 'ro-acp' });
     expect(configs.get('ro-acp')).toMatchObject({ engine: 'acp', permissionMode: 'plan' });
     expect(configs.get('ro-acp')!.sandboxMode).toBeUndefined();

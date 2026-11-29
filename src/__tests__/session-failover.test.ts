@@ -415,12 +415,14 @@ describe('a session with fallbackEngines', () => {
       engine: 'claude',
       model: 'opus',
       permissionMode: 'plan',
+      dangerouslySkipPermissions: true,
       jsonSchema: '{"type":"object"}',
       noSessionPersistence: true,
     });
     behaviour.claude = () => ({ refuse: "You've hit your weekly limit" });
     await mgr.sendMessage('s', 'q');
     expect(on('s', 'codex').config).toMatchObject({ sandboxMode: 'read-only', jsonSchema: '{"type":"object"}' });
+    expect(on('s', 'codex').config.dangerouslySkipPermissions).toBeUndefined();
   });
 
   it('holds the workspace for a re-sent turn the engine moved to writes in', async () => {

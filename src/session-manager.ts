@@ -3017,9 +3017,11 @@ export class SessionManager {
       mcpServers: source.config.mcpServers,
       fallbackEngines: source.config.fallbackEngines,
     };
-    // A session that reads only reads on the engine it hands off to too, whatever way its own engine had.
+    // A session that reads only reads on the engine it hands off to too, whatever way its own
+    // engine had; skipping permission checks is a writer's setting and stays behind.
     if (readsOnly(source.config)) {
       delete inherited.sandboxMode;
+      delete inherited.dangerouslySkipPermissions;
       Object.assign(inherited, readOnlyOn(opts.engine));
     }
     for (const k of Object.keys(inherited) as (keyof SessionConfig)[]) {
