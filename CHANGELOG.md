@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.0.2] - 2026-11-30
+
+### Fixed
+
+- A goal whose resumed conversation is gone ends `blocked` at once. agy 1.5.20 refuses an unknown `--conversation`
+  id with `conversation "<id>" not found`, where earlier versions started a new conversation; the goal took the new
+  error for a passing failure, paused, and was refused again on every resume until its retries ran out.
+- A model given without an engine as an agy model URL (`gemini-api://<model>`) or as a registered agy model with its
+  effort in the slug (`gemini-4-neon-high`, as `agy models` lists them) starts agy, not the legacy Gemini CLI.
+- A custom agy model (a model URL) takes the `xhigh` and `max` efforts agy accepts for it since 1.5.20; they were
+  lowered to `high`.
+
+### Changed
+
+- Tested against agy 1.5.20, and the `agy-acp` preset is verified against it.
+- The docs say agy offers Gemini 4 Neon and Carbon on a sign-in whose plan includes them, not only with an API key or
+  Application Default Credentials.
+
 ## [8.0.1] - 2026-11-29
 
 ### Fixed
@@ -518,7 +536,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **A Claude Code goal moves to the next Claude account at a usage limit.** With `claudeAccount` (`clawo goal
-  --claude-account auto`, or `claudeAccount` on a goal node or the `goal` template of `workflow_start`), a turn
+--claude-account auto`, or `claudeAccount` on a goal node or the `goal` template of `workflow_start`), a turn
   the account refuses moves the goal's session to the next available account in the rotation, continuing the
   same conversation, and the goal resumes at once instead of waiting for the limit to reset. A goal drives its
   turns inside its session, so the rotation `sendMessage` applies after each turn never saw them.
@@ -537,7 +555,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   description when many skills are installed; ours spent them on a definition, so a Codex session asked for a
   second opinion from Gemini or a review by several models did not reach for it. The description now starts
   with those scenarios, and also names metric checks and comparing models across runs (`clawo runs --by
-  model`).
+model`).
 
 ## [7.32.0] - 2026-11-24
 
@@ -550,10 +568,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the benchmark scripts a metric runs are protected like the tests.
 - **One ledger row per workflow run.** As a run ends it writes its verdict, cost, duration and spend by engine and
   model (`~/.claw-orchestrator/runs/outcomes/`), goals included, whose spend no turn row recorded. `clawo runs --by
-  model` (or `engine`, `workflow`, `run`) compares the verified rate, cost and cost per verified run across runs;
+model` (or `engine`, `workflow`, `run`) compares the verified rate, cost and cost per verified run across runs;
   `GET /runs/outcomes` serves the same.
 - **Runs in a worktree of their own.** `isolation: "worktree"` on a spec (`clawo solve --isolate`, `clawo goal
-  --isolate`, `isolation` on `workflow_start`) runs the workflow in a git worktree of the repository's HEAD, on a
+--isolate`, `isolation` on `workflow_start`) runs the workflow in a git worktree of the repository's HEAD, on a
   local branch `clawo/<runId>`, with the checkout's untracked `node_modules`/`.venv` linked in. The caller's
   checkout is never written; when the run ends — verified or not — what it left is committed to the branch and the
   worktree is removed, and a resume checks the branch out again. Nothing is pushed.
@@ -704,7 +722,7 @@ Found by reviewing this repository with three engines on clawo's own fan-out:
   (`outputSchema`) and `addDir` (writable roots under workspace-write).
 - **Antigravity**: `jsonSchema` (`--json-schema`, checked at start), `addDir`, `agent` and `disableSlashCommands`.
 - **Grok**: `trustProject` (`--trust`), `addDir`, `debug` / `debugFile`, `worktree`, and `sandboxMode:
-  'workspace-write'` as `--sandbox workspace`. Text and tool events now stream as they arrive.
+'workspace-write'` as `--sandbox workspace`. Text and tool events now stream as they arrive.
 - **OpenCode**: `agent`, `--thinking` (reasoning now reaches the stream), `dangerouslySkipPermissions` as `--auto`,
   the session name as `--title`, `forkSession` as `--fork`, `noSessionPersistence` as `--archived` (V2) plus deletion
   of the session on stop, `bare` as `--pure` (V1), `customSessionId` on V2, and V2 retry counts.
@@ -774,7 +792,7 @@ Found by reviewing this repository with three engines on clawo's own fan-out:
   a large JSON file was attached as broken text, and `read` printed it ahead of the title. It is now parsed whole,
   picked, kept compact within 2,000 characters, and shown by `read` as one line of at most 300 after the body.
 - **Forum tags are the forum's own.** Any leading capitals counted as a tag, so a title such as `R1 Barrow Warden
-  cannot be killed` was tagged `R1`. Tags are now `WIN`, `FAIL`, `ASK`, `FIX`, `DONE` and `INFO`; other leading
+cannot be killed` was tagged `R1`. Tags are now `WIN`, `FAIL`, `ASK`, `FIX`, `DONE` and `INFO`; other leading
   capitals are passed over, and the metrics count a post with none as `OTHER`.
 
 ## [7.27.0] - 2026-11-20
@@ -1043,8 +1061,7 @@ Found by reviewing this repository with three engines on clawo's own fan-out:
   a route that fails after it has started answering closes the connection instead of throwing again.
 - **`/health` answers before anything else reads the request.** It is the one route open without a token,
   yet it buffered up to 5 MB of a POST body and counted against the rate limit that authenticated clients
-  from the same address share, so unauthenticated requests could fill the heap or keep those clients at
-  429. It now answers without reading a body and is not rate-limited, and a request the rate limit refuses
+  from the same address share, so unauthenticated requests could fill the heap or keep those clients at 429. It now answers without reading a body and is not rate-limited, and a request the rate limit refuses
   no longer extends the window.
 - **The UltraApp router survives an app that fails mid-response.** When an app reset the connection after
   its response had started, the router wrote a second status line and the server process exited. It now
@@ -1311,7 +1328,6 @@ Found by reviewing this repository with three engines on clawo's own fan-out:
   judge reads everything after `/goal` as the condition, asked to see those checks pass, and blocked the stop
   until the CLI gave up. They are now sent as an ordinary message just before `/goal`, which carries the
   objective word for word. Steers that arrive before a Claude goal is set go the same way.
-
 
 ## [7.17.1] - 2026-11-03
 
