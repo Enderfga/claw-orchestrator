@@ -13,6 +13,7 @@ import { PersistentAcpSession } from '../persistent-acp-session.js';
 import { validatePreset, resolveAcpAgent, resolveCustomEngine, _resetEnginePresetCache } from '../engine-presets.js';
 import { __rejectCustomEngineOverHttpForTest as rejectOverHttp } from '../embedded-server.js';
 import type { AcpAgentConfig, SessionConfig, TurnResult } from '../types.js';
+import { toolStream } from './helpers/tool-stream.js';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/acp-agent.mjs', import.meta.url));
 const live: PersistentAcpSession[] = [];
@@ -119,6 +120,18 @@ describe('acp engine', () => {
       contextPercent: 10,
       acpSessionId: id,
     });
+  });
+
+  it("streams the agent's tool calls to the send, a call reported already over included", async () => {
+    const s = await open();
+    const tools = toolStream();
+    await s.send('FAILED_TOOL', { waitForComplete: true, callbacks: tools.callbacks });
+    expect(tools.streamed()).toEqual([
+      { event: 'tool_use', name: 'run tests', id: 'f1', input: { command: 'npm test' } },
+      { event: 'tool_result', name: 'run tests', id: 'f1', isError: true },
+      { event: 'tool_use', name: 'read file', id: 't1' },
+      { event: 'tool_result', name: 'read file', id: 't1' },
+    ]);
   });
 
   it("adds up an agent's usage when its preset says each turn reports its own (`usage: 'turn'`)", async () => {

@@ -13,6 +13,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { toolStream } from './helpers/tool-stream.js';
 
 const mockSpawn = vi.fn();
 // `codex mcp list --json`, which a session with mcpServers runs at start: none configured unless a test says so.
@@ -876,6 +877,43 @@ describe('PersistentCodexAppServerSession — session options', () => {
     await p;
     expect(session.getStats().toolCalls).toBe(4);
     expect(session.getStats().toolErrors).toBe(1);
+  });
+
+  it('streams tool items to the send as they start and end, leaving out a sub-agent thread and the user shell', async () => {
+    const proc = createMockProc(defaultResponder());
+    const session = await startSession(proc);
+    const tools = toolStream();
+    const p = session.send('do it', { waitForComplete: true, callbacks: tools.callbacks });
+    setTimeout(() => {
+      const ours = (method: string, item: Record<string, unknown>) =>
+        push(proc, method, { threadId: 't1', turnId: 'x', item });
+      const cmd = { type: 'commandExecution', id: 'c1', command: 'npm test', status: 'inProgress' };
+      ours('item/started', cmd);
+      ours('item/started', { type: 'reasoning', id: 'r' });
+      push(proc, 'item/started', {
+        threadId: 'sub',
+        turnId: 's',
+        item: { type: 'commandExecution', id: 's1', command: 'ls' },
+      });
+      ours('item/completed', { ...cmd, status: 'failed', exitCode: 1, aggregatedOutput: 'FAIL' });
+      // An item reported only once it is over.
+      ours('item/completed', { type: 'fileChange', id: 'f1', changes: [{ path: 'a.ts', kind: 'update' }] });
+      ours('item/started', { type: 'commandExecution', id: 'u1', command: 'pwd', source: 'userShell' });
+      ours('item/completed', { type: 'agentMessage', id: 'a', text: 'done', phase: 'final_answer' });
+      push(proc, 'turn/completed', { threadId: 't1', turn: { id: 'x', status: 'completed' } });
+    }, 5);
+    await p;
+    expect(tools.streamed()).toEqual([
+      {
+        event: 'tool_use',
+        name: 'commandExecution',
+        id: 'c1',
+        input: { command: 'npm test', status: 'inProgress' },
+      },
+      { event: 'tool_result', name: 'commandExecution', id: 'c1', isError: true },
+      { event: 'tool_use', name: 'fileChange', id: 'f1', input: { changes: [{ path: 'a.ts', kind: 'update' }] } },
+      { event: 'tool_result', name: 'fileChange', id: 'f1' },
+    ]);
   });
 
   // Every agent message of a turn streams as deltas, commentary included. The

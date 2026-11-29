@@ -598,14 +598,19 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     this.turnText = '';
     this.turnUsage = undefined;
     const planVersion = this.state.planVersion;
-    const onText = (chunk: string) => {
+    const call = (fn: () => void) => {
       try {
-        options.callbacks?.onText?.(chunk);
+        fn();
       } catch {
         // A caller's callback failing does not fail the turn.
       }
     };
+    const onText = (chunk: string) => call(() => options.callbacks?.onText?.(chunk));
+    const onToolUse = (event: unknown) => call(() => options.callbacks?.onToolUse?.(event));
+    const onToolResult = (event: unknown) => call(() => options.callbacks?.onToolResult?.(event));
     this.on(SESSION_EVENT.TEXT, onText);
+    this.on(SESSION_EVENT.TOOL_USE, onToolUse);
+    this.on(SESSION_EVENT.TOOL_RESULT, onToolResult);
     let timer: NodeJS.Timeout | undefined;
     try {
       const aborted = new Promise<never>((_, reject) => {
@@ -668,6 +673,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       clearTimeout(timer);
       this.turnFail = null;
       this.removeListener(SESSION_EVENT.TEXT, onText);
+      this.removeListener(SESSION_EVENT.TOOL_USE, onToolUse);
+      this.removeListener(SESSION_EVENT.TOOL_RESULT, onToolResult);
     }
   }
 
@@ -894,6 +901,14 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         this._stats.toolCalls++;
         this.emit(SESSION_EVENT.TOOL_USE, { id: update.toolCallId, name: update.title, input: update.rawInput });
         if (update.status === 'failed') this._stats.toolErrors++;
+        // A call can be reported once, already over.
+        if (update.status === 'completed' || update.status === 'failed') {
+          this.emit(SESSION_EVENT.TOOL_RESULT, {
+            id: update.toolCallId,
+            is_error: update.status === 'failed',
+            output: update.rawOutput,
+          });
+        }
         break;
       case 'tool_call_update':
         if (update.status === 'failed') this._stats.toolErrors++;

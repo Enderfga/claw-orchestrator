@@ -100,8 +100,10 @@ function toolFailed(e: Obj): boolean {
   if (e.status === 'failed' || e.status === 'error') return true;
   if (isObj(e.part) && isObj(e.part.state) && e.part.state.status === 'error') return true;
   if (isObj(e.item)) {
-    if (e.item.status === 'failed') return true;
+    // Codex: `codex exec` items are snake_case; the app-server's (codex-app) are camelCase and can be `declined`.
+    if (e.item.status === 'failed' || e.item.status === 'declined') return true;
     if (typeof e.item.exit_code === 'number' && e.item.exit_code !== 0) return true;
+    if (typeof e.item.exitCode === 'number' && e.item.exitCode !== 0) return true;
   }
   const cursor = cursorCall(e);
   if (cursor && isObj(cursor.call.result)) {

@@ -867,6 +867,8 @@ export class PersistentAgySession extends BaseOneShotSession {
       // Tool steps already counted this turn, by conversation and step index:
       // agy reports a tool step when it starts and again when it is done.
       const toolSteps = new Set<string>();
+      // Tool steps whose end was streamed.
+      const endedSteps = new Set<string>();
       // A model turn ran: agy sends `init` first. An info command has none.
       let sawInit = false;
       let expanded: string[] = [];
@@ -969,12 +971,32 @@ export class PersistentAgySession extends BaseOneShotSession {
         // a subagent streams from its own conversation.
         if (step && (step.tool_info || step.subagent_info)) {
           const key = step.step_index === undefined ? undefined : `${step.conversation_id ?? ''}#${step.step_index}`;
-          if (key ? !toolSteps.has(key) : step.state !== 'ACTIVE') {
+          const first = key ? !toolSteps.has(key) : step.state !== 'ACTIVE';
+          if (first) {
             if (key) toolSteps.add(key);
             this._stats.toolCalls++;
           }
-          const info = step.tool_info as { name?: unknown; parameters?: { Path?: unknown } } | undefined;
+          const info = step.tool_info as
+            | { name?: unknown; parameters?: { Path?: unknown }; output?: unknown }
+            | undefined;
           const tool = step.tool_name ?? (typeof info?.name === 'string' ? info.name : undefined);
+          // Streamed as the other engines' tool calls are: the start once, the end once. A step
+          // with no index starts and ends on the one update counted above.
+          const name = tool ?? (step.subagent_info ? 'subagent' : undefined);
+          const call = { ...(key ? { id: key } : {}), ...(name ? { name } : {}) };
+          if (first) {
+            const input = step.tool_info ? info?.parameters : step.subagent_info;
+            this._emitToolEvent('use', { ...call, input }, options.callbacks);
+          }
+          if (step.state !== 'ACTIVE' && !(key && endedSteps.has(key))) {
+            if (key) endedSteps.add(key);
+            const failed = !!step.state && step.state !== 'DONE';
+            this._emitToolEvent(
+              'result',
+              { ...call, output: info?.output, ...(failed ? { is_error: true } : {}) },
+              options.callbacks,
+            );
+          }
           if (tool && AGY_MEMBER_TOOLS.has(tool)) startsMembers = true;
           const written = info?.parameters?.Path;
           if (ownStep && tool === 'write_file' && typeof written === 'string' && AGY_PLAN_FILE_RE.test(written)) {
@@ -1262,6 +1284,21 @@ export class PersistentAgySession extends BaseOneShotSession {
         }
       });
     });
+  }
+
+  /** A tool step's start or end, to the send's callbacks and as a session event. */
+  private _emitToolEvent(
+    kind: 'use' | 'result',
+    event: Record<string, unknown>,
+    callbacks: StreamCallbacks | undefined,
+  ): void {
+    try {
+      if (kind === 'use') callbacks?.onToolUse?.(event);
+      else callbacks?.onToolResult?.(event);
+    } catch {
+      /* user callback */
+    }
+    this.emit(kind === 'use' ? SESSION_EVENT.TOOL_USE : SESSION_EVENT.TOOL_RESULT, event);
   }
 
   /**
