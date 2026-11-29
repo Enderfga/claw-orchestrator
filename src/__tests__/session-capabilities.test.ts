@@ -425,6 +425,9 @@ describe('asides and rewinds', () => {
     // A second session answered; the session's own conversation got nothing.
     expect(made).toHaveLength(3);
     expect(p.sends).toEqual([]);
+    // Its spend is the session's: in its status and in the cost it reports.
+    expect(mgr.getStatus('p').costUsd).toBeCloseTo(0.25);
+    expect(mgr.getCost('p').totalUsd).toBeCloseTo(0.25);
   });
 
   it('rewinds through the session and drops the turns from the handoff record', async () => {

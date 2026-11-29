@@ -506,6 +506,10 @@ describe('a session with fallbackEngines', () => {
     expect(status.costUsd).toBeCloseTo(1.0);
     expect(status.stats.turns).toBe(2);
     expect(status.stats.turnsSucceeded).toBe(1);
+    // The cost the session reports (`GET /session/cost`, ACP usage) is that same spend.
+    const cost = mgr.getCost('s');
+    expect(cost.totalUsd).toBeCloseTo(1.0);
+    expect(cost.tokensIn).toBe(100);
   });
 
   it("moves on Claude Code's refused result, once its own accounts are spent", async () => {

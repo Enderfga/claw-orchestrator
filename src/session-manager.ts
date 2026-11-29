@@ -395,6 +395,7 @@ import {
   type RewindOutcome,
   type AsideOutcome,
   type ContextBreakdown,
+  type CostBreakdown,
   type EngineQuota,
   type EngineTurn,
   type TurnResult,
@@ -4761,9 +4762,22 @@ export class SessionManager {
     }
   }
 
-  getCost(name: string) {
+  /**
+   * The session's cost: the engine it runs on, priced and broken down by that
+   * engine, plus what it spent on the engines it moved away from and on side
+   * questions clawo answered for it — the spend its cap and its status count.
+   */
+  getCost(name: string): CostBreakdown {
     const managed = this._getSession(name);
-    return managed.session.getCost();
+    const base = managed.session.getCost();
+    const retired = managed.failover?.retired;
+    return {
+      ...base,
+      tokensIn: base.tokensIn + (retired?.tokensIn ?? 0),
+      tokensOut: base.tokensOut + (retired?.tokensOut ?? 0),
+      cachedTokens: base.cachedTokens + (retired?.cachedTokens ?? 0),
+      totalUsd: this._spentUsd(managed),
+    };
   }
 
   // ─── Agent/Skill/Rule Management ──────────────────────────────────────
