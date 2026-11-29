@@ -79,7 +79,13 @@ the interfaces.
 
 The runtime is organised around one decision: whether a run passed, what it cost and what state it is in are
 recorded from what the runtime observed (exit codes it read, usage the engine reported, transitions it committed).
-An agent's statement about any of these is kept as data and never used as the answer.
+An agent's statement about any of these is kept as data and never used as the answer. \autoref{fig:overview} shows
+how the parts of the runtime connect.
+
+![**Claw Orchestrator between its callers and the coding-agent CLIs.** Every mode runs as a workflow on the run
+kernel, which sends turns through the session layer to the engines and asks the verification plane for the verdict.
+The verification plane runs the caller's checks on the working tree and reads their exit codes.
+\label{fig:overview}](overview.png){ width=100% }
 
 **Wrap complete agents, not models.** Each engine is an installed command-line tool with its own login,
 subscription and tool loop. The runtime starts it as a subprocess and reads its structured output, and it never
