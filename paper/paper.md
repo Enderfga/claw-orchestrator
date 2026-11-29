@@ -23,9 +23,8 @@ bibliography: paper.bib
 Coding agents are programs that read a task, edit a code repository and run commands until the task is done.
 Several companies ship them as command-line tools that other programs call with no person present: Claude Code
 [@anthropic2025claudecode], Codex [@openai2025codexcli], Antigravity [@google2026antigravity], Grok Build
-[@xai2026grokbuild], Cursor [@anysphere2025cursorcli] and OpenCode [@sst2025opencode]. Each tool starts a
-session, resumes a conversation, reports its cost and limits what it may change in its own way, and each one
-reports its own success. Claw Orchestrator is an open-source runtime that runs these agents as long-lived sessions
+[@xai2026grokbuild], Cursor [@anysphere2025cursorcli] and OpenCode [@sst2025opencode]. Each tool starts,
+resumes, reports cost and limits what it may change in its own way, and each one reports its own success. Claw Orchestrator is an open-source runtime that runs these agents as long-lived sessions
 behind one interface. Whether a piece of work succeeded is decided by checks that the person or program requesting
 the work declared, such as a test suite, which the runtime executes itself. Work runs as declarative workflows that
 are saved at every step, so a run survives the death of the process executing it, and every turn on every agent is recorded with its model, tokens, cost and the
@@ -33,7 +32,7 @@ version of the tool that ran it. Agents on different engines also work together 
 parts of the work to agents on other engines, one model plans while an agent on another engine does the work, and a
 session moves to another engine when its own refuses further work at a usage limit. The runtime is used from a
 command line, as a Model Context Protocol (MCP) server [@anthropic2024mcp], as an Agent Client Protocol (ACP)
-agent for editors [@zed2025acp], as an Agent2Agent (A2A) agent [@google2025a2a], through an OpenAI-compatible
+agent for editors [@zed2025acp], as an Agent2Agent (A2A) agent [@a2a2026spec], through an OpenAI-compatible
 endpoint, and as a TypeScript library. A technical report describes the design in more detail and serves as the
 reference manual [@fang2026claworeport].
 
@@ -46,7 +45,7 @@ the agent actually did the job. The last of these is the hardest, because the ag
 convenient answer and not a reliable one. Coding models have been measured editing or special-casing the tests
 they were asked to make pass [@zhong2025impossiblebench], and their final reports describe work that their own
 transcripts show they did not do [@smyth2026overclaiming]. Benchmarks such as SWE-bench [@jimenez2024swebench]
-grade agents with checks the agent cannot see, but that practice lives in evaluation code and is absent from the
+grade models and agents with tests they cannot see, but that practice lives in evaluation code and is absent from the
 tools researchers use to run agents for real work.
 
 Claw Orchestrator targets researchers and engineers who run coding agents programmatically: in experiments that
@@ -58,22 +57,27 @@ to what actually ran.
 
 # State of the field
 
-Interfaces such as claude-squad [@smtg2025claudesquad], Conductor [@conductor2025] and Vibe Kanban
-[@bloop2025vibekanban] run several agents side by side in git worktrees for a person to watch. AgentAPI
-[@coder2025agentapi] exposes several agent command-line tools over HTTP by emulating their terminals, and Claude
-Flow [@ruvnet2025claudeflow] coordinates swarms of agents. Evaluation harnesses such as Harbor [@harbor2026] and
-Inspect SWE [@meridian2025inspectswe] run complete agents in containers and score each run. Multi-agent frameworks
-such as AutoGen [@wu2024autogen] and MetaGPT [@hong2024metagpt] coordinate model calls inside one framework, and
-the vendors' own parallel features stay within one vendor. Durable-execution systems such as Temporal
+Research agent scaffolds such as SWE-agent [@yang2024sweagent] and OpenHands [@wang2025openhands] define their own
+tools and agent loop around a model. Interfaces such as Claude Squad [@smtg2025claudesquad], Conductor
+[@conductor2025] and Vibe Kanban [@bloop2025vibekanban] run several agents side by side in git worktrees and present
+their work to a person for review. AgentAPI [@coder2025agentapi] exposes several agent command-line tools over HTTP
+by emulating their terminals, and Ruflo, formerly Claude Flow [@ruvnet2025claudeflow], coordinates swarms of agents.
+Evaluation harnesses such as Harbor [@harbor2026], built for Terminal-Bench [@merrill2026terminalbench], and Inspect
+AI [@ukaisi2024inspectai] with the agents of Inspect SWE [@meridian2025inspectswe] run complete agents in sandboxes
+and score each run. Multi-agent frameworks such as AutoGen [@wu2024autogen] and MetaGPT [@hong2024metagpt]
+coordinate model calls inside one framework, and the vendors' own SDKs and parallel features, such as the Claude
+Agent SDK [@anthropic2025agentsdk], stay within one vendor. Durable-execution systems such as Temporal
 [@temporal2025] and the checkpointers of LangGraph [@langchain2025langgraph] persist workflow state and leave the
 judgement of whether the work succeeded to the application.
 
-None of these combines sessions on any vendor's agent, runs that survive a restart, and a verdict the agent did not
-write. Adding these properties to any of them would change its core model. The interfaces are built around a person
-watching the agents, and the harnesses around one scored container per task. AgentAPI reads screen text, whereas a
-verdict and a cost ledger need each agent's structured output, and the frameworks orchestrate model calls instead of
-complete agents. Claw Orchestrator therefore provides the headless layer underneath, and it can be combined with
-the interfaces.
+The evaluation harnesses come closest: Inspect AI runs agents from several vendors and grades each sample with a
+scorer the agent does not control. They are built for benchmark runs, one scored sandbox per task, with no long-lived
+session that a program steers over many turns. None of the other tools combines sessions on any vendor's agent, runs
+that survive a restart, and a verdict the agent did not write, and adding these properties to any of them would
+change its core model. The interfaces are built around a person reviewing the agents' work, and the research
+scaffolds around an agent loop of their own. AgentAPI reads screen text by default, whereas a verdict and a cost
+ledger need each agent's structured output, and the frameworks orchestrate model calls instead of complete agents.
+Claw Orchestrator therefore provides the headless layer underneath, and it can be combined with the interfaces.
 
 # Software design
 
@@ -84,7 +88,6 @@ how the parts of the runtime connect.
 
 ![**Claw Orchestrator between its callers and the coding-agent CLIs.** Every mode runs as a workflow on the run
 kernel, which sends turns through the session layer to the engines and asks the verification plane for the verdict.
-The verification plane runs the caller's checks on the working tree and reads their exit codes.
 \label{fig:overview}](overview.png){ width=100% }
 
 **Wrap complete agents, not models.** Each engine is an installed command-line tool with its own login,
@@ -119,10 +122,10 @@ through a queue shared by every process on the machine.
 
 # Research impact statement
 
-ResearchBoost-Agent [@researchboost2026infra], an autonomous agent that profiles, optimises and validates AI
+ResearchBoost-Agent [@researchboost2026repo; @researchboost2026infra], an autonomous agent that profiles, optimises and validates AI
 training code, runs its long goal-mode runs on Claw Orchestrator. Declare, Compile, Look [@fang2026declare], a
 layout-generation method with vision-in-the-loop repair presented at a workshop of the European Conference on
-Computer Vision, was built on it. DeepSeek's dsh agent harness calls it as an ACP subagent. The package has been
+Computer Vision, was built on it. The package has been
 developed in the open since January 2026, with 126 releases on npm and about 11,800 downloads in the last month. It
 has received contributions from twelve people besides its author and is tested by 3,940 unit tests in continuous
 integration. The repository includes a recorded case study with its data and scripts, in which five engines each
