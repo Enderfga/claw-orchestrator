@@ -41,6 +41,7 @@ import { resolveAlias, estimateTokens, hasOwnPricing, hasPricingOverride } from 
 import { buildSanitizer } from './sanitize.js';
 import { resolveCustomEngine } from './engine-presets.js';
 import { customPlanMode } from './workspace-lock.js';
+import { withPlanInstruction } from './capability-fallbacks.js';
 
 import {
   CONTEXT_HIGH_THRESHOLD,
@@ -203,11 +204,6 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   get engineBinary(): string {
     return this.engineBin;
   }
-  /** Persistent mode asks for a plan in the message; one-shot mode takes no `plan`. */
-  get planPerSend(): boolean {
-    return this.engineConfig.persistent === true;
-  }
-
   /**
    * Persistent mode: `/compact` as a message, waited for; the engine reports no
    * token counts. One-shot mode keeps no conversation, so it has none.
@@ -453,7 +449,9 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
     const requestId = ++this.currentRequestId;
 
-    let finalMessage = typeof message === 'string' ? message : message;
+    // No plan mode: SessionManager asks for a plan in the message itself (no `planPerSend`), and a
+    // direct caller's `plan` gets the same instruction, once.
+    let finalMessage = typeof message === 'string' && options.plan ? withPlanInstruction(message) : message;
     if (this._instructionsPending) {
       this._instructionsPending = false;
       finalMessage =
@@ -461,15 +459,8 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
           ? this._withAppendedInstructions(finalMessage)
           : [{ type: 'text', text: this.options.appendSystemPrompt!.trim() }, ...finalMessage];
     }
-    if (typeof finalMessage === 'string') {
-      if (options.effort === 'high' || options.effort === 'max') {
-        finalMessage = `ultrathink\n\n${finalMessage}`;
-      }
-      if (options.plan) {
-        // Custom engines don't support Claude Code's /plan slash command.
-        // Use an instruction-based planning prefix instead.
-        finalMessage = `[Planning Mode] Analyze the request and create a detailed plan only. Do not write code or make changes yet.\n\n${finalMessage}`;
-      }
+    if (typeof finalMessage === 'string' && (options.effort === 'high' || options.effort === 'max')) {
+      finalMessage = `ultrathink\n\n${finalMessage}`;
     }
 
     const payload = {

@@ -15,6 +15,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { EmbeddedServer } from '../embedded-server.js';
 import { PersistentA2aSession } from '../persistent-a2a-session.js';
+import { describeCapabilities } from '../engine-capabilities.js';
 import { A2aClient, cardUrlOf, credentialFor, originTokenEnv, pickInterface, type FetchLike } from '../a2a/client.js';
 import { _resetInstalledEngines } from '../a2a/server.js';
 import { CLAWO_SESSION_EXTENSION as EXT, readSse, type AgentCard } from '../a2a/protocol.js';
@@ -416,6 +417,24 @@ describe('a2a engine against an agent with no streaming and no session extension
     expect(s.perSendModel).toBe(false);
     // The session manager asks this agent for a plan in the message instead.
     expect(s.planPerSend).toBe(false);
+  });
+
+  it("has no side question: clawo's runs on a read-only session, and this agent cannot be asked for one", async () => {
+    const agent = await plainAgent();
+    const s = await open(agent.url);
+    const caps = describeCapabilities(s, { engine: 'a2a', images: false, source: 'session', session: 't' });
+    expect(caps.aside).toBe('unsupported');
+    expect(s.asideUnavailable).toMatch(
+      /^session_aside is not supported on a2a agent 127\.0\.0\.1:\d+: .*read-only.*declares no way to set it/,
+    );
+    // An agent with the session extension takes the read-only sandbox, so clawo's side question runs.
+    const { url } = await clawoAgent();
+    const withExt = await open(url);
+    expect(withExt.asideUnavailable).toBeUndefined();
+    expect(describeCapabilities(withExt, { engine: 'a2a', images: false, source: 'session' }).aside).toBe('fallback');
+    // Read without a live session, the card is not known.
+    const unread = new PersistentA2aSession({ name: 'u', cwd: os.tmpdir(), a2aAgent: agent.url } as SessionConfig);
+    expect(describeCapabilities(unread, { engine: 'a2a', images: false, source: 'engine' }).aside).toBe('fallback');
   });
 
   it("ends a turn that waits on input with the agent's question, and answers it in that task next", async () => {

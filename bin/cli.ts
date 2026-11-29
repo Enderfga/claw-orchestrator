@@ -1454,7 +1454,7 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
   .option('--objective-file <file>', 'Read the objective from a file')
   .option(
     '-e, --engine <engine>',
-    'Who runs the goal: claude | codex | codex-app | agy | grok | cursor | opencode | acp (codex and codex-app both run a codex app-server thread; default: the configured default engine)',
+    'Who runs the goal: claude | codex | codex-app | agy | grok | cursor | opencode | acp | a2a (codex and codex-app both run a codex app-server thread; default: the configured default engine)',
   )
   .option('-m, --model <model>', "Model (default: the engine's own)")
   .option('--effort <level>', 'Reasoning effort')

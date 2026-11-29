@@ -202,9 +202,10 @@ export class EngineProcessSet {
    * told to stop is left alone.
    *
    * "Closed" means its output pipes closed too, so a process whose own
-   * children still hold them counts as running. SIGKILL reaches the process
-   * itself, not those children; when they keep running, the next turn fails
-   * here rather than starting beside them.
+   * children still hold them counts as running. SIGKILL goes to the engine's
+   * process group (`signalEngineGroup`; on Windows, to the process itself), so
+   * it reaches the children still in that group; when one outside it keeps
+   * running, the next turn fails here rather than starting beside it.
    */
   async settle(engine: string): Promise<void> {
     for (const child of [...this.live]) {

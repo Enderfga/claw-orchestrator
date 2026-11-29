@@ -5,7 +5,7 @@
  * object: the optional `ISession` methods it has (`askAside`, `rewind`,
  * `compactDetailed`, `setModelLive`, `deliverMidTurn`, …), the readonly fields it
  * declares (`commandStyle`, `perSendModel`, `planPerSend`, `nativeJsonSchema`,
- * `rewindTargets`, `readOnlyMode`, `forksConversation`), and what clawo fills in
+ * `rewindTargets`, `readOnlyMode`, `forksConversation`, `asideUnavailable`), and what clawo fills in
  * where the engine has none (`capability-fallbacks.ts`, `structured-output.ts`).
  * For an engine, the object is a session the wrapper constructs and never
  * starts; for a session name, the live session. A capability a wrapper gains
@@ -49,8 +49,12 @@ export interface EngineCapabilities {
   commandList: boolean;
   /** `engine_quota` has a reader for the engine. */
   quota: boolean;
-  /** `session_aside`: the engine's own, or a throwaway read-only session seeded with the conversation. */
-  aside: CapabilityRoute;
+  /**
+   * `session_aside`: the engine's own; a throwaway read-only session seeded with
+   * the conversation; `unsupported` on a live session that cannot have that
+   * read-only session (`ISession.asideUnavailable`).
+   */
+  aside: CapabilityRoute | 'unsupported';
   /** What `session_rewind` takes; empty when the engine cannot rewind. */
   rewind: Array<'turns' | 'messageId' | 'files'>;
   /**
@@ -126,7 +130,7 @@ export function describeCapabilities(session: ISession, ctx: DescribeContext): E
     commands: session.commandStyle === 'text' ? 'text' : session.runCommand ? 'rpc' : 'none',
     commandList: typeof session.listCommands === 'function',
     quota: quotaEngines().includes(engine),
-    aside: session.askAside ? 'native' : 'fallback',
+    aside: session.askAside ? 'native' : session.asideUnavailable ? 'unsupported' : 'fallback',
     rewind: session.rewind ? [...(session.rewindTargets ?? ['turns'])] : [],
     compact,
     structuredOutput: session.nativeJsonSchema ? 'native' : 'fallback',

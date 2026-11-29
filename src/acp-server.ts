@@ -840,10 +840,10 @@ export function cancelAcpTurn(manager: SessionManagerLike, state: AcpSessionStat
   const cancelInFlight = state.cancelInFlight;
   if (!cancelInFlight) return false;
   cancelInFlight();
-  // Best-effort teardown. `stopSession` is the only lever the session layer
-  // offers, and it destroys the process rather than pausing the turn. The
-  // persisted resume handle is kept, so the restart rejoins the engine's
-  // conversation once the engine has reported one.
+  // Best-effort teardown: the session is stopped and started again, not
+  // interrupted (`interruptSession`), so the engine process is destroyed rather
+  // than the turn stopped in place. The persisted resume handle is kept, so the
+  // restart rejoins the engine's conversation once the engine has reported one.
   void manager
     .stopSession(state.name, { keepPersisted: true })
     .then(() => manager.startSession(engineSessionConfig(state)))

@@ -18,6 +18,7 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
 }));
 
 const { PersistentCustomSession } = await import('../persistent-custom-session.js');
+const { PLAN_INSTRUCTION, withPlanInstruction } = await import('../capability-fallbacks.js');
 
 describe('PersistentCustomSession tool events', () => {
   it('reports each tool call once, with its input', () => {
@@ -148,6 +149,32 @@ describe('PersistentCustomSession — appendSystemPrompt', () => {
       (line) => (JSON.parse(line) as { message: { content: Array<{ text: string }> } }).message.content[0].text,
     );
     expect(texts).toEqual(['SEAT RULES\n\n---\n\nhi', 'again']);
+  });
+});
+
+// A persistent custom engine has no plan mode: SessionManager asks for a plan in
+// the message, and a caller of the wrapper that passes `plan` gets the same.
+describe('PersistentCustomSession — plan', () => {
+  beforeEach(() => mockSpawn.mockReset());
+
+  it('asks for a plan once, whether the message already asks for one or the send passes plan', async () => {
+    const proc = createMockProc();
+    mockSpawn.mockReturnValue(proc);
+    const session = new PersistentCustomSession({
+      name: 'planner',
+      cwd: process.cwd(),
+      customEngine: { name: 'stream-json-cli', bin: 'x', persistent: true, args: {} },
+    });
+    const started = session.start();
+    proc.stdout.push(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's1' }) + '\n');
+    await started;
+    expect(session.planPerSend).toBeFalsy();
+    await session.send(withPlanInstruction('hi'), { plan: true });
+    await session.send('again', { plan: true });
+    const texts = proc.written.map(
+      (line) => (JSON.parse(line) as { message: { content: Array<{ text: string }> } }).message.content[0].text,
+    );
+    expect(texts).toEqual([`${PLAN_INSTRUCTION}\n\nhi`, `${PLAN_INSTRUCTION}\n\nagain`]);
   });
 });
 

@@ -1358,6 +1358,12 @@ export interface ISession {
   compactDetailed?(summary?: string): Promise<CompactOutcome>;
   /** Answer a question from the conversation's context without adding to it. */
   askAside?(question: string, opts?: { timeout?: number }): Promise<AsideOutcome>;
+  /**
+   * Why clawo's side question (a throwaway read-only session of the same engine,
+   * `capability-fallbacks.ts`) cannot run for this session, where it has no
+   * `askAside`: the error `session_aside` refuses it with. Undefined when it can run.
+   */
+  readonly asideUnavailable?: string;
   rewind?(target: RewindTarget): Promise<RewindOutcome>;
   /**
    * Switch the model in place (`model` is resolved); true when it did, with no

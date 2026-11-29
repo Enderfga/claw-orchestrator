@@ -174,6 +174,17 @@ export class PersistentA2aSession extends EventEmitter implements ISession {
   get planPerSend(): boolean {
     return this.client?.sessionExtension === true;
   }
+  /**
+   * clawo's side question runs on a read-only session of the agent, which only an
+   * agent that declares the session extension can be asked for (`sandboxMode`).
+   */
+  get asideUnavailable(): string | undefined {
+    if (!this.client || this.client.sessionExtension) return undefined;
+    return (
+      `session_aside is not supported on a2a agent ${this.label}: a side question runs on a read-only ` +
+      `session of the agent, and its card declares no way to set it (clawo's session extension, ${CLAWO_SESSION_EXTENSION})`
+    );
+  }
   /** A turn is in flight (what `interruptRun` stops). */
   get turnRunning(): boolean {
     return this.turn !== undefined;

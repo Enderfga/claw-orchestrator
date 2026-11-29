@@ -108,7 +108,8 @@ describe('engine_capabilities', () => {
       rewind: ['turns'],
       compact: 'native',
       structuredOutput: 'native',
-      plan: 'native',
+      // codex exec has no plan mode: a plan send is asked for a plan in its message.
+      plan: 'fallback',
       nativeGoal: false,
       midTurnSteering: false,
       fork: true,
@@ -163,7 +164,7 @@ describe('engine_capabilities', () => {
     expect(of('acp').readOnly).toBeUndefined();
     expect(of('acp').version).toBeUndefined();
     // Every engine has a row, an a2a agent included, read without contacting one.
-    expect(of('a2a')).toMatchObject({ conversation: true, mcpServers: [] });
+    expect(of('a2a')).toMatchObject({ conversation: true, aside: 'fallback', plan: 'fallback', mcpServers: [] });
   });
 
   it('reads Grok', () => {
@@ -213,7 +214,7 @@ describe('engine_capabilities', () => {
       plan: 'fallback',
       resume: false,
     });
-    expect(of('custom', 'persistent')).toMatchObject({ conversation: true, compact: 'native', plan: 'native' });
+    expect(of('custom', 'persistent')).toMatchObject({ conversation: true, compact: 'native', plan: 'fallback' });
   });
 
   it('answers the legacy gemini only when named, and refuses an unknown engine', async () => {
