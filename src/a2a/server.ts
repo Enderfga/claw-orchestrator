@@ -906,8 +906,9 @@ export class A2aServer {
     }
     for (const [k, v] of Object.entries(ext.fields)) {
       if (JSON.stringify(fields[k]) !== JSON.stringify(v)) {
+        // The field is named, its value is not: a session field such as mcpServers carries headers and env.
         throw invalid(
-          `"${k}" is a session field, set by a context's first message; context ${context.id} started ${k in fields ? `with ${JSON.stringify(fields[k])}` : 'without it'}`,
+          `"${k}" is a session field, set by a context's first message; context ${context.id} started ${k in fields ? 'with another value' : 'without it'}`,
         );
       }
     }

@@ -412,6 +412,29 @@ describe('SendMessage', () => {
     expect(skill.body.error.code).toBe(-32602);
   });
 
+  it("names a session field a later message changes, without repeating the value the context's first message set", async () => {
+    const mcpServers = { api: { url: 'https://mcp.example.com/mcp', headers: { Authorization: 'Bearer hv-7f3a9c' } } };
+    const task = (
+      await rpc(
+        'SendMessage',
+        userMessage('one', { metadata: { [EXT]: { mcpServers, appendSystemPrompt: 'Answer in French.' } } }),
+      )
+    ).body.result.task;
+    const changed = await rpc(
+      'SendMessage',
+      userMessage('two', { contextId: task.contextId, metadata: { [EXT]: { mcpServers: {} } } }),
+    );
+    expect(changed.body.error.code).toBe(-32602);
+    expect(changed.body.error.message).toMatch(/"mcpServers" is a session field, .* started with another value/);
+    expect(changed.body.error.message).not.toMatch(/hv-7f3a9c|mcp\.example\.com|Authorization/);
+    const prompt = await rpc(
+      'SendMessage',
+      userMessage('three', { contextId: task.contextId, metadata: { [EXT]: { appendSystemPrompt: 'Be terse.' } } }),
+    );
+    expect(prompt.body.error.message).toMatch(/"appendSystemPrompt" is a session field, .* started with another value/);
+    expect(prompt.body.error.message).not.toMatch(/French|terse/);
+  });
+
   it('refuses an unknown skill and a key the extension does not take', async () => {
     const skill = await rpc('SendMessage', userMessage('x', { metadata: { [EXT]: { skill: 'agy' } } }));
     expect(skill.body.error.code).toBe(-32602);
@@ -470,7 +493,7 @@ describe('SendMessage', () => {
       'SendMessage',
       userMessage('x', { contextId: task.contextId, metadata: { [EXT]: { permissionMode: 'bypassPermissions' } } }),
     );
-    expect(changed.body.error.message).toMatch(/context .* started with "plan"/);
+    expect(changed.body.error.message).toMatch(/"permissionMode" is a session field, .* started with another value/);
     const unset = await rpc(
       'SendMessage',
       userMessage('x', { contextId: task.contextId, metadata: { [EXT]: { sandboxMode: 'read-only' } } }),
