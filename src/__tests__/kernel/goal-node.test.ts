@@ -1199,6 +1199,41 @@ describe("a goal under the run's spend cap", () => {
     const session = [...m.sessions.values()][0];
     expect(session.sets.at(-1)).toEqual({ status: 'paused' });
   });
+
+  it('holds a fan-out goal agent to what is left of the cap, or to the fan-out’s own per-agent cap when lower', async () => {
+    for (const [perAgent, cap] of [
+      [undefined, 2],
+      [1.5, 1.5],
+    ] as const) {
+      // Left alone, the goal would complete having spent $2.50.
+      const m = fakeManager(() => {
+        const s = new FakeGoalSession('thread-fan$');
+        s.onSet = (_p, self) => setTimeout(() => self.move('complete'), 300);
+        return s;
+      });
+      const kernel = kernelWith({ ...m, getStatus: () => ({ stats: { costUsd: 2.5 } }) } as never);
+      const run = await kernel.start({
+        name: 'fan-capped',
+        cwd: tmp,
+        maxBudgetUsd: 2,
+        nodes: [
+          {
+            id: 'fan',
+            kind: 'fanout',
+            prompt: 'p',
+            ...(perAgent ? { maxBudgetUsd: perAgent } : {}),
+            agents: [{ name: 'g', engine: 'codex', objective: 'make it faster' }],
+          } as never,
+        ],
+      });
+      const done = await kernel.wait(run.runId);
+      const child = loadRun((done!.nodes.fan.data as { goalRuns: Record<string, string> }).goalRuns.g)!;
+      expect(child.spec.maxBudgetUsd).toBe(cap);
+      expect(child.nodes.goal.state).toBe('failed');
+      expect(child.nodes.goal.error).toContain(`this goal cost $2.50 of the $${cap.toFixed(2)} left`);
+      expect([...m.sessions.values()][0].sets.at(-1)).toEqual({ status: 'paused' });
+    }
+  });
 });
 
 describe("a goal's spend in the run's ledger row", () => {

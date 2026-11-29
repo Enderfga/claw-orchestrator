@@ -259,8 +259,15 @@ async function runGoalAgent(
         // A writing goal waits for the agents ahead of it in its workspace for as long as the fan-out may run.
         ...(ctx.timeoutMs ? { workspaceLockTimeoutMs: ctx.timeoutMs } : {}),
       };
+      // The goal's run gets what a turn agent's session gets: the node's per-agent cap, held to what is left of the run's.
+      const maxBudgetUsd = minDefined(spec.maxBudgetUsd, ctx.budgetUsd);
       record = await kernel.start(
-        { name: `${ctx.record.spec.name}/${spec.id}/${a.name}`, cwd, nodes: [goal] },
+        {
+          name: `${ctx.record.spec.name}/${spec.id}/${a.name}`,
+          cwd,
+          nodes: [goal],
+          ...(maxBudgetUsd !== undefined ? { maxBudgetUsd } : {}),
+        },
         { cwd, secrets: ctx.secrets, ...(forum ? { forum: { runId: forum.runId, agent: member } } : {}) },
       );
       goalRuns[a.name] = record.runId;

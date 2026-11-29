@@ -49,6 +49,16 @@ function makeFixer(ctx: NodeContext, spec: VerifierNode, spent: { costUsd: numbe
   const manager = ctx.manager;
   const readOnly = binding.sandboxMode === 'read-only' || binding.permissionMode === 'plan';
   return async ({ cwd, failures, failingCheck, tail, round }) => {
+    // The kernel runs a verifier even on a spent budget, so the rounds are held
+    // to what is left of it here: none once it is spent, and each fixer session
+    // capped at the rest. The cap alone would not stop a fresh session's first turn.
+    const left = ctx.budgetUsd === undefined ? undefined : ctx.budgetUsd - spent.costUsd;
+    if (left !== undefined && left <= 0) {
+      ctx.logger.info(
+        `[verify ${ctx.runId}/${spec.id}] the run's budget is spent (maxBudgetUsd); no fix round ${round}`,
+      );
+      return false;
+    }
     // Every failing required check, not only the first: a red build and red
     // tests are one repair, and fixing one at a time cost a round each.
     const shown = failures.length > 0 ? failures : [{ id: 'check', detail: failingCheck, tail }];
@@ -98,6 +108,7 @@ function makeFixer(ctx: NodeContext, spec: VerifierNode, spent: { costUsd: numbe
             ...(binding.a2aAgent ? { a2aAgent: binding.a2aAgent } : {}),
             ...(binding.sandboxMode ? { sandboxMode: binding.sandboxMode } : {}),
             permissionMode: (binding.permissionMode as never) ?? 'bypassPermissions',
+            ...(left !== undefined ? { maxBudgetUsd: left } : {}),
             // The run's session: its messages go through the run's forum.
             ownerRunId: ctx.runId,
           },
