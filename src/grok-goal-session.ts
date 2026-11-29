@@ -31,7 +31,7 @@
 import { EventEmitter } from 'node:events';
 
 import { SESSION_EVENT } from './constants.js';
-import { classifyTurnError } from './turn-goal-session.js';
+import { classifyTurnError, goalStatusAfterTurnError } from './turn-goal-session.js';
 import { normalizeGrokGoalStatus, parseGrokGoalStatus, type GrokGoalState } from './grok-commands.js';
 import type { GoalSession, GoalSnapshot, GoalStatus } from './kernel/nodes/goal.js';
 import type { TurnResult } from './types.js';
@@ -347,9 +347,7 @@ export class GrokGoalSession extends EventEmitter implements GoalSession {
       const message = err instanceof Error ? err.message : String(err);
       const code = classifyTurnError(message);
       this._fail(message, code);
-      return this._setStatus(
-        code === 'usageLimitExceeded' ? 'usageLimited' : code === 'unauthorized' ? 'blocked' : 'paused',
-      );
+      return this._setStatus(goalStatusAfterTurnError(code));
     }
 
     let state = this._readState();

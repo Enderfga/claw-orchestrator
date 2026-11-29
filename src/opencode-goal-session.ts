@@ -25,7 +25,7 @@
 import { EventEmitter } from 'node:events';
 
 import { SESSION_EVENT } from './constants.js';
-import { classifyTurnError } from './turn-goal-session.js';
+import { classifyTurnError, goalStatusAfterTurnError } from './turn-goal-session.js';
 import type { GoalSession, GoalSnapshot, GoalStatus } from './kernel/nodes/goal.js';
 import type { CommandOutcome } from './types.js';
 
@@ -348,7 +348,7 @@ export class OpencodeGoalSession extends EventEmitter implements GoalSession {
     if (failure) {
       const code = classifyTurnError(failure);
       this._fail(failure, code);
-      this._setStatus(code === 'usageLimitExceeded' ? 'usageLimited' : code === 'unauthorized' ? 'blocked' : 'paused');
+      this._setStatus(goalStatusAfterTurnError(code));
       return;
     }
     const state = await this.host.goalState().catch(() => null);

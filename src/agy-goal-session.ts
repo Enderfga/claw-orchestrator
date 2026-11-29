@@ -35,7 +35,7 @@
 
 import { EventEmitter } from 'node:events';
 import { SESSION_EVENT } from './constants.js';
-import { classifyTurnError } from './turn-goal-session.js';
+import { classifyTurnError, goalStatusAfterTurnError } from './turn-goal-session.js';
 import type { GoalSession, GoalSnapshot, GoalStatus } from './kernel/nodes/goal.js';
 import type { ClaudeGoalOpen } from './claude-goal-session.js';
 
@@ -415,9 +415,7 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
       const code = classifyTurnError(message);
       this._fail(message, code);
       if (this._goal.status === 'active') {
-        this._setStatus(
-          code === 'usageLimitExceeded' ? 'usageLimited' : code === 'unauthorized' ? 'blocked' : 'paused',
-        );
+        this._setStatus(goalStatusAfterTurnError(code));
       }
       return;
     }

@@ -107,10 +107,12 @@ describe('AgyGoalSession', () => {
     expect(goal.goal?.status).toBe('blocked');
   });
 
-  it('maps a failed run: usage limit, login, anything else', async () => {
+  it('maps a failed run: usage limit, login, a conversation that is gone, anything else', async () => {
     for (const [message, status] of [
       ['RESOURCE_EXHAUSTED: quota exceeded', 'usageLimited'],
       ['not logged in: run agy and sign in', 'blocked'],
+      // agy 1.5.20 refuses an unknown --conversation id with this result error (measured).
+      ['conversation "3f2a9c1e-0000-4000-8000-000000000000" not found', 'blocked'],
       ['socket hang up', 'paused'],
     ] as const) {
       const host = new FakeHost();

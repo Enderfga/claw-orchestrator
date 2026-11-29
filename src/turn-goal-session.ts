@@ -109,7 +109,24 @@ export const TURN_GOAL_TURN_TIMEOUT_MS = 3 * 60 * 60_000;
  * one (`usageLimitKind`).
  */
 export function classifyTurnError(text: string): string | null {
+  if (CONVERSATION_GONE_RE.test(text)) return 'conversationNotFound';
   return classifyClaudeError(text);
+}
+
+/**
+ * The conversation a turn resumed is gone. agy 1.5.20 and later refuse an unknown `--conversation` id with this
+ * error (a result of status ERROR, exit 1) where earlier versions started a new conversation without a word.
+ */
+const CONVERSATION_GONE_RE = /\bconversation "[^"]*" not found\b/i;
+
+/**
+ * The status a goal takes after a failed turn: a usage limit waits for its reset, a failed login or a conversation
+ * that is gone ends the goal `blocked` (retrying brings neither back, as with a resume that comes back under
+ * another id), anything else pauses it for the node to resume.
+ */
+export function goalStatusAfterTurnError(code: string | null): 'usageLimited' | 'blocked' | 'paused' {
+  if (code === 'usageLimitExceeded') return 'usageLimited';
+  return code === 'unauthorized' || code === 'conversationNotFound' ? 'blocked' : 'paused';
 }
 
 /** The ending the agent declared on the last line of its reply, if any. */
@@ -361,9 +378,7 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
       const code = classifyTurnError(message);
       this._fail(message, code);
       if (this._goal.status === 'active') {
-        this._setStatus(
-          code === 'usageLimitExceeded' ? 'usageLimited' : code === 'unauthorized' ? 'blocked' : 'paused',
-        );
+        this._setStatus(goalStatusAfterTurnError(code));
       }
       return;
     }

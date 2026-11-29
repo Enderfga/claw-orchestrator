@@ -626,7 +626,8 @@ and OpenCode 2 can run their own loop instead; see
   grok's and opencode's session, Cursor's chat, the ACP agent's session, the A2A agent's context). A new conversation
   has one only after its first turn, and the node checkpoints it then; a repair
   visit and a reattach after a crash resume it. A resumed conversation that
-  comes back under another id ends the goal `blocked` rather than starting over.
+  comes back under another id ends the goal `blocked` rather than starting over,
+  and so does one the engine no longer has (agy 1.5.20 and later: `conversation "<id>" not found`).
 - Steers reach the turn in flight where the engine takes input mid-turn, and
   otherwise open the next turn. A turn in flight cannot be cut short: a pause
   or a spent budget takes effect when it ends, and cancel stops the session.

@@ -453,6 +453,8 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.17
   scrape remains as a fallback for turns that die before emitting `init`. Seed it
   externally via `resumeSessionId` (bare UUID only); read it back from
   `getStats().agyConversationId`.
+  From agy 1.5.20 an id agy no longer has fails the turn with `conversation "<id>" not found`
+  (earlier versions started a new conversation without a word); a goal ends `blocked` on it.
 - **Empty responses fail**: an exit-0 model turn with a missing or blank response
   is treated as a failed turn, not a successful empty reply, and is not retried
   unless a refused tool ended it (below).

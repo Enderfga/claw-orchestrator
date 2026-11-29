@@ -31,7 +31,12 @@
 import { EventEmitter } from 'node:events';
 import { SESSION_EVENT } from './constants.js';
 import type { GoalSession, GoalSnapshot, GoalStatus } from './kernel/nodes/goal.js';
-import { MAX_UNDECLARED_TURNS, TURN_GOAL_TURN_TIMEOUT_MS, classifyTurnError } from './turn-goal-session.js';
+import {
+  MAX_UNDECLARED_TURNS,
+  TURN_GOAL_TURN_TIMEOUT_MS,
+  classifyTurnError,
+  goalStatusAfterTurnError,
+} from './turn-goal-session.js';
 import type { SessionSendOptions } from './types.js';
 
 /** After the model marks the goal complete, how long the process may take to finish its reply. */
@@ -371,7 +376,7 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
       const message = err instanceof Error ? err.message : String(err);
       const code = classifyTurnError(message);
       this._fail(message, code);
-      this._setStatus(code === 'usageLimitExceeded' ? 'usageLimited' : code === 'unauthorized' ? 'blocked' : 'paused');
+      this._setStatus(goalStatusAfterTurnError(code));
       return;
     }
     if (ending === 'interrupt') {

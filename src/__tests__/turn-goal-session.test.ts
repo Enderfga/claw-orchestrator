@@ -180,6 +180,14 @@ describe('TurnGoalSession', () => {
     await until(() => a.goal?.status === 'blocked');
     expect(a.lastError?.code).toBe('unauthorized');
 
+    // A resumed conversation that is gone: agy 1.5.20 refuses an unknown --conversation id with this error, where
+    // earlier versions started a new conversation. Retrying cannot bring it back.
+    const gone = new FakeTurnHost([new Error('conversation "3f2a9c1e-0000-4000-8000-000000000000" not found')]);
+    const c = adapter(gone, { threadId: '3f2a9c1e-0000-4000-8000-000000000000', resumed: true });
+    await c.setGoal({ objective: 'x' });
+    await until(() => c.goal?.status === 'blocked');
+    expect(c.lastError?.code).toBe('conversationNotFound');
+
     const flaky = new FakeTurnHost([new Error('Timeout waiting for Grok response')]);
     const f = adapter(flaky);
     await f.setGoal({ objective: 'x' });
