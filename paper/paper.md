@@ -126,16 +126,21 @@ they never saw.
 # AI usage disclosure
 
 Generative AI was used extensively to develop this software. Most of the code, tests and documentation were
-written by coding agents working under the author's direction, chiefly Claude Code with Anthropic's Claude models
-(Claude Opus 4.6, 4.7, 5 and 5.5, Claude Sonnet 4.6 and 5.5, and Claude Fable 5), and also other coding agents,
-including through Claw Orchestrator itself. The author set the requirements, made the design decisions described
-above, and reviewed and validated the AI-assisted changes. Correctness was checked by the unit test suite and
-continuous integration on every change, by live runs against the real command-line tools through the weekly
-sweep, and before major releases by independent agent reviews whose reported defects were reproduced before they
-were fixed. This paper was drafted with Claude Opus 5.5 and reviewed and edited by the author.
+written by coding agents working under the author's direction. The commit records name Claude Code with
+Anthropic's Claude Opus 4.6, 4.7, 5 and 5.5, Claude Sonnet 4.6 and 5.5, and Claude Fable 5. Some changes were made
+by agents run through Claw Orchestrator's own council and autoloop modes, whose engines and model versions were not
+recorded for each change. Before major releases, AI agents (Claude models, and Gemini 4 Neon through Antigravity)
+reviewed the code for defects; each defect they reported was reproduced before it was fixed.
+
+The author set the requirements, made the architectural and design decisions described above, and decided which
+changes to accept and release, but did not read every line of AI-generated code. AI-generated changes were
+validated instead by the automated test suite (3,940 unit tests) and continuous integration on every change, by
+live runs against the real command-line tools in the weekly sweep, and by the reviews described above. The author
+reviewed all release notes and changelog entries before publication. This paper was drafted with Claude Opus 5.5
+and reviewed by the author.
 
 # Acknowledgements
 
-We thank the contributors to the repository.
+The author thanks everyone who has contributed to the repository.
 
 # References
