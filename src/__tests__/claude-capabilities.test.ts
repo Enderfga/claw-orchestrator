@@ -254,6 +254,30 @@ describe('PersistentClaudeSession engine capabilities', () => {
     });
   });
 
+  describe('a resumed conversation', () => {
+    it("is the session's conversation from its start, before the first turn names it", async () => {
+      const session = new PersistentClaudeSession(config({ resumeSessionId: 'conv-1' }));
+      const p = session.start();
+      await flush();
+      expect(spawnArgs()).toEqual(expect.arrayContaining(['--resume', 'conv-1']));
+      expect(session.sessionId).toBe('conv-1');
+      proc.emitLine({ type: 'system', subtype: 'init', session_id: 'conv-1' });
+      await p;
+      expect(session.sessionId).toBe('conv-1');
+    });
+
+    it('is not, when forked: the fork is a conversation of its own, named by its first turn', async () => {
+      const session = new PersistentClaudeSession(config({ resumeSessionId: 'conv-1', forkSession: true }));
+      const p = session.start();
+      await flush();
+      expect(spawnArgs()).toEqual(expect.arrayContaining(['--resume', 'conv-1', '--fork-session']));
+      expect(session.sessionId).toBeUndefined();
+      proc.emitLine({ type: 'system', subtype: 'init', session_id: 'fork-1' });
+      await p;
+      expect(session.sessionId).toBe('fork-1');
+    });
+  });
+
   describe('turns the CLI starts itself', () => {
     it('a /loop tick neither answers a waiting send nor counts as its success', async () => {
       const session = await started();
@@ -279,6 +303,31 @@ describe('PersistentClaudeSession engine capabilities', () => {
       proc.emitLine(turnResult(own, { result: 'reply' }));
       expect((await waiting).text).toBe('reply');
       expect(session.getStats().turnsSucceeded).toBe(1);
+    });
+
+    it('a turn a finished background task starts is running until its result, and takes an interrupt', async () => {
+      const session = await started();
+      await exchange(session, 'start the job in the background', (u) => turnResult(u, { result: 'started' }));
+      expect(session.turnRunning).toBe(false);
+      // Measured on 2.1.333: the notification and an init, no command_lifecycle, no message of the session.
+      proc.emitLine({ type: 'system', subtype: 'task_notification', task_id: 'b1', status: 'completed' });
+      proc.emitLine({ type: 'system', subtype: 'init', session_id: 's1' });
+      expect(session.turnRunning).toBe(true);
+      expect(session.interruptTurn()).toBe(true);
+      expect(proc.controls('interrupt')).toHaveLength(1);
+      proc.emitLine({
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        origin: { kind: 'task-notification' },
+      });
+      expect(session.turnRunning).toBe(false);
+    });
+
+    it('an init before any turn has ended is the process starting, not a turn of its own', async () => {
+      const session = await started();
+      proc.emitLine({ type: 'system', subtype: 'init', session_id: 's1' });
+      expect(session.turnRunning).toBe(false);
     });
 
     it('a result with no ids after a command of its own is still its reply', async () => {

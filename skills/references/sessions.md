@@ -91,6 +91,10 @@ send was refused or threw (the unstreamed call answers that with a 500). A `: ke
 25 seconds without an event. A client that disconnects does not stop the turn: it runs to its end and lands in the
 session like any other, and `session_interrupt` is what stops it.
 
+`session_interrupt` stops the turn the session is running, whoever started it. On Claude Code that includes a turn the
+CLI starts on its own: a finished background task reporting back, a `/loop` tick, a scheduled wakeup. It answers
+`interrupted: false` only when no turn runs.
+
 What streams is the text as the engine writes it, so it can hold more than `output`: Claude Code and Codex return
 the last message of the turn as `output` while the stream carries every message, and an orchestrated session
 streams every planner turn, `<executor-task>` blocks included, while `output` is the final answer without them. An
@@ -278,7 +282,7 @@ await manager.startSession({
 });
 ```
 
-`resumeSessionId` is the id the engine itself uses: a Claude Code session id, a Codex or `codex-app` thread id, an Antigravity conversation id, a Grok or OpenCode session id, an ACP agent's session id, or a custom engine's id when its config maps a resume flag. `forkSession` becomes `--fork-session` on Claude Code and Grok, `codex exec fork` on Codex, `thread/fork` on `codex-app` and `--fork` on OpenCode; it is a `SessionManager` option and not a `session_start` tool parameter.
+`resumeSessionId` is the id the engine itself uses: a Claude Code session id, a Codex or `codex-app` thread id, an Antigravity conversation id, a Grok or OpenCode session id, an ACP agent's session id, or a custom engine's id when its config maps a resume flag. `forkSession` becomes `--fork-session` on Claude Code and Grok, `codex exec fork` on Codex, `thread/fork` on `codex-app` and `--fork` on OpenCode; it is a `SessionManager` option and not a `session_start` tool parameter. A Claude Code session started with `resumeSessionId` and no `forkSession` is recorded under that id from its start, so if it stops before its first turn (an idle cleanup, a server restart), starting it again by name resumes the same conversation.
 
 > `claude continue/respawn/stop/logs` are not headless subcommands — session continuation is via `resumeSessionId`/`forkSession`. Use the `claude_agents_list` tool (`claude agents --json`) to enumerate Claude Code background agent sessions.
 

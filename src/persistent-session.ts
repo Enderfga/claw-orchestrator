@@ -245,6 +245,13 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    * message ids and no origin, so this is the only sign it is not a reply.
    */
   private _engineCommand: string | undefined;
+  /**
+   * A turn the CLI started on its own, with no command of its own either: a finished background task
+   * starts one (`system/task_notification`, then an `init`) with no `command_lifecycle` event and no
+   * message of this session (measured on 2.1.333). Set by an `init` or a model message that arrives while
+   * no turn of this session is open, cleared by the next result and when the process ends.
+   */
+  private _engineTurnOpen = false;
   /** `user` events since the last result; taken back out of `turns` when the result was not a turn. */
   private _userEventsSinceResult = 0;
   /**
@@ -342,7 +349,15 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
 
   /** A turn is running, whoever started it (a `/loop` tick too) and whether anyone waits on it. */
   get turnRunning(): boolean {
-    return this._isBusy || this._turnOpen || this._engineCommand !== undefined;
+    return this._isBusy || this._turnOpen || this._engineCommand !== undefined || this._engineTurnOpen;
+  }
+
+  /**
+   * Whether an `init` or a model message now is a turn the CLI started itself: no turn of this session is
+   * open, and a turn has ended before (an `init` ahead of the first result is the process starting).
+   */
+  private _startsEngineTurn(): boolean {
+    return !this._turnOpen && !this._isBusy && this._resultCount > 0;
   }
 
   /**
@@ -514,6 +529,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     if (resumeId) {
       args.push('--resume', resumeId);
       if (this.options.forkSession) args.push('--fork-session');
+      // `--resume` keeps the conversation's id; the CLI only names it in the first turn's `init`. Known now, the
+      // session is recorded as that conversation from its start, so a session stopped before its first turn
+      // (an idle cleanup, a restart of the server) is resumed there again rather than started anew.
+      else if (!this.sessionId) this.sessionId = resumeId;
     }
     if (this.options.customSessionId) args.push('--session-id', this.options.customSessionId);
 
@@ -800,6 +819,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       this._isReady = false;
       this._turnOpen = false;
       this._engineCommand = undefined;
+      this._engineTurnOpen = false;
       this._failControls(`the Claude process exited (code ${code})`);
       this.removeAccountSettings();
       this._removeMcpConfigFile();
@@ -890,6 +910,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     switch (type) {
       case 'system':
         if (event.subtype === 'init') {
+          if (this._startsEngineTurn()) this._engineTurnOpen = true;
           this.sessionId = event.session_id;
           // The CLI sends an init ahead of every command, local ones included, so
           // only the first one is the session's start.
@@ -995,6 +1016,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         break;
 
       case 'assistant':
+        if (this._startsEngineTurn()) this._engineTurnOpen = true;
         if (this._ownModelMessage(event as Record<string, unknown>)) this._modelRanSinceResult = true;
         this.emit(SESSION_EVENT.ASSISTANT, event);
         this._noteRequestPrompt(event as Record<string, unknown>);
@@ -1094,6 +1116,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       case 'result': {
         const e = event as Record<string, unknown>;
         this._resultCount++;
+        this._engineTurnOpen = false;
         // A command the CLI answered itself (`local_command`, `num_turns: 0`, all-zero
         // usage) is not a model turn, and neither is a compaction: the context keeps
         // the size the last turn (or the compaction) left, and `turnsSucceeded` does
@@ -2119,6 +2142,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     this._isReady = false;
     this._turnOpen = false;
     this._engineCommand = undefined;
+    this._engineTurnOpen = false;
     this._failControls('the Claude process was stopped');
     this._afterTurn.clear();
     this._commands = undefined;

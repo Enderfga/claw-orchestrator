@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.0.5] - 2026-12-02
+
+### Fixed
+
+- `session_interrupt` stops a turn the Claude Code CLI started on its own after a background task finished. Such a
+  turn starts with no message of the session and no `command_lifecycle` event, so the session took itself to be
+  idle: the interrupt answered `interrupted: false` and never reached the CLI, and the turn ran on. It is now
+  running from its `init` to its result, and the interrupt ends it.
+- A Claude Code session started with `resumeSessionId` is recorded under that conversation from its start. It was
+  recorded only after its first turn, so a session stopped before then (an idle cleanup, a server restart) started
+  a new conversation the next time it was started by name.
+
 ## [8.0.4] - 2026-12-01
 
 ### Fixed
