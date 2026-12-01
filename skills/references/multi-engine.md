@@ -491,8 +491,8 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.17
   conflicting suffix before passing the new `--effort`, avoiding agy's conflict
   error.
 
-  Tiers are not uniform across agy models — `gemini-4-argon` (the `agy-pro`
-  alias) has no `xhigh`, and agy names the tiers a model has when it refuses one.
+  Tiers are not uniform across agy models — `gemini-4-argon` (the first model of
+  the `agy-pro` alias) has no `xhigh`, and agy names the tiers a model has when it refuses one.
   The adapter passes `low`, `medium` and `high` through rather than substituting a
   tier the caller did not ask for; run `agy models` to see the tiers a slug actually exposes.
 
@@ -573,12 +573,18 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.17
   the flag a stuck headless agy turn can run indefinitely
 - Do not rely on an unknown `--model` falling back: current agy versions can
   report `status: ERROR` with no usable response. The adapter rejects result
-  errors, non-success statuses, and empty responses. `agy-flash` and the engine
-  default resolve to `gemini-3.8-flash`; `agy-pro` resolves to `gemini-4-argon`,
-  the Pro-class Gemini 4 model every agy sign-in offers. `gemini-4-hydrogen`,
-  `gemini-4-carbon` and `gemini-4-neon` are registered too; agy offers Carbon
-  and Neon with a `GEMINI_API_KEY`, with Application Default Credentials, and on
-  a sign-in whose plan includes them (`agy models` lists what the account has).
+  errors, non-success statuses, and empty responses. The engine default is
+  `gemini-3.8-flash`. The two aliases run on the first model of their list that
+  the sign-in's `agy models` lists, read once per session: `agy-pro` on
+  `gemini-4-argon`, else `gemini-4-carbon`, else `gemini-4-neon`; `agy-flash` on
+  `gemini-3.8-flash`, else `gemini-4-hydrogen`. A `GEMINI_API_KEY` lists Argon
+  and 3.8 Flash; a subscription sign-in lists neither since 2026-12-01 (agy
+  refuses them as an invalid model selection), so there the aliases run on Carbon
+  and Hydrogen, and the session's log says so. The session is reported and priced
+  as the model it ran on. `gemini-4-hydrogen`, `gemini-4-carbon` and
+  `gemini-4-neon` are registered too; agy offers Carbon and Neon with a
+  `GEMINI_API_KEY`, with Application Default Credentials, and on a sign-in whose
+  plan includes them (`agy models` lists what the account has).
   The registry also describes the 3.5/3.6/3.7 Flash and 3.1 Pro API models for
   pricing and routing, but agy's own `agy models` output decides which slugs are
   executable (agy 1.5.8 dropped `gemini-3.1-pro`). agy also proxies Claude and
@@ -755,7 +761,8 @@ await manager.startSession({
 Wraps xAI's **Grok Build** CLI. Each `send()` spawns `grok -p --output-format streaming-json` with
 the message on stdin, which prints one JSON object per line and exits: the reply as `text` pieces, a
 `usage` event per request, tool calls, and an `end` event with the rest. Tested with `grok`
-**1.0.92**.
+**1.0.97**. Since 2026-11-30 Grok Build is also the name of the former Cursor desktop app, and this CLI is
+its terminal product.
 
 - **The message is never an argument.** `-p` with no value reads the prompt from stdin, so a
   message that starts with `-` (`- item`, `-5 degrees`, `--- heading`) arrives as written, where
@@ -957,7 +964,14 @@ await manager.startSession({
 
 Wraps the [Cursor Agent](https://cursor.com/cli) CLI in print mode. Each `send()` spawns
 `cursor-agent -p … --trust --output-format stream-json --stream-partial-output --model <id>`.
-Tested with `cursor-agent` **2026.11.22**.
+Tested with `cursor-agent` **2026.12.01**.
+
+- **Cursor is now Grok Build** (2026-11-30): the desktop app was renamed, and the CLI is still
+  `cursor-agent`, installed from `cursor.com/install`. The Cursor CLI can switch its commands to the unified
+  Grok CLI, on request or in the background (not in headless runs, CI or behind a proxy): `agent`, `grok`, and
+  `cursor-agent` when it was installed beside them then start `grok` (measured on 2026.12.01). A turn that
+  fails then ends with that explanation instead of grok's refusal of the Cursor flags: run
+  `cursor-agent update --channel cursor` to switch back, or run the session on the `grok` engine.
 
 - **Models.** `model` takes the ids `cursor-agent models` lists — Composer (`composer-2.5`),
   Claude (`claude-opus-5-5-high`), GPT (`gpt-5.6-sol-xhigh`), Grok, Gemini — or a bracketed id

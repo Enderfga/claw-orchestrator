@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.0.4] - 2026-12-01
+
+### Fixed
+
+- `agy-pro` and `agy-flash` work on a subscription sign-in again. Since 2026-12-01 a subscription sign-in no longer
+  lists Gemini 4 Argon or Gemini 3.8 Flash, and agy refused both as an invalid model selection, so every turn that
+  named either alias failed. Each alias now runs on the first model of its list that the sign-in's `agy models`
+  lists, read once per session: `agy-pro` on Argon, else Carbon, else Neon; `agy-flash` on 3.8 Flash, else Hydrogen.
+  With a `GEMINI_API_KEY` they still run on Argon and 3.8 Flash. The session is reported and priced as the model it
+  ran on, and its log says when an alias moved.
+- A Cursor turn that fails because `cursor-agent` now starts the Grok CLI says so. Cursor is now Grok Build, and the
+  Cursor CLI can switch `agent`, `grok` and `cursor-agent` to the unified Grok CLI; such a turn ended with grok's
+  refusal of the Cursor flags. It now names the cause and the way back: `cursor-agent update --channel cursor`, or
+  the `grok` engine.
+
+### Changed
+
+- Gemini 4 Argon and Carbon are priced at $4/$20 per million tokens (cached $0.20), Google's rates from 2026-12-01.
+- Tested with grok 1.0.97 and Cursor Agent 2026.12.01; the `grok` and `cursor` ACP presets are verified against them.
+
 ## [8.0.3] - 2026-11-30
 
 ### Fixed

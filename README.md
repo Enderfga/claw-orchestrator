@@ -143,10 +143,10 @@ engine, so one dropdown switches between Claude, Codex, Antigravity and Grok mod
 | Claude Code | `claude`       | 2.1.332                                                                                   |
 | Codex       | `codex`        | 0.172.0                                                                                   |
 | Antigravity | `agy`          | 1.5.20                                                                                    |
-| Grok Build  | `grok`         | 1.0.92                                                                                    |
-| Cursor      | `cursor-agent` | 2026.11.22                                                                                |
+| Grok Build  | `grok`         | 1.0.97                                                                                    |
+| Cursor      | `cursor-agent` | 2026.12.01                                                                                |
 | OpenCode    | `opencode`     | 1.19.6, 2.4.2                                                                             |
-| ACP agent   | any            | Kimi Code 2.3.1, dsh 0.2.1-rc.2, Grok Build 1.0.92, Cursor 2026.11.22, Antigravity 1.5.20 |
+| ACP agent   | any            | Kimi Code 2.3.1, dsh 0.2.1-rc.2, Grok Build 1.0.97, Cursor 2026.12.01, Antigravity 1.5.20 |
 | Custom CLI  | any            | —                                                                                         |
 | A2A agent   | any            | A2A 1.0, JSON-RPC binding (`@a2a-js/sdk` 1.3.0 and its samples)                           |
 
