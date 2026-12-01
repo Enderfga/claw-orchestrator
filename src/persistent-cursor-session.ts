@@ -12,7 +12,7 @@
  */
 
 import type { ChildProcess } from 'node:child_process';
-import { killEngineTree, spawnEngine } from './engine-spawn.js';
+import { execEngine, killEngineTree, spawnEngine } from './engine-spawn.js';
 import * as readline from 'node:readline';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -154,6 +154,30 @@ type CursorSendOptions = SessionSendOptions & { goalRun?: boolean };
 
 /** After a `/loop` has started its background shell, this long without output ends the send's turn. */
 export const CURSOR_LOOP_SETTLE_MS = 15_000;
+
+/**
+ * Whether `bin` runs the Grok CLI. Cursor is now Grok Build, and the Cursor CLI can switch its commands to the
+ * unified Grok CLI, on request or in the background: `agent`, `grok`, and `cursor-agent` when it was installed beside
+ * them (measured on 2026.12.01). `cursor-agent` then starts the Grok CLI, which refuses the flags a Cursor turn
+ * passes. Its `--version` prints `grok <version>` where the Cursor CLI prints `<date>-<commit>`. Read only after a
+ * turn failed, and read again each time, since the switch can happen while clawo runs.
+ */
+export async function cursorRunsGrok(bin: string): Promise<boolean> {
+  try {
+    const { stdout } = await execEngine(bin, ['--version'], { timeout: 10_000 });
+    return /^\s*grok\s/i.test(stdout);
+  } catch {
+    return false;
+  }
+}
+
+/** The error a Cursor turn ends with when `bin` runs the Grok CLI. */
+export function cursorRunsGrokError(bin: string): Error {
+  return new Error(
+    `${bin} runs the Grok CLI: Cursor is now Grok Build, and the Cursor CLI switched its commands to the Grok CLI. ` +
+      'Run `cursor-agent update --channel cursor` to switch back, or run the session on the grok engine.',
+  );
+}
 /** How long `listCommands` reuses what Cursor listed. */
 const COMMANDS_TTL_MS = 5 * 60_000;
 /** How long an interrupted process gets to write its final result before it is killed. */
@@ -723,7 +747,15 @@ export class PersistentCursorSession extends BaseOneShotSession {
 
         if (ok) resolve({ text: run.text, event });
         else if (run.interrupted) reject(new Error('the Cursor turn was interrupted'));
-        else reject(new Error(stderr || `Cursor exited with code ${code}`));
+        else {
+          const failed = new Error(stderr || `Cursor exited with code ${code}`);
+          // A launcher runs the binary somewhere else; its version is not read here.
+          if (this.options.launcher) reject(failed);
+          else
+            void cursorRunsGrok(this.engineBin).then((grok) =>
+              reject(grok ? cursorRunsGrokError(this.engineBin) : failed),
+            );
+        }
       });
 
       proc.on('error', (err) => {

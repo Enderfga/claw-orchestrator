@@ -445,6 +445,34 @@ describe('PersistentCursorSession', () => {
 
       await expect(sendPromise).rejects.toThrow('Cursor exited with code 1');
     });
+
+    it('says so when cursor-agent runs the Grok CLI, which the Cursor CLI switched it to', async () => {
+      mockExec.mockReset();
+      mockExec.mockResolvedValue({ stdout: 'grok 1.0.97 (945b2101f8a1) [stable]\n', stderr: '' });
+      const session = new PersistentCursorSession({ name: 'test', cwd: '/tmp', permissionMode: 'bypassPermissions' });
+      await session.start();
+
+      const sendPromise = session.send('hello', { waitForComplete: true });
+      setTimeout(() => {
+        mockProc.stderr.emit('data', Buffer.from("error: unexpected argument '--stream-partial-output' found\n"));
+        closeProc(mockProc, 2);
+      }, 10);
+
+      await expect(sendPromise).rejects.toThrow(/runs the Grok CLI.*cursor-agent update --channel cursor/);
+      expect(mockExec.mock.calls.at(-1)?.[1]).toEqual(['--version']);
+    });
+
+    it("keeps Cursor's own error when cursor-agent is the Cursor CLI", async () => {
+      mockExec.mockReset();
+      mockExec.mockResolvedValue({ stdout: '2026.12.01-2cce722\n', stderr: '' });
+      const session = new PersistentCursorSession({ name: 'test', cwd: '/tmp', permissionMode: 'bypassPermissions' });
+      await session.start();
+
+      const sendPromise = session.send('hello', { waitForComplete: true });
+      setTimeout(() => closeProc(mockProc, 1), 10);
+
+      await expect(sendPromise).rejects.toThrow('Cursor exited with code 1');
+    });
   });
 
   // ─── stop / compact / cost ──────────────────────────────────────────────
