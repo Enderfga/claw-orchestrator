@@ -109,8 +109,9 @@ and the working directory of the session that brought it in. A delegating agent 
 # Research impact statement
 
 ResearchBoost-Agent [@researchboost2026repo; @researchboost2026infra], an autonomous agent that profiles, optimises and validates AI
-training code, runs its long goal-mode runs on Claw Orchestrator. Declare, Compile, Look [@fang2026declare], a
-layout-generation method with vision-in-the-loop repair presented at an ECCV workshop, was built on it. The package has been
+training code, runs its long goal-mode runs on Claw Orchestrator. Agent2Figure [@fang2027agent2figure], an
+evidence-grounded scientific figure generator accepted at AAAI 2027, and Declare, Compile, Look [@fang2026declare], a
+layout-generation method with vision-in-the-loop repair presented at an ECCV workshop, were built on it. The package has been
 developed in the open since January 2026, with 126 releases on npm and about 11,800 downloads in the last month. It
 has received contributions from twelve people besides its author and is tested by 3,940 unit tests in continuous
 integration. The repository includes a recorded case study with its data and scripts, in which five engines each
