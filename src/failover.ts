@@ -301,6 +301,8 @@ export function failoverConfig(config: SessionConfig, target: FallbackTarget): P
     mcpServers: config.mcpServers,
     delegation: config.delegation,
     delegatedBy: config.delegatedBy,
+    swarm: config.swarm,
+    swarmOf: config.swarmOf,
     workspaceLock: config.workspaceLock,
     workspaceLockTimeoutMs: config.workspaceLockTimeoutMs,
     jsonSchema: config.jsonSchema,

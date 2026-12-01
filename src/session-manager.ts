@@ -65,6 +65,8 @@ interface PersistedSession {
   executor?: ExecutorSpec;
   /** A delegating session's `delegation`, so a resume by name delegates again. */
   delegation?: DelegationSpec;
+  /** A coordinator's `swarm`, so a resume by name goes on with its swarm. */
+  swarm?: SwarmSpec;
   /** The engine a session with `fallbackEngines` started on, as `engine[:model]`, when it has moved since. */
   failoverPrimary?: string;
   /** The engines it moves to on a usage limit, so a resume by name keeps them. */
@@ -507,6 +509,16 @@ import {
   type DelegateToolName,
   type DelegationSpec,
 } from './delegation.js';
+import {
+  coordinatorCharter,
+  normalizeSwarm,
+  swarmsOf,
+  workerCharter,
+  type SwarmMember,
+  type SwarmSpec,
+  type SwarmState,
+} from './swarm.js';
+import { SwarmRuntime, type SwarmBoardPost, type SwarmHost } from './swarm-runtime.js';
 import {
   PERSIST_DISK_TTL_MS,
   DEBOUNCED_SAVE_MS,
@@ -1464,6 +1476,8 @@ export class SessionManager {
   private readonly _workspaceLocks: WorkspaceLocks;
   /** The delegation endpoint, started when the first delegating session starts. */
   private _delegation?: DelegationEndpoint;
+  /** The swarms coordinators run, by coordinator session (src/swarm-runtime.ts). */
+  private _swarms = new Map<string, SwarmRuntime>();
   /** Each session's goal surface, holding its workspace while the goal is active. */
   private _heldGoals = new Map<string, WorkspaceHeldGoal>();
   private _pendingSessions = new Map<string, Promise<SessionInfo>>();
@@ -1780,6 +1794,29 @@ export class SessionManager {
       }
       fullConfig.delegation = delegation;
     }
+    // A swarm: the session coordinates it. A session that works for another, or for a run, never does.
+    const swarm =
+      worksFor || fullConfig.swarmOf || fullConfig.ownerRunId
+        ? undefined
+        : normalizeSwarm(fullConfig.swarm ?? persisted?.swarm);
+    if (!swarm) delete fullConfig.swarm;
+    else {
+      const clash = fullConfig.delegation
+        ? 'delegation'
+        : fullConfig.executor
+          ? 'executor'
+          : fullConfig.worktree
+            ? 'worktree'
+            : fullConfig.jsonSchema !== undefined
+              ? 'jsonSchema'
+              : undefined;
+      if (clash) throw new Error(`swarm and ${clash} cannot be combined: the coordinator adds workers of its own`);
+      fullConfig.swarm = swarm;
+      const charter = coordinatorCharter(swarm);
+      if (!fullConfig.appendSystemPrompt?.includes(charter)) {
+        fullConfig.appendSystemPrompt = [fullConfig.appendSystemPrompt, charter].filter(Boolean).join('\n\n');
+      }
+    }
     // Read before anything spawns: an entry that names no engine fails the start.
     if (fullConfig.fallbackEngines === undefined) delete fullConfig.fallbackEngines;
     else {
@@ -1898,14 +1935,18 @@ export class SessionManager {
     this.sessions.set(name, managed);
     managed.ledgerMark = this._statsSnapshot(managed);
     session.on(SESSION_EVENT.UNSOLICITED_RESULT, (payload: unknown) => this._onEngineTurn(name, session, payload));
-    // A plain session is on the session forum from start to stop; a run's session is on its run's.
-    if (!fullConfig.ownerRunId) {
+    // A plain session is on the session forum from start to stop; a run's session is on its run's,
+    // a swarm's worker on its swarm's board.
+    if (!fullConfig.ownerRunId && !fullConfig.swarmOf) {
       try {
         this._inbox.join(name, this._sessionLookup);
       } catch (err) {
         this.logger.warn(`[SessionManager] ${name}: not on the session forum: ${(err as Error).message}`);
       }
     }
+
+    // A coordinator leads its swarm from its start: the one it left open, or a new one.
+    if (fullConfig.swarm && !this._swarms.get(name)?.memberOf(name)) this._attachSwarm(name, managed);
 
     // The executor starts with the session, so a missing engine or model fails the start.
     if (fullConfig.executor) {
@@ -1962,6 +2003,16 @@ export class SessionManager {
 
     try {
       managed.lastActivity = Date.now();
+      // A swarm's member: the posts for it go in front of its message. The user sending to a
+      // coordinator lets a paused swarm go on, or, after one ended, starts the next.
+      if (managed.config.swarm && options.nodeKind !== 'swarm') {
+        const open = this._swarms.get(name);
+        if (!open || open.ended) this._attachSwarm(name, managed);
+        else open.userSent();
+      }
+      const swarm = this._swarmFor(name, managed);
+      const swarmInbox = swarm?.inboxFor(name, !!message.trim());
+      const sent = swarmInbox ? (message.trim() ? `${swarmInbox.text}\n\n${message}` : swarmInbox.text) : message;
 
       // Spend cap, enforced here rather than per-engine. Claude Code also gets
       // --max-budget-usd (an in-CLI stop is cheaper than an after-the-fact one),
@@ -2063,7 +2114,7 @@ export class SessionManager {
         logger: this.logger,
       });
       let streamed = '';
-      if (options.onEvent || options.onChunk || relay) {
+      if (options.onEvent || options.onChunk || relay || swarm) {
         // A throwing user callback must not corrupt the turn or leave the
         // sendChain unreleased — isolate each invocation.
         const safe = (fn: () => void): void => {
@@ -2081,10 +2132,12 @@ export class SessionManager {
             const text = joiner.text(raw);
             safe(() => options.onChunk?.(text));
             safe(() => options.onEvent?.({ type: 'text', result: text } as StreamEvent));
-            if (relay) {
+            if (relay || swarm) {
               streamed += text;
               // Only a chunk that can complete a block is worth a scan of the whole text.
-              if (/<\/new-forum-post>/i.test(streamed.slice(-(text.length + 17)))) safe(() => relay.take(streamed));
+              const tail = streamed.slice(-(text.length + 17));
+              if (relay && /<\/new-forum-post>/i.test(tail)) safe(() => relay.take(streamed));
+              if (swarm && /<\/swarm-post/i.test(tail)) safe(() => swarm.streamed(name, streamed));
             }
           },
           // `type` last: an engine's own event has a `type` of its own (Codex `item.completed`,
@@ -2131,7 +2184,7 @@ export class SessionManager {
           const planInMessage = !!options.plan && !managed.session.planPerSend;
           if (options.plan && !planInMessage) sendOpts.plan = true;
           else delete sendOpts.plan;
-          let body = planInMessage ? withPlanInstruction(message) : message;
+          let body = planInMessage ? withPlanInstruction(sent) : sent;
           if (schema && !managed.session.nativeJsonSchema) body = withSchemaInstruction(body, schema.text);
           let outgoing = managed.pendingHandoff ? `${managed.pendingHandoff}\n\n${body}` : body;
           // The session's turn command takes every message, except one that is itself a command.
@@ -2144,6 +2197,7 @@ export class SessionManager {
           return outgoing;
         };
         onDispatch?.();
+        swarm?.handed(name, swarmInbox?.ids ?? []);
         const lineage = this._lineage(name);
         let result!: Awaited<ReturnType<ISession['send']>>;
         // A turn refused on a usage limit goes on on the session's next engine and is
@@ -2271,16 +2325,18 @@ export class SessionManager {
             // The record holds what the caller said, never the replayed history in
             // front of it — a second handoff would otherwise nest one inside the other.
             managed.transcript ??= newTranscript();
-            recordExchange(managed.transcript, 'user', message);
+            recordExchange(managed.transcript, 'user', message.trim() ? message : sent);
             if (!turnError) {
               recordExchange(managed.transcript, 'assistant', result.text);
               managed.pendingHandoff = undefined;
             }
           }
           const value = structured?.structuredOutput;
+          // A swarm member's posts go on the board and its actions run; the caller sees the rest.
+          const said = swarm ? swarm.turnEnded(name, { text: result.text, error: turnError }) : result.text;
           return {
             // A value the engine reported beside an empty reply (`structured_output`) is the answer.
-            output: result.text || (value !== undefined ? JSON.stringify(value) : ''),
+            output: said || (value !== undefined ? JSON.stringify(value) : ''),
             sessionId: this._managedResumeId(managed),
             error: turnError,
             events: [],
@@ -2295,6 +2351,7 @@ export class SessionManager {
           };
         }
 
+        swarm?.turnEnded(name, { text: '' });
         return {
           output: '',
           sessionId: this._managedResumeId(managed),
@@ -2305,6 +2362,7 @@ export class SessionManager {
         };
       } catch (err) {
         turnError = (err as Error).message;
+        swarm?.turnEnded(name, { text: '', error: turnError });
         throw err;
       } finally {
         // Started with the session; a row waits for it only on a first turn quicker than `--version`.
@@ -2640,7 +2698,7 @@ export class SessionManager {
           engine: m.config.engine || 'claude',
         });
       }
-      at = m.config.executorOf ?? m.config.delegatedBy;
+      at = m.config.executorOf ?? m.config.delegatedBy ?? m.config.swarmOf;
       m = at === undefined ? undefined : this.sessions.get(at);
     }
   }
@@ -2653,7 +2711,7 @@ export class SessionManager {
     let total = this._spentUsd(managed) + (managed.retiredWorkersUsd ?? 0);
     if (depth >= 16) return total;
     for (const [child, m] of this.sessions) {
-      if (m.config.executorOf === name || m.config.delegatedBy === name) {
+      if (m.config.executorOf === name || m.config.delegatedBy === name || m.config.swarmOf === name) {
         total += this._treeSpentUsd(child, m, depth + 1);
       }
     }
@@ -2683,7 +2741,7 @@ export class SessionManager {
    * session's cap.
    */
   private _retireWorker(name: string, managed: ManagedSession): void {
-    const owner = managed.config.executorOf ?? managed.config.delegatedBy;
+    const owner = managed.config.executorOf ?? managed.config.delegatedBy ?? managed.config.swarmOf;
     const parent = owner === undefined ? undefined : this.sessions.get(owner);
     if (parent) parent.retiredWorkersUsd = (parent.retiredWorkersUsd ?? 0) + this._treeSpentUsd(name, managed);
   }
@@ -2703,6 +2761,181 @@ export class SessionManager {
       }
     }
     return false;
+  }
+
+  // ─── Swarm ────────────────────────────────────────────────────────────────
+
+  /** The swarm a session coordinates or works in, while its coordinator runs and the swarm goes on. */
+  private _swarmFor(name: string, managed: ManagedSession): SwarmRuntime | undefined {
+    const rt = this._swarms.get(managed.config.swarmOf ?? name);
+    return rt && !rt.ended && rt.memberOf(name) ? rt : undefined;
+  }
+
+  /** A coordinator leads the swarm it left open, or a new one. */
+  private _attachSwarm(name: string, managed: ManagedSession): void {
+    try {
+      const rt = SwarmRuntime.attach(this._swarmHost, name, managed.config.swarm as SwarmSpec, managed.cwd);
+      this._swarms.set(name, rt);
+      this.logger.info(`[SessionManager] ${name}: coordinates swarm ${rt.id}`);
+    } catch (err) {
+      this.logger.warn(`[SessionManager] ${name}: could not start its swarm: ${(err as Error).message}`);
+    }
+  }
+
+  /** A swarm's worker, started on its engine in its workspace, or started again on its conversation. */
+  private async _startSwarmWorker(state: SwarmState, member: SwarmMember): Promise<void> {
+    const coordinator = this.sessions.get(state.coordinator);
+    if (!coordinator) throw new Error(`the coordinator '${state.coordinator}' is not running`);
+    const cfg = coordinator.config;
+    const target = member.target ? delegateTarget(member.target) : undefined;
+    const engine = (target?.engine ?? member.engine) as EngineType;
+    const sameEngine = engine === this._engineOf(coordinator);
+    const where = member.workspace.cwd;
+    const config: Partial<SessionConfig> & { name: string } = {
+      name: member.session,
+      engine,
+      ...(member.model ? { model: member.model } : {}),
+      ...(target?.effort ? { effort: target.effort } : sameEngine && cfg.effort ? { effort: cfg.effort } : {}),
+      ...(target?.acpAgent ? { acpAgent: target.acpAgent } : {}),
+      ...(target?.customEngine ? { customEngine: target.customEngine } : {}),
+      ...(target?.a2aAgent ? { a2aAgent: target.a2aAgent } : {}),
+      cwd: where,
+      ...(cfg.addDir?.length ? { addDir: cfg.addDir } : {}),
+      ...(member.readOnly
+        ? readOnlyOn(engine)
+        : {
+            ...(cfg.sandboxMode && cfg.sandboxMode !== 'read-only' ? { sandboxMode: cfg.sandboxMode } : {}),
+            // A writer works as the coordinator was told to, on whichever engine, as a failover carries
+            // it; a reading coordinator's mode is not a writer's.
+            ...(cfg.permissionMode && !readsOnly(cfg) ? { permissionMode: cfg.permissionMode } : {}),
+            ...(cfg.dangerouslySkipPermissions && !readsOnly(cfg) ? { dangerouslySkipPermissions: true } : {}),
+          }),
+      ...(cfg.fallbackEngines?.length ? { fallbackEngines: cfg.fallbackEngines } : {}),
+      ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
+      ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),
+      appendSystemPrompt: workerCharter(member.name, where, member.readOnly),
+      ...(member.resumeId ? { resumeSessionId: member.resumeId } : {}),
+      // Not in the registry: the swarm's state keeps what it takes to start it again.
+      skipPersistence: true,
+      swarmOf: state.coordinator,
+    };
+    await this.startSession(config);
+  }
+
+  /** What a swarm needs of this manager. */
+  private get _swarmHost(): SwarmHost {
+    return {
+      logger: { info: (m) => this.logger.info(m), warn: (m) => this.logger.warn(m) },
+      startWorker: (state, member) => this._startSwarmWorker(state, member),
+      stopSession: (name, opts) => this.stopSession(name, opts),
+      hasSession: (name) => this.sessions.has(name),
+      isIdle: (name) => {
+        const m = this.sessions.get(name);
+        if (!m) return true;
+        const running = (m.session as { turnRunning?: boolean }).turnRunning;
+        return !m.sendChain && !m.orchestration && !(running ?? m.session.isBusy);
+      },
+      startTurn: (name, timeoutMs) => this._startSwarmTurn(name, timeoutMs),
+      deliverMidTurn: (name, text) => this.deliverMidTurn(name, text),
+      interrupt: async (name) => {
+        if (this.sessions.has(name)) await this.interruptSession(name);
+      },
+      resumeIdOf: (name) => {
+        const m = this.sessions.get(name);
+        return m ? this._managedResumeId(m) : undefined;
+      },
+      describe: (name) => {
+        const m = this.sessions.get(name);
+        if (!m) return undefined;
+        const model = m.config.resolvedModel || m.config.model;
+        return { engine: this._engineOf(m), ...(model ? { model } : {}), readOnly: readsOnly(m.config), cwd: m.cwd };
+      },
+      freeSlots: () => this.freeSessionSlots(),
+      usageLimit: (name, error) => {
+        const m = this.sessions.get(name);
+        if (!m) return undefined;
+        const limit = classifyUsageLimit(this._engineOf(m), { text: error, session: m.session });
+        return limit ? { ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}) } : undefined;
+      },
+      isBudgetError: (error) => /^Budget exceeded for session /.test(error),
+      withLandHold: (coordinator, member, fn) => this._withSwarmLandHold(coordinator, member, fn),
+      retiredUsd: (coordinator) => this.sessions.get(coordinator)?.retiredWorkersUsd ?? 0,
+      setRetiredUsd: (coordinator, usd) => {
+        const m = this.sessions.get(coordinator);
+        if (m) m.retiredWorkersUsd = usd;
+      },
+    };
+  }
+
+  /**
+   * A turn of a swarm's member that nobody waits on, carrying the posts for it. Resolves once it
+   * reaches the engine, rejects when refused before; its end goes to the swarm. A turn that runs
+   * past the swarm's turn timeout is interrupted, so its engine does not go on in the background.
+   */
+  private _startSwarmTurn(name: string, timeoutMs: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let dispatched = false;
+      this._sendOrOrchestrate(name, '', { timeout: timeoutMs, nodeKind: 'swarm' }, () => {
+        dispatched = true;
+        resolve();
+      }).then(
+        () => resolve(),
+        (err: Error) => {
+          if (!dispatched) return reject(err);
+          this.logger.warn(`[SessionManager] swarm turn on '${name}' failed: ${err.message}`);
+          if (/timeout/i.test(err.message) && this.sessions.has(name)) {
+            void this.interruptSession(name).catch(() => undefined);
+          }
+        },
+      );
+    });
+  }
+
+  /**
+   * Run `fn` holding the coordinator's workspace, under a name of the swarm's own (a land is not one
+   * of the coordinator's turns, so a worker in the coordinator's lineage does not enter beside it),
+   * and the member's sends, so it does not start a turn while its work is committed and merged.
+   */
+  private async _withSwarmLandHold<T>(coordinator: string, member: string, fn: () => Promise<T>): Promise<T> {
+    const coord = this.sessions.get(coordinator);
+    if (!coord) throw new Error(`the coordinator '${coordinator}' is not running`);
+    const rt = this._swarms.get(coordinator);
+    const workspace =
+      coord.config.workspaceLock === 'off' ? undefined : sessionWorkspace(coord.config, resolveWorkspace(coord.cwd));
+    const party = `swarm:${rt?.id ?? coordinator}:land`;
+    const hold = workspace
+      ? await this._workspaceLocks.acquire({
+          workspace,
+          name: party,
+          chain: [party],
+          kind: 'turn',
+          timeoutMs: coord.config.workspaceLockTimeoutMs ?? DEFAULT_WORKSPACE_WAIT_MS,
+        })
+      : undefined;
+    const worker = this.sessions.get(member);
+    const releaseChain = worker ? await this._acquireSendChain(member, worker) : undefined;
+    try {
+      return await fn();
+    } finally {
+      releaseChain?.();
+      hold?.release();
+    }
+  }
+
+  /** A coordinator's swarm as `coding_session_status` and `clawo swarm status` show it: live, or the last one it led. */
+  swarmStatus(name: string): Record<string, unknown> | undefined {
+    const rt = this._swarms.get(name);
+    if (rt) return rt.status();
+    const last = swarmsOf(name)[0];
+    return last ? SwarmRuntime.statusOf(last) : undefined;
+  }
+
+  /** A coordinator's swarm board, oldest first: its posts after `since` (a post id). */
+  swarmBoard(name: string, since?: string): SwarmBoardPost[] {
+    const rt = this._swarms.get(name);
+    if (rt) return rt.board(since);
+    const last = swarmsOf(name)[0];
+    return last ? SwarmRuntime.boardOf(last.board, since) : [];
   }
 
   /**
@@ -3303,6 +3536,11 @@ export class SessionManager {
       });
       if (kept.length > ENGINE_TURNS_KEPT) kept.splice(0, kept.length - ENGINE_TURNS_KEPT);
       this.logger.info(`[SessionManager] ${name}: a turn the engine started ended (${failed ? 'failed' : 'ok'})`);
+      // A swarm member's turn, whoever started it: its posts and actions count as any turn's.
+      this._swarmFor(name, managed)?.turnEnded(name, {
+        text: turn.text,
+        ...(failed ? { error: String(turn.text || event.result || 'the engine turn failed') } : {}),
+      });
     } catch (err) {
       this.logger.warn(`[SessionManager] ${name}: could not record an engine turn: ${(err as Error).message}`);
     }
@@ -3685,6 +3923,16 @@ export class SessionManager {
 
   async stopSession(name: string, opts: { keepPersisted?: boolean } = {}): Promise<void> {
     const managed = this._getSession(name);
+    // A coordinator's swarm: ended by a stop, or put to sleep by one that keeps the session resumable.
+    const swarm = this._swarms.get(name);
+    if (swarm) {
+      this._swarms.delete(name);
+      await swarm
+        .detach(!!opts.keepPersisted)
+        .catch((err: Error) =>
+          this.logger.warn(`[SessionManager] ${name}: its swarm did not stop cleanly: ${err.message}`),
+        );
+    }
     // The sessions its agent delegated to stop with it, their own children first.
     for (const child of this._delegatesOf(name)) {
       await this.stopSession(child).catch((err: Error) =>
@@ -3792,6 +4040,8 @@ export class SessionManager {
   async interruptSession(name: string): Promise<{ interrupted: boolean }> {
     const managed = this._getSession(name);
     managed.interrupts = (managed.interrupts ?? 0) + 1;
+    // A coordinator's swarm stops its members' turns and starts none until the user sends again.
+    await this._swarms.get(name)?.interrupted();
     // A task a delegate is running for this session stops too: the agent that asked for it is stopped.
     for (const child of this._delegatesOf(name)) {
       const task = this.sessions.get(child)?.delegateTask;
@@ -5044,6 +5294,11 @@ export class SessionManager {
     // Autoloops included: stopping their run stops the loop, which shuts down
     // its three persistent agents. One teardown path for every mode.
     if (this._kernel) await this._kernel.shutdown();
+    // Swarms sleep, to go on when their coordinators are started again.
+    for (const [name, swarm] of this._swarms) {
+      this._swarms.delete(name);
+      await swarm.detach(true).catch(() => undefined);
+    }
     // Stop all sessions
     for (const [name, managed] of this.sessions) {
       try {
@@ -5991,6 +6246,7 @@ export class SessionManager {
       claudeAccount: managed.config.claudeAccount,
       ...(managed.config.executor ? { executor: managed.config.executor as ExecutorSpec } : {}),
       ...(managed.config.delegation ? { delegation: managed.config.delegation as DelegationSpec } : {}),
+      ...(managed.config.swarm ? { swarm: managed.config.swarm as SwarmSpec } : {}),
       ...(managed.config.fallbackEngines?.length ? { fallbackEngines: managed.config.fallbackEngines } : {}),
       ...(managed.failover && managed.failover.current !== 0
         ? { failoverPrimary: fallbackLabel(managed.failover.ring[0]) }
@@ -6302,6 +6558,11 @@ export class SessionManager {
     }
     if (managed.config.executorOf) info.executorOf = managed.config.executorOf;
     if (managed.config.delegatedBy) info.delegatedBy = managed.config.delegatedBy;
+    if (managed.config.swarmOf) info.swarmOf = managed.config.swarmOf;
+    if (managed.config.swarm) {
+      const swarm = this.swarmStatus(name);
+      if (swarm) info.swarm = swarm;
+    }
     const delegates = this._delegatesOf(name).map((child) => this._delegateInfo(name, child));
     if (delegates.length) {
       info.delegates = delegates.map((d) => ({
@@ -8037,6 +8298,13 @@ export class SessionManager {
       if (now - managed.lastActivity > ttlMs) {
         // Not idle while it, or a session working for it, is doing something.
         if (this._busy(name, managed)) continue;
+        // Nor while its swarm has work in flight, coordinator and workers alike.
+        if (this._swarms.get(managed.config.swarmOf ?? name)?.active) continue;
+        const swarm = this._swarms.get(name);
+        if (swarm) {
+          this._swarms.delete(name);
+          void swarm.detach(true).catch(() => undefined);
+        }
         this.logger.info(`Cleaning up idle in-memory session: ${name}`);
         // What a worker spent stays with the session it worked for; a session's delegates go with it.
         this._retireWorker(name, managed);

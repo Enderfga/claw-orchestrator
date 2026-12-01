@@ -5,16 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [8.1.0] - 2026-12-02
+
+### Added
+
+- Swarms on any engine (`swarm` on `session_start`, `clawo swarm`). A coordinator session, on any engine, adds
+  workers on any engines, which work on one task and talk on one board. Engines that have no swarm of their own
+  take part, because clawo runs the swarm turn by turn:
+  - **Delivery.** A post that names a member is handed to it mid-turn where its engine takes that, or at its next
+    turn, which clawo starts when the member is idle.
+  - **How agents act.** Members write blocks in their replies: `<swarm-add>`, `<swarm-post>`, `<swarm-land>`,
+    `<swarm-kill>`, `<swarm-sync>`, `<swarm-done>`.
+  - **Workspaces.** An author works in a git worktree of its own on a branch of its own. Landing it merges the
+    branch into the coordinator's directory after a check that touches no tree. On a conflict, clawo merges the
+    coordinator's work into the author's branch for the author to resolve.
+  - **Limits.** The coordinator's `maxBudgetUsd` covers every worker. A swarm also has a turn limit, a turn timeout,
+    and a cap on posts two workers trade without the coordinator. Members whose turns keep failing are marked
+    failing.
+  - **Lifecycle.** An unattended swarm stops when it stalls. Interrupting the coordinator pauses the whole swarm.
+    A swarm sleeps and goes on across server restarts.
+  - **Status.** `coding_session_status` shows the swarm on its coordinator. `clawo swarm status` and
+    `clawo swarm board` read it.
+- `instructionDirs` (Claude Code): directories whose instruction files the session loads, as Claude Code
+  2.1.333's `--instruction-dirs`. Each is also added as a directory the session may use.
 
 ### Fixed
 
-- **A run that chains many iters in one drain no longer stalls between them.** The runner stops a drain after
+- On Claude Code, a message handed to a session mid-turn that the CLI runs as a turn of its own now has its result
+  recorded and read like any turn the engine starts. Its result used to be dropped.
+- An autoloop run that chains many iters in one drain no longer stalls between them. The runner stops a drain after
   `maxDispatchDepth` messages (64 by default) to catch a message ping-pong, but it counted every message in the
   drain, including real progress. A run whose iters followed each other within one drain hit the limit at a
   handoff, for example `iter_artifacts` to the runner, and sat with every role idle until the stall check kicked
   it about 30 minutes later. The count now restarts whenever a committed verdict advances the iter, so it bounds
   only messages handled without progress; a real ping-pong is still stopped.
+
+### Changed
+
+- gpt-5.6-sol and bare gpt-5.6 are priced at OpenAI's current $5/$30 per million tokens (cached $0.50).
+- Tested with Claude Code 2.1.333 and agy 1.5.21; the `agy-acp` preset is verified against agy 1.5.21.
 
 ## [8.0.5] - 2026-12-02
 

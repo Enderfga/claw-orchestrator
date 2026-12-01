@@ -109,7 +109,8 @@ export function createRunWorktree(
   };
 }
 
-function linkDependencies(repo: string, worktree: string, names: string[]): string[] {
+/** Link the untracked dependency directories `names` of `repo` into `worktree`, kept out of git's view. */
+export function linkDependencies(repo: string, worktree: string, names: string[]): string[] {
   const linked: string[] = [];
   for (const name of names) {
     if (!/^[\w.-]+$/.test(name)) continue;

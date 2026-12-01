@@ -35,15 +35,19 @@ cost and the CLI version it ran on.
 ## News
 
 - **[2026-12]** Agent2Figure, built on Claw Orchestrator, was accepted at AAAI 2027.
+- **[2026-12]** v8.1.0: swarms on any engine — a coordinator adds workers on any engines that work and talk on one board (`clawo swarm`).
 - **[2026-11]** v8.0.0: agents hand work to other engines themselves (`delegation`), one model plans while another engine works (`executor`), and a session goes on on another engine at a usage limit ([blog](https://enderfga.cn/blog/clawo/)).
 - **[2026-11]** v7.22.0: Claude sessions rotate across several Claude accounts when one reaches its usage limit.
 - **[2026-10]** v7.14.0: any Agent Client Protocol agent runs as a session (`engine: 'acp'`).
 - **[2026-10]** v7.13.0: `clawo goal` keeps a Codex `/goal` running for hours, and checks the result.
 - **[2026-10]** [ResearchBoost-Agent](https://github.com/DAGroup-PKU/ResearchBoost-Agent) runs its goal mode on Claw Orchestrator.
-- **[2026-09]** [Declare, Compile, Look](https://openreview.net/forum?id=Romd50Ce0w), built on Claw Orchestrator, was a talk at the ECCV 2026 Workshop on Multimodal Digital Agents.
 
 ## Highlights
 
+- 🐝 **Swarms on any engine**: a coordinator on any engine adds workers on any engines, which work on one task and
+  talk on one board; clawo hands each the posts that name it and starts its turns, gives authors worktrees of their
+  own and lands their branches, so engines with no swarm of their own take part (`swarm`, `clawo swarm`)
+  ([guide](./skills/references/sessions.md#swarm)).
 - 🤝 **Agents that work across engines**: an agent starts agents on other engines in the middle of a turn, gives
   them tasks, waits for them and stops them, within the session's permissions and budget (`delegation`); one model
   talks with you and plans while an executor on another engine does the work, such as Gemini planning for Codex
@@ -140,13 +144,13 @@ engine, so one dropdown switches between Claude, Codex, Antigravity and Grok mod
 
 | Engine      | CLI            | Tested version                                                                            |
 | ----------- | -------------- | ----------------------------------------------------------------------------------------- |
-| Claude Code | `claude`       | 2.1.332                                                                                   |
+| Claude Code | `claude`       | 2.1.333                                                                                   |
 | Codex       | `codex`        | 0.172.0                                                                                   |
-| Antigravity | `agy`          | 1.5.20                                                                                    |
+| Antigravity | `agy`          | 1.5.21                                                                                    |
 | Grok Build  | `grok`         | 1.0.97                                                                                    |
 | Cursor      | `cursor-agent` | 2026.12.01                                                                                |
 | OpenCode    | `opencode`     | 1.19.6, 2.4.2                                                                             |
-| ACP agent   | any            | Kimi Code 2.3.1, dsh 0.2.1-rc.2, Grok Build 1.0.97, Cursor 2026.12.01, Antigravity 1.5.20 |
+| ACP agent   | any            | Kimi Code 2.3.1, dsh 0.2.1-rc.2, Grok Build 1.0.97, Cursor 2026.12.01, Antigravity 1.5.21 |
 | Custom CLI  | any            | —                                                                                         |
 | A2A agent   | any            | A2A 1.0, JSON-RPC binding (`@a2a-js/sdk` 1.3.0 and its samples)                           |
 
@@ -182,6 +186,7 @@ orchestrator does not edit its own code unattended.
 | **Engine features**          | Each engine's own commands and skills, quota, side questions, rewinds, a model per send, live model switches and its own goal loop (`session_command`, `engine_quota`, `session_aside`, `session_rewind`, `nativeGoal`). | [`sessions.md`](./skills/references/sessions.md#engine-commands)                             |
 | **Orchestrated sessions**    | One model plans and talks with you, another engine does the work: Gemini on agy planning for Codex, Claude Code for Codex, any pair (`executor`).                                                                        | [`sessions.md`](./skills/references/sessions.md#orchestrated-sessions)                       |
 | **Delegation**               | An agent hands work to other engines itself, mid-turn: it starts agents, gives them tasks, waits and stops them, within the session's permissions and budget (`delegation`).                                             | [`sessions.md`](./skills/references/sessions.md#delegation)                                  |
+| **Swarm**                    | A coordinator on any engine adds workers on any engines, on one board; clawo carries each post to the member it names, gives authors worktrees and lands their branches (`swarm`, `clawo swarm`).                        | [`sessions.md`](./skills/references/sessions.md#swarm)                                       |
 | **Engine failover**          | A session or goal that hits a usage limit goes on on the next engine of `fallbackEngines`, with the conversation carried over.                                                                                           | [`sessions.md`](./skills/references/sessions.md#going-on-on-another-engine-at-a-usage-limit) |
 | **MCP servers per session**  | `mcpServers` on Claude Code, Codex, Cursor, OpenCode and ACP agents, given for one session and never written into the user's MCP config.                                                                                 | [`sessions.md`](./skills/references/sessions.md#mcp-servers)                                 |
 | **Workspace turns**          | Writing sessions in one repository take turns, across processes; read-only sessions and separate worktrees run alongside.                                                                                                | [`sessions.md`](./skills/references/sessions.md#workspace-turns)                             |

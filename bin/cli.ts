@@ -1455,6 +1455,130 @@ addAgentFlags(
   if (files.length) console.log(`\nSaved:\n${files.join('\n')}`);
 });
 
+// ─── swarm ───────────────────────────────────────────────────────────────────
+
+const swarmCmd = program
+  .command('swarm')
+  .description(
+    'A swarm: a coordinator on one engine adds workers on any engines, which work on one task and talk on one board',
+  );
+
+addAgentFlags(
+  addEngineFlags(
+    swarmCmd
+      .command('run', { isDefault: true })
+      .description('Run a task as a swarm, unattended, and follow its board until it ends (exit 0 when done)')
+      .argument('<task>', 'What the swarm is to do'),
+    'Run the coordinator on',
+  ),
+  { appendSystemPrompt: false },
+)
+  .option('--name <name>', "The coordinator's session name (default: swarm-<time>)")
+  .option('--engines <list>', 'Engines the workers may run on, comma-separated (engine or engine:model; default: any)')
+  .option('--max-workers <n>', 'Workers at a time (default 4, at most 16)')
+  .option('--max-turns <n>', 'Turns of every member together before the swarm ends (default 200)')
+  .option('--turn-timeout <minutes>', 'How long one turn of a member may run (default 30)')
+  .option('--budget <usd>', 'Spend cap for the whole swarm in USD (default 10)', '10')
+  .option('--timeout <minutes>', 'Give up following after this long; the swarm goes on (default: until it ends)')
+  .option('--cwd <dir>', 'Project directory', process.cwd())
+  .option('--json', 'Print the final status as JSON')
+  .action(async (task: string, opts) => {
+    let engine: ReturnType<typeof engineFromFlags>;
+    try {
+      engine = engineFromFlags(opts);
+    } catch (err) {
+      fail((err as Error).message);
+      return;
+    }
+    const name = (opts.name as string | undefined) || `swarm-${Date.now().toString(36)}`;
+    const swarm: Record<string, unknown> = { unattended: true };
+    if (opts.engines)
+      swarm.engines = String(opts.engines)
+        .split(',')
+        .map((e) => e.trim())
+        .filter(Boolean);
+    if (opts.maxWorkers) swarm.maxWorkers = parseInt(opts.maxWorkers, 10);
+    if (opts.maxTurns) swarm.maxTurns = parseInt(opts.maxTurns, 10);
+    if (opts.turnTimeout) swarm.turnTimeoutMs = Math.round(parseFloat(opts.turnTimeout) * 60_000);
+    // Unattended: its members run commands (tests, commits) with nobody there to approve them, unless told otherwise.
+    const fields = agentFields(opts);
+    const started = await api('/session/start', 'POST', {
+      name,
+      cwd: path.resolve(opts.cwd),
+      ...engine,
+      ...fields,
+      ...(fields.permissionMode || fields.sandboxMode ? {} : { permissionMode: 'bypassPermissions' }),
+      swarm,
+      maxBudgetUsd: parseFloat(opts.budget),
+    });
+    if (started.ok === false) return fail(started);
+    if (!opts.json) console.error(`swarm coordinator: ${name}`);
+    // The coordinator's first turn, sent while the board is followed: it answers when that turn ends.
+    let sendDone = false;
+    const send = api('/session/send', 'POST', { name, message: task, timeout: 30 * 60_000 }).then((r) => {
+      sendDone = true;
+      if (r.ok === false) console.error(`The coordinator's first turn failed: ${String(r.error)}`);
+      return r;
+    });
+    const deadline = opts.timeout ? Date.now() + parseFloat(opts.timeout) * 60_000 : Infinity;
+    let since: string | undefined;
+    let status: Record<string, unknown> | undefined;
+    for (;;) {
+      const board = await api(`/swarm/board?name=${encodeURIComponent(name)}${since ? `&since=${since}` : ''}`);
+      for (const p of (board.posts as Array<{ id: string; from: string; to: string[]; body: string }>) ?? []) {
+        since = p.id;
+        if (!opts.json) console.log(`\n${p.id} ${p.from} → ${p.to.length ? p.to.join(', ') : '(board)'}\n${p.body}`);
+      }
+      const s = await api(`/swarm/status?name=${encodeURIComponent(name)}`);
+      status = s.swarm as Record<string, unknown> | undefined;
+      const state = status?.state as string | undefined;
+      if (state && ['done', 'stalled', 'failed', 'budget', 'stopped'].includes(state) && sendDone) break;
+      if (Date.now() > deadline) {
+        console.error(`Stopped following after ${opts.timeout} minutes; the swarm goes on: clawo swarm status ${name}`);
+        process.exitCode = 1;
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+    await send;
+    if (opts.json) console.log(JSON.stringify(status, null, 2));
+    else {
+      const ended = status?.state as string;
+      console.error(
+        `\nswarm ${String(status?.id)} ${ended}${status?.summary ? `: ${String(status.summary)}` : status?.reason ? `: ${String(status.reason)}` : ''}`,
+      );
+    }
+    if (status?.state !== 'done') process.exitCode = 1;
+  });
+
+swarmCmd
+  .command('status')
+  .description("A coordinator's swarm: state, members, turns")
+  .argument('<name>', "The coordinator's session")
+  .action(async (name: string) => {
+    const r = await api(`/swarm/status?name=${encodeURIComponent(name)}`);
+    if (r.ok === false) return fail(r);
+    console.log(JSON.stringify(r.swarm, null, 2));
+  });
+
+swarmCmd
+  .command('board')
+  .description("A coordinator's swarm board, oldest first")
+  .argument('<name>', "The coordinator's session")
+  .option('--since <postId>', 'Only the posts after this one (p00012)')
+  .option('--json', 'Machine-readable output')
+  .action(async (name: string, opts) => {
+    const r = await api(
+      `/swarm/board?name=${encodeURIComponent(name)}${opts.since ? `&since=${encodeURIComponent(opts.since)}` : ''}`,
+    );
+    if (r.ok === false) return fail(r);
+    const posts = (r.posts as Array<{ id: string; ts: string; from: string; to: string[]; body: string }>) ?? [];
+    if (opts.json) console.log(JSON.stringify(posts, null, 2));
+    else
+      for (const p of posts)
+        console.log(`${p.id} ${p.ts} ${p.from} → ${p.to.length ? p.to.join(', ') : '(board)'}\n${p.body}\n`);
+  });
+
 addEngineFlags(program.command('goal'), 'Run the goal on')
   .description(
     'Run a goal on one thread (any engine but custom), then have the runtime check it: goal → verify → repair',

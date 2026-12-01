@@ -25,6 +25,7 @@
       "--remote-control": "skip: starts an interactive session with Remote Control",
       "--remote-control-session-name-prefix": "skip: only names Remote Control sessions",
       "--safe-mode": "skip: disables every customization, --mcp-config servers included; settingSources / strictMcpConfig are the targeted form",
+      "--launch-model-request": "skip: undocumented hidden option a host launching the CLI passes (no description in the CLI); nothing for a headless session to set",
       "--setting-sources": "supported: settingSources (an empty list passes '' and loads no settings file)",
       "--strict-mcp-config": "supported: strictMcpConfig",
       "--system-prompt-snapshot": "supported: systemPromptSnapshot",

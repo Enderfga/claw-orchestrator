@@ -122,7 +122,6 @@ plans and talks with you, and a session of its own on that engine, `<name>-execu
 limit: the session moves there under the same name, with the conversation carried, and the message is sent
 again ([sessions.md](./sessions.md#going-on-on-another-engine-at-a-usage-limit)).
 
-
 `--workspace-lock off` lets the session write alongside the other writing sessions in its workspace instead of
 taking turns with them, and `--workspace-lock-timeout-ms <n>` sets how long a writing turn waits for its turn
 ([sessions.md](./sessions.md#workspace-turns)).
@@ -356,12 +355,12 @@ clawo solve "<task>" [--claude | --codex | … | --acp <preset> | -e <engine[:mo
 ```
 
 | Option                                                                       | Default            | Notes                                                                                                                                                                                                         |
-| ---------------------------------------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-e, --engine`                                                               | the default engine | The implementer, `engine` or `engine:model` (`codex:gpt-6.1-sol`), or `acp:<preset>` for an ACP agent (`acp:kimi-code`), or `a2a:<preset|url>` for an A2A agent; or a shorthand, `--codex`, `--agy`, `--acp kimi-code`, …                             |
+| ---------------------------------------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `-e, --engine`                                                               | the default engine | The implementer, `engine` or `engine:model` (`codex:gpt-6.1-sol`), or `acp:<preset>` for an ACP agent (`acp:kimi-code`), or `a2a:<preset                                                                      | url>`for an A2A agent; or a shorthand,`--codex`, `--agy`, `--acp kimi-code`, … |
 | `-m`, `--effort`, `--permission-mode`, `--sandbox`, `--append-system-prompt` | —                  | The session flags of the same names, for the implementer (and the scouts when they default to it)                                                                                                             |
 | `-c, --check`                                                                | —                  | A command check, repeatable. Split on whitespace and run as argv, never through a shell; anything that needs quoting belongs in `--contract`                                                                  |
 | `--contract`                                                                 | —                  | A contract JSON file ([verification.md](./verification.md)); `--check` entries are appended to it                                                                                                             |
-| `--scouts`                                                                   | the implementer    | Comma-separated triage agents, `engine[:model]` each (`acp:<preset>` for an ACP agent, `a2a:<preset|url>` for an A2A agent)                                                                                                                        |
+| `--scouts`                                                                   | the implementer    | Comma-separated triage agents, `engine[:model]` each (`acp:<preset>` for an ACP agent, `a2a:<preset                                                                                                           | url>` for an A2A agent)                                                        |
 | `--reviewers`                                                                | —                  | Comma-separated reviewers of the finished change                                                                                                                                                              |
 | `--max-repairs`                                                              | `3`                | Attempts the router allows while the checks are red; `0` keeps only the first attempt                                                                                                                         |
 | `--human-gate`                                                               | off                | Park before anything is written until `clawo workflow approve`                                                                                                                                                |
@@ -377,6 +376,30 @@ clawo solve "<task>" [--claude | --codex | … | --acp <preset> | -e <engine[:mo
 With `--wait` the exit code is the verdict: `0` when the run completed (verified,
 or unverified because no check was given), `1` when it was refuted, failed or
 cancelled. Unknown engine names are refused before anything starts.
+
+## `clawo swarm`
+
+Run a task as a swarm: a coordinator on one engine adds workers on any engines, which work on it and talk on one
+board, until the coordinator ends it ([sessions.md](./sessions.md#swarm)).
+
+```bash
+clawo swarm "<task>" [--claude|--codex|--agy|--grok|--cursor|--opencode|--acp <preset>|-e <engine>] [-m <model>]
+            [--effort <level>] [--permission-mode <mode>] [--sandbox <mode>] [--name <name>] [--engines <list>] [--max-workers <n>] [--max-turns <n>] [--turn-timeout <minutes>]
+            [--budget <usd>] [--timeout <minutes>] [--cwd <dir>] [--json]
+clawo swarm status <name>          # state, members, turns
+clawo swarm board <name> [--since p00012] [--json]
+
+# A Claude coordinator, workers on Codex and Antigravity, $20 for all of it:
+clawo swarm "Split the CLI into subcommands, with tests" --claude --engines codex,agy --budget 20
+```
+
+The coordinator runs unattended (`swarm.unattended`): when every member is idle with nothing to read it is told
+once, and a swarm it then leaves as it is ends `stalled`. The command prints each post as it lands and returns when
+the swarm ends: exit 0 for `done`, 1 otherwise (`stalled`, `failed`, `budget`, `stopped`, or `--timeout` passed,
+which leaves the swarm running). `--budget` (default 10) is the coordinator's `maxBudgetUsd`, which covers every
+worker. Its members run tests and commits with nobody there to approve them, so without `--permission-mode` or
+`--sandbox` the coordinator runs with `bypassPermissions`, which its writing workers take on their engines. The coordinator is a session like any other (`--name`, default `swarm-<time>`): `clawo session-send` talks
+to it, `clawo session-stop` ends the swarm.
 
 ## `clawo fanout`
 
@@ -399,8 +422,8 @@ completion notice; nothing needs polling. A model is the engine's own id, passed
 know fails that agent within seconds with the engine's error.
 
 | Option                                       | Default                        | Notes                                                                                                                                                                                                                 |
-| -------------------------------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-e, --engines`                              | the default engine and `codex` | Comma-separated agents, `engine[:model]` each, or `acp:<preset>` for an ACP agent, `a2a:<preset|url>` for an A2A agent; an engine may repeat. Each shorthand (`--codex`, `--agy`, `--acp <preset>`, `--a2a <preset|url>`, …) adds one agent                                      |
+| -------------------------------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ------------------------ |
+| `-e, --engines`                              | the default engine and `codex` | Comma-separated agents, `engine[:model]` each, or `acp:<preset>` for an ACP agent, `a2a:<preset                                                                                                                       | url>` for an A2A agent; an engine may repeat. Each shorthand (`--codex`, `--agy`, `--acp <preset>`, `--a2a <preset | url>`, …) adds one agent |
 | `--effort`, `--permission-mode`, `--sandbox` | —                              | The session flags of the same names, for every agent                                                                                                                                                                  |
 | `-s, --synthesize`                           | off                            | Merge the answers in a final pass. It runs only when at least two agents answered                                                                                                                                     |
 | `--agent-timeout`                            | 30                             | Minutes each agent may run. One that runs out is reported as timed out, with what it had written so far                                                                                                               |

@@ -97,6 +97,8 @@ export function asideSessionConfig(config: SessionConfig, engine: EngineType): S
     'executorOf',
     'delegation',
     'delegatedBy',
+    'swarm',
+    'swarmOf',
     'turnCommand',
     'jsonSchema',
     'autoCompactPercent',

@@ -668,6 +668,10 @@ The list is read once (`/help` and `/skills`, both free) and again after ten min
 `"/boost"`, `"/teamwork"` (with `[skip-interview]`), `"/swarm"`, `"/run-workflow"`,
 `"/plan"`, or a skill. A message that is itself a command is sent as it is.
 
+agy's own `/swarm` runs its workers inside one agy conversation, on agy's models, and needs agy's
+plugin. clawo's `swarm` session field is another thing: any engine coordinates, workers run on any
+engines, and clawo carries the board between them ([sessions.md](./sessions.md#swarm)).
+
 **`session_send plan: true`** sends `/plan <message>`: agy writes a plan into its own
 folder for the conversation and stops for approval. The reply is that plan's text
 (the result event's `plan` holds `{ path, text }`); approving it is the next message

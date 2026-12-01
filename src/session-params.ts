@@ -153,6 +153,12 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
     description:
       'Directories the session may use besides cwd (`--add-dir`): Claude Code, Codex, Antigravity, Cursor, and Grok on a new conversation; codex-app adds them as writable roots of a workspace-write session. A resumed Codex thread keeps the directories its first turn opened.',
   },
+  instructionDirs: {
+    type: 'array',
+    items: { type: 'string' },
+    description:
+      "Claude Code only (`--instruction-dirs`): directories whose instruction files (CLAUDE.md, rules) the session loads, as it loads the project's; each is also added as a directory the session may use (`--add-dir`). Absolute paths, or paths relative to cwd.",
+  },
   maxTurns: { type: 'number', description: 'Max agent loop turns' },
   maxBudgetUsd: { type: 'number', description: 'Max API spend (USD)' },
   autoCompactPercent: {
@@ -193,6 +199,18 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
       engines: { type: 'array', items: { type: 'string' } },
       maxDepth: { type: 'number' },
       maxChildren: { type: 'number' },
+    },
+  },
+  swarm: {
+    type: ['boolean', 'object'],
+    description:
+      'Make the session the coordinator of a swarm: it adds workers on any engines, which work on one task and talk on one board; clawo hands each the posts that name it and starts its turns, so engines with no swarm of their own take part. The coordinator acts by writing blocks in its replies — <swarm-add name engine workspace>brief</swarm-add>, <swarm-post to>, <swarm-land name/> (merge a worker\'s branch), <swarm-kill name/>, <swarm-done>summary</swarm-done> — and workers post with <swarm-post>. An author works in a git worktree of its own. true, or {"engines":["codex","agy"],"maxWorkers":4,"maxTurns":200,"turnTimeoutMs":1800000,"unattended":false}. The session\'s maxBudgetUsd covers every worker. coding_session_status shows the swarm. Not with delegation, executor, worktree or jsonSchema.',
+    properties: {
+      engines: { type: 'array', items: { type: 'string' } },
+      maxWorkers: { type: 'number' },
+      maxTurns: { type: 'number' },
+      turnTimeoutMs: { type: 'number' },
+      unattended: { type: 'boolean' },
     },
   },
   fallbackEngines: {

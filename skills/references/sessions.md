@@ -192,13 +192,13 @@ Antigravity's own Orchestrator models plan and execute inside agy; `orchestrator
 
 `delegation` (a session field: `session_start`, `clawo session-start --delegation`, and a `clawo config` key) lets the session's agent hand work to other engines itself, in the middle of a turn. The agent gets five tools, on an MCP server clawo adds to the session (`clawo-delegate`, beside its own `mcpServers`):
 
-| Tool | What it does |
-| --- | --- |
-| `delegate` | Start an agent on an engine (`"codex"`, `"codex:gpt-5.5"`, `"claude:opus"`, `"acp:<preset>"`) and give it a task; answers with its reply, or `running` after `waitSeconds` (default 45, at most 55). Given a `name` the session already has an agent under, the task goes to that agent |
-| `delegate_wait` | Wait for the reply of an agent still on its task |
-| `delegate_send` | Give an agent its next task, in the same conversation |
-| `delegate_list` | The session's agents: engine, model, state (`idle`, `running`, `done`, `failed`) and spend |
-| `delegate_stop` | Stop an agent and its conversation |
+| Tool            | What it does                                                                                                                                                                                                                                                                            |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `delegate`      | Start an agent on an engine (`"codex"`, `"codex:gpt-5.5"`, `"claude:opus"`, `"acp:<preset>"`) and give it a task; answers with its reply, or `running` after `waitSeconds` (default 45, at most 55). Given a `name` the session already has an agent under, the task goes to that agent |
+| `delegate_wait` | Wait for the reply of an agent still on its task                                                                                                                                                                                                                                        |
+| `delegate_send` | Give an agent its next task, in the same conversation                                                                                                                                                                                                                                   |
+| `delegate_list` | The session's agents: engine, model, state (`idle`, `running`, `done`, `failed`) and spend                                                                                                                                                                                              |
+| `delegate_stop` | Stop an agent and its conversation                                                                                                                                                                                                                                                      |
 
 ```bash
 clawo session-start lead --claude -m sonnet --delegation
@@ -226,6 +226,103 @@ Unlike an orchestrated session, where clawo runs the protocol between a planner 
 `delegation` is `true` or an object: `engines` (the engines an agent may run on; an entry naming the engine alone allows any of its models; all engines when absent), `maxDepth`, and `maxChildren` (agents of one session at a time, default 4, at most 16). It is refused at start on an engine that takes no MCP servers per session (agy and grok in print mode, custom engines, A2A agents) — the agy and grok ACP presets take them — on a read-only Cursor or OpenCode session, whose read-only mode runs no MCP tool, and together with `worktree` (the agents work in the session's directory).
 
 Each tool call reaches a loopback-only endpoint of the session manager with a token of the session's own, so it works the same under `clawo serve`, the MCP server, the OpenClaw plugin and the SDK, and an agent can act only for its own session. The token and the added server stay off the session's saved config.
+
+### Swarm
+
+`swarm` (a session field: `session_start`, `clawo session-start --swarm`) makes the session the **coordinator** of
+a swarm: it adds workers on any engines, which work on one task and talk on one board. clawo runs the swarm turn
+by turn, so any engine can coordinate or work in one, mixed as the task wants — Claude Code, Codex, Antigravity,
+Grok Build, Cursor, OpenCode, ACP agents and custom CLIs alike.
+
+```bash
+clawo swarm "Fix the three failing parser tests and add a regression test" --claude --engines codex,agy
+clawo session-start lead --agy --swarm '{"maxWorkers":3}'
+```
+
+```typescript
+await manager.startSession({
+  name: 'lead',
+  engine: 'claude',
+  cwd: '/repo',
+  swarm: { maxWorkers: 3 },
+  maxBudgetUsd: 10,
+});
+```
+
+**How members act.** Every member acts by writing blocks in its reply, each at the start of a line and outside a
+code block, so every engine can:
+
+| Block                                                                            | Who         | What it does                                                    |
+| -------------------------------------------------------------------------------- | ----------- | --------------------------------------------------------------- |
+| `<swarm-add name="parser" engine="codex" workspace="worktree">brief</swarm-add>` | coordinator | Adds a worker and posts its brief to it                         |
+| `<swarm-post to="parser,verifier">text</swarm-post>`                             | any member  | Posts on the board to the members it names (`all` for everyone) |
+| `<swarm-land name="parser"/>`                                                    | coordinator | Merges the worker's branch into the coordinator's directory     |
+| `<swarm-kill name="parser"/>`                                                    | coordinator | Stops a worker for good; its branch is kept                     |
+| `<swarm-sync/>`                                                                  | an author   | Merges the coordinator's latest work into its own branch        |
+| `<swarm-done>summary</swarm-done>`                                               | coordinator | Ends the swarm: every worker stops                              |
+
+The caller sees the reply without its blocks. A worker's reply with no `<swarm-post>` is posted to the coordinator;
+the coordinator's own reply is for the user and wakes nobody. Only a block's `to=` wakes anyone: an `@name` in the
+text does not. A post block is posted as soon as the reply streams it; the other blocks run after the turn, in the
+reply's order, so a post that follows an add reaches the worker it adds.
+
+**Delivery.** The board is a forum of its own (`fm-swarm-<id>`); clawo writes every post for the member it is from,
+so no agent posts as another. A post that names a member is handed to it: on an engine that takes input mid-turn
+(Claude Code, `codex-app`, OpenCode 2, A2A) during the turn it runs; otherwise at its next turn, which clawo starts
+when the member is idle. Each turn starts with `<swarm-board>` — the posts for the member since its last turn, each
+up to 4 KB and 20 KB together, older ones named by id — and `<swarm-roster>`, who works where, on what branch.
+A user's message to the coordinator carries the posts for it too; a swarm turn never starts while a send to the
+member is in flight or waiting.
+
+**Members.** A worker is the session `<coordinator>-<name>`, `swarmOf` the coordinator. It runs on the engine the
+add names, else on the coordinator's engine and model, with the coordinator's `fallbackEngines`, so a worker at a
+usage limit moves engine as any session does. Its workspace:
+
+- `worktree` (the default): a git worktree of its own under `~/.claw-orchestrator/worktrees/`, on the branch
+  `clawo/swarm-<id>/<name>` from the coordinator's HEAD, with untracked `node_modules` and `.venv` linked in. The
+  coordinator's uncommitted changes are not in it, and the add says so. A repository with no commit cannot have one.
+- `inherit`: the coordinator's directory, read-only unless `read-only="false"`. A writing worker there takes turns
+  with the coordinator's writing turns (it is not in the coordinator's lineage, unlike a delegate).
+- the name of a worker with a worktree: that worker's worktree, read-only by default — a verifier of its work.
+- `read-only="true"` makes any worker read-only. Under a read-only coordinator, workers in its directory read only,
+  workers in worktrees write there, and nothing is landed.
+
+A writing worker takes the coordinator's `permissionMode` (and `dangerouslySkipPermissions`) on whichever engine it
+runs, as a failover carries them, and the coordinator's `sandboxMode` unless that is read-only; a read-only worker
+reads only on its engine. A worker is not on the session forum and not in the registry: the swarm keeps what
+starting it again takes.
+
+**Landing.** `<swarm-land>` commits what the worker left uncommitted, then checks the merge without touching any
+tree (`git merge-tree`). A conflict is not merged: clawo merges the coordinator's HEAD into the worker's branch
+instead and hands the conflicting files to the worker to resolve, then the coordinator lands again. A merge that
+would write a file with uncommitted changes in the coordinator's directory is refused, as is a land after the
+coordinator's directory moved to another branch. The land holds the coordinator's workspace and the worker's sends.
+Git runs with hooks, fsmonitor and submodule recursion off. Stopping a worker or ending the swarm never deletes a
+branch; the end lists the branches nobody landed.
+
+**Limits and the end.** `true`, or `{ engines?, maxWorkers?, maxTurns?, turnTimeoutMs?, unattended? }`: the engines
+workers may run on (all when absent); workers at a time (default 4, at most 16); turns of all members together
+(default 200); how long one turn may run (default 30 minutes, then it is interrupted). The coordinator's
+`maxBudgetUsd` covers every worker, stopped ones included. Two workers trading more than six posts without the
+coordinator in between have the next one sent to the coordinator. A member whose turns fail twice in a row is
+`failing`, and the coordinator is told; one at a usage limit with no engine left waits until it lifts.
+The swarm ends `done` (`<swarm-done>`), `budget`, `failed` (its turns, or a coordinator whose turns keep failing),
+`stopped` (`session_stop`) or `stalled`: with `unattended` (as `clawo swarm` runs it), when every member is idle
+with nothing to read the coordinator is told once, and a coordinator that then does nothing ends the swarm.
+Attended, the swarm is `waiting` until the user sends. `session_interrupt` on the coordinator interrupts every
+member's turn and starts none until the user sends again.
+
+**Status and restarts.** `coding_session_status` shows `swarm` on the coordinator — state, members (engine, model,
+state, workspace, branch, landed commits, waiting posts, turns, last error), turns and the board's last post — and
+`swarmOf` on a worker. `clawo swarm status` and `clawo swarm board` read them over HTTP (`/swarm/status`,
+`/swarm/board`). The swarm is kept in `~/.claw-orchestrator/swarms/<id>.json`. A coordinator stopped to be resumed
+(an idle cleanup, a server shutdown, `keepPersisted`) puts its swarm to sleep with the workers' worktrees; started
+again by name, it goes on, and a worker starts again on its own conversation when a post names it. A post handed in
+a turn that never ended is handed again, once. A swarm with work in flight is not idled out.
+
+`swarm` is not a `clawo config` default, and is refused with `delegation`, `executor`, `worktree` and `jsonSchema`.
+Antigravity's own `/swarm` is a different thing: it runs inside one agy conversation, on agy's models
+([multi-engine.md](./multi-engine.md)).
 
 ### Workspace turns
 

@@ -7,6 +7,7 @@ import type { ModelPricing, ProviderName, ModelDef } from './models.js';
 import type { ExecutorOutcome, ExecutorSpec } from './orchestrator.js';
 import type { FailoverRecord } from './failover.js';
 import type { DelegationSpec } from './delegation.js';
+import type { SwarmSpec } from './swarm.js';
 
 /** How an MCP server is reached: a process on stdio, streamable HTTP, or the older SSE transport. */
 export type McpTransport = 'stdio' | 'http' | 'sse';
@@ -445,6 +446,13 @@ export interface SessionConfig {
   /** Set on a session another session's agent delegated to: that session. */
   delegatedBy?: string;
   /**
+   * The session coordinates a swarm (src/swarm.ts): it adds workers on any engines, which work
+   * and talk on one board, by writing blocks in its replies. `true`, or the swarm's limits.
+   */
+  swarm?: SwarmSpec | boolean;
+  /** Set on a swarm's worker: the coordinator's session. */
+  swarmOf?: string;
+  /**
    * Engines to go on on, in order, when a turn hits a usage or rate limit:
    * `"engine"`, `"engine:model"`, `"acp:<preset>"`, `"custom:<preset>"`. The
    * session moves to the next one under the same name, with the conversation
@@ -483,6 +491,11 @@ export interface SessionConfig {
   forkSession?: boolean;
   // Directories
   addDir?: string[];
+  /**
+   * Claude Code only: directories whose instruction files (CLAUDE.md, rules) the session loads, as
+   * `--instruction-dirs`; each is also added as a directory the session may use.
+   */
+  instructionDirs?: string[];
   // Effort & model
   effort?: EffortLevel;
   modelOverrides?: Record<string, string>;
@@ -954,6 +967,10 @@ export interface SessionInfo {
   executorOf?: string;
   /** A session another session's agent delegated to: that session. */
   delegatedBy?: string;
+  /** A coordinator's swarm: its state, members, turns and board (src/swarm-runtime.ts `status()`). */
+  swarm?: Record<string, unknown>;
+  /** A swarm's worker: the coordinator's session. */
+  swarmOf?: string;
   /** The sessions this session's agent delegated to, live now: engine, model, whether a task runs, what each spent. */
   delegates?: Array<{
     agent: string;

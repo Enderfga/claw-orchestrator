@@ -219,6 +219,13 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _engineModel: string | undefined;
   /** Ids of messages this session wrote whose result has not arrived yet. */
   private _unanswered = new Set<string>();
+  /**
+   * Ids of messages written into the stream without a send (`injectMessage`). The CLI folds one into
+   * the turn in flight, or, written after that turn's last tool round, runs it as a turn of its own,
+   * which nobody waits on: that turn's result goes out as an unsolicited one, so it is recorded and
+   * read like any turn the engine started.
+   */
+  private _injected = new Set<string>();
   /** Context size after the last turn: the prompt of its last request (input + cached reads + cache writes). */
   private _lastTurnPromptTokens = 0;
   /** Prompt of the current turn's latest request on this conversation (0 until one arrives). */
@@ -592,10 +599,16 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     }
     if (this.options.agent) args.push('--agent', this.options.agent);
 
-    // Directories
-    if (this.options.addDir?.length) {
-      for (const dir of this.options.addDir) args.push('--add-dir', dir);
+    // Directories. Instruction directories load only when they are added directories too.
+    const instructionDirs = (this.options.instructionDirs ?? []).map((d) =>
+      path.resolve(this.options.cwd || process.cwd(), d),
+    );
+    const added = [...(this.options.addDir ?? [])];
+    for (const dir of instructionDirs) {
+      if (!added.some((a) => path.resolve(this.options.cwd || process.cwd(), a) === dir)) added.push(dir);
     }
+    for (const dir of added) args.push('--add-dir', dir);
+    if (instructionDirs.length) args.push('--instruction-dirs', JSON.stringify(instructionDirs));
 
     // Effort. Claude Code's ladder tops out at `max` (it names the set in its
     // own warning), and an unknown value is only warned about before the turn
@@ -769,6 +782,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     // Spawn
     // A new process answers none of the old one's messages.
     this._unanswered.clear();
+    this._injected.clear();
     this.proc = spawnEngine(resolvedBin, args, {
       launcher: this.options.launcher,
       cwd: this.options.cwd,
@@ -1153,6 +1167,9 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         // It answers no send, so it must not resolve the one waiting — which would
         // hand that caller the other turn's reply — nor count as that send's
         // success. Its usage and cost above are real and stay counted.
+        // A result that answers only messages written in without a send: nobody waits on it.
+        const injectedOnly = ids.length > 0 && ids.every((id) => this._injected.has(id));
+        for (const id of ids) this._injected.delete(id);
         const unsolicited = !this._answersOwnMessage(event);
         if (ids.length === 0) this._engineCommand = undefined;
         // The result event is the only place the outcome is known, and it arrives once
@@ -1163,7 +1180,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
           this.stats.turnsSucceeded++;
         }
         this.emit(SESSION_EVENT.RESULT, event);
-        if (unsolicited) this.emit(SESSION_EVENT.UNSOLICITED_RESULT, event);
+        if (unsolicited || injectedOnly) this.emit(SESSION_EVENT.UNSOLICITED_RESULT, event);
         else this.emit(SESSION_EVENT.TURN_COMPLETE, event);
         this._fireHook('onTurnComplete', {
           text: event.result,
@@ -1286,6 +1303,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     if (!this._isReady || !stdin || stdin.writable === false) return false;
     const uuid = randomUUID();
     this._unanswered.add(uuid);
+    this._injected.add(uuid);
     this._remember(uuid);
     const payload = { type: 'user', uuid, message: { role: 'user', content: [{ type: 'text', text }] } };
     stdin.write(JSON.stringify(payload) + '\n', (err) => {

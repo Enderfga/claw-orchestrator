@@ -254,6 +254,28 @@ describe('PersistentClaudeSession engine capabilities', () => {
     });
   });
 
+  describe('instruction directories', () => {
+    it('load from directories that are added directories too, relative ones from cwd', async () => {
+      const cwd = config().cwd!;
+      const session = new PersistentClaudeSession(
+        config({ addDir: ['/shared'], instructionDirs: ['/shared', 'docs/rules'] }),
+      );
+      const p = session.start();
+      await flush();
+      const args = spawnArgs();
+      const added = args.flatMap((a, i) => (a === '--add-dir' ? [args[i + 1]] : []));
+      expect(added).toEqual(['/shared', `${cwd}/docs/rules`]);
+      expect(args[args.indexOf('--instruction-dirs') + 1]).toBe(JSON.stringify(['/shared', `${cwd}/docs/rules`]));
+      proc.emitLine({ type: 'system', subtype: 'init', session_id: 's1' });
+      await p;
+    });
+
+    it('pass no flag without any', async () => {
+      await started();
+      expect(spawnArgs()).not.toContain('--instruction-dirs');
+    });
+  });
+
   describe('a resumed conversation', () => {
     it("is the session's conversation from its start, before the first turn names it", async () => {
       const session = new PersistentClaudeSession(config({ resumeSessionId: 'conv-1' }));
@@ -322,6 +344,22 @@ describe('PersistentClaudeSession engine capabilities', () => {
         origin: { kind: 'task-notification' },
       });
       expect(session.turnRunning).toBe(false);
+    });
+
+    it('a turn the CLI runs for a message written in without a send goes out unsolicited, so it is read', async () => {
+      const session = await started();
+      const unsolicited: unknown[] = [];
+      const completed: unknown[] = [];
+      session.on(SESSION_EVENT.UNSOLICITED_RESULT, (e: unknown) => unsolicited.push(e));
+      session.on(SESSION_EVENT.TURN_COMPLETE, (e: unknown) => completed.push(e));
+      expect(session.injectMessage('a post for you')).toBe(true);
+      const injected = proc.messages().at(-1)!.uuid;
+      proc.emitLine(turnResult(injected, { result: 'answered the post' }));
+      expect(unsolicited).toHaveLength(1);
+      expect(completed).toHaveLength(0);
+      // A send's own turn still completes as before.
+      await exchange(session, 'next', (u) => turnResult(u, { result: 'reply' }));
+      expect(completed).toHaveLength(1);
     });
 
     it('an init before any turn has ended is the process starting, not a turn of its own', async () => {

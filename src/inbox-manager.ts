@@ -162,7 +162,7 @@ export class InboxManager {
    * from the real thing to a reader, and a model reads like a reader).
    */
   private static readonly ENVELOPE_TAG =
-    /<(?=[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Default_Ignorable_Code_Point}]*\/?[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Default_Ignorable_Code_Point}]*cross-session-message)/giu;
+    /<(?=[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Default_Ignorable_Code_Point}]*\/?[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Default_Ignorable_Code_Point}]*(?:cross-session-message|swarm-))/giu;
 
   static fenceEnvelopeTags(s: string): string {
     return s.replace(InboxManager.ENVELOPE_TAG, '&lt;');

@@ -125,6 +125,8 @@ const READ_ROUTES = new Set([
   '/session/grep',
   '/session/cost',
   '/session/team-list',
+  '/swarm/status',
+  '/swarm/board',
   '/runs',
   '/runs/outcomes',
   '/agents',
@@ -880,6 +882,20 @@ export class EmbeddedServer {
       if (path === '/session/status') {
         const status = await this.manager.getStatusDetailed(pick('name') as string);
         json(200, { ok: true, ...status });
+        return;
+      }
+
+      // A coordinator's swarm (src/swarm-runtime.ts): its status, and its board's posts after `since`.
+      if (path === '/swarm/status') {
+        const name = pick('name') as string;
+        const swarm = this.manager.swarmStatus(name);
+        if (!swarm) json(404, { ok: false, error: `'${name}' leads no swarm` });
+        else json(200, { ok: true, swarm });
+        return;
+      }
+
+      if (path === '/swarm/board') {
+        json(200, { ok: true, posts: this.manager.swarmBoard(pick('name') as string, pick('since')) });
         return;
       }
 

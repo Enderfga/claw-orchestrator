@@ -23,7 +23,8 @@ import { SESSION_START_PROPERTIES } from './session-params.js';
 export const FACTORY_DEFAULT_ENGINE: EngineType = 'claude';
 
 /** Fields that name one session and so have no default. */
-const NOT_DEFAULTS = new Set(['name', 'cwd', 'resumeSessionId', 'engine']);
+// `swarm` is not a default: every session the defaults reach (a worker, a seat, an executor) would coordinate one.
+const NOT_DEFAULTS = new Set(['name', 'cwd', 'resumeSessionId', 'engine', 'swarm']);
 
 /** The `session_start` fields a default may set. */
 export const CONFIG_FIELDS: readonly string[] = Object.keys(SESSION_START_PROPERTIES).filter(
