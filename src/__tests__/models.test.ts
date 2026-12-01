@@ -570,8 +570,8 @@ describe('registry covers what the engines actually offer', () => {
   // this file exists to catch: all three GPT-5.6 tiers were repriced after
   // launch and this file kept the launch numbers, over-reporting Luna by 5x.
   it('prices the GPT-5.6 tiers at the current published rates, not the launch ones', () => {
-    expect(getModelPricing('gpt-5.6-sol')).toMatchObject({ input: 4, output: 20, cached: 0.4 });
-    expect(getModelPricing('gpt-5.6')).toMatchObject({ input: 4, output: 20, cached: 0.4 });
+    expect(getModelPricing('gpt-5.6-sol')).toMatchObject({ input: 5, output: 30, cached: 0.5 });
+    expect(getModelPricing('gpt-5.6')).toMatchObject({ input: 5, output: 30, cached: 0.5 });
     expect(getModelPricing('gpt-5.6-terra')).toMatchObject({ input: 2, output: 12, cached: 0.2 });
     expect(getModelPricing('gpt-5.6-luna')).toMatchObject({ input: 0.2, output: 1.2, cached: 0.02 });
   });

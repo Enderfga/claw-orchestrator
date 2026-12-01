@@ -259,17 +259,19 @@ const MODELS: ModelDef[] = [
   // 12.5/1.25/75) but absent from the codex binary, so no engine here can
   // select it.
   {
+    // Priced as Sol, which OpenAI's table lists in its place.
     id: 'gpt-5.6',
     engine: 'codex',
     provider: 'openai',
-    pricing: { input: 4, output: 20, cached: 0.4 },
+    pricing: { input: 5, output: 30, cached: 0.5 },
     contextWindow: 1_050_000,
   },
   {
+    // OpenAI's standard short-context rates, raised from $4/$20 (cached $0.40) by 2026-12-02.
     id: 'gpt-5.6-sol',
     engine: 'codex',
     provider: 'openai',
-    pricing: { input: 4, output: 20, cached: 0.4 },
+    pricing: { input: 5, output: 30, cached: 0.5 },
     contextWindow: 1_050_000,
   },
   {
