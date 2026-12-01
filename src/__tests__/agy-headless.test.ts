@@ -443,6 +443,68 @@ describe('usage', () => {
   });
 });
 
+describe('aliases', () => {
+  const listing = (...ids: string[]) => ({ lines: ids.map((id) => `${id}\t${id}`) });
+  // What `agy models` lists on a subscription sign-in since 2026-12-01, and with a GEMINI_API_KEY.
+  const SUBSCRIPTION = listing('gemini-4-neon-high', 'gemini-4-carbon-high', 'gemini-4-hydrogen-high');
+  const API_KEY = listing(
+    'gemini-4-argon-high',
+    'gemini-4-carbon-high',
+    'gemini-3.8-flash-high',
+    'gemini-4-hydrogen-high',
+  );
+  const modelArg = (call: number) => argsOf(call)[argsOf(call).indexOf('--model') + 1];
+
+  it('run on the first model of their chain the sign-in lists, read once, and say so', async () => {
+    const s = await started({ model: 'agy-pro', resolvedModel: 'gemini-4-argon' });
+    const logs: string[] = [];
+    s.on('log', (m: unknown) => logs.push(String(m)));
+    script(SUBSCRIPTION, turn('OK'), turn('OK'));
+    await s.send('a', { waitForComplete: true });
+    await s.send('b', { waitForComplete: true });
+    expect(argsOf(0)).toEqual(['models']);
+    expect(modelArg(1)).toBe('gemini-4-carbon');
+    expect(modelArg(2)).toBe('gemini-4-carbon');
+    expect(mockSpawn).toHaveBeenCalledTimes(3);
+    expect(logs).toContain('[agy] agy-pro: this sign-in lists no gemini-4-argon; runs on gemini-4-carbon');
+  });
+
+  it('bill the session as the model the alias runs on', async () => {
+    const s = await started({ model: 'agy-flash', resolvedModel: 'gemini-3.8-flash' });
+    const usage = { input_tokens: 1_000_000, output_tokens: 0, cache_read_tokens: 0 };
+    script(SUBSCRIPTION, {
+      lines: [init({ model: 'gemini-4-hydrogen' }), step(1, 'agent_response', usage), result('OK', usage)],
+    });
+    await s.send('a', { waitForComplete: true });
+    expect(s.getCost().model).toBe('gemini-4-hydrogen');
+    expect(s.getCost().pricing.inputPer1M).toBe(1.5);
+    expect(s.getStats().costUsd).toBeCloseTo(1.5, 6);
+  });
+
+  it('keep the first model where the sign-in lists it', async () => {
+    const s = await started({ model: 'agy-flash', resolvedModel: 'gemini-3.8-flash' });
+    script(API_KEY, turn('OK'));
+    await s.send('a', { waitForComplete: true });
+    expect(modelArg(1)).toBe('gemini-3.8-flash');
+  });
+
+  it("pick for one send's alias too", async () => {
+    const s = await started({ model: 'gemini-4-neon' });
+    script(SUBSCRIPTION, turn('OK'), turn('OK'));
+    await s.send('a', { waitForComplete: true, model: 'agy-flash' });
+    await s.send('b', { waitForComplete: true });
+    expect(modelArg(1)).toBe('gemini-4-hydrogen');
+    expect(modelArg(2)).toBe('gemini-4-neon');
+  });
+
+  it('keep the first model when agy models cannot be read', async () => {
+    const s = await started({ model: 'agy-pro', resolvedModel: 'gemini-4-argon' });
+    script({ lines: [], code: 1, stderr: 'not signed in' }, turn('OK'));
+    await s.send('a', { waitForComplete: true });
+    expect(modelArg(1)).toBe('gemini-4-argon');
+  });
+});
+
 describe('models', () => {
   it('passes no --effort for an orchestrator model, and says so once', async () => {
     const s = await started({ model: 'gemini-pro-orchestrator-argon', effort: 'high' });

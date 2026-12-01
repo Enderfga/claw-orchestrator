@@ -314,11 +314,20 @@ describe('PersistentAgySession', () => {
       });
       await session.start();
 
+      // The alias reads `agy models` first: this sign-in lists Argon, so it runs there.
+      const models = createMockProcess();
+      const turn = createMockProcess();
+      mockSpawn.mockReturnValueOnce(models).mockReturnValueOnce(turn);
       const sendPromise = session.send('hello', { waitForComplete: true });
-      setTimeout(() => succeedProc(mockProc), 10);
+      setTimeout(() => {
+        feedText(models, 'gemini-4-argon-high\tGemini 4 Argon (High)\n');
+        closeProc(models, 0);
+      }, 5);
+      setTimeout(() => succeedProc(turn), 20);
       await sendPromise;
 
-      const spawnArgs = mockSpawn.mock.calls[0][1] as string[];
+      expect(mockSpawn.mock.calls[0][1]).toEqual(['models']);
+      const spawnArgs = mockSpawn.mock.calls[1][1] as string[];
       const idx = spawnArgs.indexOf('--model');
       expect(idx).toBeGreaterThan(-1);
       expect(spawnArgs[idx + 1]).toBe('gemini-4-argon');
@@ -1716,10 +1725,10 @@ describe('PersistentAgySession', () => {
       const session = new PersistentAgySession({ name: 'test', cwd: '/tmp', model: 'gemini-4-argon-high' });
       await session.start();
 
-      // gemini-4-argon is $2/$10; the Flash fallback it would get is $0.75/$3.75
+      // gemini-4-argon is $4/$20 (since 2026-12-01); the Flash fallback it would get is $0.75/$3.75
       const cost = session.getCost();
-      expect(cost.pricing.inputPer1M).toBe(2);
-      expect(cost.pricing.outputPer1M).toBe(10);
+      expect(cost.pricing.inputPer1M).toBe(4);
+      expect(cost.pricing.outputPer1M).toBe(20);
     });
 
     it('prices an xhigh-qualified slug as its base model too', async () => {

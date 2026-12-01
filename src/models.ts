@@ -467,13 +467,16 @@ const MODELS: ModelDef[] = [
   // Prices are the Gemini API paid-tier list rates for the same models. The three
   // newest Flash tiers are $0.75/$3.75 today and are scheduled to double on
   // 2027-01-01; the scheduled number is deliberately NOT priced, because a
-  // future rate is not what a turn run today costs. The same holds for Gemini 4
-  // Argon and Carbon, $2/$10 until 2026-11-30 and $4/$20 from 2026-12-01.
+  // future rate is not what a turn run today costs. Gemini 4 Argon and Carbon
+  // doubled on 2026-12-01, from $2/$10 (cached $0.10) to $4/$20 (cached $0.20).
   //
   // Gemini 4 (agy 1.5.8, `agy models` on 1.5.9): Carbon is the strongest
   // reasoning model, offered with a GEMINI_API_KEY and on sign-ins whose plan
-  // includes it; Argon is the efficient Pro-class model every sign-in gets, so
-  // `agy-pro` names it; Hydrogen
+  // includes it; Argon is the efficient Pro-class model, so `agy-pro` names it
+  // first. Since 2026-12-01 a subscription sign-in lists neither Argon nor
+  // Gemini 3.8 Flash (agy refuses them as an invalid model selection), so each
+  // alias runs on the first model of its AGY_ALIAS_CHAINS entry the sign-in
+  // lists; Hydrogen
   // is the general-purpose fast model and the only one with an `xhigh` tier.
   // gemini-3.1-pro left agy's list in the same release — agy now refuses it as
   // an unknown model — and stays registered only as a real API model with a
@@ -493,14 +496,14 @@ const MODELS: ModelDef[] = [
     id: 'gemini-4-carbon',
     engine: 'agy',
     provider: 'google',
-    pricing: { input: 2, output: 10, cached: 0.1 },
+    pricing: { input: 4, output: 20, cached: 0.2 },
     contextWindow: 1_000_000,
   },
   {
     id: 'gemini-4-argon',
     engine: 'agy',
     provider: 'google',
-    pricing: { input: 2, output: 10, cached: 0.1 },
+    pricing: { input: 4, output: 20, cached: 0.2 },
     aliases: ['agy-pro'],
     contextWindow: 1_000_000,
   },
@@ -701,6 +704,17 @@ for (const m of MODELS) {
 export function lookupModel(idOrAlias: string): ModelDef | undefined {
   return _byId.get(idOrAlias) || _byAlias.get(idOrAlias);
 }
+
+/**
+ * The models each agy alias can run on, in order: the first one the session's sign-in lists in `agy models`.
+ * Which models a sign-in offers depends on it: a GEMINI_API_KEY lists Gemini 4 Argon and Gemini 3.8 Flash, a
+ * subscription sign-in neither since 2026-12-01. The first model of each chain is the one the alias resolves to
+ * where no model list is read.
+ */
+export const AGY_ALIAS_CHAINS: Readonly<Record<string, readonly string[]>> = {
+  'agy-pro': ['gemini-4-argon', 'gemini-4-carbon', 'gemini-4-neon'],
+  'agy-flash': ['gemini-3.8-flash', 'gemini-4-hydrogen'],
+};
 
 /** Resolve alias → canonical id. Returns the input unchanged if not an alias. */
 export function resolveAlias(alias: string): string {

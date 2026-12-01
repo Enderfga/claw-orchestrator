@@ -1525,11 +1525,12 @@ async function sweepRegistry(codexBin: string, claudeBin: string): Promise<Regis
   // check cannot quietly stop matching when the registry's internals move.
   // `lookupModel` also resolves aliases, so the id equality below matters: it
   // keeps an alias from being compared against the entry it points at.
-  const { lookupModel, getAliases } = (await import(path.join(ROOT, 'src', 'models.ts'))) as {
+  const { lookupModel, getAliases, AGY_ALIAS_CHAINS } = (await import(path.join(ROOT, 'src', 'models.ts'))) as {
     lookupModel: (
       id: string,
     ) => { id: string; engine: string; pricing: { input: number; output: number; cached?: number } } | undefined;
     getAliases: () => Record<string, string>;
+    AGY_ALIAS_CHAINS: Readonly<Record<string, readonly string[]>>;
   };
   const { AGY_XHIGH_MODELS } = (await import(path.join(ROOT, 'src', 'persistent-agy-session.ts'))) as {
     AGY_XHIGH_MODELS: RegExp;
@@ -1623,9 +1624,12 @@ async function sweepRegistry(codexBin: string, claudeBin: string): Promise<Regis
         unregistered.push(`${base} (agy)`);
       }
     }
+    // An alias with a chain runs on the first of its models this sign-in lists: it fails only when none is.
     for (const [alias, target] of Object.entries(getAliases())) {
-      if (lookupModel(target)?.engine === 'agy' && !agyBases.has(target)) {
-        notes.push(`agy alias ${alias} → ${target}, which \`agy models\` no longer lists`);
+      if (lookupModel(target)?.engine !== 'agy') continue;
+      const chain = AGY_ALIAS_CHAINS[alias] ?? [target];
+      if (!chain.some((m) => agyBases.has(m))) {
+        notes.push(`agy alias ${alias} → ${chain.join(' / ')}, none of which \`agy models\` lists`);
       }
     }
   }

@@ -51,7 +51,7 @@ import type {
   StreamEvent,
   TurnResult,
 } from './types.js';
-import { estimateTokens, getModelPricing } from './models.js';
+import { AGY_ALIAS_CHAINS, estimateTokens, getModelPricing } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
 import {
   extractCreatedAgyConversationId,
@@ -429,6 +429,8 @@ export class PersistentAgySession extends BaseOneShotSession {
     | undefined;
   /** The models the last Orchestrator turn planned and executed on, from agy's transcript. */
   private _orchestratorRan: { planner?: string; executor?: string } | undefined;
+  /** The model each alias of AGY_ALIAS_CHAINS runs on for this sign-in, read once per alias. */
+  private readonly _aliasModels = new Map<string, string>();
 
   constructor(config: SessionConfig, agyBin?: string) {
     super(config, agyBin || process.env.AGY_BIN || 'agy', {
@@ -608,9 +610,44 @@ export class PersistentAgySession extends BaseOneShotSession {
     return this.options.sandboxMode === 'read-only' ? agyPrefixPrompt(planned, AGY_READ_ONLY_NOTE, commands) : planned;
   }
 
+  /** The alias of AGY_ALIAS_CHAINS a turn names, this send's or the session's, else undefined. */
+  private _chainAlias(turn: AgyTurnOptions): string | undefined {
+    const named = (turn.model || this.options.model)?.replace(/^agy\//, '');
+    return named && Object.hasOwn(AGY_ALIAS_CHAINS, named) ? named : undefined;
+  }
+
+  /**
+   * The model an alias runs on: the first of its chain that this sign-in's `agy models` lists (a subscription
+   * sign-in lists neither Argon nor 3.8 Flash), read once per alias. When the list cannot be read, or lists
+   * none of the chain, the alias keeps its first model and agy's own refusal is what the turn reports.
+   */
+  private _pickAliasModel(turn: AgyTurnOptions): Promise<void> | undefined {
+    const alias = this._chainAlias(turn);
+    // Nothing to read: no promise, so a turn without one spawns at once, as before.
+    if (!alias || this._aliasModels.has(alias)) return undefined;
+    return this._readAliasModel(alias);
+  }
+
+  private async _readAliasModel(alias: string): Promise<void> {
+    const chain = AGY_ALIAS_CHAINS[alias];
+    let picked = chain[0];
+    try {
+      const bases = new Set([...(await this._listModels()).keys()].map((id) => this._baseModel(id)));
+      picked = chain.find((id) => bases.has(id)) ?? chain[0];
+    } catch (err) {
+      this._warnOnce('alias-models', `[agy] ${alias}: could not read agy models (${(err as Error).message})`);
+    }
+    if (picked !== chain[0]) {
+      this.emit(SESSION_EVENT.LOG, `[agy] ${alias}: this sign-in lists no ${chain[0]}; runs on ${picked}`);
+    }
+    this._aliasModels.set(alias, picked);
+  }
+
   /** The model a turn runs on: this send's, or the session's (aliases resolved, `agy/` dropped). */
   private _turnModel(turn: AgyTurnOptions): string | undefined {
-    const configured = turn.model || this.options.resolvedModel || this.options.model;
+    const alias = this._chainAlias(turn);
+    const configured =
+      (alias && this._aliasModels.get(alias)) || turn.model || this.options.resolvedModel || this.options.model;
     const model = configured ? this.resolveModel(configured.replace(/^agy\//, '')) : undefined;
     // Roles are the Orchestrator's: a session that names them runs on it.
     if (this._orchestrator && !(model && AGY_ORCHESTRATOR_MODELS.test(model))) {
@@ -806,6 +843,8 @@ export class PersistentAgySession extends BaseOneShotSession {
    */
   protected async _run(message: string, options: AgyTurnOptions): Promise<TurnResult> {
     const deadline = Date.now() + (options.timeout || 300_000);
+    const picking = this._pickAliasModel(options);
+    if (picking) await picking;
     const parts: AgyTurnResult[] = [];
     const refused = new Set<string>();
     let next = message;
@@ -1431,12 +1470,18 @@ export class PersistentAgySession extends BaseOneShotSession {
     }
   }
 
+  /** The session's model as it runs: an alias of AGY_ALIAS_CHAINS as the model it was picked to run on. */
+  private _sessionModel(): string | undefined {
+    const alias = this._chainAlias({});
+    return (alias && this._aliasModels.get(alias)) || this.options.model;
+  }
+
   protected override _billedModel(): string | undefined {
-    return this.options.model || this._reportedModel;
+    return this._sessionModel() || this._reportedModel;
   }
 
   protected override _getModelPricing() {
-    return this._pricing(this.options.model);
+    return this._pricing(this._sessionModel());
   }
 
   /** Clean up the per-session log file along with the base teardown. */
@@ -1471,7 +1516,9 @@ export class PersistentAgySession extends BaseOneShotSession {
   }
 
   /** Run one info command as a process of its own, beside any turn: no conversation, no log file. */
-  private _infoCommand(name: string, args?: string, timeoutMs?: number) {
+  private async _infoCommand(name: string, args?: string, timeoutMs?: number) {
+    // The model it reports is the one the next turn runs on, an alias's included.
+    await this._pickAliasModel({});
     return runAgyInfoCommand(`/${name}${args ? ` ${args}` : ''}`, {
       bin: this.engineBin,
       cwd: this.options.cwd,
