@@ -34,7 +34,7 @@ cost and the CLI version it ran on.
 
 ## News
 
-- **[2026-12]** Agent2Figure, built on Claw Orchestrator, was accepted at AAAI 2027.
+- **[2026-12]** Agent2Figure, built on Claw Orchestrator, was accepted at AAAI 2027 ([arXiv](https://arxiv.org/abs/2612.02439)).
 - **[2026-12]** v8.1.0: swarms on any engine — a coordinator adds workers on any engines that work and talk on one board (`clawo swarm`).
 - **[2026-11]** v8.0.0: agents hand work to other engines themselves (`delegation`), one model plans while another engine works (`executor`), and a session goes on on another engine at a usage limit ([blog](https://enderfga.cn/blog/clawo/)).
 - **[2026-11]** v7.22.0: Claude sessions rotate across several Claude accounts when one reaches its usage limit.
@@ -211,8 +211,8 @@ orchestrator does not edit its own code unattended.
 - [ResearchBoost-Agent](https://github.com/DAGroup-PKU/ResearchBoost-Agent): an autonomous agent that profiles,
   optimizes and validates AI training code; its long goal-mode runs use `clawo goal`
   ([blog](https://ydove0324.github.io/hx_resume/blog/researchboost/)).
-- Agent2Figure: evidence-grounded scientific figure generation via geometry compilation to editable vector,
-  AAAI 2027.
+- [Agent2Figure](https://github.com/Enderfga/Agent2Figure): evidence-grounded scientific figure generation via
+  geometry compilation to editable vectors, AAAI 2027 ([arXiv](https://arxiv.org/abs/2612.02439)).
 - [Declare, Compile, Look](https://openreview.net/forum?id=Romd50Ce0w): coordinate-free layout generation with
   vision-in-the-loop repair, ECCV 2026 Workshop on Multimodal Digital Agents (talk).
 
@@ -244,12 +244,13 @@ Research built on Claw Orchestrator:
   url    = {https://ydove0324.github.io/hx_resume/blog/researchboost/}
 }
 
-@inproceedings{fang2027agent2figure,
-  title     = {Agent2Figure: Evidence-Grounded Scientific Figure Generation via Geometry Compilation to Editable Vector},
-  author    = {Fang, Guian and Liu, Mengsha},
-  booktitle = {Proceedings of the AAAI Conference on Artificial Intelligence},
-  year      = {2027},
-  note      = {To appear}
+@misc{fang2026agent2figure,
+  title         = {Agent2Figure: Evidence-Grounded Scientific Figure Generation via Geometry Compilation to Editable Vectors},
+  author        = {Fang, Guian and Liu, Mengsha and Shou, Mike Zheng},
+  year          = {2026},
+  eprint        = {2612.02439},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CV}
 }
 
 @inproceedings{fang2026declare,
