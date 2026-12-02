@@ -74,6 +74,55 @@ describe('AutoloopRunner', () => {
     vi.useRealTimers();
   });
 
+  it('keeps draining across iterations that together exceed the dispatch depth', async () => {
+    // Each iter is real progress (a committed verdict). Five chained iters need
+    // about 35 messages in one drain; a depth of 8 must not strand them.
+    const LAST = 4;
+    const dispatcher: AgentDispatcher = {
+      async deliver(env) {
+        if (env.type === 'chat') {
+          return [Msg.directive(env.iter, { goal: 'g', constraints: [], success_criteria: [], max_attempts: 1 })];
+        }
+        if (env.type === 'directive') {
+          return [
+            Msg.directiveAck(env.iter, { understood: true }),
+            Msg.iterArtifacts(env.iter, { diff: 'p', eval_output: {}, files_changed: [] }),
+          ];
+        }
+        if (env.type === 'review_request') {
+          return [Msg.reviewVerdict(env.iter, { decision: 'advance', metric: null, audit_notes: 'ok' })];
+        }
+        if (env.type === 'iter_done' && env.iter < LAST) {
+          return [Msg.directive(env.iter + 1, { goal: 'g', constraints: [], success_criteria: [], max_attempts: 1 })];
+        }
+        return [];
+      },
+    };
+    const { runner } = makeRunner(dispatcher, [], { maxDispatchDepth: 8 });
+    await runner.start();
+    const done: number[] = [];
+    runner.on('iter_done', (p: { iter: number }) => done.push(p.iter));
+    await runner.chat('go');
+    expect(done).toEqual([0, 1, 2, 3, 4]);
+    expect(runner.state.iter).toBe(LAST + 1);
+  });
+
+  it('still stops a ping-pong that makes no progress', async () => {
+    // Coder and Planner bounce acks and directives forever without a verdict.
+    const dispatcher: AgentDispatcher = {
+      async deliver(env) {
+        if (env.type === 'chat' || env.type === 'directive_ack') {
+          return [Msg.directive(env.iter, { goal: 'g', constraints: [], success_criteria: [], max_attempts: 1 })];
+        }
+        if (env.type === 'directive') return [Msg.directiveAck(env.iter, { understood: true })];
+        return [];
+      },
+    };
+    const { runner } = makeRunner(dispatcher, [], { maxDispatchDepth: 8 });
+    await runner.start();
+    await expect(runner.chat('go')).rejects.toThrow(/dispatch depth exceeded 8/);
+  });
+
   it('drains a full iter: chat → directive → ack → artifacts → verdict → iter_done', async () => {
     const observed: string[] = [];
 

@@ -237,9 +237,11 @@ export interface AutoloopConfig extends AutoloopTimeoutConfig {
    */
   phaseErrorCircuit?: number;
   /**
-   * Max messages routed in a single drain pass before the runner assumes a
-   * message ping-pong loop and aborts. Raise for legitimately deep workflows
-   * (many directive/policy-push chains per turn). Default 64.
+   * Max messages routed in a single drain pass without progress before the
+   * runner assumes a message ping-pong loop and aborts. The count restarts
+   * whenever a committed verdict advances the iter, so many iters chained in
+   * one drain do not trip it. Raise for legitimately deep single iters (many
+   * directive/policy-push chains per turn). Default 64.
    */
   maxDispatchDepth?: number;
   /**

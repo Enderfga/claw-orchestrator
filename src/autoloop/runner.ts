@@ -574,8 +574,17 @@ export class AutoloopRunner extends EventEmitter {
     this.draining = true;
     try {
       const maxDepth = this.config.maxDispatchDepth ?? MAX_DISPATCH_DEPTH;
+      // The depth bounds messages handled WITHOUT progress, which is what a
+      // ping-pong looks like. A committed verdict advances the iter, so the
+      // count restarts there: a run chaining many legitimate iters in one drain
+      // must not be stranded mid-handoff with every role idle.
       let depth = 0;
+      let progressIter = this.state.iter;
       while (this.queue.length > 0) {
+        if (this.state.iter !== progressIter) {
+          progressIter = this.state.iter;
+          depth = 0;
+        }
         if (depth++ > maxDepth) {
           const next = this.queue[0];
           throw new AutoloopRoutingError(

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A run that chains many iters in one drain no longer stalls between them.** The runner stops a drain after
+  `maxDispatchDepth` messages (64 by default) to catch a message ping-pong, but it counted every message in the
+  drain, including real progress. A run whose iters followed each other within one drain hit the limit at a
+  handoff, for example `iter_artifacts` to the runner, and sat with every role idle until the stall check kicked
+  it about 30 minutes later. The count now restarts whenever a committed verdict advances the iter, so it bounds
+  only messages handled without progress; a real ping-pong is still stopped.
+
 ## [8.0.5] - 2026-12-02
 
 ### Fixed
