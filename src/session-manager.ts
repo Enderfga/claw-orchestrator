@@ -473,7 +473,13 @@ import { Fanout, type FanoutConfig, type FanoutSession, type FanoutAgentSpec } f
 import { AutoloopRunner, type AutoloopInputSnapshot } from './autoloop/runner.js';
 import { boundedErrorReason, sanitizeSecrets } from './sanitize.js';
 import { ClaudeAgentDispatcher, type ClaudeAgentDispatcherConfig } from './autoloop/dispatcher.js';
-import type { AutoloopRoleBinding, AutoloopRoleBindings, AutoloopState, PushPolicy } from './autoloop/types.js';
+import type {
+  AutoloopChatResult,
+  AutoloopRoleBinding,
+  AutoloopRoleBindings,
+  AutoloopState,
+  PushPolicy,
+} from './autoloop/types.js';
 import {
   DEFAULT_PUSH_POLICY,
   DEFAULT_SEND_TIMEOUT_MS,
@@ -7047,6 +7053,8 @@ export class SessionManager {
     string,
     { resolve: (v: { plannerSession: string; state: AutoloopState }) => void; reject: (e: Error) => void }
   >();
+  /** Planner replies of waiting `autoloopChat` calls, per run dispatcher, by `msg_id`. */
+  private readonly _chatReplies = new WeakMap<ClaudeAgentDispatcher, Map<string, string>>();
   /**
    * Run ids with a start in flight — the window between "run created" and
    * "engine up". Deleting inside it would drop the run while its Planner
@@ -7841,24 +7849,44 @@ export class SessionManager {
   }
 
   /**
-   * Inject a user chat message into a v2 run's Planner. Returns the Planner's
-   * natural-language reply.
+   * Inject a user chat message into a v2 run's Planner. Returns the reply of
+   * the Planner turn that handled this message, matched by its `msg_id`, and
+   * `status` saying what became of it: a message sent while the Planner is busy
+   * waits its turn, and one parked by a paused run comes back `parked` with no
+   * reply rather than an empty one. Each chat is a turn of its own; nothing
+   * merges two messages into one turn.
    */
-  async autoloopChat(runId: string, text: string): Promise<{ reply: string }> {
+  async autoloopChat(runId: string, text: string): Promise<AutoloopChatResult> {
     const ctx = this._liveAutoloop(runId);
     const env = this.acceptAutoloopChat(runId, text);
-    let reply = '';
-    const onReply = (...args: unknown[]) => {
-      const t = args[0];
-      if (typeof t === 'string') reply = t;
-    };
-    ctx.dispatcher.on('planner_reply', onReply);
+    const replies = this._autoloopChatReplies(ctx.dispatcher);
+    replies.set(env.msg_id, '');
+    let status: AutoloopChatResult['status'];
+    let reply: string;
     try {
-      await ctx.runner.send(env);
+      status = await ctx.runner.sendChat(env);
     } finally {
-      ctx.dispatcher.off('planner_reply', onReply);
+      reply = replies.get(env.msg_id) ?? '';
+      replies.delete(env.msg_id);
     }
-    return { reply };
+    return { reply: status === 'completed' ? reply : '', status, msg_id: env.msg_id };
+  }
+
+  /**
+   * The Planner replies of a run's waiting chats, by `msg_id`. One
+   * `planner_reply` listener per dispatcher fills it, however many chats wait.
+   */
+  private _autoloopChatReplies(dispatcher: ClaudeAgentDispatcher): Map<string, string> {
+    let replies = this._chatReplies.get(dispatcher);
+    if (!replies) {
+      const waiting = new Map<string, string>();
+      dispatcher.on('planner_reply', (text: unknown, msgId: unknown) => {
+        if (typeof text === 'string' && typeof msgId === 'string' && waiting.has(msgId)) waiting.set(msgId, text);
+      });
+      this._chatReplies.set(dispatcher, waiting);
+      replies = waiting;
+    }
+    return replies;
   }
 
   /**

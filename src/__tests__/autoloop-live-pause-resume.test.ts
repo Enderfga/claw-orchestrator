@@ -290,6 +290,238 @@ describe('Autoloop live pause resume regressions', () => {
     return { planner };
   }
 
+  describe('autoloopChat answers each message with the turn that handled it', () => {
+    /** A Planner whose turn for `blockOn` waits for `release`; every other turn answers at once. */
+    const holdTurn = (planner: MockSession, blockOn: string, answer: (text: string) => TurnResult) => {
+      let release!: (value: TurnResult) => void;
+      planner.sendImplementation = (message) => {
+        const text = messageText(message);
+        if (text === blockOn) {
+          return new Promise<TurnResult>((resolve) => {
+            release = resolve;
+          });
+        }
+        return Promise.resolve(answer(text));
+      };
+      return (value: TurnResult) => release(value);
+    };
+
+    it('(k) a chat sent while the Planner is busy waits for, and returns, its own reply', async () => {
+      const runId = 'chat-own-reply-busy';
+      await mgr.autoloopStart({ runId, workspace: workspaceFor(runId) });
+      const planner = mockSessions[0];
+      const events: string[] = [];
+      const release = holdTurn(planner, 'FIRST', (text) => {
+        events.push(`turn:${text}`);
+        return { text: `reply-to-${text}`, event: { type: 'result', result: 'ok' } };
+      });
+
+      const first = mgr.autoloopChat(runId, 'FIRST');
+      await flushUntil(() => planner.sendCalls.length === 1);
+      const second = mgr.autoloopChat(runId, 'SECOND').then((result) => {
+        events.push('settled:SECOND');
+        return result;
+      });
+      release({ text: 'reply-to-FIRST', event: { type: 'result', result: 'ok' } });
+      const [a, b] = await Promise.all([first, second]);
+
+      // SECOND settles only after the Planner turn that handled it.
+      expect(events).toEqual(['turn:SECOND', 'settled:SECOND']);
+      expect({ first: a.reply, second: b.reply }).toEqual({
+        first: 'reply-to-FIRST',
+        second: 'reply-to-SECOND',
+      });
+      expect([a.status, b.status]).toEqual(['completed', 'completed']);
+      expect(a.msg_id).not.toBe(b.msg_id);
+      // One turn per message: the two chats were never merged into one turn.
+      expect(planner.sendCalls.map((call) => messageText(call.message))).toEqual(['FIRST', 'SECOND']);
+    });
+
+    it('(k2) a chat returns when its own turn ends, while the work that turn queued goes on', async () => {
+      const runId = 'chat-own-reply-follow-up';
+      await mgr.autoloopStart({ runId, workspace: workspaceFor(runId) });
+      const planner = mockSessions[0];
+      const release = holdTurn(planner, 'FIRST', (text) => {
+        if (text === 'spawn-now') return { text: fence('spawn_subagents', {}), event: { type: 'result' } };
+        if (text === 'SECOND') {
+          return {
+            text: `directing\n${fence('send_directive', {
+              goal: 'follow-up-after-chat',
+              constraints: [],
+              success_criteria: [],
+              max_attempts: 1,
+            })}`,
+            event: { type: 'result', result: 'ok' },
+          };
+        }
+        return { text: 'ack', event: { type: 'result', result: 'ok' } };
+      });
+      await mgr.autoloopChat(runId, 'spawn-now');
+      const coder = mockSessions[createdConfigs.findIndex((config) => config.name.endsWith('-coder'))];
+      let releaseCoder!: (value: TurnResult) => void;
+      coder.sendImplementation = () =>
+        new Promise<TurnResult>((resolve) => {
+          releaseCoder = resolve;
+        });
+
+      const results: Record<string, { reply: string; status: string }> = {};
+      const first = mgr.autoloopChat(runId, 'FIRST').then((r) => (results.FIRST = r));
+      await flushUntil(() => textsExactChat(planner, 'FIRST').length === 1);
+      const second = mgr.autoloopChat(runId, 'SECOND').then((r) => (results.SECOND = r));
+      release({ text: 'reply-to-FIRST', event: { type: 'result', result: 'ok' } });
+
+      // Both answer while the Coder turn SECOND's directive started is still running.
+      await vi.waitFor(() => {
+        expect(coder.sendCalls).toHaveLength(1);
+        expect(results.FIRST).toMatchObject({ status: 'completed', reply: 'reply-to-FIRST' });
+        expect(results.SECOND).toMatchObject({ status: 'completed', reply: 'directing' });
+      });
+      releaseCoder({ text: 'coder-ack', event: { type: 'result', result: 'ok' } });
+      await Promise.all([first, second]);
+      // The drain went on without them: the Coder's ack reaches the Planner.
+      await vi.waitFor(() => {
+        expect(planner.sendCalls.some((call) => messageText(call.message).includes('directive_ack'))).toBe(true);
+      });
+    });
+
+    it('(k3) a later message failing does not fail a chat that was already answered', async () => {
+      const runId = 'chat-own-reply-later-failure';
+      await mgr.autoloopStart({ runId, workspace: workspaceFor(runId) });
+      const planner = mockSessions[0];
+      const errors: unknown[] = [];
+      mgr.getAutoloop(runId)!.runner.on('error', (err: unknown) => errors.push(err));
+      const release = holdTurn(planner, 'FIRST', () => {
+        throw new Error('planner transport failed after send');
+      });
+
+      const first = mgr.autoloopChat(runId, 'FIRST');
+      await flushUntil(() => planner.sendCalls.length === 1);
+      const second = mgr.autoloopChat(runId, 'SECOND');
+      const secondOutcome = second.then(
+        () => 'resolved',
+        (err: Error) => err.message,
+      );
+      release({ text: 'reply-to-FIRST', event: { type: 'result', result: 'ok' } });
+
+      expect(await first).toMatchObject({ status: 'completed', reply: 'reply-to-FIRST' });
+      // SECOND's own failure is SECOND's, reported once, to its caller.
+      expect(await secondOutcome).toBe('planner transport failed after send');
+      expect(errors).toEqual([]);
+    });
+
+    it('(k4) many waiting chats share one reply listener and each get their own reply', async () => {
+      const runId = 'chat-own-reply-many';
+      await mgr.autoloopStart({ runId, workspace: workspaceFor(runId) });
+      const planner = mockSessions[0];
+      const dispatcher = mgr.getAutoloop(runId)!.dispatcher;
+      const release = holdTurn(planner, 'C0', (text) => ({
+        text: `reply-to-${text}`,
+        event: { type: 'result', result: 'ok' },
+      }));
+      const warnings: Error[] = [];
+      const onWarning = (warning: Error) => warnings.push(warning);
+      process.on('warning', onWarning);
+      try {
+        const chats = [mgr.autoloopChat(runId, 'C0')];
+        await flushUntil(() => planner.sendCalls.length === 1);
+        for (let i = 1; i < 12; i++) chats.push(mgr.autoloopChat(runId, `C${i}`));
+        expect(dispatcher.listenerCount('planner_reply')).toBeLessThanOrEqual(1);
+        release({ text: 'reply-to-C0', event: { type: 'result', result: 'ok' } });
+        const results = await Promise.all(chats);
+        expect(results.map((r) => r.reply)).toEqual(Array.from({ length: 12 }, (_, i) => `reply-to-C${i}`));
+        expect(new Set(results.map((r) => r.msg_id)).size).toBe(12);
+        await new Promise<void>((resolve) => process.nextTick(resolve));
+        expect(warnings.filter((w) => w.name === 'MaxListenersExceededWarning')).toEqual([]);
+      } finally {
+        process.off('warning', onWarning);
+      }
+    });
+
+    it('(k5) the same message cannot be sent twice while its first send waits', async () => {
+      const runId = 'chat-own-reply-duplicate';
+      await mgr.autoloopStart({ runId, workspace: workspaceFor(runId) });
+      const planner = mockSessions[0];
+      const release = holdTurn(planner, 'ONCE', () => ({ text: 'ack', event: { type: 'result', result: 'ok' } }));
+      const runner = mgr.getAutoloop(runId)!.runner;
+      const env = mgr.acceptAutoloopChat(runId, 'ONCE');
+
+      const first = runner.sendChat(env);
+      await flushUntil(() => planner.sendCalls.length === 1);
+      expect(() => runner.sendChat(env)).toThrow(`autoloop chat ${env.msg_id} is already being sent`);
+      release({ text: 'reply-to-ONCE', event: { type: 'result', result: 'ok' } });
+
+      expect(await first).toBe('completed');
+      expect(textsExactChat(planner, 'ONCE')).toEqual(['ONCE']);
+    });
+
+    it('(l) a control-only Planner turn is completed with an empty reply', async () => {
+      const runId = 'chat-own-reply-control-only';
+      await mgr.autoloopStart({ runId, workspace: workspaceFor(runId) });
+      mockSessions[0].sendImplementation = async () => ({
+        text: fence('pause_loop', { reason: 'operator-hold' }),
+        event: { type: 'result', result: 'ok' },
+      });
+
+      const result = await mgr.autoloopChat(runId, 'pause-trigger');
+
+      expect(result).toEqual({ reply: '', status: 'completed', msg_id: expect.any(String) });
+      expect(mgr.getAutoloop(runId)!.runner.state.status).toBe('paused');
+    });
+
+    it('(m) a chat parked by a paused run says so, and is answered on resume', async () => {
+      const runId = 'chat-own-reply-parked';
+      const { planner } = await startPaused(runId);
+      const replies: Array<[unknown, unknown]> = [];
+      mgr
+        .getAutoloop(runId)!
+        .dispatcher.on('planner_reply', (text: unknown, msgId: unknown) => replies.push([text, msgId]));
+
+      const parked = await mgr.autoloopChat(runId, 'WHILE-PAUSED');
+
+      expect(parked).toEqual({ reply: '', status: 'parked', msg_id: expect.any(String) });
+      expect(mgr.autoloopStatus(runId)?.parked?.map((entry) => entry.msg_id)).toEqual([parked.msg_id]);
+      expect(textsExactChat(planner, 'WHILE-PAUSED')).toEqual([]);
+
+      await mgr.autoloopResume(runId);
+      await vi.waitFor(() => {
+        expect(replies).toEqual([['ack', parked.msg_id]]);
+      });
+      expect(textsExactChat(planner, 'WHILE-PAUSED')).toEqual(['WHILE-PAUSED']);
+    });
+
+    it('(n) a Planner turn that hits the send timeout returns send_timeout', async () => {
+      const runId = 'chat-own-reply-send-timeout';
+      await mgr.autoloopStart({ runId, workspace: workspaceFor(runId), sendTimeoutMs: 600_000 });
+      mockSessions[0].sendImplementation = async () => {
+        throw new Error('Timeout waiting for response');
+      };
+
+      const result = await mgr.autoloopChat(runId, 'timed-out-turn');
+
+      expect(result).toEqual({ reply: '', status: 'send_timeout', msg_id: expect.any(String) });
+      expect(mgr.getAutoloop(runId)!.runner.state.pending_dispatch).not.toBeNull();
+    });
+
+    it('(o) a cancelled run reports the chat it had as unconfirmed and the queued one as pending', async () => {
+      const runId = 'chat-own-reply-cancelled';
+      await mgr.autoloopStart({ runId, workspace: workspaceFor(runId) });
+      const planner = mockSessions[0];
+      const release = holdTurn(planner, 'IN-FLIGHT', () => ({ text: 'unexpected', event: { type: 'result' } }));
+
+      const inFlight = mgr.autoloopChat(runId, 'IN-FLIGHT');
+      await flushUntil(() => planner.sendCalls.length === 1);
+      const queued = mgr.autoloopChat(runId, 'QUEUED');
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      expect(mgr.workflowCancel(runId)).toEqual({ cancelled: true });
+      release({ text: 'late', event: { type: 'result', result: 'ok' } });
+
+      const [a, b] = await Promise.all([inFlight, queued]);
+      expect([a.status, a.reply]).toEqual(['unconfirmed', '']);
+      expect([b.status, b.reply]).toEqual(['pending', '']);
+      expect(textsExactChat(planner, 'QUEUED')).toEqual([]);
+    });
+  });
+
   it('(a) resume while already active is idempotent and sends nothing', async () => {
     const runId = 'regress-active-resume';
     await mgr.autoloopStart({ runId, workspace: workspaceFor(runId) });

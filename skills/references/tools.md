@@ -1040,12 +1040,32 @@ propagate unchanged (no blanket catch).
 
 ### `autoloop_chat`
 
-Send a message into the Planner conversation.
+Send a message into the Planner conversation. Returns `{ ok, reply, status, msg_id }`.
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |
 | `run_id`  | string | yes      |
 | `text`    | string | yes      |
+
+`reply` is the reply of the Planner turn that handled this message, matched by
+the message's `msg_id`. A message sent while the Planner is busy with another
+waits its turn; each message is a turn of its own, so two callers never get the
+same reply. The call returns once that turn has finished and the runner-bound
+controls it emitted (a pause, say) have been handled; a control that fails is
+logged as a run error rather than failing this call. Coder and Reviewer work the
+turn starts goes on in the background, and an error there is logged the same
+way. `status` says what became of the message:
+
+| `status`       | Meaning                                                                                                                                                                                                                                                                                                 |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `completed`    | The Planner turn for this message finished. `reply` is its prose, and `''` when the turn had none (a turn of autoloop controls only).                                                                                                                                                                   |
+| `parked`       | The run is paused. The message is listed under `parked` in `autoloop_status` and delivered once, in order, on resume; its reply then reaches chat history and the `planner_reply` event, not this call.                                                                                                 |
+| `send_timeout` | The Planner turn for this message hit the send timeout; the run is paused awaiting resume (`pending_dispatch`).                                                                                                                                                                                         |
+| `pending`      | The message did not reach the Planner: the run stopped first, or handing over an earlier message failed. That error goes to the caller of that message when it is a waiting chat, and to the run's error log otherwise. This message stays queued and is delivered once on the next delivery or resume. |
+| `unconfirmed`  | The run stopped while the Planner had the message. It is not resent; `unconfirmed_chat` in `autoloop_status` reports it.                                                                                                                                                                                |
+
+`reply` is `''` for every status but `completed`. The call fails only with an
+error handing over this message itself, such as a Planner transport failure.
 
 The message is accepted only once it is stored in the run checkpoint; otherwise
 the call fails with `autoloop chat could not be persisted` (or a stopping,

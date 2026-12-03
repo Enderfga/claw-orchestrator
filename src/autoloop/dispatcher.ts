@@ -11,8 +11,9 @@
  * Reply path:
  *   When the user chats, we sendMessage(planner, text) and capture the
  *   Planner's natural-language reply. The reply is *not* a v2 message —
- *   it is emitted as the dispatcher's own 'planner_reply' event so the
- *   `autoloop_chat` plugin tool can return it to the user. Structured
+ *   it is emitted as the dispatcher's own 'planner_reply' event, with the
+ *   `msg_id` of the message the turn handled, so the `autoloop_chat` plugin
+ *   tool can return each caller the reply to its own message. Structured
  *   signals (S3+) will be parsed out of the same reply text and pushed
  *   into the runner queue.
  */
@@ -1547,10 +1548,10 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
       const combined = parsed.cleaned_reply
         ? `${projection.diagnostic}\n\n${parsed.cleaned_reply}`
         : projection.diagnostic;
-      this.emit('planner_reply', combined);
+      this.emit('planner_reply', combined, env.msg_id);
       this.appendChatEntry({ who: 'planner', text: combined, ts: new Date().toISOString() });
     } else if (parsed.cleaned_reply) {
-      this.emit('planner_reply', parsed.cleaned_reply);
+      this.emit('planner_reply', parsed.cleaned_reply, env.msg_id);
       this.appendChatEntry({ who: 'planner', text: parsed.cleaned_reply, ts: new Date().toISOString() });
     }
     // Auto-compact after each Planner turn if context is filling up.

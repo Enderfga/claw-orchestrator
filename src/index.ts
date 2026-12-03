@@ -73,7 +73,15 @@ export { AutoloopRunner } from './autoloop/runner.js';
 export { ClaudeAgentDispatcher } from './autoloop/dispatcher.js';
 export { Msg as AutoloopMsg, validateMessage as autoloopValidate } from './autoloop/messages.js';
 export type { AutoloopEnvelope, AnyAutoloopMessage, AutoloopMessageType, AutoloopRole } from './autoloop/messages.js';
-export type { AgentDispatcher, AutoloopConfig, AutoloopState, AutoloopStatus, PushPolicy } from './autoloop/types.js';
+export type {
+  AgentDispatcher,
+  AutoloopChatResult,
+  AutoloopChatStatus,
+  AutoloopConfig,
+  AutoloopState,
+  AutoloopStatus,
+  PushPolicy,
+} from './autoloop/types.js';
 export { parseConsensus, stripConsensusTags, hasConsensusMarker } from './consensus.js';
 export { sanitizeCwd, validateRegex, validateName } from './validation.js';
 export type { SafeRegex } from './validation.js';
@@ -2427,7 +2435,7 @@ const plugin = {
     registerTool({
       name: 'autoloop_chat',
       description:
-        "Send a chat message to the Planner of a v2 autoloop run. Returns the Planner's natural-language reply. Blocking: resolves after the Planner finishes its turn.",
+        "Send a chat message to the Planner of a v2 autoloop run. Returns `reply`, the reply of the Planner turn that handled this message (a message sent while the Planner is busy waits its turn), with `status` and the message's `msg_id`. Blocking: resolves once that turn has finished and the runner-bound controls it emitted (a pause, say) have been handled; a control that fails is logged as a run error, not returned here. Coder/Reviewer work the turn starts goes on in the background. `status`: `completed` (reply may be empty for a turn with no prose), `parked` (run paused; delivered on resume, no reply here), `send_timeout` (the turn timed out; run awaits resume), `pending` (not handed over: the run stopped first, or an earlier message failed, whose error goes to that chat's caller or, for any other message, to the run's error log; the message stays queued and is delivered on the next delivery or resume) or `unconfirmed` (run stopped mid-turn; not resent). Fails only with an error handing over this message.",
       parameters: {
         type: 'object',
         properties: {
@@ -2437,8 +2445,8 @@ const plugin = {
         required: ['run_id', 'text'],
       },
       execute: async (_id, args) => {
-        const { reply } = await getManager().autoloopChat(args.run_id as string, args.text as string);
-        return { ok: true, reply };
+        const { reply, status, msg_id } = await getManager().autoloopChat(args.run_id as string, args.text as string);
+        return { ok: true, reply, status, msg_id };
       },
     });
 

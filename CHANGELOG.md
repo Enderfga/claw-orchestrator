@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `autoloop_chat` returns the reply of the Planner turn that handled its own message. A message sent while the
+  Planner was busy with another one returned at once with an empty reply, and the caller of the other message got
+  the reply meant for this one: the call returned whatever the Planner said last before the run's queue went idle.
+  Replies are now matched to the message by its `msg_id`, and a message sent while the Planner is busy waits its
+  turn. The call no longer fails with another message's error; such an error, and a control of its turn that
+  fails, is logged as a run error. The result keeps `reply` and adds `msg_id` and `status`: `completed` (the reply
+  may be empty, for a turn of autoloop controls only), `parked` (the run is paused; the message is delivered on
+  resume), `send_timeout`, `pending` (not handed to the Planner, because the run stopped or an earlier message
+  failed; it stays queued and is delivered on the next delivery or resume) or `unconfirmed` (the run stopped while
+  the Planner had it). The dispatcher's `planner_reply` event carries the `msg_id` of the message the turn handled
+  as its second argument.
+
+### Changed
+
+- `autoloop_chat` returns once its own Planner turn and the runner-bound controls it emitted have been handled. It
+  used to block until the run's queue went idle, often through later Coder and Reviewer iterations; a caller that
+  relied on that must poll `autoloop_status` instead.
+
 ## [8.1.0] - 2026-12-02
 
 ### Added
