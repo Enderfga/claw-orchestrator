@@ -30,7 +30,7 @@ agent takes it. Nothing waits for a caller to flush it.
 
 Delivery never makes an agent do anything but receive the message: no setup turn, no background
 task, nothing typed over a person. A message an agent cannot take now waits; one still waiting
-after six hours (`messaging.expireHours`) expires, and its sender gets a notice.
+after six hours (`CLAWO_MESSAGE_EXPIRE_HOURS` (hours, fractions allowed)) expires, and its sender gets a notice.
 
 Every turn of a clawo session carries the messages waiting for it, in front of the turn's own
 message, and they count as handed over once the turn is dispatched. A turn that could not start (a

@@ -47,6 +47,12 @@ export const defaultTtyRunner: TtyRunner = {
       timeoutMs: PS_TIMEOUT_MS,
       maxCaptureBytes: 16 * 1024 * 1024,
     });
+    // A sandbox that forbids listing processes (Codex's workspace-write on macOS) leaves no way to tell who runs this.
+    if (!r.out.trim() && /operation not permitted|not permitted/i.test(r.err ?? '')) {
+      throw new Error(
+        'clawo msg cannot tell which agent runs it from inside a sandbox (listing processes is not permitted): run it outside the sandbox, or start the agent without one',
+      );
+    }
     return r.out;
   },
   exists: (file) => fs.existsSync(file),

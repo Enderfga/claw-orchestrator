@@ -40,8 +40,31 @@ function cliPath(): string {
 
 const q = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
 
+/**
+ * The node the shim runs: a `node` on PATH that is this one (a stable link such as
+ * /opt/homebrew/bin/node, which survives an upgrade), else this one's own path.
+ */
+export function stableNode(execPath = process.execPath, pathEnv = process.env.PATH ?? ''): string {
+  let real: string;
+  try {
+    real = fs.realpathSync(execPath);
+  } catch {
+    return execPath;
+  }
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, 'node');
+    try {
+      if (candidate !== real && fs.realpathSync(candidate) === real) return candidate;
+    } catch {
+      // Not there.
+    }
+  }
+  return execPath;
+}
+
 /** The shim's text: a member test and a marker test in the shell, Node only when a message waits. */
-export function shimText(node = process.execPath, cli = cliPath(), forumId = standingForumId()): string {
+export function shimText(node = stableNode(), cli = cliPath(), forumId = standingForumId()): string {
   const store = forumLocation(forumId).store;
   return `#!/bin/sh
 # clawo's engine hook (agy, Codex): hands an agent the messages waiting for it on the standing forum.
@@ -62,7 +85,7 @@ else
   cat >/dev/null; echo '{}'; exit 0
 fi
 if [ ! -e "$m" ]; then cat >/dev/null; echo '{}'; exit 0; fi
-exec ${q(node)} ${q(cli)} hook "$1" "$ev" 2>/dev/null || echo '{}'
+${q(node)} ${q(cli)} hook "$1" "$ev" 2>/dev/null || echo '{}'
 `;
 }
 
@@ -311,9 +334,13 @@ export function hooksStatus(): { shim: boolean; agy: boolean; codex: boolean; id
   if (fs.existsSync(shim)) {
     const env = { ...process.env, CLAWO_HEADLESS: '1' } as NodeJS.ProcessEnv;
     delete env.CLAWO_MEMBER_PENDING;
-    const t = process.hrtime.bigint();
-    execFileSync(shim, ['agy', 'pre'], { input: '{}', env, timeout: 5_000 });
-    idleMs = Number(process.hrtime.bigint() - t) / 1e6;
+    // The best of a few runs: the first pays for starting a process from Node, not for the shim.
+    for (let i = 0; i < 5; i++) {
+      const t = process.hrtime.bigint();
+      execFileSync(shim, ['agy', 'pre'], { input: '{}', env, timeout: 5_000 });
+      const ms = Number(process.hrtime.bigint() - t) / 1e6;
+      idleMs = idleMs === undefined ? ms : Math.min(idleMs, ms);
+    }
   }
   return { shim: fs.existsSync(shim), agy, codex, ...(idleMs !== undefined ? { idleMs } : {}) };
 }

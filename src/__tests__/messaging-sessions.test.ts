@@ -357,6 +357,37 @@ describe('messages between sessions', () => {
   });
 });
 
+describe('a message nobody could take in time', () => {
+  it('expires, and its sender is told with a notice that wakes nobody', async () => {
+    const before = process.env.CLAWO_MESSAGE_EXPIRE_HOURS;
+    // 36 ms.
+    process.env.CLAWO_MESSAGE_EXPIRE_HOURS = '0.00001';
+    const m = newManager();
+    try {
+      await start('a', {}, m);
+      await start('b', {}, m);
+      engine('b').busy = true;
+      expect(await m.sessionSendTo('a', 'b', 'too late')).toEqual({ delivered: false, queued: true });
+      await settle(80);
+      m.messaging.delivery.kick('b');
+      expect(await until(() => m.sessionInbox('a', false).some((x) => x.kind === 'notice'))).toBe(true);
+      const notice = m.sessionInbox('a', false).find((x) => x.kind === 'notice')!;
+      expect(notice).toMatchObject({ from: 'orchestrator', kind: 'notice' });
+      expect(notice.text).toMatch(/to b could not be handed over/);
+      engine('b').busy = false;
+      m.messaging.delivery.kick('b');
+      await settle(80);
+      // b never gets it, and the notice started no turn of a.
+      expect(engine('b').turns.join('\n')).not.toContain('too late');
+      expect(engine('a').turns).toHaveLength(0);
+    } finally {
+      if (before === undefined) delete process.env.CLAWO_MESSAGE_EXPIRE_HOURS;
+      else process.env.CLAWO_MESSAGE_EXPIRE_HOURS = before;
+      await m.shutdown();
+    }
+  });
+});
+
 describe('answers', () => {
   const answer = (title: string, re?: string, body = 'details') =>
     `sure. <new-forum-post title="${title}"${re ? ` re="${re}"` : ''}>${body}</new-forum-post>`;

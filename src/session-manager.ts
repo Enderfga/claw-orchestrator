@@ -1927,7 +1927,8 @@ export class SessionManager {
     let memberEnv: Record<string, string> | undefined;
     if (plain) {
       try {
-        this._messaging.join(name, this._messagingHost);
+        // Not in the session map yet: what the member record says of it comes from its config.
+        this._messaging.join(name, this._messagingHost, { engine, readOnly: readsOnly(fullConfig) });
         memberEnv = await this._memberEnv(name);
       } catch (err) {
         this.logger.warn(`[SessionManager] ${name}: not on the standing forum: ${(err as Error).message}`);

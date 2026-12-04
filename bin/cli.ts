@@ -1822,11 +1822,18 @@ const msg = program
 
 async function msgCaller() {
   const { resolveCaller } = await import('../src/messaging/cli.js');
-  const caller = await resolveCaller();
+  let caller: Awaited<ReturnType<typeof resolveCaller>>;
+  try {
+    caller = await resolveCaller();
+  } catch (err) {
+    fail((err as Error).message);
+    process.exit(1);
+  }
   if (!caller) {
     fail(
       'clawo msg is run by an agent: a clawo session, or Claude Code, Codex or Antigravity in a tmux pane. From an orchestrator, use session_send_to or team_send.',
     );
+    process.exit(1);
   }
   // What waits for a terminal agent is shown first, once: its pull, whatever else reaches it.
   const waiting = await caller!.takeWaiting();

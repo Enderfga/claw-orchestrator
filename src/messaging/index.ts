@@ -57,6 +57,12 @@ export { standingForumId } from './standing.js';
 
 /** Default time a message waits to be handed over before it expires. */
 export const DEFAULT_EXPIRE_MS = 6 * 3600_000;
+/** `CLAWO_MESSAGE_EXPIRE_HOURS`: how long a message waits to be handed over (fractions allowed). */
+function expireMsFromEnv(env: NodeJS.ProcessEnv = process.env): number | undefined {
+  const hours = Number(env.CLAWO_MESSAGE_EXPIRE_HOURS);
+  return Number.isFinite(hours) && hours > 0 ? Math.round(hours * 3600_000) : undefined;
+}
+
 /** How often the delivery lease is kept fresh, and how old it is when nobody holds it. */
 const LEASE_BEAT_MS = 5_000;
 const LEASE_STALE_MS = 15_000;
@@ -176,7 +182,7 @@ export class Messaging {
 
   constructor(opts: MessagingOptions = {}) {
     this.forumId = opts.forumId ?? standingForumId();
-    this.expireMs = opts.expireMs ?? DEFAULT_EXPIRE_MS;
+    this.expireMs = opts.expireMs ?? expireMsFromEnv() ?? DEFAULT_EXPIRE_MS;
     this.logger = opts.logger;
     this.deliverer = new Deliverer(this.forumId, {
       expireMs: this.expireMs,
@@ -195,7 +201,11 @@ export class Messaging {
   // ─── Membership ─────────────────────────────────────────────────────────
 
   /** Put a session of this process on the forum; its member name (the session's, unless another process has it). */
-  join(session: string, host: SessionHost, opts: { resumed?: boolean } = {}): string {
+  join(
+    session: string,
+    host: SessionHost,
+    opts: { resumed?: boolean; engine?: string; readOnly?: boolean } = {},
+  ): string {
     if (this.closed) throw new Error('messaging is closed');
     this.host = host;
     const existing = this.memberOf.get(session);
@@ -208,7 +218,7 @@ export class Messaging {
     } else if (other && other.kind !== 'session') {
       name = `${session}~${process.pid}`;
     }
-    const d = host.describe(session);
+    const d = host.describe(session) ?? { engine: opts.engine, readOnly: opts.readOnly };
     upsertMember(this.forumId, {
       name,
       kind: 'session',
