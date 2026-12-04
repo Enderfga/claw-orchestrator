@@ -31,6 +31,8 @@ export interface DelivererOptions {
   pollMs?: number;
   /** How often every member is pumped regardless. */
   sweepMs?: number;
+  /** Called when nothing waits for a member: its hook's markers can go. */
+  onNothingPending?: (member: string) => void;
 }
 
 interface Registered {
@@ -168,6 +170,7 @@ export class Deliverer {
     }
     const busy = this.opts.inFlight?.(name);
     const pending = busy?.size ? all.filter((p) => !busy.has(p.id)) : all;
+    if (all.length === 0) this.opts.onNothingPending?.(name);
     if (pending.length === 0) return;
     const state = await m.endpoint.state();
     if (state === 'absent') return;

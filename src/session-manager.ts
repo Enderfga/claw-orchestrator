@@ -2231,7 +2231,7 @@ export class SessionManager {
           return outgoing;
         };
         onDispatch?.();
-        swarm?.handed(name, swarmInbox?.ids ?? []);
+        swarm?.handed(name, swarmInbox?.ids ?? [], turnId);
         if (msgInbox) this._messaging.handed(name, msgInbox.ids, turnId);
         msgDispatched = true;
         const lineage = this._lineage(name);
@@ -2541,6 +2541,7 @@ export class SessionManager {
       CLAWO_MEMBER_TOKEN: endpoint.token(name),
       CLAWO_MEMBER_NAME: member,
       CLAWO_MEMBER_FORUM: this._messaging.forumId,
+      CLAWO_MEMBER_PENDING: this._messaging.pendingMarker(name) ?? '',
     };
   }
 

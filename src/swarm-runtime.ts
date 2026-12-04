@@ -8,7 +8,8 @@
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { createForum, forumPosts, forumRuntimeAppend } from './kernel/forum/index.js';
-import { addStandaloneMember } from './kernel/forum/store.js';
+import { pendingFor, recordDelivered, recordSettled } from './kernel/forum/ledger.js';
+import { addStandaloneMember, recordRuntimeEvents, viewOf } from './kernel/forum/store.js';
 import type { ForumPost } from './kernel/forum/index.js';
 import { engineAllowed } from './delegation.js';
 import {
@@ -107,6 +108,10 @@ export class SwarmRuntime {
   private saveTimer?: NodeJS.Timeout;
   /** Members whose turn this swarm started and has not seen end. */
   private readonly inTurn = new Set<string>();
+  /** By session: the turn its handed posts went with, settled when it ends. */
+  private readonly turnOf = new Map<string, string>();
+  /** Members of a reloaded swarm whose posts from unfinished turns are handed again, once. */
+  private readonly resumed = new Set<string>();
   /** Actions run one after another, after the turn that wrote them. */
   private actions: Promise<void> = Promise.resolve();
   /** Actions queued and not finished: while any is, the swarm is not quiet (a worker being added is coming). */
@@ -131,19 +136,18 @@ export class SwarmRuntime {
     const open = openSwarmOf(coordinator);
     if (open) {
       open.spec = spec;
+      SwarmRuntime.migrateLegacy(open);
       for (const m of Object.values(open.members)) {
         if (m.name !== COORDINATOR && m.state !== 'killed') m.state = 'asleep';
         if (m.name === COORDINATOR) m.state = 'idle';
-        const again = m.handed.filter((id) => !m.redelivered.includes(id));
-        m.pending = [...new Set([...again, ...m.pending])];
-        m.redelivered.push(...again);
-        m.handed = [];
       }
       if (open.state === 'waiting') open.state = 'running';
       open.paused = false;
       createForum(open.board, { looseNames: true });
       host.setRetiredUsd(coordinator, Math.max(host.retiredUsd(coordinator), open.retiredUsd));
       const rt = new SwarmRuntime(host, open);
+      // Posts handed in a turn that never ended (its process died) are handed again, once.
+      for (const m of Object.values(open.members)) rt.resumed.add(m.name);
       rt.save();
       rt.schedule();
       return rt;
@@ -172,9 +176,6 @@ export class SwarmRuntime {
           workspace: { kind: 'inherit', cwd },
           readOnly: host.describe(coordinator)?.readOnly ?? false,
           state: 'idle',
-          pending: [],
-          handed: [],
-          redelivered: [],
           turns: 0,
           errors: 0,
           landed: [],
@@ -213,7 +214,9 @@ export class SwarmRuntime {
   get active(): boolean {
     if (this.ended || this.detached) return false;
     return Object.values(this.state.members).some(
-      (m) => m.state !== 'killed' && (m.pending.length > 0 || m.handed.length > 0 || this.inTurn.has(m.session)),
+      (m) =>
+        m.state !== 'killed' &&
+        (this.inTurn.has(m.session) || this.turnOf.has(m.session) || this.pendingIds(m).length > 0),
     );
   }
 
@@ -296,7 +299,6 @@ export class SwarmRuntime {
       this.host.logger.warn(`[swarm ${this.id}] could not post for ${from}: ${(err as Error).message}`);
       return undefined;
     }
-    for (const r of recipients) this.state.members[r]?.pending.push(post.id);
     if (fromWorker && recipients.length) this.state.stallPosted = false;
     if (from === COORDINATOR && recipients.length) this.coordinatorActed = true;
     if (!opts.quiet && unknown.length && from !== 'orchestrator' && this.live(from)) {
@@ -324,18 +326,22 @@ export class SwarmRuntime {
   inboxFor(session: string, hasMessage: boolean): { text: string; ids: string[] } | undefined {
     const m = this.memberOf(session);
     if (!m || this.detached) return undefined;
-    if (!m.pending.length && hasMessage) return undefined;
+    const ids = this.pendingIds(m);
+    if (!ids.length && hasMessage) return undefined;
     const byId = new Map(this.board().map((p) => [p.id, p]));
-    const posts = m.pending.map((id) => byId.get(id)).filter((p): p is SwarmBoardPost => !!p);
-    return { text: renderSwarmInbox(this.id, m.name, posts, this.roster()), ids: [...m.pending] };
+    const posts = ids.map((id) => byId.get(id)).filter((p): p is SwarmBoardPost => !!p);
+    return { text: renderSwarmInbox(this.id, m.name, posts, this.roster()), ids };
   }
 
-  /** The posts of a turn that went to the engine are handed. */
-  handed(session: string, ids: string[]): void {
+  /** The posts of a turn that went to the engine are handed, with that turn (settled when it ends). */
+  handed(session: string, ids: string[], turn = `t-${Date.now().toString(36)}`): void {
     const m = this.memberOf(session);
     if (!m) return;
-    m.pending = m.pending.filter((id) => !ids.includes(id));
-    m.handed.push(...ids.filter((id) => !m.handed.includes(id)));
+    if (ids.length) {
+      recordDelivered(this.state.board, m.name, ids, 'turn', turn);
+      this.turnOf.set(session, turn);
+    }
+    this.resumed.delete(m.name);
     m.briefed = true;
     if (m.state !== 'killed') m.state = 'working';
     this.state.turns++;
@@ -378,7 +384,11 @@ export class SwarmRuntime {
     this.inTurn.delete(session);
     const relay = this.relays.get(session) ?? new SwarmPostRelay();
     this.relays.delete(session);
-    m.handed = [];
+    const turn = this.turnOf.get(session);
+    if (turn) {
+      recordSettled(this.state.board, m.name, turn, !end.error);
+      this.turnOf.delete(session);
+    }
     const resume = this.host.resumeIdOf(session);
     if (resume) m.resumeId = resume;
     if (m.state === 'killed') {
@@ -481,6 +491,51 @@ export class SwarmRuntime {
 
   // ─── Delivery ─────────────────────────────────────────────────────────────
 
+  /** The ids of the posts waiting for a member, from the board's own record of what it was handed. */
+  private pendingIds(m: SwarmMember): string[] {
+    return pendingFor(this.state.board, m.name, { includeUnsettled: this.resumed.has(m.name) }).pending.map(
+      (p) => p.id,
+    );
+  }
+
+  /** How many posts wait for a member of a swarm (one not running here too). */
+  static pendingCount(state: SwarmState, member: string): number {
+    try {
+      return pendingFor(state.board, member).pending.length;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * A swarm saved before the board's record kept who was handed what: what its members were handed
+   * goes on the record (posts in a turn that never ended as unsettled, handed once more), once.
+   */
+  private static migrateLegacy(state: SwarmState): void {
+    let posts: ForumPost[] | undefined;
+    for (const m of Object.values(state.members)) {
+      const legacy = m as SwarmMember & { pending?: string[]; handed?: string[]; redelivered?: string[] };
+      if (!Array.isArray(legacy.pending) && !Array.isArray(legacy.handed)) continue;
+      posts ??= viewOf(state.board).posts;
+      const waiting = new Set(legacy.pending ?? []);
+      const inTurn = new Set((legacy.handed ?? []).filter((id) => !(legacy.redelivered ?? []).includes(id)));
+      const done: string[] = [];
+      const unsettled: string[] = [];
+      for (const p of posts) {
+        if (!p.direct?.includes(m.name) || waiting.has(p.id)) continue;
+        (inTurn.has(p.id) ? unsettled : done).push(p.id);
+      }
+      if (done.length) {
+        recordDelivered(state.board, m.name, done, 'turn', 'legacy');
+        recordSettled(state.board, m.name, 'legacy', true);
+      }
+      if (unsettled.length) recordDelivered(state.board, m.name, unsettled, 'turn', 'legacy-unfinished');
+      delete legacy.pending;
+      delete legacy.handed;
+      delete legacy.redelivered;
+    }
+  }
+
   /** Look again at who has posts to be handed, soon. */
   schedule(): void {
     if (this.pumpScheduled || this.detached) return;
@@ -496,7 +551,9 @@ export class SwarmRuntime {
     const now = Date.now();
     let nextLimit: number | undefined;
     for (const m of Object.values(this.state.members)) {
-      if (m.state === 'killed' || !m.pending.length) continue;
+      if (m.state === 'killed') continue;
+      const waiting = this.pendingIds(m);
+      if (!waiting.length) continue;
       if (m.state === 'limited') {
         const until = m.limitedUntil ? Date.parse(m.limitedUntil) : NaN;
         if (!(until <= now)) {
@@ -507,7 +564,7 @@ export class SwarmRuntime {
         delete m.limitedUntil;
       }
       // A post to a failing member is held: the coordinator was told, and a post from it tries again.
-      if (m.state === 'failing' && !m.pending.some((id) => this.fromCoordinator(id))) continue;
+      if (m.state === 'failing' && !waiting.some((id) => this.fromCoordinator(id))) continue;
       if (this.inTurn.has(m.session)) {
         await this.deliverMidTurn(m);
         continue;
@@ -548,7 +605,7 @@ export class SwarmRuntime {
   }
 
   private async deliverMidTurn(m: SwarmMember): Promise<void> {
-    const ids = [...m.pending];
+    const ids = this.pendingIds(m);
     if (!ids.length) return;
     const byId = new Map(this.board().map((p) => [p.id, p]));
     const posts = ids.map((id) => byId.get(id)).filter((p): p is SwarmBoardPost => !!p);
@@ -556,8 +613,8 @@ export class SwarmRuntime {
       .deliverMidTurn(m.session, renderSwarmInbox(this.id, m.name, posts, this.roster()))
       .catch(() => false);
     if (!ok) return;
-    m.pending = m.pending.filter((id) => !ids.includes(id));
-    m.handed.push(...ids);
+    recordDelivered(this.state.board, m.name, ids, 'push');
+    this.resumed.delete(m.name);
     this.save();
   }
 
@@ -571,8 +628,8 @@ export class SwarmRuntime {
       .filter((m) => m.state !== 'killed')
       .every(
         (m) =>
-          !m.pending.length &&
-          !m.handed.length &&
+          !this.pendingIds(m).length &&
+          !this.turnOf.has(m.session) &&
           (m.session === ending ||
             (!this.inTurn.has(m.session) && (!this.host.hasSession(m.session) || this.host.isIdle(m.session)))),
       );
@@ -702,9 +759,6 @@ export class SwarmRuntime {
       readOnly: !!readOnly,
       state: 'idle',
       ...(prior?.resumeId ? { resumeId: prior.resumeId } : {}),
-      pending: [],
-      handed: [],
-      redelivered: [],
       turns: prior?.turns ?? 0,
       errors: 0,
       landed: prior?.landed ?? [],
@@ -732,7 +786,8 @@ export class SwarmRuntime {
     const m = this.live(name);
     if (!m || m.name === COORDINATOR) throw new Error(`no worker named ${raw}`);
     m.state = 'killed';
-    m.pending = [];
+    // What it had not been handed is no longer its to read; a worker added again under the name starts clean.
+    recordRuntimeEvents(this.state.board, [{ ts: new Date().toISOString(), type: 'leave', who: m.name, expire: true }]);
     this.save();
     await this.retire(m, { kill: true });
     const branch = m.workspace.branch ? `; its branch ${m.workspace.branch} is kept` : '';
@@ -857,7 +912,7 @@ export class SwarmRuntime {
         ...(m.workspace.branch ? { branch: m.workspace.branch } : {}),
         ...(m.landed.length ? { landed: m.landed } : {}),
         readOnly: m.readOnly,
-        pending: m.pending.length,
+        pending: SwarmRuntime.pendingCount(s, m.name),
         turns: m.turns,
         ...(m.lastError ? { lastError: m.lastError } : {}),
         ...(m.limitedUntil ? { limitedUntil: m.limitedUntil } : {}),

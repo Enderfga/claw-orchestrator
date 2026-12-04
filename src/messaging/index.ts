@@ -26,6 +26,7 @@ import type { ForumPost } from '../kernel/forum/types.js';
 import { isReservedForumName } from '../kernel/forum/types.js';
 import { isVouched } from '../kernel/forum/view.js';
 import { Deliverer } from './deliverer.js';
+import { clearPending, memberKey, paneKey, pendingMarkerPath } from './markers.js';
 import { WakePolicy } from './policy.js';
 import {
   ensureStandingForum,
@@ -163,6 +164,7 @@ export class Messaging {
       policy: new WakePolicy(),
       inFlight: (member) => this.inFlight.get(member),
       onExpired: (member, posts) => this.noticeExpired(member, posts),
+      onNothingPending: (member) => this.clearMarkers(member),
       logger: this.logger,
     });
   }
@@ -224,6 +226,12 @@ export class Messaging {
 
   isMember(session: string): boolean {
     return this.memberOf.has(session);
+  }
+
+  /** The marker file a session's engine hook tests before it asks for messages. */
+  pendingMarker(session: string): string | undefined {
+    const name = this.memberOf.get(session);
+    return name ? pendingMarkerPath(this.forumId, memberKey(name)) : undefined;
   }
 
   /** The member name of a session of this process. */
@@ -345,7 +353,15 @@ export class Messaging {
       posts.map((p) => p.id),
       'hook',
     );
+    clearPending(this.forumId, memberKey(name));
     return text;
+  }
+
+  /** Nothing waits for `member`: its hooks' pending markers go. */
+  private clearMarkers(member: string): void {
+    clearPending(this.forumId, memberKey(member));
+    const pane = readMembers(this.forumId)[member]?.tty?.pane;
+    if (pane) clearPending(this.forumId, paneKey(pane));
   }
 
   /** The session may be idle now: hand it what waits. */

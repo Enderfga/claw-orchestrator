@@ -7,6 +7,8 @@
  */
 
 import { createForum, forumRuntimeAppend, isStandaloneForumId } from '../kernel/forum.js';
+import { readMembers } from '../kernel/forum/members.js';
+import { memberKey, paneKey, touchPending } from './markers.js';
 import { escapeAttr, fenceAgentText } from '../kernel/forum/grammar.js';
 import { authorLabel } from '../kernel/forum/render.js';
 import type { ForumPost } from '../kernel/forum/types.js';
@@ -65,7 +67,7 @@ export function postMessage(forumId: string, input: MessageInput): ForumPost {
   const head = kind === 'reply' ? 'RE' : kind === 'notice' ? 'INFO' : 'MSG';
   // A message too long for a post body, or with trailing space the body drops, keeps its text in `data`.
   const kept = text.length > MAX_BODY_CHARS || text.trimEnd() !== text;
-  return forumRuntimeAppend(forumId, {
+  const post = forumRuntimeAppend(forumId, {
     from: input.from,
     title: `${head} @${label}: ${input.summary?.trim() || firstLine(text)}`,
     body: text,
@@ -80,6 +82,14 @@ export function postMessage(forumId: string, input: MessageInput): ForumPost {
       ...(kept ? { text } : {}),
     },
   }).post;
+  // What an engine hook looks at before it asks: a message may wait for these members now.
+  const members = readMembers(forumId);
+  for (const name of post.direct ?? []) {
+    touchPending(forumId, memberKey(name));
+    const pane = members[name]?.tty?.pane;
+    if (pane) touchPending(forumId, paneKey(pane));
+  }
+  return post;
 }
 
 /** What kind of message a post is (an older post with no kind is a message). */

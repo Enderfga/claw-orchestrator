@@ -361,12 +361,6 @@ export interface SwarmMember {
   state: SwarmMemberState;
   /** The conversation it continues when started again. */
   resumeId?: string;
-  /** Posts for it it has not been handed. */
-  pending: string[];
-  /** Posts handed in the turn it runs now, answered when that turn ends. */
-  handed: string[];
-  /** Posts handed again after a restart, so none is handed a third time. */
-  redelivered: string[];
   turns: number;
   /** Failed turns in a row. */
   errors: number;

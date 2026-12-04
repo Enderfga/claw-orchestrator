@@ -317,7 +317,12 @@ describe('a swarm', () => {
     await mgr.interruptSession('c');
     expect(live('c-w').interrupts).toBe(1);
     release();
-    await until(() => runtime(mgr).state.members.coordinator.pending.length === 1);
+    await until(
+      () =>
+        (runtime(mgr)
+          .status()
+          .members.find((m) => m.name === 'coordinator')?.pending ?? 0) === 1,
+    );
     await new Promise((r) => setTimeout(r, 50));
     expect(live('c').sends).toHaveLength(1);
     const r = await mgr.sendMessage('c', 'carry on');
