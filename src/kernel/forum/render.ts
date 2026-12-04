@@ -5,6 +5,7 @@
 
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { escapeAttr, fenceAgentText } from './grammar.js';
 import { forumSpoolDir } from './store.js';
 import {
   isReservedForumName,
@@ -77,22 +78,10 @@ export function formatPost(p: ForumPost, from: string = p.from): string {
   return `${p.id} by ${from} at ${p.ts}${to}${re}\n\n${p.title}\n\n${p.body}`.trimEnd() + score;
 }
 
-/**
- * The bracket of a tag that would open or close an envelope agents are handed
- * posts in, inside text a poster wrote: `forum-post`, `new-forum-post`,
- * `cross-session-message`, and a swarm's blocks (`swarm-…`). Padding that shows as nothing (`</\u200Bforum-post>`)
- * counts, as it does in `InboxManager`'s fence: a model reads like a reader.
- */
-const ENVELOPE_TAG =
-  /<(?=[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Default_Ignorable_Code_Point}]*\/?[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Default_Ignorable_Code_Point}]*(?:new-forum-post|forum-post|cross-session-message|swarm-))/giu;
+/** Text someone else wrote, as an agent is handed it: see `fenceAgentText` (grammar.ts). */
+export const fenceForumText = fenceAgentText;
 
-export function fenceForumText(s: string): string {
-  return s.replace(ENVELOPE_TAG, '&lt;');
-}
-
-function attrValue(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
+const attrValue = escapeAttr;
 
 /**
  * A post in the `<forum-post>` envelope, with the framing line of who it speaks

@@ -23,6 +23,14 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { normalizeFallbackTarget, type FallbackTarget } from './failover.js';
+import {
+  agentBlocks,
+  blockRecipients as agentBlockRecipients,
+  BlockRelay,
+  fenceAgentText,
+  withoutBlocks,
+  type AgentBlock,
+} from './kernel/forum/grammar.js';
 
 // ─── Spec ───────────────────────────────────────────────────────────────────
 
@@ -139,90 +147,38 @@ export interface SwarmBlock {
   end: number;
 }
 
-const OPEN_RE = /^<swarm-(post|add|kill|land|sync|done)\b([^>]*?)(\/?)>/i;
+const SWARM_TAGS = SWARM_BLOCK_KINDS.map((k) => `swarm-${k}`);
 
-function attrsOf(raw: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const m of raw.matchAll(/([a-zA-Z][\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
-    out[m[1].toLowerCase()] = m[2] ?? m[3] ?? '';
-  }
-  return out;
+function asSwarmBlock(b: AgentBlock): SwarmBlock {
+  return {
+    kind: b.tag.slice('swarm-'.length) as SwarmBlockKind,
+    attrs: b.attrs,
+    body: b.body,
+    start: b.start,
+    end: b.end,
+  };
 }
 
 /**
- * The swarm blocks in a reply. A block starts at the start of a line, outside a
- * fenced code block: a block an agent shows as an example, quotes from a post or
- * prints in code is not one. An unclosed block is not one either.
+ * The swarm blocks in a reply, read as every agent block is (grammar.ts): at the
+ * start of a line, outside a fenced code block, closed or self-closing. A block an
+ * agent shows as an example, quotes from a post or prints in code is not one.
  */
 export function swarmBlocks(text: string): SwarmBlock[] {
-  const out: SwarmBlock[] = [];
-  let fence: string | undefined;
-  let i = 0;
-  while (i < text.length) {
-    const nl = text.indexOf('\n', i);
-    const lineEnd = nl < 0 ? text.length : nl;
-    const line = text.slice(i, lineEnd);
-    const trimmed = line.replace(/^[ \t]+/, '');
-    const fenceMark = trimmed.match(/^(`{3,}|~{3,})/);
-    if (fence) {
-      if (fenceMark && fenceMark[1][0] === fence[0] && fenceMark[1].length >= fence.length) fence = undefined;
-      i = lineEnd + 1;
-      continue;
-    }
-    if (fenceMark) {
-      fence = fenceMark[1];
-      i = lineEnd + 1;
-      continue;
-    }
-    const at = i + (line.length - trimmed.length);
-    const open = text.slice(at).match(OPEN_RE);
-    if (!open) {
-      i = lineEnd + 1;
-      continue;
-    }
-    const kind = open[1].toLowerCase() as SwarmBlockKind;
-    const attrs = attrsOf(open[2]);
-    const afterOpen = at + open[0].length;
-    if (open[3] === '/') {
-      out.push({ kind, attrs, body: '', start: at, end: afterOpen });
-      i = afterOpen;
-      continue;
-    }
-    const close = new RegExp(`</swarm-${kind}\\s*>`, 'i').exec(text.slice(afterOpen));
-    if (!close) {
-      i = lineEnd + 1;
-      continue;
-    }
-    const end = afterOpen + close.index + close[0].length;
-    out.push({ kind, attrs, body: text.slice(afterOpen, afterOpen + close.index).trim(), start: at, end });
-    i = end;
-  }
-  return out;
+  return agentBlocks(text, SWARM_TAGS).map(asSwarmBlock);
 }
 
 /** The reply with its swarm blocks taken out: what the member said to whoever reads the turn. */
 export function withoutSwarmBlocks(text: string, blocks: SwarmBlock[] = swarmBlocks(text)): string {
-  if (!blocks.length) return text;
-  let out = '';
-  let at = 0;
-  for (const b of blocks) {
-    out += text.slice(at, b.start);
-    at = b.end;
-  }
-  out += text.slice(at);
-  return out.replace(/\n{3,}/g, '\n\n').trim();
+  return withoutBlocks(
+    text,
+    blocks.map((b) => ({ tag: `swarm-${b.kind}`, ...b })),
+  );
 }
 
 /** The recipients a post block names: `to="a, b"`, each a name, `all` or `coordinator`. */
 export function blockRecipients(block: SwarmBlock): string[] {
-  return [
-    ...new Set(
-      (block.attrs.to ?? '')
-        .split(/[\s,]+/)
-        .map((n) => n.replace(/^@/, '').trim().toLowerCase())
-        .filter(Boolean),
-    ),
-  ];
+  return agentBlockRecipients({ tag: `swarm-${block.kind}`, ...block }, { lowercase: true });
 }
 
 /**
@@ -230,38 +186,20 @@ export function blockRecipients(block: SwarmBlock): string[] {
  * the reply so far and answers the complete post blocks it has not seen.
  */
 export class SwarmPostRelay {
-  private readonly seen = new Set<string>();
+  private readonly relay = new BlockRelay(['swarm-post']);
 
   take(text: string): SwarmBlock[] {
-    if (!/<\/swarm-post\s*>/i.test(text)) return [];
-    const fresh: SwarmBlock[] = [];
-    for (const b of swarmBlocks(text)) {
-      if (b.kind !== 'post') continue;
-      const key = `${b.attrs.to ?? ''}\n${b.body}`;
-      if (this.seen.has(key)) continue;
-      this.seen.add(key);
-      fresh.push(b);
-    }
-    return fresh;
+    return this.relay.take(text).map(asSwarmBlock);
   }
 
-  /** Whether this post block was taken already (by key), so the turn's end does not post it again. */
+  /** Whether this post block was taken already, so the turn's end does not post it again. */
   has(b: SwarmBlock): boolean {
-    return this.seen.has(`${b.attrs.to ?? ''}\n${b.body}`);
+    return this.relay.has({ tag: `swarm-${b.kind}`, ...b });
   }
 }
 
-/**
- * The bracket of a swarm block in text a member is handed (a post, the roster),
- * so a block one member wrote is not one another member copies into its reply
- * and runs. Padding that shows as nothing counts, as in the forum's own fence.
- */
-const SWARM_TAG =
-  /<(?=[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Default_Ignorable_Code_Point}]*\/?[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Default_Ignorable_Code_Point}]*swarm-)/giu;
-
-export function fenceSwarmText(s: string): string {
-  return s.replace(SWARM_TAG, '&lt;');
-}
+/** Text a member is handed (a post, the roster), fenced as every agent's is: see `fenceAgentText`. */
+export const fenceSwarmText = fenceAgentText;
 
 // ─── What a member is handed ────────────────────────────────────────────────
 

@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { loadRun } from '../store.js';
+import { agentBlocks, BlockRelay, blockRecipients, type AgentBlock } from './grammar.js';
 import { liveHubs } from './registry.js';
 import {
   appendAuthored,
@@ -355,38 +356,45 @@ export async function forumRuntimePost(
 // The tag differs from the `<forum-post>` a push is wrapped in, so an agent
 // quoting a post it was handed does not post it again.
 
-const NEW_POST_RE = /<new-forum-post\b([^>]*)>([\s\S]*?)<\/new-forum-post>/gi;
-const NEW_POST_END = /<\/new-forum-post>/i;
-
-function attr(attrs: string, name: string): string | undefined {
-  const m = attrs.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i'));
-  return m ? (m[1] ?? m[2]) : undefined;
-}
-
 /** A post written as a block in a reply. */
 export interface ReplyBlock {
   title: string;
   body: string;
   re: string[];
+  /** Who it is for, when the block names them (`to="name, …"`): a new message rather than an answer. */
+  to?: string[];
 }
 
-/** The posts written as `<new-forum-post title="…" re="p00012">body</new-forum-post>` blocks in `text`. */
+/** The reply-block tag an agent posts with. */
+export const NEW_POST_TAG = 'new-forum-post';
+
+/** One `<new-forum-post>` block as a post: a title (the attribute, or the body's first line), a body, references, recipients. */
+export function replyBlockOf(b: AgentBlock): ReplyBlock | undefined {
+  let body = b.body;
+  let title = (b.attrs.title ?? '').replace(/\s+/g, ' ').trim();
+  if (!title) {
+    // No title attribute: the first line is the title.
+    const nl = body.indexOf('\n');
+    title = (nl < 0 ? body : body.slice(0, nl)).replace(/\s+/g, ' ').trim();
+    body = nl < 0 ? '' : body.slice(nl + 1).trim();
+  }
+  if (!title) return undefined;
+  if (title.length > MAX_TITLE_CHARS) title = `${title.slice(0, MAX_TITLE_CHARS - 1)}…`;
+  if (body.length > MAX_BODY_CHARS) body = body.slice(0, MAX_BODY_CHARS);
+  const re = (b.attrs.re ?? '').split(/[\s,]+/).filter((r) => /^p\d{5,}$/.test(r));
+  const to = blockRecipients(b);
+  return { title, body, re, ...(to.length ? { to } : {}) };
+}
+
+/**
+ * The posts written as `<new-forum-post title="…" re="p00012">body</new-forum-post>` blocks in `text`:
+ * anywhere in a line, but never in code (grammar.ts), so a block shown as an example in backticks is not posted.
+ */
 export function postsInReply(text: string): ReplyBlock[] {
   const out: ReplyBlock[] = [];
-  for (const m of text.matchAll(NEW_POST_RE)) {
-    let body = m[2].trim();
-    let title = (attr(m[1], 'title') ?? '').replace(/\s+/g, ' ').trim();
-    if (!title) {
-      // No title attribute: the first line is the title.
-      const nl = body.indexOf('\n');
-      title = (nl < 0 ? body : body.slice(0, nl)).replace(/\s+/g, ' ').trim();
-      body = nl < 0 ? '' : body.slice(nl + 1).trim();
-    }
-    if (!title) continue;
-    if (title.length > MAX_TITLE_CHARS) title = `${title.slice(0, MAX_TITLE_CHARS - 1)}…`;
-    if (body.length > MAX_BODY_CHARS) body = body.slice(0, MAX_BODY_CHARS);
-    const re = (attr(m[1], 're') ?? '').split(/[\s,]+/).filter((r) => /^p\d{5,}$/.test(r));
-    out.push({ title, body, re });
+  for (const b of agentBlocks(text, [NEW_POST_TAG], { anywhere: true })) {
+    const p = replyBlockOf(b);
+    if (p) out.push(p);
   }
   return out;
 }
@@ -398,7 +406,7 @@ export function postsInReply(text: string): ReplyBlock[] {
  * them as direct messages) passes `post`.
  */
 export class ForumReplyRelay {
-  private readonly done = new Set<string>();
+  private readonly blocks = new BlockRelay([NEW_POST_TAG], { anywhere: true });
 
   constructor(
     readonly runId: string,
@@ -410,16 +418,14 @@ export class ForumReplyRelay {
   }
 
   take(text: string): ForumPost[] {
-    if (!text || !NEW_POST_END.test(text)) return [];
     const posted: ForumPost[] = [];
-    for (const p of postsInReply(text)) {
-      const key = `${p.title}\n${p.body}\n${p.re.join(' ')}`;
-      if (this.done.has(key)) continue;
-      this.done.add(key);
+    for (const b of this.blocks.take(text)) {
+      const p = replyBlockOf(b);
+      if (!p) continue;
       try {
         const post = this.opts.post
           ? this.opts.post(p)
-          : forumPost(forumSpoolDir(this.runId), this.as, { ...p, via: 'reply' });
+          : forumPost(forumSpoolDir(this.runId), this.as, { title: p.title, body: p.body, re: p.re, via: 'reply' });
         if (post) posted.push(post);
       } catch (err) {
         this.logger?.warn?.(`[forum ${this.runId}] could not post ${this.as}'s reply block: ${(err as Error).message}`);
