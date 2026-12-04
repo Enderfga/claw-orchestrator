@@ -1,0 +1,867 @@
+/**
+ * Interactive agents in tmux panes (src/messaging/tty.ts, adapters/tty.ts,
+ * adapters/cc-socket.ts): which agent a pane runs and which pane a process is
+ * in, one-shot runs told apart from conversations, what an input box holds as
+ * Claude Code, Antigravity and Codex draw it, typing that never submits over a
+ * person, the Claude Code socket, and the endpoint's state and delivery matrix.
+ * tmux and ps are a fake fed fixtures; the socket is a real one.
+ */
+
+import { describe, it, expect, afterAll } from 'vitest';
+import * as fs from 'node:fs';
+import * as net from 'node:net';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { upsertMember, type MemberRecord } from '../kernel/forum/members.js';
+import { forumLocation } from '../kernel/forum/store.js';
+import { pendingFor, messagesFor } from '../kernel/forum/ledger.js';
+import { forumRuntimeEvents } from '../kernel/forum/store.js';
+import { Deliverer } from '../messaging/deliverer.js';
+import { ensureStandingForum, postMessage } from '../messaging/standing.js';
+import type { Batch } from '../messaging/types.js';
+import {
+  agentOf,
+  boxStateOf,
+  isOneShot,
+  keysQuiet,
+  myAgentAndPane,
+  paneInfo,
+  paneOfPid,
+  parsePsTable,
+  typeText,
+  type TtyRunner,
+} from '../messaging/tty.js';
+import { writeCcSocket } from '../messaging/adapters/cc-socket.js';
+import {
+  busyMarkerPath,
+  clearBusy,
+  clearPending,
+  isBusyMarked,
+  markBusy,
+  paneKey,
+  pendingMarkerPath,
+  touchPending,
+  TtyEndpoint,
+  ttyIdentity,
+} from '../messaging/adapters/tty.js';
+
+const ROOT = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'clawo-messaging-tty-'));
+afterAll(() => fs.rmSync(ROOT, { recursive: true, force: true }));
+
+// ─── Fixtures ───────────────────────────────────────────────────────────────
+
+const PS = `
+    1     0 launchd          /sbin/launchd
+  100     1 tmux             tmux new-session -s work
+  200   100 -zsh             -zsh
+  201   200 claude           claude --dangerously-skip-permissions --resume 1234
+  210   201 zsh              /bin/zsh -c clawo msg who
+  211   210 node             node /usr/local/bin/clawo msg who
+  220   201 claude           claude -p --output-format stream-json
+  221   220 zsh              /bin/zsh -c clawo msg who
+  300   100 -zsh             -zsh
+  301   300 agy              agy --dangerously-skip-permissions
+  310   301 agy              agy --prompt=summarise
+  311   310 sh               sh -c clawo msg who
+  320   301 sh               sh -c clawo msg who
+  400   100 -zsh             -zsh
+  401   400 node             node /opt/homebrew/bin/codex
+  402   401 /Users/someone/. /Users/someone/.codex/packages/standalone/current/bin/codex resume --last
+  410   402 codex            codex exec --json fix it
+  411   410 bash             bash -c clawo msg who
+  412   402 bash             bash -c clawo msg who
+  500   100 -zsh             -zsh
+  501   500 claude           claude -p hello
+  502   501 bash             bash -c clawo msg who
+  700   100 -zsh             -zsh
+ 1000   100 -zsh             -zsh
+ 1001  1000 agy              agy
+ 1002  1000 claude           claude
+ 1003  1002 zsh              zsh -c clawo msg who
+ 1100   100 -zsh             -zsh
+ 1101  1100 claude           claude --resume 99
+ 1102  1101 zsh              zsh -c clawo msg who
+`;
+
+const RULE = '─'.repeat(40);
+const CC_PLACEHOLDER = '\x1b[2mTry "how does tty.ts work?"\x1b[0m';
+
+/** Claude Code: rule, caret with a no-break space, rule, status line under the box. */
+function ccScreen(box: string): string {
+  return [
+    '⏺ Done.',
+    '',
+    `\x1b[37m${RULE}`,
+    `\x1b[39m❯\u00a0${box}`,
+    `\x1b[37m${RULE}`,
+    '\x1b[39m  \x1b[91m⏵⏵ bypass permissions on\x1b[2m\x1b[37m (shift+tab to cycle)\x1b[0m',
+  ].join('\n');
+}
+
+/** Antigravity: grey rules, a blue `>` caret, a grey placeholder. */
+function agyScreen(box: string): string {
+  return [
+    '  \x1b[33m●\x1b[39m [15:14:49] \x1b[94m19m timer\x1b[39m \x1b[33mrunning\x1b[39m',
+    `\x1b[90m${RULE}`,
+    `\x1b[94m>\x1b[39m ${box}`,
+    `\x1b[90m${RULE}`,
+    '\x1b[39m? for shortcuts\x1b[39m        \x1b[33mauto\x1b[2m\x1b[39m · model · high',
+  ].join('\n');
+}
+
+/** Codex: a `›` caret, a dim placeholder, a blank line under the box. */
+function codexScreen(box: string): string {
+  return ['• Ran tests', '', `\x1b[1m›\x1b[0m ${box}`, '', '  \x1b[2m100% context left\x1b[0m'].join('\n');
+}
+
+interface FakePane {
+  id: string;
+  pid: number;
+  session: string;
+  group?: string;
+  windowIndex: string;
+  windowId: string;
+  windowName: string;
+  auto: boolean;
+  /** The screen for what is typed in the box (`''`: empty, placeholder shown). */
+  screen: (typed: string) => string;
+  typed: string;
+  submitted: string[];
+  /** Typed keys never show up. */
+  deaf?: boolean;
+  /** Enter does not take the text out of the box. */
+  stuck?: boolean;
+  /** After our keys land (a person typing meanwhile, say). */
+  onType?: (p: FakePane, world: FakeTty) => void;
+}
+
+const FORMAT_VARS: Record<string, (p: FakePane) => string> = {
+  pane_id: (p) => p.id,
+  pane_pid: (p) => String(p.pid),
+  window_index: (p) => p.windowIndex,
+  window_id: (p) => p.windowId,
+  'automatic-rename': (p) => (p.auto ? '1' : '0'),
+  session_group: (p) => p.group ?? '',
+  session_name: (p) => p.session,
+  window_name: (p) => p.windowName,
+};
+
+function expand(fmt: string, p: FakePane): string {
+  return fmt.replace(/#\{([^}]+)\}/g, (_, k: string) => FORMAT_VARS[k]?.(p) ?? '');
+}
+
+/** tmux, ps and the clock, as fixtures. */
+class FakeTty implements TtyRunner {
+  psOut = PS;
+  panes: FakePane[] = [];
+  clients: Array<{ pane: string; activity: number }> = [];
+  sockets = new Set<string>();
+  live = new Set<number>([201, 220, 301, 310, 402, 410, 501, 1001, 1002, 1101]);
+  clock = Date.now();
+  calls: string[][] = [];
+
+  constructor() {
+    const pane = (over: Partial<FakePane> & Pick<FakePane, 'id' | 'pid' | 'session'>): FakePane => ({
+      windowIndex: '0',
+      windowId: `@${over.id.slice(1)}`,
+      windowName: 'zsh',
+      auto: true,
+      screen: (t) => ccScreen(t || CC_PLACEHOLDER),
+      typed: '',
+      submitted: [],
+      ...over,
+    });
+    this.panes = [
+      pane({ id: '%1', pid: 200, session: 'work', windowName: '2.1.333' }),
+      pane({
+        id: '%2',
+        pid: 300,
+        session: 'work',
+        windowIndex: '1',
+        windowName: 'reviewer',
+        auto: false,
+        screen: (t) => agyScreen(t || '\x1b[38;5;244mType your message or @path/to/file\x1b[39m'),
+      }),
+      pane({
+        id: '%3',
+        pid: 400,
+        session: 'cx-build',
+        windowName: 'node',
+        screen: (t) => codexScreen(t || '\x1b[2mImplement {feature}\x1b[0m'),
+      }),
+      pane({ id: '%4', pid: 500, session: 'solo' }),
+      pane({ id: '%5', pid: 700, session: 'shell' }),
+      pane({ id: '%6', pid: 1000, session: 'mixed' }),
+      pane({ id: '%7', pid: 1100, session: 'guest-team-ab12', group: 'team' }),
+    ];
+    // Someone pressed a key in each pane, long ago.
+    this.clients = this.panes.map((p) => ({ pane: p.id, activity: Math.floor(this.clock / 1000) - 600 }));
+  }
+
+  pane(id: string): FakePane {
+    return this.panes.find((p) => p.id === id)!;
+  }
+
+  /** A tmux target, resolved as tmux does: a missing `sess:win` window falls back to the session's current one. */
+  private find(target: string): FakePane | undefined {
+    if (target.startsWith('%')) return this.panes.find((p) => p.id === target);
+    const [sess, win] = target.replace(/^=/, '').split(':');
+    const inSession = this.panes.filter((p) => p.session === sess);
+    if (win === undefined || win === '') return inSession[0];
+    return inSession.find((p) => [p.windowName, p.windowIndex, p.windowId].includes(win)) ?? inSession[0];
+  }
+
+  async tmux(args: readonly string[]): Promise<string | null> {
+    this.calls.push([...args]);
+    const opt = (flag: string): string => args[args.indexOf(flag) + 1];
+    switch (args[0]) {
+      case 'display': {
+        const p = this.find(opt('-t'));
+        return p ? `${expand(args[args.length - 1], p)}\n` : null;
+      }
+      case 'list-panes': {
+        const list = args.includes('-a') ? this.panes : this.panes.filter((p) => `=${p.session}` === opt('-t'));
+        return list.map((p) => expand(opt('-F'), p)).join('\n') + '\n';
+      }
+      case 'capture-pane': {
+        const p = this.find(opt('-t'));
+        return p ? p.screen(p.typed) : null;
+      }
+      case 'list-clients':
+        return this.clients.map((c) => `${c.pane}\t${c.activity}`).join('\n') + '\n';
+      case 'send-keys': {
+        const p = this.find(opt('-t'));
+        if (!p) return null;
+        if (args.includes('-l')) {
+          if (!p.deaf) p.typed += args[args.length - 1];
+          p.onType?.(p, this);
+        } else if (args[args.length - 1] === 'Enter' && !p.stuck && p.typed) {
+          p.submitted.push(p.typed);
+          p.typed = '';
+        }
+        return '';
+      }
+      default:
+        return null;
+    }
+  }
+
+  async ps(): Promise<string> {
+    return this.psOut;
+  }
+  exists(file: string): boolean {
+    return this.sockets.has(file);
+  }
+  alive(pid: number): boolean {
+    return this.live.has(pid);
+  }
+  now(): number {
+    return this.clock;
+  }
+  async sleep(ms: number): Promise<void> {
+    this.clock += ms;
+  }
+
+  keys(pane: string): string[][] {
+    return this.calls.filter((c) => c[0] === 'send-keys' && c[c.indexOf('-t') + 1] === pane);
+  }
+}
+
+/** A real unix socket listening where a Claude Code's would, collecting the lines written to it. */
+async function listenSocket(): Promise<{ path: string; lines: string[]; close(): Promise<void> }> {
+  const sockPath = path.join(
+    fs.realpathSync(os.tmpdir()),
+    `cct-${process.pid}-${Math.random().toString(36).slice(2, 8)}.sock`,
+  );
+  const lines: string[] = [];
+  const server = net.createServer((conn) => {
+    let buf = '';
+    conn.on('data', (d) => {
+      buf += d.toString('utf8');
+      let i: number;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        lines.push(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+      }
+    });
+    conn.on('error', () => undefined);
+  });
+  await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+  return {
+    path: sockPath,
+    lines,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+async function until(fn: () => boolean, ms = 2_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!fn()) {
+    if (Date.now() > end) throw new Error('timed out waiting');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+// ─── Processes and panes ────────────────────────────────────────────────────
+
+describe('processes and panes', () => {
+  const t = parsePsTable(PS);
+
+  it('reads ps output: pid, parent, the command name without its directory, the command line', () => {
+    expect(t.get(201)).toEqual({
+      ppid: 200,
+      comm: 'claude',
+      args: 'claude --dangerously-skip-permissions --resume 1234',
+    });
+    expect(t.get(402)?.comm).toBe('.');
+    expect(t.get(1)?.ppid).toBe(0);
+  });
+
+  it("finds a pane's own agent breadth first, Codex by its command line when macOS cut its name", () => {
+    const f = new FakeTty();
+    expect(agentOf(200, t, f)).toEqual({ agent: 'claude', pid: 201 });
+    expect(agentOf(300, t, f)).toEqual({ agent: 'agy', pid: 301 });
+    expect(agentOf(400, t, f)).toEqual({ agent: 'codex', pid: 402 });
+    expect(agentOf(700, t, f)).toBeUndefined();
+    // The shallowest wins; among siblings, the lower pid.
+    expect(agentOf(1000, t, f)).toEqual({ agent: 'agy', pid: 1001 });
+  });
+
+  it('takes a process with a Claude Code socket for claude whatever its name', () => {
+    const f = new FakeTty();
+    f.sockets.add('/tmp/cc-socks/700.sock');
+    expect(agentOf(700, t, f)).toEqual({ agent: 'claude', pid: 700 });
+    f.sockets.clear();
+    f.sockets.add('/private/tmp/cc-socks/200.sock');
+    expect(agentOf(200, t, f)).toEqual({ agent: 'claude', pid: 200 });
+  });
+
+  it('finds the pane a process runs in by walking up to a pane process', async () => {
+    const f = new FakeTty();
+    expect(await paneOfPid(211, t, f)).toBe('%1');
+    expect(await paneOfPid(412, t, f)).toBe('%3');
+    expect(await paneOfPid(100, t, f)).toBeUndefined();
+  });
+
+  it('describes a pane, and refuses a sess:win whose window does not exist', async () => {
+    const f = new FakeTty();
+    expect(await paneInfo('%2', f)).toEqual({
+      pane: '%2',
+      panePid: 300,
+      session: 'work',
+      windowName: 'reviewer',
+      windowIndex: '1',
+      windowId: '@2',
+      autoRename: false,
+    });
+    expect((await paneInfo('work:reviewer', f))?.pane).toBe('%2');
+    expect((await paneInfo('work:1', f))?.pane).toBe('%2');
+    expect((await paneInfo('work:@2', f))?.pane).toBe('%2');
+    // tmux would answer with the session's current window (%1); ta refuses it.
+    expect(await paneInfo('work:closed', f)).toBeUndefined();
+    expect(await paneInfo('%99', f)).toBeUndefined();
+    expect((await paneInfo('%7', f))?.group).toBe('team');
+  });
+
+  it('tells one-shot runs from conversations', () => {
+    expect(isOneShot('claude', 'claude -p hi')).toBe(true);
+    expect(isOneShot('claude', 'claude --print hi')).toBe(true);
+    expect(isOneShot('agy', 'agy --prompt hi')).toBe(true);
+    expect(isOneShot('agy', 'agy --prompt=hi')).toBe(true);
+    expect(isOneShot('codex', 'codex exec --json x')).toBe(true);
+    expect(isOneShot('codex', '/opt/codex app-server --listen stdio://')).toBe(true);
+    expect(isOneShot('claude', 'claude --resume 1234')).toBe(false);
+    expect(isOneShot('codex', 'codex resume --last')).toBe(false);
+    expect(isOneShot('agy', 'agy -i "start here"')).toBe(false);
+    // `exec` is a codex subcommand only as its first argument.
+    expect(isOneShot('codex', 'codex "run exec now"')).toBe(false);
+  });
+
+  it('finds the interactive agent a process runs under, and its pane', async () => {
+    const f = new FakeTty();
+    expect(await myAgentAndPane(t, { pid: 211, runner: f })).toEqual({ agent: 'claude', pid: 201, pane: '%1' });
+    expect(await myAgentAndPane(t, { pid: 320, runner: f })).toEqual({ agent: 'agy', pid: 301, pane: '%2' });
+    expect(await myAgentAndPane(t, { pid: 412, runner: f })).toEqual({ agent: 'codex', pid: 402, pane: '%3' });
+  });
+
+  it('is nobody under a one-shot run, even one started inside a conversation', async () => {
+    const f = new FakeTty();
+    expect(await myAgentAndPane(t, { pid: 221, runner: f })).toBeUndefined(); // claude -p inside claude
+    expect(await myAgentAndPane(t, { pid: 311, runner: f })).toBeUndefined(); // agy --prompt= inside agy
+    expect(await myAgentAndPane(t, { pid: 411, runner: f })).toBeUndefined(); // codex exec inside codex
+    expect(await myAgentAndPane(t, { pid: 502, runner: f })).toBeUndefined(); // claude -p in a pane
+    expect(await myAgentAndPane(t, { pid: 1, runner: f })).toBeUndefined();
+  });
+
+  it("is nobody when the topmost agent above it is not its pane's own agent", async () => {
+    const f = new FakeTty();
+    // Pane %6 runs agy 1001 and claude 1002 side by side; the pane's agent is agy.
+    expect(await myAgentAndPane(t, { pid: 1003, runner: f })).toBeUndefined();
+  });
+});
+
+// ─── The input box ──────────────────────────────────────────────────────────
+
+describe('what the input box holds', () => {
+  it('Claude Code: a dim suggestion or a bare caret is empty; typed text and a menu are not', () => {
+    expect(boxStateOf(ccScreen(CC_PLACEHOLDER))).toBe('empty');
+    expect(boxStateOf(ccScreen(''))).toBe('empty');
+    expect(boxStateOf(ccScreen('session 10 is mine too'))).toBe('draft');
+    expect(boxStateOf(['⏺ Allow this?', '\x1b[39m❯ 1. Yes', '  2. No'].join('\n'))).toBe('draft');
+    // A whole box drawn dim.
+    expect(boxStateOf(`\x1b[37m${RULE}\n\x1b[2m❯\u00a0\x1b[0m\n${RULE}`)).toBe('empty');
+  });
+
+  it('Antigravity: grey placeholder text (colour 90 or 256-colour 244) is empty', () => {
+    expect(boxStateOf(agyScreen('\x1b[38;5;244mType your message or @path/to/file\x1b[39m'))).toBe('empty');
+    expect(boxStateOf(agyScreen('\x1b[90mType your message\x1b[39m'))).toBe('empty');
+    expect(boxStateOf(agyScreen('\x1b[38;5;8mType your message\x1b[39m'))).toBe('empty');
+    expect(boxStateOf(agyScreen(''))).toBe('empty');
+    expect(boxStateOf(agyScreen('fix the build'))).toBe('draft');
+    // A colour that is not grey is someone's text.
+    expect(boxStateOf(agyScreen('\x1b[38;5;33mblue words\x1b[39m'))).toBe('draft');
+  });
+
+  it('Codex: dim or grey truecolour placeholder is empty; the box ends at the blank line', () => {
+    expect(boxStateOf(codexScreen('\x1b[2mImplement {feature}\x1b[0m'))).toBe('empty');
+    expect(boxStateOf(codexScreen('\x1b[38;2;128;128;128mAsk Codex anything\x1b[39m'))).toBe('empty');
+    expect(boxStateOf(codexScreen('write the tests'))).toBe('draft');
+    // Orange is not grey; nor is a grey too dark to be a placeholder.
+    expect(boxStateOf(codexScreen('\x1b[38;2;220;120;40mtext\x1b[39m'))).toBe('draft');
+    expect(boxStateOf(codexScreen('\x1b[38;2;40;40;40mtext\x1b[39m'))).toBe('draft');
+    // A second line of the draft is in the box too.
+    expect(boxStateOf(['\x1b[1m›\x1b[0m ', '  second line', '', 'status'].join('\n'))).toBe('draft');
+  });
+
+  it('follows SGR parameters in order: a reset ends faint text, 22 ends dim, 0;2 starts it', () => {
+    expect(boxStateOf(codexScreen('\x1b[2mhint\x1b[0m x'))).toBe('draft');
+    expect(boxStateOf(codexScreen('\x1b[2mhint\x1b[22m x'))).toBe('draft');
+    expect(boxStateOf(codexScreen('\x1b[0;2mhint\x1b[0m'))).toBe('empty');
+    expect(boxStateOf(codexScreen('\x1b[90mhint\x1b[39m x'))).toBe('draft');
+  });
+
+  it('takes the last caret line for the box, and none means no box', () => {
+    const quoted = ['> a quoted line in the output', 'more output', ccScreen(CC_PLACEHOLDER)].join('\n');
+    expect(boxStateOf(quoted)).toBe('empty');
+    expect(boxStateOf('⠋ Working (esc to interrupt)\n')).toBe('nobox');
+  });
+
+  it('reads keys pressed in clients showing the pane', async () => {
+    const f = new FakeTty();
+    const now = Math.floor(f.clock / 1000);
+    expect(await keysQuiet('%2', 8, f)).toBe(true);
+    f.clients.push({ pane: '%2', activity: now - 3 });
+    expect(await keysQuiet('%2', 8, f)).toBe(false);
+    expect(await keysQuiet('%2', 2, f)).toBe(true);
+    // A key in another pane is not a key in this one.
+    expect(await keysQuiet('%3', 8, f)).toBe(true);
+  });
+});
+
+// ─── Typing ─────────────────────────────────────────────────────────────────
+
+describe('typing into a box', () => {
+  it('types one line, sees it land, then presses Enter as a key of its own', async () => {
+    const f = new FakeTty();
+    const r = await typeText('%2', 'line one\nline two\twith a tab\x1b[31m and an escape', f);
+    expect(r).toBe('sent');
+    const keys = f.keys('%2');
+    expect(keys[0]).toEqual(['send-keys', '-t', '%2', '-l', '--', 'line one line two with a tab [31m and an escape']);
+    expect(keys[1]).toEqual(['send-keys', '-t', '%2', 'Enter']);
+    expect(f.pane('%2').submitted).toEqual(['line one line two with a tab [31m and an escape']);
+  });
+
+  it('does not press Enter when someone typed into the box after our text landed', async () => {
+    const f = new FakeTty();
+    f.pane('%2').onType = (p) => {
+      p.typed += ' and also this';
+    };
+    expect(await typeText('%2', 'a message for you', f)).toBe('aborted');
+    expect(f.keys('%2').some((k) => k.includes('Enter'))).toBe(false);
+    expect(f.pane('%2').submitted).toEqual([]);
+  });
+
+  it('does not press Enter when someone typed into the box before our text landed', async () => {
+    const f = new FakeTty();
+    f.pane('%3').onType = (p) => {
+      p.typed = `hey ${p.typed}`;
+    };
+    expect(await typeText('%3', 'a message for you', f)).toBe('aborted');
+    expect(f.keys('%3').some((k) => k.includes('Enter'))).toBe(false);
+  });
+
+  it('does not press Enter when a key was pressed there while it typed', async () => {
+    const f = new FakeTty();
+    f.pane('%2').onType = (_p, w) => {
+      w.clients.push({ pane: '%2', activity: Math.floor(w.clock / 1000) });
+    };
+    expect(await typeText('%2', 'a message for you', f)).toBe('aborted');
+    expect(f.pane('%2').submitted).toEqual([]);
+  });
+
+  it('reports text that never showed up, and presses nothing', async () => {
+    const f = new FakeTty();
+    f.pane('%2').deaf = true;
+    expect(await typeText('%2', 'a message for you', f)).toBe('not-landed');
+    expect(f.keys('%2').some((k) => k.includes('Enter'))).toBe(false);
+  });
+
+  it('reports text Enter did not take, after a few presses', async () => {
+    const f = new FakeTty();
+    f.pane('%2').stuck = true;
+    expect(await typeText('%2', 'a message for you', f)).toBe('stuck');
+    expect(f.keys('%2').filter((k) => k.includes('Enter'))).toHaveLength(8);
+  });
+
+  it('submits text drawn dim, and text followed by a faint suggestion', async () => {
+    const f = new FakeTty();
+    f.pane('%1').screen = (t) => ccScreen(t ? `\x1b[2m${t}\x1b[0m` : '');
+    expect(await typeText('%1', 'drawn dim', f)).toBe('sent');
+    f.pane('%3').screen = (t) => codexScreen(t ? `${t}\x1b[2m and a suggestion\x1b[0m` : '');
+    expect(await typeText('%3', 'with a ghost', f)).toBe('sent');
+  });
+});
+
+// ─── The Claude Code socket ─────────────────────────────────────────────────
+
+describe('the Claude Code socket', () => {
+  it('writes one JSON line, with `from` only when given', async () => {
+    const s = await listenSocket();
+    try {
+      expect(await writeCcSocket(s.path, 'hello\nthere')).toBe(true);
+      expect(await writeCcSocket(s.path, 'second', 'uds:/tmp/cc-socks/1.sock')).toBe(true);
+      await until(() => s.lines.length === 2);
+      expect(JSON.parse(s.lines[0])).toEqual({ type: 'user', message: { role: 'user', content: 'hello\nthere' } });
+      expect(JSON.parse(s.lines[1])).toEqual({
+        type: 'user',
+        message: { role: 'user', content: 'second' },
+        from: 'uds:/tmp/cc-socks/1.sock',
+      });
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('is false where nothing listens', async () => {
+    expect(await writeCcSocket(path.join(ROOT, 'nobody.sock'), 'hello')).toBe(false);
+  });
+});
+
+// ─── Markers ────────────────────────────────────────────────────────────────
+
+describe('busy and pending markers', () => {
+  const forum = 'fm-markers';
+
+  it('keys a busy marker by pane, in the forum store', () => {
+    expect(paneKey('%3522')).toBe('pane-3522');
+    expect(paneKey('3522')).toBe('pane-3522');
+    expect(busyMarkerPath(forum, '%3522')).toBe(path.join(forumLocation(forum).store, 'busy', 'pane-3522'));
+    expect(() => paneKey('../x')).toThrow();
+    expect(() => busyMarkerPath(forum, 'work:1')).toThrow();
+  });
+
+  it('marks, reads and clears; a marker older than its age limit is not busy', () => {
+    expect(isBusyMarked(forum, '%9')).toBe(false);
+    markBusy(forum, '%9');
+    expect(isBusyMarked(forum, '%9')).toBe(true);
+    expect((fs.statSync(busyMarkerPath(forum, '%9')).mode & 0o777).toString(8)).toBe('600');
+    const old = new Date(Date.now() - 31 * 60_000);
+    fs.utimesSync(busyMarkerPath(forum, '%9'), old, old);
+    expect(isBusyMarked(forum, '%9')).toBe(false);
+    expect(isBusyMarked(forum, '%9', 60 * 60_000)).toBe(true);
+    clearBusy(forum, '%9');
+    expect(fs.existsSync(busyMarkerPath(forum, '%9'))).toBe(false);
+    clearBusy(forum, '%9');
+  });
+
+  it('keeps pending markers by key', () => {
+    expect(pendingMarkerPath(forum, 'pane-9')).toBe(path.join(forumLocation(forum).store, 'pending', 'pane-9'));
+    touchPending(forum, 'pane-9');
+    expect(fs.existsSync(pendingMarkerPath(forum, 'pane-9'))).toBe(true);
+    clearPending(forum, 'pane-9');
+    expect(fs.existsSync(pendingMarkerPath(forum, 'pane-9'))).toBe(false);
+    for (const bad of ['', '.', '..', 'a/b', 'a\\b']) expect(() => pendingMarkerPath(forum, bad)).toThrow();
+  });
+});
+
+// ─── The endpoint ───────────────────────────────────────────────────────────
+
+const FORUM = 'fm-tty';
+
+function record(name: string, tty: MemberRecord['tty']): MemberRecord {
+  const now = new Date().toISOString();
+  return { name, kind: 'tty', joinedAt: now, lastSeen: now, tty };
+}
+
+const AGY = record('reviewer', { agent: 'agy', pane: '%2', agentPid: 301, tmuxSession: 'work', window: 'reviewer' });
+const CODEX = record('cx-build', { agent: 'codex', pane: '%3', agentPid: 402, tmuxSession: 'cx-build', window: '0' });
+
+function batch(text: string): Batch {
+  return { posts: [], text, senders: ['alice'] };
+}
+
+function endpoint(rec: MemberRecord, f: FakeTty): TtyEndpoint {
+  return new TtyEndpoint(FORUM, rec, { runner: f, spillDir: path.join(ROOT, 'spill') });
+}
+
+describe('TtyEndpoint', () => {
+  it('is only for an agent in a terminal pane', () => {
+    const now = new Date().toISOString();
+    const session: MemberRecord = { name: 's', kind: 'session', joinedAt: now, lastSeen: now };
+    expect(() => new TtyEndpoint(FORUM, session)).toThrow();
+    const e = endpoint(AGY, new FakeTty());
+    expect(e.kind).toBe('tty');
+    expect(e.answerBy).toBe('cli');
+  });
+
+  it('is absent when its agent is gone, its pane is gone, or its pane runs another agent', async () => {
+    let f = new FakeTty();
+    f.live.delete(301);
+    expect(await endpoint(AGY, f).state()).toBe('absent');
+    f = new FakeTty();
+    f.panes = f.panes.filter((p) => p.id !== '%2');
+    expect(await endpoint(AGY, f).state()).toBe('absent');
+    f = new FakeTty();
+    f.pane('%2').pid = 1000; // the pane now runs agy 1001
+    f.live.add(301);
+    expect(await endpoint(AGY, f).state()).toBe('absent');
+    expect(await endpoint(AGY, f).deliver(batch('hi'), { wake: true })).toBe('pending');
+  });
+
+  it('agy and Codex: busy while marked or while the box is not empty', async () => {
+    const f = new FakeTty();
+    const e = endpoint(AGY, f);
+    expect(await e.state()).toBe('idle');
+    f.pane('%2').typed = 'half a sentence';
+    expect(await e.state()).toBe('busy');
+    f.pane('%2').typed = '';
+    f.pane('%2').screen = () => '⠋ Working (esc to interrupt)';
+    expect(await e.state()).toBe('busy');
+    f.pane('%2').screen = (t) => agyScreen(t);
+    markBusy(FORUM, '%2');
+    try {
+      expect(await e.state()).toBe('busy');
+      const old = new Date(Date.now() - 31 * 60_000);
+      fs.utimesSync(busyMarkerPath(FORUM, '%2'), old, old);
+      expect(await e.state()).toBe('idle');
+    } finally {
+      clearBusy(FORUM, '%2');
+    }
+    expect(await endpoint(CODEX, f).state()).toBe('idle');
+  });
+
+  it('agy: types to an idle agent with an empty box that may be woken', async () => {
+    const f = new FakeTty();
+    expect(await endpoint(AGY, f).deliver(batch('<msg>\nplease look</msg>'), { wake: true })).toEqual({
+      via: 'keyboard',
+    });
+    expect(f.pane('%2').submitted).toEqual(['<msg> please look</msg>']);
+  });
+
+  it('Codex: types the same way', async () => {
+    const f = new FakeTty();
+    expect(await endpoint(CODEX, f).deliver(batch('hello codex'), { wake: true })).toEqual({ via: 'keyboard' });
+    expect(f.pane('%3').submitted).toEqual(['hello codex']);
+  });
+
+  it('agy: waits, typing nothing, when it may not be woken, is marked busy, has a draft, or keys are being pressed', async () => {
+    let f = new FakeTty();
+    expect(await endpoint(AGY, f).deliver(batch('hi'), { wake: false })).toBe('pending');
+    expect(f.keys('%2')).toEqual([]);
+
+    f = new FakeTty();
+    markBusy(FORUM, '%2');
+    try {
+      expect(await endpoint(AGY, f).deliver(batch('hi'), { wake: true })).toBe('pending');
+    } finally {
+      clearBusy(FORUM, '%2');
+    }
+    expect(f.keys('%2')).toEqual([]);
+
+    f = new FakeTty();
+    f.pane('%2').typed = 'my own words';
+    expect(await endpoint(AGY, f).deliver(batch('hi'), { wake: true })).toBe('pending');
+    expect(f.pane('%2').typed).toBe('my own words');
+    expect(f.keys('%2')).toEqual([]);
+
+    f = new FakeTty();
+    f.clients.push({ pane: '%2', activity: Math.floor(f.clock / 1000) - 2 });
+    expect(await endpoint(AGY, f).deliver(batch('hi'), { wake: true })).toBe('pending');
+    expect(f.keys('%2')).toEqual([]);
+  });
+
+  it('never types text that starts with a slash: it would run as a command', async () => {
+    const f = new FakeTty();
+    expect(await endpoint(AGY, f).deliver(batch('/clear everything'), { wake: true })).toBe('pending');
+    expect(await endpoint(CODEX, f).deliver(batch('  \n/quit'), { wake: true })).toBe('pending');
+    expect(f.keys('%2')).toEqual([]);
+    expect(f.keys('%3')).toEqual([]);
+  });
+
+  it('puts messages over 900 characters in a private file and types a pointer to it', async () => {
+    const f = new FakeTty();
+    const long = `<cross-session-message from="alice">\n${'x'.repeat(1000)}\n</cross-session-message>`;
+    expect(await endpoint(AGY, f).deliver(batch(long), { wake: true })).toEqual({ via: 'keyboard' });
+    const [typed] = f.pane('%2').submitted;
+    const m = /^Messages for you are in (\S+); read it and answer as it says\.$/.exec(typed);
+    expect(m).not.toBeNull();
+    const file = m![1];
+    expect(path.dirname(file)).toBe(path.join(ROOT, 'spill'));
+    expect(fs.readFileSync(file, 'utf8')).toBe(`${long}\n`);
+    expect((fs.statSync(file).mode & 0o777).toString(8)).toBe('600');
+    // At the limit it is typed as it is.
+    const g = new FakeTty();
+    expect(await endpoint(AGY, g).deliver(batch('y'.repeat(900)), { wake: true })).toEqual({ via: 'keyboard' });
+    expect(g.pane('%2').submitted).toEqual(['y'.repeat(900)]);
+  });
+
+  it('fails, without pressing Enter, when someone comes to the box while it types', async () => {
+    const f = new FakeTty();
+    f.pane('%2').onType = (p) => {
+      p.typed += 'wait';
+    };
+    expect(await endpoint(AGY, f).deliver(batch('hi there'), { wake: true })).toBe('failed');
+    expect(f.pane('%2').submitted).toEqual([]);
+  });
+
+  describe('Claude Code', () => {
+    it('writes to its socket when it may be woken, and never touches the box', async () => {
+      const s = await listenSocket();
+      try {
+        const f = new FakeTty();
+        f.sockets.add(s.path);
+        const cc = record('work', { agent: 'claude', pane: '%1', agentPid: 201, tmuxSession: 'work', sock: s.path });
+        // A person's draft in the box does not stand in the way.
+        f.pane('%1').typed = 'my half-written thought';
+        expect(await endpoint(cc, f).state()).toBe('idle');
+        expect(await endpoint(cc, f).deliver(batch('<msg>hello</msg>'), { wake: true })).toEqual({ via: 'socket' });
+        await until(() => s.lines.length === 1);
+        expect(JSON.parse(s.lines[0]).message.content).toBe('<msg>hello</msg>');
+        expect(f.keys('%1')).toEqual([]);
+        expect(f.pane('%1').typed).toBe('my half-written thought');
+      } finally {
+        await s.close();
+      }
+    });
+
+    it('writes to its socket while it is in a turn; an idle one that may not be woken waits', async () => {
+      const s = await listenSocket();
+      try {
+        const f = new FakeTty();
+        f.sockets.add(s.path);
+        const cc = record('work', { agent: 'claude', pane: '%1', agentPid: 201, tmuxSession: 'work', sock: s.path });
+        expect(await endpoint(cc, f).deliver(batch('an answer to an answer'), { wake: false })).toBe('pending');
+        markBusy(FORUM, '%1');
+        try {
+          expect(await endpoint(cc, f).state()).toBe('busy');
+          expect(await endpoint(cc, f).deliver(batch('mid-turn'), { wake: false })).toEqual({ via: 'socket' });
+        } finally {
+          clearBusy(FORUM, '%1');
+        }
+        await until(() => s.lines.length === 1);
+        expect(JSON.parse(s.lines[0]).message.content).toBe('mid-turn');
+        expect(f.keys('%1')).toEqual([]);
+      } finally {
+        await s.close();
+      }
+    });
+
+    it('sends a pointer through the socket for a long message', async () => {
+      const s = await listenSocket();
+      try {
+        const f = new FakeTty();
+        f.sockets.add(s.path);
+        const cc = record('work', { agent: 'claude', pane: '%1', agentPid: 201, tmuxSession: 'work', sock: s.path });
+        expect(await endpoint(cc, f).deliver(batch('z'.repeat(2000)), { wake: true })).toEqual({ via: 'socket' });
+        await until(() => s.lines.length === 1);
+        expect(JSON.parse(s.lines[0]).message.content).toMatch(/^Messages for you are in \S+; read it/);
+      } finally {
+        await s.close();
+      }
+    });
+
+    it('falls back to the keyboard rules when its socket does not answer', async () => {
+      const f = new FakeTty();
+      const dead = path.join(ROOT, 'dead.sock');
+      f.sockets.add(dead);
+      const cc = record('work', { agent: 'claude', pane: '%1', agentPid: 201, tmuxSession: 'work', sock: dead });
+      f.pane('%1').typed = 'a draft';
+      expect(await endpoint(cc, f).deliver(batch('hello'), { wake: true })).toBe('pending');
+      expect(f.keys('%1')).toEqual([]);
+      f.pane('%1').typed = '';
+      expect(await endpoint(cc, f).deliver(batch('hello'), { wake: true })).toEqual({ via: 'keyboard' });
+      expect(f.pane('%1').submitted).toEqual(['hello']);
+    });
+  });
+
+  it('hands a posted message over through a deliverer, recorded as typed', async () => {
+    ensureStandingForum(FORUM);
+    upsertMember(FORUM, { name: 'reviewer', kind: 'tty', tty: AGY.tty });
+    const f = new FakeTty();
+    const post = postMessage(FORUM, { from: 'alice', to: ['reviewer'], text: 'please look at the build' });
+    const d = new Deliverer(FORUM, { expireMs: 3600_000 });
+    try {
+      d.add('reviewer', endpoint(AGY, f));
+      await d.pump('reviewer');
+      await until(() => f.pane('%2').submitted.length === 1);
+    } finally {
+      d.stop();
+    }
+    const [typed] = f.pane('%2').submitted;
+    expect(typed).toContain(`<cross-session-message from="alice" id="${post.id}">`);
+    expect(typed).toContain('please look at the build');
+    expect(typed).toContain(`clawo msg reply ${post.id}`);
+    expect(typed).not.toContain('\n');
+    expect(pendingFor(FORUM, 'reviewer').pending).toEqual([]);
+    expect(messagesFor(FORUM, 'reviewer').map((m) => m.handed)).toEqual([true]);
+    const delivered = forumRuntimeEvents(FORUM).filter((e) => e.type === 'delivered' && e.who === 'reviewer');
+    expect(delivered.map((e) => (e.type === 'delivered' ? e.via : ''))).toEqual(['keyboard']);
+  });
+});
+
+// ─── Who the caller is ──────────────────────────────────────────────────────
+
+describe('ttyIdentity', () => {
+  it('names the caller by its tmux session, as session:window when the session has another agent window', async () => {
+    const f = new FakeTty();
+    f.sockets.add('/tmp/cc-socks/201.sock');
+    // Pane %1 (claude) and %2 (agy) share the session `work`; %1's window is named after its command.
+    expect(await ttyIdentity({ runner: f, env: {}, pid: 211 })).toEqual({
+      name: 'work:0',
+      record: {
+        name: 'work:0',
+        kind: 'tty',
+        tty: {
+          agent: 'claude',
+          pane: '%1',
+          agentPid: 201,
+          tmuxSession: 'work',
+          window: '0',
+          sock: '/tmp/cc-socks/201.sock',
+        },
+      },
+    });
+    expect((await ttyIdentity({ runner: f, env: {}, pid: 320 }))?.name).toBe('work:reviewer');
+    expect((await ttyIdentity({ runner: f, env: {}, pid: 412 }))?.record.tty).toEqual({
+      agent: 'codex',
+      pane: '%3',
+      agentPid: 402,
+      tmuxSession: 'cx-build',
+      window: '0',
+    });
+    expect((await ttyIdentity({ runner: f, env: {}, pid: 412 }))?.name).toBe('cx-build');
+  });
+
+  it('takes TA_NAME when set, and a session group by its name', async () => {
+    const f = new FakeTty();
+    expect((await ttyIdentity({ runner: f, env: { TA_NAME: 'writer' }, pid: 211 }))?.name).toBe('writer');
+    expect((await ttyIdentity({ runner: f, env: {}, pid: 1102 }))?.name).toBe('team');
+  });
+
+  it('is nobody outside an interactive agent', async () => {
+    const f = new FakeTty();
+    expect(await ttyIdentity({ runner: f, env: {}, pid: 502 })).toBeUndefined();
+    expect(await ttyIdentity({ runner: f, env: {}, pid: 221 })).toBeUndefined();
+    expect(await ttyIdentity({ runner: f, env: {}, pid: 700 })).toBeUndefined();
+  });
+});

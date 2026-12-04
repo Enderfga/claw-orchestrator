@@ -1,0 +1,317 @@
+/**
+ * Interactive agents in tmux panes as members of the standing forum: an
+ * interactive Claude Code, Antigravity (agy) or Codex that someone runs in a
+ * terminal, reached without typing over that someone.
+ *
+ * - Claude Code: through its message socket, whether it is in a turn or not;
+ *   its input box is never touched.
+ * - agy and Codex: their engine hook hands messages over at the agent's next
+ *   model call or at the end of its turn (the hook keeps the pane's busy
+ *   marker, and clears the pending marker after handing over). An idle agent
+ *   is typed to only while its box is empty and nobody is pressing keys there,
+ *   and only for a message that may start a turn of its own.
+ *
+ * Answers come back with the `clawo msg` command (`answerBy: 'cli'`).
+ */
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { MemberRecord } from '../../kernel/forum/members.js';
+import { forumLocation } from '../../kernel/forum/store.js';
+import {
+  agentOf,
+  boxState,
+  ccSocketOf,
+  defaultTtyRunner,
+  flattenForKeys,
+  keysQuiet,
+  myAgentAndPane,
+  paneInfo,
+  psTable,
+  typeText,
+  type TtyRunner,
+} from '../tty.js';
+import type { Batch, DeliverOutcome, Endpoint, MemberState } from '../types.js';
+import { writeCcSocket } from './cc-socket.js';
+
+// ─── Markers ────────────────────────────────────────────────────────────────
+
+/** A busy marker older than this was left by a turn that never ended, and is ignored. */
+export const BUSY_MAX_AGE_MS = 30 * 60_000;
+
+/** The key of a pane in marker file names: `%3522` → `pane-3522`. */
+export function paneKey(pane: string): string {
+  const m = /^%?(\d+)$/.exec(pane);
+  if (!m) throw new Error(`Not a tmux pane id: ${JSON.stringify(pane)}`);
+  return `pane-${m[1]}`;
+}
+
+/**
+ * The file that says the agent in `pane` is in a turn: `<forum store>/busy/pane-<id>`.
+ * The agent's engine hook creates it as a turn starts and removes it as the turn ends.
+ */
+export function busyMarkerPath(forumId: string, pane: string): string {
+  return path.join(forumLocation(forumId).store, 'busy', paneKey(pane));
+}
+
+function touch(file: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, `${process.pid} ${new Date().toISOString()}\n`, { mode: 0o600 });
+}
+
+function remove(file: string): void {
+  fs.rmSync(file, { force: true });
+}
+
+export function markBusy(forumId: string, pane: string): void {
+  touch(busyMarkerPath(forumId, pane));
+}
+
+export function clearBusy(forumId: string, pane: string): void {
+  remove(busyMarkerPath(forumId, pane));
+}
+
+/** The pane's busy marker exists and was written within `maxAgeMs`. */
+export function isBusyMarked(forumId: string, pane: string, maxAgeMs = BUSY_MAX_AGE_MS): boolean {
+  try {
+    return Date.now() - fs.statSync(busyMarkerPath(forumId, pane)).mtimeMs < maxAgeMs;
+  } catch {
+    return false;
+  }
+}
+
+function pendingKey(key: string): string {
+  // eslint-disable-next-line no-control-regex
+  if (!key || key === '.' || key === '..' || /[/\\\u0000]/.test(key)) {
+    throw new Error(`Not a pending-marker key: ${JSON.stringify(key)}`);
+  }
+  return key;
+}
+
+/**
+ * The file that says messages wait for a member: `<forum store>/pending/<key>`
+ * (a terminal agent's key is its pane key, `pane-<id>`). Touched when a message
+ * for the member is posted; its hook clears it after handing them over.
+ */
+export function pendingMarkerPath(forumId: string, key: string): string {
+  return path.join(forumLocation(forumId).store, 'pending', pendingKey(key));
+}
+
+export function touchPending(forumId: string, key: string): void {
+  touch(pendingMarkerPath(forumId, key));
+}
+
+export function clearPending(forumId: string, key: string): void {
+  remove(pendingMarkerPath(forumId, key));
+}
+
+// ─── Long messages ──────────────────────────────────────────────────────────
+
+/** Longer than this, messages go in a file and the agent is handed a one-line pointer to it. */
+export const INLINE_MAX = 900;
+const SPILL_KEEP_MS = 7 * 24 * 3600_000;
+
+export function defaultSpillDir(): string {
+  return path.join(os.tmpdir(), 'clawo-messages');
+}
+
+function ownPrivateDir(dir: string): boolean {
+  try {
+    const st = fs.lstatSync(dir);
+    const uid = process.getuid?.();
+    if (!st.isDirectory() || (uid !== undefined && st.uid !== uid)) return false;
+    if ((st.mode & 0o077) !== 0) fs.chmodSync(dir, 0o700);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Write messages to a file of their own (0600) in `dir`; its path. Files older than a week there are removed. */
+export function spillMessages(text: string, dir = defaultSpillDir()): string {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // A directory someone else made (a shared temp dir) is not ours to write messages into.
+  const into = ownPrivateDir(dir) ? dir : fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-messages-'));
+  const now = Date.now();
+  for (const f of fs.readdirSync(into)) {
+    const p = path.join(into, f);
+    try {
+      if (f.startsWith('msg-') && now - fs.statSync(p).mtimeMs > SPILL_KEEP_MS) fs.rmSync(p, { force: true });
+    } catch {
+      // Gone already.
+    }
+  }
+  const file = path.join(into, `msg-${now}-${crypto.randomBytes(4).toString('hex')}.txt`);
+  fs.writeFileSync(file, text.endsWith('\n') ? text : `${text}\n`, { mode: 0o600, flag: 'wx' });
+  return file;
+}
+
+export function spillPointer(file: string): string {
+  return `Messages for you are in ${file}; read it and answer as it says.`;
+}
+
+// ─── The endpoint ───────────────────────────────────────────────────────────
+
+/** Typed as the first character, these run something rather than say something. */
+function runsAsCommand(text: string): boolean {
+  return /^[/!]/.test(flattenForKeys(text).trimStart());
+}
+
+export interface TtyEndpointOptions {
+  runner?: TtyRunner;
+  /** Seconds without a key pressed in a client showing the pane before it is typed into. */
+  quietSecs?: number;
+  busyMaxAgeMs?: number;
+  /** Where long messages are written. */
+  spillDir?: string;
+  inlineMax?: number;
+}
+
+type TtyRecord = NonNullable<MemberRecord['tty']>;
+
+export class TtyEndpoint implements Endpoint {
+  readonly kind = 'tty' as const;
+  readonly answerBy = 'cli' as const;
+  private readonly tty: TtyRecord;
+  private readonly runner: TtyRunner;
+  private readonly quietSecs: number;
+  private readonly busyMaxAgeMs: number;
+  private readonly inlineMax: number;
+
+  constructor(
+    readonly forumId: string,
+    readonly record: MemberRecord,
+    private readonly opts: TtyEndpointOptions = {},
+  ) {
+    if (record.kind !== 'tty' || !record.tty) throw new Error(`${record.name} is not an agent in a terminal pane`);
+    this.tty = record.tty;
+    this.runner = opts.runner ?? defaultTtyRunner;
+    this.quietSecs = opts.quietSecs ?? 8;
+    this.busyMaxAgeMs = opts.busyMaxAgeMs ?? BUSY_MAX_AGE_MS;
+    this.inlineMax = opts.inlineMax ?? INLINE_MAX;
+  }
+
+  /** Its agent still runs, as its pane's own agent. */
+  private async live(): Promise<boolean> {
+    const { agentPid, pane } = this.tty;
+    if (!this.runner.alive(agentPid)) return false;
+    const info = await paneInfo(pane, this.runner);
+    if (!info || info.pane !== pane) return false;
+    const top = agentOf(info.panePid, await psTable(this.runner), this.runner);
+    return !!top && top.pid === agentPid;
+  }
+
+  /** Its Claude Code socket, when it has one. */
+  private socket(): string | undefined {
+    const { sock, agentPid } = this.tty;
+    if (sock && this.runner.exists(sock)) return sock;
+    return ccSocketOf(agentPid, this.runner);
+  }
+
+  private busyMarked(): boolean {
+    return isBusyMarked(this.forumId, this.tty.pane, this.busyMaxAgeMs);
+  }
+
+  /**
+   * `absent`: its agent is gone, or its pane runs another. `busy`: in a turn
+   * (its busy marker), or — for an agent reached by keyboard — its box is not
+   * empty. An agent reached through its socket is idle whatever its box holds:
+   * the socket never touches the box.
+   */
+  async state(): Promise<MemberState> {
+    if (!(await this.live())) return 'absent';
+    if (this.busyMarked()) return 'busy';
+    if (this.socket()) return 'idle';
+    return (await boxState(this.tty.pane, this.runner)) === 'empty' ? 'idle' : 'busy';
+  }
+
+  private payload(text: string): string {
+    if (text.length <= this.inlineMax) return text;
+    return spillPointer(spillMessages(text, this.opts.spillDir));
+  }
+
+  /**
+   * Through the socket while the agent is in a turn (the message waits in its
+   * queue) or when it may be given a turn (`wake`); else by keyboard to an idle
+   * agent that may be given a turn, its box empty and nobody pressing keys
+   * there. Anything else waits: for the agent's hook, or for the next try.
+   */
+  async deliver(batch: Batch, opts: { wake: boolean }): Promise<DeliverOutcome> {
+    if (!(await this.live())) return 'pending';
+    const busy = this.busyMarked();
+    let payload: string | undefined;
+    const text = (): string => (payload ??= this.payload(batch.text));
+    const sock = this.socket();
+    if (sock && (busy || opts.wake) && (await writeCcSocket(sock, text()))) return { via: 'socket' };
+    if (busy || !opts.wake) return 'pending';
+    const { pane } = this.tty;
+    if ((await boxState(pane, this.runner)) !== 'empty') return 'pending';
+    if (!(await keysQuiet(pane, this.quietSecs, this.runner))) return 'pending';
+    // Typed, a slash command would run, not be read.
+    if (runsAsCommand(text())) return 'pending';
+    const r = await typeText(pane, text(), this.runner);
+    // Stuck: in the box where the agent sees it, as `ta` counts it; typed again it would be there twice.
+    if (r === 'sent' || r === 'stuck') return { via: 'keyboard' };
+    // Not landed, or someone came to the box: it waits, and backs off.
+    return 'failed';
+  }
+}
+
+// ─── Who the caller is ──────────────────────────────────────────────────────
+
+export interface TtyIdentity {
+  /** The member name: `TA_NAME`, else the tmux session, as `session:window` when the session has another agent window. */
+  name: string;
+  record: Omit<MemberRecord, 'joinedAt' | 'lastSeen'> & { kind: 'tty'; tty: TtyRecord };
+}
+
+/**
+ * Who the calling process is on the forum when it runs under an interactive
+ * agent in a tmux pane (a `clawo msg` run by that agent's shell tool); undefined
+ * otherwise, and under a one-shot agent run.
+ */
+export async function ttyIdentity(
+  opts: { runner?: TtyRunner; env?: NodeJS.ProcessEnv; pid?: number } = {},
+): Promise<TtyIdentity | undefined> {
+  const runner = opts.runner ?? defaultTtyRunner;
+  const env = opts.env ?? process.env;
+  const table = await psTable(runner);
+  const me = await myAgentAndPane(table, { pid: opts.pid, runner });
+  if (!me) return undefined;
+  const info = await paneInfo(me.pane, runner);
+  if (!info) return undefined;
+  // In a session group tmux may name any session of the group; the group's name is the one people use.
+  const session = info.group || info.session;
+  // A window tmux names after its running command (an agent's version, say) is known by its index.
+  const window = info.autoRename ? info.windowIndex : info.windowName;
+  let name = env.TA_NAME?.trim();
+  if (!name) {
+    name = session;
+    const out =
+      (await runner.tmux(['list-panes', '-s', '-t', `=${info.session}`, '-F', '#{window_id}\t#{pane_pid}'])) ?? '';
+    const agentWindows = new Set<string>();
+    for (const line of out.split('\n')) {
+      const [wid, pid] = line.split('\t');
+      if (wid && pid && /^\d+$/.test(pid.trim()) && agentOf(Number(pid.trim()), table, runner)) agentWindows.add(wid);
+    }
+    if (agentWindows.size > 1) name = `${session}:${window}`;
+  }
+  const sock = me.agent === 'claude' ? ccSocketOf(me.pid, runner) : undefined;
+  return {
+    name,
+    record: {
+      name,
+      kind: 'tty',
+      tty: {
+        agent: me.agent,
+        pane: me.pane,
+        agentPid: me.pid,
+        tmuxSession: session,
+        window,
+        ...(sock ? { sock } : {}),
+      },
+    },
+  };
+}
