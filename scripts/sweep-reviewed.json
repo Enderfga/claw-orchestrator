@@ -354,7 +354,8 @@
       "plugins": "skip: alias of plugin",
       "remote-control": "skip: manages a background daemon for remote control of interactive sessions",
       "update": "skip: upgrades the CLI in place; the weekly check does that",
-      "conversations": "skip: history housekeeping (list, clean); the wrapper resumes by conversation id, and `clean <id> --yes` is the hook should agy sessions take noSessionPersistence"
+      "conversations": "skip: history housekeeping (list, clean); the wrapper resumes by conversation id, and `clean <id> --yes` is the hook should agy sessions take noSessionPersistence",
+      "usage": "covered: the same account quota clawo reads with `agy -p /usage` (its command.data, no model turn); the subcommand is a shorthand"
     },
     "slashCommands": {
       "agents": "support: session_command info command (empty answer is not a failure)",
@@ -376,8 +377,8 @@
       "run-workflow": "support: skill via turnCommand/session_command; workflow agents' spend counted from task logs",
       "settings": "support: alias of /config",
       "skills": "support: session_command info command; also the source of the skill commands listCommands returns",
-      "swarm": "support: plugin skill via turnCommand/session_command; worker spend counted",
-      "usage": "support: engine_quota reader (agy /usage) and session_command info command with structured data"
+      "usage": "support: engine_quota reader (agy /usage) and session_command info command with structured data",
+      "document_deliverables": "support: builtin skill (contrib), runs as a turn through session_command or turnCommand"
     },
     "unlistedSlashCommands": {
       "add-dir": "skip: interactive-only; clawo passes --add-dir (addDir)",
@@ -410,7 +411,8 @@
       "teamwork": "support: turnCommand and session_command with [skip-interview]; member spend counted",
       "thinking": "skip: TUI display toggle",
       "title": "skip: TUI-only",
-      "voice": "skip: TUI-only (microphone)"
+      "voice": "skip: TUI-only (microphone)",
+      "swarm": "support: plugin skill via turnCommand/session_command; worker spend counted; agy 1.5.24 no longer lists it in -p /help but still has it (its changelog fixes /swarm board)"
     }
   },
   "grok": {

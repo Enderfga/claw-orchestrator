@@ -45,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A swarm's board keeps who was handed what in the forum's own record; an older swarm's state goes on it once
   as it reloads.
 - The session's MCP server for delegation is `bin/member-mcp.js`, which also serves the messaging tools.
+- Tested with Claude Code 2.1.336 and agy 1.5.24; the `agy-acp` preset is verified against agy 1.5.24.
 
 ### Fixed
 
