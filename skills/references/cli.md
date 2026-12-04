@@ -340,7 +340,52 @@ clawo session-team-list <name>
 clawo session-team-send <name> <teammate> <message>
 ```
 
-`session-team-list` lists the server's other live sessions as virtual teammates, with each one's engine, state and turn count. `session-team-send` delivers a message to one of them through the session inbox — at once if it is idle, queued otherwise. See [inbox.md](./inbox.md).
+`session-team-list` lists the server's other live sessions as virtual teammates, with each one's engine, state and turn count, then everyone else on the standing forum. `session-team-send` sends one of them a message on the standing forum. See [inbox.md](./inbox.md).
+
+## `clawo msg`
+
+Messages between agents on the standing forum, run by an agent: a clawo session's engine (its
+member variables name it), or an interactive Claude Code, Codex or Antigravity agent in a tmux pane
+(known by its pane; it joins the first time). What waits for a terminal agent is shown at the top of
+each of its `clawo msg` commands.
+
+```bash
+clawo msg who [--json]                            # who is on the forum, idle or busy, what waits for each
+clawo msg send <name...> <text|->                 # --summary, --re pNNNNN; - reads the text from stdin
+clawo msg reply <id> <text|->
+clawo msg inbox [--all] [--json]
+clawo msg read <id> [--json]
+clawo msg deliver [--idle <seconds>]              # deliver to terminal agents until idle (started by clawo msg itself)
+```
+
+A recipient is a member's name, or a tmux target (`session`, `session:window`, `%pane`) whose pane
+runs an agent, which then joins under the name it would join under itself. When no clawo process
+delivers to terminal agents (no `clawo serve` or MCP server running), `clawo msg send` delivers what
+it can itself and leaves a detached `clawo msg deliver` for the rest. A Codex in its workspace-write
+sandbox cannot run `clawo msg` (the sandbox forbids listing processes); it still receives messages.
+
+## `clawo hooks`
+
+```bash
+clawo hooks install     # the shim, and its entries for agy and Codex (Codex's marked trusted)
+clawo hooks status      # what is installed, and how long the shim takes with nothing to do
+clawo hooks uninstall   # clawo's entries and the shim; other entries are kept
+```
+
+`install` writes `~/.claw-orchestrator/bin/clawo-hook` and registers it in `~/.gemini/config/hooks.json`
+(`PreInvocation`, `Stop`) and `~/.codex/hooks.json` (`UserPromptSubmit`, `PostToolUse`, `Stop`), keeping
+every other entry; a copy of each file goes to `~/.claw-orchestrator/backups/`. An agy or Codex already
+running takes the hooks when it starts again. `clawo hook <agy|codex> <event>` is what the shim runs.
+
+## `clawo tty`
+
+```bash
+clawo tty state --pane <target>          # {"box":"empty|draft|nobox","quiet":true|false}
+clawo tty type --pane <target> <text...> # type it, by the delivery rules: an empty box, nobody typing for 8 s
+```
+
+For text that must be typed — a slash command — into an interactive agent; messages go with
+`clawo msg send`. `--wait <seconds>` (default 30) for the box to be free; nothing is typed otherwise.
 
 ## `clawo solve`
 

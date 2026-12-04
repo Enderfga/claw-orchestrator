@@ -1439,6 +1439,14 @@ export interface InboxMessage {
   timestamp: string;
   read: boolean;
   summary?: string;
+  /** The message's post id on the standing forum (`pNNNNN`), what an answer's `re` names. */
+  id?: string;
+  /** Who it was sent to. */
+  to?: string[];
+  /** `message`, `reply` (an answer) or `notice` (from clawo itself, such as an expired message). */
+  kind?: 'message' | 'reply' | 'notice';
+  /** The messages it answers. */
+  re?: string[];
 }
 
 export interface UltraplanResult {

@@ -157,11 +157,7 @@ export function describeCapabilities(session: ISession, ctx: DescribeContext): E
       typeof session.nativeGoalSession === 'function',
     midTurnSteering: typeof session.deliverMidTurn === 'function',
     messagesMidTurn:
-      typeof session.deliverMidTurn === 'function'
-        ? 'steer'
-        : HOOK_ENGINES.has(engine)
-          ? 'hook'
-          : 'next-turn',
+      typeof session.deliverMidTurn === 'function' ? 'steer' : HOOK_ENGINES.has(engine) ? 'hook' : 'next-turn',
     resume,
     fork: !!session.forksConversation,
     ...(readOnlyOf(session, engine, custom) ? { readOnly: readOnlyOf(session, engine, custom) } : {}),

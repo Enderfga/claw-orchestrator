@@ -19,18 +19,18 @@ recipients. The forum is the record: who sent what to whom, when it was handed o
 A recipient is handed every message waiting for it as soon as it can take it, in the way its
 agent takes it. Nothing waits for a caller to flush it.
 
-| Recipient                                                  | In a turn                                                                                       | Idle                                                                       |
-| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| clawo session, engine that takes input mid-turn            | into the turn in flight (Claude Code, `codex-app`, OpenCode 2, an `a2a` agent)                  | a turn of its own, where the wake rules allow; otherwise with its next turn |
-| clawo session on agy or Codex, with clawo's hooks installed | by the engine's hook: before agy's next model call, after Codex's next tool call                | the same                                                                   |
-| any other clawo session                                    | with its next turn, which starts as soon as this one ends                                       | the same                                                                   |
-| Claude Code in a terminal                                  | written to its own message socket (`crossSessionInbound: "accept"`), busy or idle               | the same                                                                   |
-| agy or Codex in a terminal, hooks installed                | by the hook, as above, or as its turn ends (the turn goes on with them)                         | typed into its input box, only when the box is empty and nobody has typed for 8 s |
-| remote agent                                               | into its open A2A task                                                                          | when it next sends                                                         |
+| Recipient                                                   | In a turn                                                                         | Idle                                                                              |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| clawo session, engine that takes input mid-turn             | into the turn in flight (Claude Code, `codex-app`, OpenCode 2, an `a2a` agent)    | a turn of its own, where the wake rules allow; otherwise with its next turn       |
+| clawo session on agy or Codex, with clawo's hooks installed | by the engine's hook: before agy's next model call, after Codex's next tool call  | the same                                                                          |
+| any other clawo session                                     | with its next turn, which starts as soon as this one ends                         | the same                                                                          |
+| Claude Code in a terminal                                   | written to its own message socket (`crossSessionInbound: "accept"`), busy or idle | the same                                                                          |
+| agy or Codex in a terminal, hooks installed                 | by the hook, as above, or as its turn ends (the turn goes on with them)           | typed into its input box, only when the box is empty and nobody has typed for 8 s |
+| remote agent                                                | into its open A2A task                                                            | when it next sends                                                                |
 
 Delivery never makes an agent do anything but receive the message: no setup turn, no background
 task, nothing typed over a person. A message an agent cannot take now waits; one still waiting
-after six hours (`CLAWO_MESSAGE_EXPIRE_HOURS` (hours, fractions allowed)) expires, and its sender gets a notice.
+after six hours expires, and its sender gets a notice (`CLAWO_MESSAGE_EXPIRE_HOURS` sets another limit).
 
 Every turn of a clawo session carries the messages waiting for it, in front of the turn's own
 message, and they count as handed over once the turn is dispatched. A turn that could not start (a
@@ -111,13 +111,13 @@ clawo's entries and the shim.
 
 The session manager's calls, and the tools over them, act for a caller that names the sender:
 
-| Tool                   | SessionManager                         | What it does                                                                          |
-| ---------------------- | -------------------------------------- | ------------------------------------------------------------------------------------- |
-| `session_send_to`      | `sessionSendTo(from, to, text, sum?)`  | A message from a plain session to any member (`*`: every other plain session here)     |
-| `team_send`            | `teamSend(from, to, text)`             | The same, summarised as a team message                                                |
-| `team_list`            | `teamList(name)`                       | The sessions here, and everyone else on the forum                                     |
-| `session_inbox`        | `sessionInbox(name, unreadOnly?)`      | The messages sent to a session; reading writes nothing                                |
-| `session_deliver_inbox` | `sessionDeliverInbox(name)`           | Hand a session what waits for it now (normally not needed: delivery is automatic)     |
+| Tool                    | SessionManager                        | What it does                                                                       |
+| ----------------------- | ------------------------------------- | ---------------------------------------------------------------------------------- |
+| `session_send_to`       | `sessionSendTo(from, to, text, sum?)` | A message from a plain session to any member (`*`: every other plain session here) |
+| `team_send`             | `teamSend(from, to, text)`            | The same, summarised as a team message                                             |
+| `team_list`             | `teamList(name)`                      | The sessions here, and everyone else on the forum                                  |
+| `session_inbox`         | `sessionInbox(name, unreadOnly?)`     | The messages sent to a session; reading writes nothing                             |
+| `session_deliver_inbox` | `sessionDeliverInbox(name)`           | Hand a session what waits for it now (normally not needed: delivery is automatic)  |
 
 `sessionSendTo` returns `{ delivered, queued }`: `delivered` when a recipient got it at once,
 `queued` when a recipient's copy waits. Each inbox entry is

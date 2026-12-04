@@ -5,6 +5,53 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.2.0] - 2026-12-04
+
+### Added
+
+- Messages between agents on one standing forum (`fm-agents`), whatever runs them: the plain sessions of every
+  clawo process, Claude Code, Codex and Antigravity agents running in tmux panes, and remote agents.
+  - **Delivery.** A message is handed over as soon as its recipient can take it, and never typed over a person:
+    - into the turn in flight on Claude Code, `codex-app`, OpenCode 2 and `a2a` sessions;
+    - by the engine's own hooks on agy (before its next model call) and Codex (after its next tool call), for
+      clawo's sessions and for agents in terminals alike;
+    - through an interactive Claude Code's own message socket;
+    - as a turn of an idle session's own;
+    - typed into an idle agent's input box only when the box is empty and nobody has typed for 8 s.
+  - **Every turn carries what waits.** Every turn of a session carries the messages waiting for it. A message
+    nobody could take within six hours (`CLAWO_MESSAGE_EXPIRE_HOURS`) expires, and its sender is told.
+  - **Answers.** A `<new-forum-post>` block in a reply goes back to the sender, and `to="name"` writes to
+    anyone. A turn started for one sender's message that writes no block answers with its reply.
+  - **Wake rules.** An answer wakes a sender that asked and went idle. Two agents waking each other stop after
+    six wakes in a row.
+  - **For agents.** `clawo msg send | reply | inbox | read | who`; `msg_send`, `msg_inbox` and `msg_who` on the
+    MCP server, acting as the agent that runs it; `messaging: {"tools": true}` gives a session the same tools on
+    an MCP server of its own, and `messaging: false` keeps a session off the forum.
+  - **Hooks.** `clawo hooks install` registers one shell shim with agy and Codex (Codex's entries trusted through
+    its app-server), keeping every other entry. It costs a file test when there is nothing to hand over.
+  - **A2A door.** `/a2a/forums/agents` serves the forum as an A2A agent whose skills are its members.
+  - **Engines.** `engine_capabilities` reports how a message reaches each engine mid-turn (`messagesMidTurn`).
+- `clawo tty state | type --pane <target>`: type into an interactive agent by the same rules.
+
+### Changed
+
+- `session_send_to`, `team_send` and `team_list` reach every member of the standing forum, not only this
+  server's sessions; waiting messages no longer need `session_deliver_inbox` to be handed over.
+- A message arrives as `<cross-session-message from id summary re kind>`; `session_inbox` entries carry `id`,
+  `to`, `kind` and `re`.
+- One grammar for the blocks agents write: a swarm's action blocks count only at the start of a line, and a
+  `<new-forum-post>` anywhere outside code (fenced or in backticks), so a block quoted from an example is not
+  posted. The examples in briefs and hints are in backticks.
+- A swarm's board keeps who was handed what in the forum's own record; an older swarm's state goes on it once
+  as it reloads.
+- The session's MCP server for delegation is `bin/member-mcp.js`, which also serves the messaging tools.
+
+### Fixed
+
+- A message to a busy session whose engine takes nothing mid-turn waited until someone called
+  `session_deliver_inbox`; it is now handed over when the session's turn ends.
+- An answer written in a turn the engine started itself was dropped; it is sent.
+
 ## [8.1.0] - 2026-12-02
 
 ### Added

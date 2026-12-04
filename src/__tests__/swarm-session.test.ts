@@ -319,9 +319,9 @@ describe('a swarm', () => {
     release();
     await until(
       () =>
-        (runtime(mgr)
-          .status()
-          .members.find((m) => m.name === 'coordinator')?.pending ?? 0) === 1,
+        ((runtime(mgr).status().members as Array<{ name: string; pending: number }>).find(
+          (m) => m.name === 'coordinator',
+        )?.pending ?? 0) === 1,
     );
     await new Promise((r) => setTimeout(r, 50));
     expect(live('c').sends).toHaveLength(1);

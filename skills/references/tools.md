@@ -1,6 +1,6 @@
 # Tools Reference
 
-All 86 tools are registered as OpenClaw plugin tools and exposed over MCP by `clawo-mcp` (see [mcp.md](./mcp.md)). The embedded HTTP server covers a subset of them.
+All 89 tools are registered as OpenClaw plugin tools and exposed over MCP by `clawo-mcp` (see [mcp.md](./mcp.md)). The embedded HTTP server covers a subset of them.
 
 ## Session Lifecycle (6)
 
@@ -32,6 +32,7 @@ else the value applies.
 | `turnCommand`                        | string                                                                                                                            | An engine command every message of the session goes through, e.g. `/boost` or `/teamwork` on Antigravity, `/best-of-n` on Cursor. A message that is itself a command (it starts with `/`) is sent as it is. On Codex (`codex`, `codex-app`) it is `/plan` or a skill's name. Refused at start on an engine whose sessions take no commands (a `custom` engine without `commandStyle: 'text'`) and on Antigravity beside `disableSlashCommands`, and on `acp` at the first send when the agent's command list lacks it; `session_command list` shows what an engine has                                                                                                                                                                                                                                                                                                                           |
 | `executor`                           | string \| object                                                                                                                  | Orchestrate the session: its own model talks with you and plans, and an executor — a session of its own, on any engine, named `<name>-executor` — does the work in the same directory. `"codex"`, `"codex:gpt-5.5"`, `"acp:<preset>"`, `"custom:<preset>"`, or `{ engine, model?, effort?, permissionMode?, sandboxMode?, turnCommand?, acpAgent?, a2aAgent?, customEngine?, maxRounds?, fallbackEngines? }` (`maxRounds`: rounds of executor tasks per message, default 3, at most 10; `fallbackEngines`: the executor's own, as on a session). The planner reads but does not change the workspace: read-only, `permissionMode: 'dontAsk'` on Claude Code, `'plan'` on an ACP agent, unless `sandboxMode` or `permissionMode` is given. Refused with `jsonSchema` or `worktree`. See [sessions.md](./sessions.md#orchestrated-sessions)                                                        |
 | `delegation`                         | boolean \| object                                                                                                                 | Let the session's agent hand work to other engines itself, mid-turn: it gets clawo's delegation tools (`delegate`, `delegate_wait`, `delegate_send`, `delegate_list`, `delegate_stop`) on an MCP server added for the session. Each agent it starts is a session of its own (`<name>-d<n>`, or the name the agent gives it) in the same directory with the session's permissions — a read-only session's agents are read-only — which keeps its conversation and stops with the session; `maxBudgetUsd` covers the whole tree. `true`, or `{ engines?, maxDepth?, maxChildren? }` (the engines an agent may run on, all when absent; levels of delegation, default 2, at most 5; agents at a time, default 4, at most 16). Refused at start on an engine that takes no MCP servers, on a read-only Cursor or OpenCode session, and with `worktree`. See [sessions.md](./sessions.md#delegation)  |
+| `messaging`                          | boolean \| object                                                                                                                 | The standing forum ([inbox.md](./inbox.md)): a plain session is on it by default, so other agents — sessions of any clawo process, interactive agents in terminals, remote agents — can message it and it can answer. `false`: not on it. `{"tools": true}`: its agent also gets `msg_send`, `msg_inbox` and `msg_who` on an MCP server of its own (engines that take MCP servers)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `swarm`                              | boolean \| object                                                                                                                 | Make the session the coordinator of a swarm: it adds workers on any engines, which work on one task and talk on one board; clawo hands each the posts that name it and starts its turns, so engines with no swarm of their own take part. The coordinator writes `<swarm-add name engine workspace>brief</swarm-add>`, `<swarm-post to>`, `<swarm-land name/>`, `<swarm-kill name/>` and `<swarm-done>summary</swarm-done>` blocks; workers post with `<swarm-post>`. An author works in a git worktree of its own and is landed by merge. `true`, or `{ engines?, maxWorkers?, maxTurns?, turnTimeoutMs?, unattended? }` (default 4 workers, 200 turns, 30-minute turns). `maxBudgetUsd` covers every worker. Not a `clawo config` default; refused with `delegation`, `executor`, `worktree` and `jsonSchema`. See [sessions.md](./sessions.md#swarm)                                          |
 | `fallbackEngines`                    | string[]                                                                                                                          | Engines to go on on, in order, when a turn hits a usage or rate limit: `"engine"`, `"engine:model"`, `"acp:<preset>"`, `"custom:<preset>"`, `"a2a:<preset                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | url>"`. After Claude Code's own accounts, the session moves to the next engine under the same name and directory, with the conversation carried over as the handoff record, and the message is sent again — at most once per engine; when every engine is spent the send fails with the last limit. An engine left is set aside until its limit lifts (its reset time, or an hour). A read-only session stays read-only on the engine it moves to. An engine that could never take the session (its `mcpServers`, its `delegation`) fails the start, as does a list with `worktree`. See [sessions.md](./sessions.md#going-on-on-another-engine-at-a-usage-limit) |
 | `orchestratorRoles`                  | object                                                                                                                            | Antigravity only: `{ planner?, executor? }`, the two models of agy's Orchestrator, as ids from `agy models` (`gemini-4-neon-high`; a family without its effort is read as `-high`) or their labels. Passed in `--settings` for this session; the session runs on `gemini-pro-orchestrator` unless its model is another orchestrator. A model agy does not list fails the start; agy runs its default in place of an executor it does not take, and `coding_session_status` says what ran (`stats.orchestratorRoles`)                                                                                                                                                                                                                                                                                                                                                                             |
@@ -373,7 +374,7 @@ is kept in a separate table.
 
 Returns `{ ok, engines: [{ engine, variant?, source, session?, version?, conversation, commands, commandList,
 quota, aside, rewind, compact, structuredOutput, plan, perSendModel, liveModelSwitch, liveEffortSwitch, images,
-nativeGoal, midTurnSteering, resume, fork, readOnly?, contextBreakdown, mcpServers }] }`:
+nativeGoal, midTurnSteering, messagesMidTurn, resume, fork, readOnly?, contextBreakdown, mcpServers }] }`:
 
 - `source`: `engine` (a session the wrapper constructs and never starts, at the version the installed CLI's
   `--version` prints, which decides OpenCode 1 or 2) or `session` (the live session `name`). `version` is that
@@ -394,6 +395,9 @@ nativeGoal, midTurnSteering, resume, fork, readOnly?, contextBreakdown, mcpServe
 - `rewind`: what `session_rewind` takes (`turns`, `messageId`, `files`); empty where the engine cannot rewind.
 - `perSendModel`, `liveModelSwitch`, `liveEffortSwitch`, `images`, `nativeGoal`, `midTurnSteering`
   (`deliverMidTurn`), `resume`, `fork` (`forkSession`), `contextBreakdown`: booleans.
+- `messagesMidTurn`: how a message from another agent reaches a session of the engine while it is in a turn:
+  `steer` (into the turn), `hook` (agy and `codex`: the engine's own hook hands it over before a model call or
+  after a tool call, once `clawo hooks install` has run) or `next-turn`.
 - `readOnly`: how `sandboxMode: 'read-only'` is enforced (`plan mode (--permission-mode plan)`, `Codex sandbox
 (--sandbox read-only)`, …); absent where such a session is refused (`acp`) or cannot be enforced.
 - `mcpServers`: the transports `mcpServers` takes (`stdio`, `http`, `sse`); empty where the engine takes no MCP
@@ -708,8 +712,9 @@ List agent definitions from `.claude/agents/` (project + global). (Prefixed to a
 
 ### `team_list`
 
-List the other active sessions, each with its engine, idle/busy/paused state and turn count.
-Sessions a run started are not listed. Returns `{ ok, response }`, where `response` is that list as
+List the other active sessions, each with its engine, idle/busy/paused state and turn count, then
+everyone else on the standing forum (sessions of other clawo processes, agents in terminals, remote
+agents). Sessions a run started are not listed. Returns `{ ok, response }`, where `response` is that list as
 text (`No other active sessions` when there is none).
 
 | Parameter | Type   | Required |
@@ -718,7 +723,7 @@ text (`No other active sessions` when there is none).
 
 ### `team_send`
 
-Send a message to another active session, as `session_send_to` does, with the summary
+Send a message to another member of the standing forum, as `session_send_to` does, with the summary
 `team message from <name>`. Returns `{ ok, output, sessionId, events }`, with `output`
 `Message delivered to <teammate>` or `Message queued for <teammate> (session is busy)`. A teammate
 that a run started is refused, as in `session_send_to`.
@@ -823,50 +828,88 @@ Reject council work and provide feedback. Rewrites `plan.md` with rejection feed
 
 ---
 
-## Inbox (3)
+## Messages (6)
+
+Messages between agents travel on the standing forum (see [inbox.md](./inbox.md)): every plain
+session of every clawo process, interactive Claude Code, Codex and Antigravity agents in tmux panes,
+and remote agents through the forum's A2A door. A message is handed over as soon as the recipient can
+take it — mid-turn where its engine takes it (`engine_capabilities` `messagesMidTurn`), as a turn of
+its own when it is idle (the wake rules allow), or with its next turn — and the answer comes back the
+same way, waking a sender that asked and went idle.
 
 ### `session_send_to`
 
-Send a message from one session to another, posted on the session forum (see
-[inbox.md](./inbox.md)). An idle target gets it as a new turn; a busy Claude Code or `codex-app`
-target gets it in the turn in flight; any other target keeps it unread until
-`session_deliver_inbox`. It arrives in a `<cross-session-message>` envelope with a line saying how to
-answer: a `<new-forum-post re="…">` block in the reply, which comes back to the sender as a message
-(mid-turn when the sender is busy, otherwise unread in its inbox; an answer never starts a turn).
-`to: "*"` sends to every other session. Sender and target must be live sessions, and a session cannot
-send to itself. A session that a council, autoloop or workflow run started is refused as sender or
-target: reach it with `workflow_forum` `post` on its run.
+Send a message from a plain session of this server to another member of the standing forum: a session
+here or in another clawo process, an agent in a terminal, or a remote agent. It arrives in a
+`<cross-session-message from id>` envelope with a line saying how to answer: a `<new-forum-post re="…">`
+block in the reply (or `clawo msg reply`). A turn started for one sender's message that writes no
+block answers with its reply. `to: "*"` sends to every other plain session of this server. A session
+cannot send to itself; a session that a council, autoloop or workflow run started is refused as sender
+or target: reach it with `workflow_forum` `post` on its run.
 
-| Parameter | Type   | Required | Description                                 |
-| --------- | ------ | -------- | ------------------------------------------- |
-| `from`    | string | yes      | Sender session name                         |
-| `to`      | string | yes      | Target session name, or `"*"` for broadcast |
-| `message` | string | yes      | Message text                                |
-| `summary` | string |          | Short preview (5-10 words)                  |
+| Parameter | Type   | Required | Description                                       |
+| --------- | ------ | -------- | ------------------------------------------------- |
+| `from`    | string | yes      | Sender session name                               |
+| `to`      | string | yes      | A member's name, or `"*"` for every other session |
+| `message` | string | yes      | Message text                                      |
+| `summary` | string |          | Short preview (5-10 words)                        |
 
 Returns `{ ok, delivered, queued }`: `delivered` when a recipient got it at once, `queued` when a
-recipient's copy waits unread. A broadcast can report both.
+recipient's copy waits (it is handed over as soon as the recipient can take it). A broadcast can report both.
 
 ### `session_inbox`
 
-Read the messages sent to a session: the newest 200, unread only by default. Reading writes
-nothing; a message counts as read once it was handed to the session. Returns
-`{ ok, count, messages }`, each message `{ from, text, timestamp, read, summary? }`.
+Read the messages sent to a session: the newest 200, those not handed over yet by default. Reading
+writes nothing. Returns `{ ok, count, messages }`, each message
+`{ id, from, to, text, summary?, kind, re, timestamp, read }` (`kind`: `message`, `reply` or `notice`).
 
-| Parameter    | Type    | Required | Description                |
-| ------------ | ------- | -------- | -------------------------- |
-| `name`       | string  | yes      | Session name               |
-| `unreadOnly` | boolean |          | Only unread (default true) |
+| Parameter    | Type    | Required | Description                               |
+| ------------ | ------- | -------- | ----------------------------------------- |
+| `name`       | string  | yes      | Session name                              |
+| `unreadOnly` | boolean |          | Only those not handed over (default true) |
 
 ### `session_deliver_inbox`
 
-Deliver every unread message to a session in one turn, each in its own envelope. They count as read
-once the turn has started; when it cannot start (spend cap reached) the call fails and they stay
-unread. Returns `{ ok, delivered }`, the number of messages handed over.
+Hand a session what waits for it now: into its turn in flight, or as a turn of its own when it is
+idle. Not needed in normal use — delivery is automatic — but a way to force it. When the turn cannot
+start (spend cap reached) the call fails and the messages keep waiting. Returns
+`{ ok, delivered }`, the number handed over.
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |
 | `name`    | string | yes      |
+
+### `msg_send`
+
+Send a message as the agent that runs this MCP server: an interactive Claude Code, Codex or
+Antigravity agent in a tmux pane (known by its pane), or the clawo session whose engine started the
+server. On a session's own member MCP server (`messaging: {"tools": true}`), as that session. The
+identity is never an argument.
+
+| Parameter | Type               | Required | Description                              |
+| --------- | ------------------ | -------- | ---------------------------------------- |
+| `to`      | string \| string[] | yes      | Member names (or tmux targets of agents) |
+| `text`    | string             | yes      | The message, complete in itself          |
+| `summary` | string             |          | A one-line summary                       |
+| `re`      | string \| string[] |          | The message(s) this answers (`pNNNNN`)   |
+
+Returns `{ ok, you, id, delivered, queued }`.
+
+### `msg_inbox`
+
+The messages sent to the caller: those not handed over yet, every one with `all`, or one in full with
+`id`. What waits for the caller is handed over by this call (`waitingForYou`), as at the top of a
+`clawo msg` command.
+
+| Parameter | Type    | Required | Description                      |
+| --------- | ------- | -------- | -------------------------------- |
+| `all`     | boolean |          | Every message, not only new ones |
+| `id`      | string  |          | One message in full (`pNNNNN`)   |
+
+### `msg_who`
+
+Who is on the standing forum: `{ ok, you, members }`, each member
+`{ name, kind: session|tty|remote, state: idle|busy|absent, engine?, agent?, where?, session?, pending, local }`.
 
 ---
 

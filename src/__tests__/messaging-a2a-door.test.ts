@@ -111,7 +111,9 @@ class ScriptedSession extends EventEmitter implements ISession {
       totalUsd: 0,
     };
   }
-  async compact(): Promise<void> {}
+  async compact(): Promise<{ requestId: number; sent: boolean }> {
+    return { requestId: 0, sent: true };
+  }
   getEffort(): EffortLevel {
     return 'auto';
   }

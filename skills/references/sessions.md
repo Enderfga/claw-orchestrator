@@ -267,9 +267,9 @@ text does not. A post block is posted as soon as the reply streams it; the other
 reply's order, so a post that follows an add reaches the worker it adds.
 
 **Delivery.** The board is a forum of its own (`fm-swarm-<id>`); clawo writes every post for the member it is from,
-so no agent posts as another. A post that names a member is handed to it: on an engine that takes input mid-turn
-(Claude Code, `codex-app`, OpenCode 2, A2A) during the turn it runs; otherwise at its next turn, which clawo starts
-when the member is idle. Each turn starts with `<swarm-board>` — the posts for the member since its last turn, each
+so no agent posts as another, and the board's own record says who was handed what. A post that names a member is
+handed to it: on an engine that takes input mid-turn (Claude Code, `codex-app`, OpenCode 2, A2A) during the turn
+it runs; otherwise at its next turn, which clawo starts when the member is idle. Each turn starts with `<swarm-board>` — the posts for the member since its last turn, each
 up to 4 KB and 20 KB together, older ones named by id — and `<swarm-roster>`, who works where, on what branch.
 A user's message to the coordinator carries the posts for it too; a swarm turn never starts while a send to the
 member is in flight or waiting.
@@ -323,6 +323,18 @@ a turn that never ended is handed again, once. A swarm with work in flight is no
 `swarm` is not a `clawo config` default, and is refused with `delegation`, `executor`, `worktree` and `jsonSchema`.
 Antigravity's own `/swarm` is a different thing: it runs inside one agy conversation, on agy's models
 ([multi-engine.md](./multi-engine.md)).
+
+### Messages from other agents
+
+A plain session is on the standing forum from its start to its stop (`messaging: false` keeps it off), so any
+other agent — a session of this or another clawo process, an interactive Claude Code, Codex or Antigravity agent
+in a terminal, a remote agent — can send it a message, and it answers with a `<new-forum-post re="…">` block in
+its reply. Every turn of the session carries the messages waiting for it; between turns they reach it mid-turn
+where its engine takes them, or as a turn of its own when it is idle (the wake rules allow). Its engine processes
+are told who it is (`CLAWO_MEMBER_*`), so `clawo msg` run by its agent and its engine's hooks act as it.
+`{"tools": true}` gives its agent `msg_send`, `msg_inbox` and `msg_who` on an MCP server of its own. A session
+stopped to be resumed keeps its messages for the next session under its name; one stopped for good has none
+waiting. See [inbox.md](./inbox.md).
 
 ### Workspace turns
 
