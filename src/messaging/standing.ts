@@ -126,7 +126,8 @@ export function answerHint(ids: string[], by: 'block' | 'cli'): string {
   if (by === 'cli') {
     return `To answer, run: clawo msg reply ${id} "your answer". To write to anyone: clawo msg send <name> "text" (clawo msg who lists who is here).`;
   }
-  return `To answer, write <new-forum-post re="${id}">your answer</new-forum-post> in your reply; it goes back to the sender. To write to someone else: <new-forum-post to="name">text</new-forum-post>.`;
+  // The examples are code: an agent that quotes this line has not answered.
+  return `To answer, write \`<new-forum-post re="${id}">your answer</new-forum-post>\` in your reply (without the backticks); it goes back to the sender. To write to someone else: \`<new-forum-post to="name">text</new-forum-post>\`.`;
 }
 
 /**

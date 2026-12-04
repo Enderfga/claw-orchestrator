@@ -295,6 +295,8 @@ describe('SessionManager', () => {
   let mgr: InstanceType<typeof SessionManager>;
 
   beforeEach(() => {
+    // A standing forum of each test's own: messages to a session name do not wait for the next test's.
+    process.env.CLAWO_STANDING_FORUM = `fm-agents-sm-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     vi.useFakeTimers({ shouldAdvanceTime: true });
     mockSessions = [];
     createdConfigs = [];

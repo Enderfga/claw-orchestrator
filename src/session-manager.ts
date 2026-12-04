@@ -7199,7 +7199,11 @@ export class SessionManager {
       recipients = [member];
     }
     if (recipients.length === 0) return { delivered: false, queued: false };
-    const r = await this._messaging.sendAndDeliver({ from: sender, to: recipients, text: message, summary });
+    // The orchestrator's send, not an agent's: no rate cap.
+    const r = await this._messaging.sendAndDeliver(
+      { from: sender, to: recipients, text: message, summary },
+      { admit: false },
+    );
     return { delivered: r.delivered.length > 0, queued: r.queued.length > 0 };
   }
 

@@ -158,7 +158,10 @@ function claimFile(id: string, who: string): string {
   return path.join(forumLocation(id).store, 'claims', `${encodeURIComponent(who)}.lock`);
 }
 
-/** Break a claim left behind: its holder is gone, or it is older than CLAIM_STALE_MS. */
+/** Claims this process holds now, by file: one of ours on disk that is not here was left behind. */
+const heldHere = new Set<string>();
+
+/** Break a claim left behind: its holder is gone, it is this process's and not held, or it is older than CLAIM_STALE_MS. */
 function breakStale(lock: string): boolean {
   let st: fs.Stats;
   let pid = 0;
@@ -168,7 +171,8 @@ function breakStale(lock: string): boolean {
   } catch {
     return true;
   }
-  if (pidAlive(pid) && Date.now() - st.mtimeMs < CLAIM_STALE_MS) return false;
+  const leftHere = pid === process.pid && !heldHere.has(lock);
+  if (!leftHere && pidAlive(pid) && Date.now() - st.mtimeMs < CLAIM_STALE_MS) return false;
   try {
     if (fs.statSync(lock).ino === st.ino) fs.renameSync(lock, `${lock}.stale.${process.pid}.${Date.now()}`);
     return true;
@@ -205,9 +209,11 @@ export async function claimFor<T>(
   } finally {
     fs.closeSync(fd);
   }
+  heldHere.add(lock);
   try {
     return { ok: true, value: await fn() };
   } finally {
+    heldHere.delete(lock);
     try {
       if (fs.statSync(lock).ino === ino) fs.unlinkSync(lock);
     } catch {
@@ -234,9 +240,11 @@ export function tryClaimSync<T>(id: string, who: string, fn: () => T): { ok: tru
   fs.writeSync(fd, String(process.pid));
   const ino = fs.fstatSync(fd).ino;
   fs.closeSync(fd);
+  heldHere.add(lock);
   try {
     return { ok: true, value: fn() };
   } finally {
+    heldHere.delete(lock);
     try {
       if (fs.statSync(lock).ino === ino) fs.unlinkSync(lock);
     } catch {

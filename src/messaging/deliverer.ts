@@ -52,6 +52,7 @@ export class Deliverer {
   private readonly members = new Map<string, Registered>();
   private readonly pumping = new Set<string>();
   private readonly again = new Set<string>();
+  private readonly waiters = new Map<string, Array<() => void>>();
   private timer?: NodeJS.Timeout;
   private lastStamp = '';
   private lastSweep = 0;
@@ -134,22 +135,38 @@ export class Deliverer {
     }
   }
 
-  /** Hand `name` what is pending for it, if it can be now. */
+  /**
+   * Hand `name` what is pending for it, if it can be now. A pump already running for it goes round
+   * once more, and this resolves when that round is done: a caller that just posted sees its post
+   * handed over (or not) when this returns.
+   */
   async pump(name: string): Promise<void> {
-    const m = this.members.get(name);
-    if (!m) return;
+    if (!this.members.has(name)) return;
     if (this.pumping.has(name)) {
       this.again.add(name);
-      return;
+      return new Promise<void>((resolve) => {
+        const list = this.waiters.get(name) ?? [];
+        list.push(resolve);
+        this.waiters.set(name, list);
+      });
     }
     this.pumping.add(name);
     try {
-      await claimFor(this.forumId, name, () => this.handOver(name, m));
-    } catch (err) {
-      this.opts.logger?.warn(`[messaging] delivery to ${name} failed: ${(err as Error).message}`);
+      do {
+        this.again.delete(name);
+        const m = this.members.get(name);
+        if (!m) break;
+        try {
+          await claimFor(this.forumId, name, () => this.handOver(name, m));
+        } catch (err) {
+          this.opts.logger?.warn(`[messaging] delivery to ${name} failed: ${(err as Error).message}`);
+        }
+      } while (this.again.has(name));
     } finally {
       this.pumping.delete(name);
-      if (this.again.delete(name)) this.kick(name);
+      const waiting = this.waiters.get(name);
+      this.waiters.delete(name);
+      for (const resolve of waiting ?? []) resolve();
     }
   }
 

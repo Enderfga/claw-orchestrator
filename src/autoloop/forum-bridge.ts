@@ -46,6 +46,8 @@ import {
   type ForumRuntimePostInput,
 } from '../kernel/forum.js';
 import { forumTurnInboxParts } from '../kernel/forum/brief.js';
+import { agentBlocks, withoutBlocks } from '../kernel/forum/grammar.js';
+import { NEW_POST_TAG } from '../kernel/forum/post.js';
 import type { Logger } from '../logger.js';
 import type { AnyAutoloopMessage } from './messages.js';
 import type { AutoloopRoleName } from './types.js';
@@ -111,15 +113,10 @@ interface UnsentTurn {
   handed: string[];
 }
 
-const NEW_POST_BLOCK = /<new-forum-post\b[^>]*>[\s\S]*?<\/new-forum-post>/gi;
-
-/** A reply without the `<new-forum-post>` blocks that were posted from it. */
+/** A reply without the `<new-forum-post>` blocks that were posted from it (read as they are posted: grammar.ts). */
 export function stripForumBlocks(text: string): string {
   if (!text || !/<\/new-forum-post>/i.test(text)) return text;
-  return text
-    .replace(NEW_POST_BLOCK, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  return withoutBlocks(text, agentBlocks(text, [NEW_POST_TAG], { anywhere: true }));
 }
 
 function firstLine(text: string, max = 100): string {

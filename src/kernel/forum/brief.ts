@@ -133,7 +133,9 @@ export function forumBrief(
   const userSection = fromUser.length
     ? ['', 'From the user:', ...fromUser.map((p) => userPost(p, runId, self, bodyChars))]
     : [];
-  const block = '<new-forum-post title="TAG: one-line summary" re="p00012">details</new-forum-post>';
+  // In backticks: an agent quoting its brief has not posted (blocks in code are text).
+  const block =
+    '`<new-forum-post title="TAG: one-line summary" re="p00012">details</new-forum-post>` (without the backticks)';
   const tagLine = `Start every title with one tag: ${FORUM_TAGS.join(', ')}.`;
 
   let lines: string[];

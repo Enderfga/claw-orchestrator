@@ -16,9 +16,17 @@
  */
 
 import crypto from 'node:crypto';
+import { MAX_INBOX_SIZE } from '../constants.js';
 import { agentBlocks, BlockRelay, withoutBlocks } from '../kernel/forum/grammar.js';
 import { lastPostId, messagesFor, pendingFor, recordDelivered, recordSettled } from '../kernel/forum/ledger.js';
-import { pidAlive, readMembers, removeMember, upsertMember, type MemberRecord } from '../kernel/forum/members.js';
+import {
+  pidAlive,
+  readMembers,
+  removeMember,
+  updateMembers,
+  upsertMember,
+  type MemberRecord,
+} from '../kernel/forum/members.js';
 import { NEW_POST_TAG, replyBlockOf, type ReplyBlock } from '../kernel/forum/post.js';
 import { forumRuntimeAppend } from '../kernel/forum/post.js';
 import { recordRuntimeEvents, viewOf } from '../kernel/forum/store.js';
@@ -237,6 +245,11 @@ export class Messaging {
         },
       ]);
       if (opts.expire) removeMember(this.forumId, name);
+      // Kept on record (its mail waits for it), but no process runs it now.
+      else
+        updateMembers(this.forumId, (members) => {
+          if (members[name]?.host?.pid === process.pid) delete members[name].host;
+        });
     } catch (err) {
       this.logger?.warn(`[messaging] ${session}: leave not recorded: ${(err as Error).message}`);
     }
@@ -448,11 +461,12 @@ export class Messaging {
     this.deliverer.kick(name);
   }
 
+  /** Whether the turn carried a message written to this member alone: a question, not an announcement to many. */
   private wasMessage(ids: string[]): boolean {
     const byId = new Map(viewOf(this.forumId).posts.map((p) => [p.id, p]));
     return ids.some((id) => {
       const p = byId.get(id);
-      return !!p && kindOf(p) === 'message';
+      return !!p && kindOf(p) === 'message' && (p.direct?.length ?? 0) === 1;
     });
   }
 
@@ -559,8 +573,14 @@ export class Messaging {
   }
 
   /** Post a message; the members this process reaches are handed it as soon as they can be. */
-  send(input: MessageInput & { from: string }, opts: { kick?: boolean } = {}): SendResult {
-    if (input.kind !== 'notice' && !isReservedForumName(input.from)) this.policy.admit(input.from);
+  /**
+   * Post a message. `admit: false` for the orchestrator's own sends (session_send_to): the rate
+   * cap is for what agents send.
+   */
+  send(input: MessageInput & { from: string }, opts: { kick?: boolean; admit?: boolean } = {}): SendResult {
+    if (opts.admit !== false && input.kind !== 'notice' && !isReservedForumName(input.from)) {
+      this.policy.admit(input.from);
+    }
     const post = postMessage(this.forumId, input);
     if (opts.kick !== false) for (const n of post.direct ?? []) this.deliverer.kick(n);
     return { post, delivered: [], queued: [...(post.direct ?? [])] };
@@ -570,8 +590,8 @@ export class Messaging {
    * Post and wait for the deliveries this process makes now: `delivered` the
    * recipients handed it, `queued` the rest (they get it when they can).
    */
-  async sendAndDeliver(input: MessageInput & { from: string }): Promise<SendResult> {
-    const r = this.send(input, { kick: false });
+  async sendAndDeliver(input: MessageInput & { from: string }, opts: { admit?: boolean } = {}): Promise<SendResult> {
+    const r = this.send(input, { kick: false, admit: opts.admit });
     const to = r.post.direct ?? [];
     for (const n of to) if (!this.deliverer.has(n)) this.deliverer.kick(n);
     await Promise.all(to.filter((n) => this.deliverer.has(n)).map((n) => this.deliverer.pump(n)));
@@ -621,7 +641,7 @@ export class Messaging {
   /** The messages sent to `session` (a session of this process, or any member by name), newest last. */
   inbox(who: string, unreadOnly = true): MessageView[] {
     const name = this.memberOf.get(who) ?? who;
-    const list = messagesFor(this.forumId, name).map(({ post, handed }) => viewOfMessage(post, handed));
+    const list = messagesFor(this.forumId, name, MAX_INBOX_SIZE).map(({ post, handed }) => viewOfMessage(post, handed));
     return unreadOnly ? list.filter((m) => !m.read) : list;
   }
 

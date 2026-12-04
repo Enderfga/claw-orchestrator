@@ -152,6 +152,8 @@ function makeManager(): SessionManager {
 }
 
 beforeEach(() => {
+  // A standing forum of each test's own: messages to a session name do not wait for the next test's.
+  process.env.CLAWO_STANDING_FORUM = `fm-agents-bg-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-mgr-ledger-'));
   for (const k of envKeys) savedEnv[k] = process.env[k];
   process.env.CLAWO_RUNS_DIR = tmpDir;

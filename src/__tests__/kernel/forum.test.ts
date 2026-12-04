@@ -701,7 +701,7 @@ describe('a member that cannot run the forum command', () => {
     ensureForumSpool(RUN, {});
     const brief = forumBrief(RUN, 'builder', ['builder', 'reviewer'], {});
     expect(brief).toMatch(/forum --dir .* post --title/);
-    expect(brief).toMatch(/If these cannot run where you are, write <new-forum-post title=/);
+    expect(brief).toMatch(/If these cannot run where you are, write `<new-forum-post title=/);
   });
 });
 
