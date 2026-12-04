@@ -53,6 +53,11 @@ export interface MessageInput {
   kind?: MessageKind;
   summary?: string;
   re?: string[];
+  /**
+   * Sent by a script, not an agent (`clawo msg send --as <label>` run by no agent): `from` is the
+   * label it gave. It reaches its recipients like any message and takes no answer.
+   */
+  script?: boolean;
 }
 
 /** Post a message on the forum for the runtime; the post, vouched, in the store before this returns. */
@@ -80,6 +85,7 @@ export function postMessage(forumId: string, input: MessageInput): ForumPost {
       kind,
       ...(input.summary !== undefined ? { summary: input.summary } : {}),
       ...(kept ? { text } : {}),
+      ...(input.script ? { script: true } : {}),
     },
   }).post;
   // What an engine hook looks at before it asks: a message may wait for these members now.
@@ -90,6 +96,16 @@ export function postMessage(forumId: string, input: MessageInput): ForumPost {
     if (pane) touchPending(forumId, paneKey(pane));
   }
   return post;
+}
+
+/** Whether a script sent the post (`MessageInput.script`): it takes no answer. */
+export function isScriptPost(p: ForumPost): boolean {
+  return p.data?.script === true;
+}
+
+/** The sender as a recipient reads it: a script's label says it is one. */
+function senderLabel(forumId: string, p: ForumPost): string {
+  return isScriptPost(p) ? `${p.from} (script)` : authorLabel(forumId, p);
 }
 
 /** What kind of message a post is (an older post with no kind is a message). */
@@ -117,6 +133,7 @@ export function viewOfMessage(p: ForumPost, read: boolean): MessageView {
     re: p.re,
     timestamp: p.ts,
     read,
+    ...(isScriptPost(p) ? { script: true } : {}),
   };
 }
 
@@ -144,7 +161,7 @@ export function renderMessages(forumId: string, posts: ForumPost[], by: 'block' 
   const parts = posts.map((p) => {
     const summary = p.data?.summary;
     const attrs = [
-      `from="${escapeAttr(authorLabel(forumId, p))}"`,
+      `from="${escapeAttr(senderLabel(forumId, p))}"`,
       `id="${escapeAttr(p.id)}"`,
       ...(typeof summary === 'string' && summary ? [`summary="${escapeAttr(summary)}"`] : []),
       ...(p.re.length ? [`re="${escapeAttr(p.re.join(' '))}"`] : []),
@@ -152,21 +169,25 @@ export function renderMessages(forumId: string, posts: ForumPost[], by: 'block' 
     ];
     return `<cross-session-message ${attrs.join(' ')}>\n${fenceAgentText(textOf(p))}\n</cross-session-message>`;
   });
-  return `${parts.join('\n\n')}\n${answerHint(
-    posts.map((p) => p.id),
-    by,
-  )}`;
+  const answerable = posts.filter((p) => !isScriptPost(p));
+  // A script takes no answer: no line on how to answer it.
+  return answerable.length
+    ? `${parts.join('\n\n')}\n${answerHint(
+        answerable.map((p) => p.id),
+        by,
+      )}`
+    : parts.join('\n\n');
 }
 
 /** Messages for an agent in a terminal: a header line each, the text, and how to answer. */
 function renderPlain(forumId: string, posts: ForumPost[]): string {
   const parts = posts.map((p) => {
     const kind = kindOf(p);
-    const who = kind === 'notice' ? 'clawo' : authorLabel(forumId, p);
+    const who = kind === 'notice' ? 'clawo' : senderLabel(forumId, p);
     const head = `[${kind === 'reply' ? 'reply from' : kind === 'notice' ? 'notice from' : 'from'} ${who} · ${p.id}${p.re.length ? ` re ${p.re.join(' ')}` : ''}]`;
     return `${head} ${fenceAgentText(textOf(p).trim())}`;
   });
-  const answerable = posts.filter((p) => kindOf(p) !== 'notice');
+  const answerable = posts.filter((p) => kindOf(p) !== 'notice' && !isScriptPost(p));
   const last = answerable[answerable.length - 1];
   return last ? `${parts.join('\n\n')}\n(reply: clawo msg reply ${last.id} "…")` : parts.join('\n\n');
 }

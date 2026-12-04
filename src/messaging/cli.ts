@@ -17,6 +17,7 @@ import path from 'node:path';
 import { pidAlive, readMembers, upsertMember } from '../kernel/forum/members.js';
 import { pendingFor, recordDelivered, tryClaimSync } from '../kernel/forum/ledger.js';
 import { forumLocation, viewOf } from '../kernel/forum/store.js';
+import { isReservedForumName } from '../kernel/forum/types.js';
 import { paneMember, ttyIdentity } from './adapters/tty.js';
 import { runHook, sessionClaimer, type HookClaimer, type HookEngine, type HookEvent } from './hooks.js';
 import { Messaging, type MemberView, type MessageView } from './index.js';
@@ -33,7 +34,7 @@ export interface SendArgs {
 /** The agent running a `clawo msg` command, and what it can do. */
 export interface Caller {
   name: string;
-  kind: 'session' | 'tty';
+  kind: 'session' | 'tty' | 'script';
   send(a: SendArgs): Promise<{ id: string; delivered: string[]; queued: string[] }>;
   reply(id: string, text: string): Promise<{ id: string; delivered: string[]; queued: string[] }>;
   inbox(all: boolean): Promise<MessageView[]>;
@@ -94,23 +95,12 @@ function someoneDelivers(forumId: string): boolean {
   }
 }
 
-async function ttyCaller(): Promise<Caller | undefined> {
-  const me = await ttyIdentity();
-  if (!me) return undefined;
-  const forumId = ensureStandingForum(standingForumId());
-  // Already on record for this pane and agent (it joined before, or someone wrote to it first): that name.
-  const known = Object.values(readMembers(forumId)).find(
-    (m) => m.kind === 'tty' && m.tty?.pane === me.record.tty.pane && m.tty.agentPid === me.record.tty.agentPid,
-  );
-  let name = known?.name ?? me.name;
-  const existing = known ? undefined : readMembers(forumId)[name];
-  // A name a live clawo session holds is not taken over by an agent in a terminal.
-  if (existing && existing.kind !== 'tty' && existing.host && pidAlive(existing.host.pid)) {
-    name = `${name}~${paneKey(me.record.tty.pane)}`;
-  }
-  upsertMember(forumId, { ...me.record, name });
-  const messaging = new Messaging({ forumId });
-
+/**
+ * Sending on the standing forum from a command that is not a clawo process: recipients by name or
+ * tmux target, and delivery to terminal agents by the command itself when no clawo process
+ * delivers to them.
+ */
+function forumSender(forumId: string, messaging: Messaging) {
   const deliverNow = async (to: string[]): Promise<void> => {
     if (someoneDelivers(forumId)) return;
     const terminals = to.filter((n) => readMembers(forumId)[n]?.kind === 'tty');
@@ -149,6 +139,26 @@ async function ttyCaller(): Promise<Caller | undefined> {
     }
     return { id: r.post.id, delivered, queued };
   };
+  return { resolve, sendAs };
+}
+
+async function ttyCaller(): Promise<Caller | undefined> {
+  const me = await ttyIdentity();
+  if (!me) return undefined;
+  const forumId = ensureStandingForum(standingForumId());
+  // Already on record for this pane and agent (it joined before, or someone wrote to it first): that name.
+  const known = Object.values(readMembers(forumId)).find(
+    (m) => m.kind === 'tty' && m.tty?.pane === me.record.tty.pane && m.tty.agentPid === me.record.tty.agentPid,
+  );
+  let name = known?.name ?? me.name;
+  const existing = known ? undefined : readMembers(forumId)[name];
+  // A name a live clawo session holds is not taken over by an agent in a terminal.
+  if (existing && existing.kind !== 'tty' && existing.host && pidAlive(existing.host.pid)) {
+    name = `${name}~${paneKey(me.record.tty.pane)}`;
+  }
+  upsertMember(forumId, { ...me.record, name });
+  const messaging = new Messaging({ forumId });
+  const { resolve, sendAs } = forumSender(forumId, messaging);
   return {
     name,
     kind: 'tty',
@@ -163,6 +173,7 @@ async function ttyCaller(): Promise<Caller | undefined> {
     reply: async (id, text) => {
       const asked = messaging.read(name, id);
       if (!asked || asked.from === name) throw new Error(`no message ${id} was sent to you`);
+      if (asked.script) throw new Error(`${id} came from a script (${asked.from}); it takes no answer`);
       return sendAs({ from: name, to: [asked.from], text, kind: 'reply', re: [id] });
     },
     inbox: async (all) => messaging.inbox(name, !all),
@@ -194,6 +205,50 @@ async function ttyCaller(): Promise<Caller | undefined> {
 /** Who runs this command on the forum; undefined when it is no agent clawo knows. */
 export async function resolveCaller(env: NodeJS.ProcessEnv = process.env): Promise<Caller | undefined> {
   return sessionCaller(env) ?? (env.CLAWO_HEADLESS ? undefined : await ttyCaller());
+}
+
+/** A script's label: what `clawo msg send --as` takes from a command no agent runs. */
+const SCRIPT_LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/**
+ * A script that sends a message (a monitor, a cron job): run by no agent, it names itself with
+ * `--as <label>`. Its messages reach their recipients like an agent's, marked as a script's, and
+ * take no answer; it can only send. A label a member of the forum goes by is refused, and so is a
+ * process clawo started for an engine (`CLAWO_HEADLESS`), which speaks as its session or not at all.
+ */
+export function scriptCaller(label: string, env: NodeJS.ProcessEnv = process.env): Caller {
+  if (env.CLAWO_HEADLESS) {
+    throw new Error('--as is for a script; this process belongs to an engine clawo started');
+  }
+  if (!SCRIPT_LABEL.test(label)) {
+    throw new Error(`--as ${JSON.stringify(label)}: a script's name is letters, digits, '.', '_' or '-' (at most 64)`);
+  }
+  const forumId = ensureStandingForum(standingForumId());
+  if (readMembers(forumId)[label] || isReservedForumName(label)) {
+    throw new Error(`--as ${label}: that is a member's name on the forum; a script names itself otherwise`);
+  }
+  const messaging = new Messaging({ forumId });
+  const { resolve, sendAs } = forumSender(forumId, messaging);
+  const onlySends = async (): Promise<never> => {
+    throw new Error('a script can only send (clawo msg send --as <label>)');
+  };
+  return {
+    name: label,
+    kind: 'script',
+    send: async (a) =>
+      sendAs({
+        from: label,
+        to: await Promise.all(a.to.map(resolve)),
+        text: a.text,
+        script: true,
+        ...(a.summary ? { summary: a.summary } : {}),
+      }),
+    reply: onlySends,
+    inbox: onlySends,
+    read: onlySends,
+    who: onlySends,
+    takeWaiting: async () => '',
+  };
 }
 
 /** Leave a detached `clawo msg deliver` behind, for messages a terminal agent could not take yet. */

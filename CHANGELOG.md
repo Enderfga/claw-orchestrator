@@ -33,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Engines.** `engine_capabilities` reports how a message reaches each engine mid-turn (`messagesMidTurn`).
 - `clawo tty state | type --pane <target>`: type into an interactive agent by the same rules.
 
+- A script that no agent runs (a monitor, a cron or launchd job) sends with `clawo msg send --as <its name>`
+  (`ta send --as` passes it on). Its message is marked as a script's and takes no answer; an agent's own `--as` is
+  ignored.
+
 ### Changed
 
 - `autoloop_chat` returns once its own Planner turn and the runner-bound controls it emitted have been handled. It

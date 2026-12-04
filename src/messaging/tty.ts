@@ -39,7 +39,10 @@ const PS_TIMEOUT_MS = 10_000;
 
 export const defaultTtyRunner: TtyRunner = {
   async tmux(args) {
-    const r = await exec('tmux', [...args], { timeoutMs: TMUX_TIMEOUT_MS });
+    // `-u`: UTF-8 whatever the locale. A process launchd starts (`clawo serve`) has no LANG, and
+    // tmux then prints a tab in a format as `_` (measured on 3.8) — every pane read as no agent's —
+    // and takes typed non-ASCII text for something else.
+    const r = await exec('tmux', ['-u', ...args], { timeoutMs: TMUX_TIMEOUT_MS });
     return r.code === 0 ? r.out : null;
   },
   async ps() {

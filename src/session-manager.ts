@@ -2592,6 +2592,7 @@ export class SessionManager {
         if (!id || !text) throw new Error('id and text are required');
         const asked = messaging.read(session, id);
         if (!asked || asked.from === member) throw new Error(`no message ${id} was sent to you`);
+        if (asked.script) throw new Error(`${id} came from a script (${asked.from}); it takes no answer`);
         const r = await messaging.sendAndDeliver({ from: member, to: [asked.from], text, kind: 'reply', re: [id] });
         return { ok: true, id: r.post.id, delivered: r.delivered, queued: r.queued };
       }

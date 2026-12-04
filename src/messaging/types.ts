@@ -55,4 +55,6 @@ export interface MessageView {
   timestamp: string;
   /** Handed over (or expired). */
   read: boolean;
+  /** Sent by a script, not an agent: it takes no answer. */
+  script?: boolean;
 }

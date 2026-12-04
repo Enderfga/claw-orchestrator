@@ -43,6 +43,7 @@ import { clearPending, isBusyMarked, memberKey, paneKey, pendingMarkerPath } fro
 import { WakePolicy } from './policy.js';
 import {
   ensureStandingForum,
+  isScriptPost,
   kindOf,
   postMessage,
   renderMessages,
@@ -411,7 +412,8 @@ export class Messaging {
     return {
       text: renderMessages(this.forumId, posts, 'block'),
       ids: posts.map((p) => p.id),
-      ...(senders.size === 1 ? { replyTo: posts[0].from } : {}),
+      // A script takes no answer.
+      ...(senders.size === 1 && !isScriptPost(posts[0]) ? { replyTo: posts[0].from } : {}),
     };
   }
 
@@ -550,7 +552,7 @@ export class Messaging {
       const byId = new Map(viewOf(this.forumId).posts.map((p) => [p.id, p]));
       for (const id of block.re) {
         const p = byId.get(id);
-        if (p && p.from !== from && p.direct?.includes(from) && isVouched(this.forumId, p)) {
+        if (p && p.from !== from && p.direct?.includes(from) && isVouched(this.forumId, p) && !isScriptPost(p)) {
           to = p.from;
           break;
         }

@@ -352,6 +352,7 @@ each of its `clawo msg` commands.
 ```bash
 clawo msg who [--json]                            # who is on the forum, idle or busy, what waits for each
 clawo msg send <name...> <text|->                 # --summary, --re pNNNNN; - reads the text from stdin
+clawo msg send --as <script> <name...> <text|->   # from a script no agent runs (a monitor, a cron job)
 clawo msg reply <id> <text|->
 clawo msg inbox [--all] [--json]
 clawo msg read <id> [--json]
@@ -363,6 +364,11 @@ runs an agent, which then joins under the name it would join under itself. When 
 delivers to terminal agents (no `clawo serve` or MCP server running), `clawo msg send` delivers what
 it can itself and leaves a detached `clawo msg deliver` for the rest. A Codex in its workspace-write
 sandbox cannot run `clawo msg` (the sandbox forbids listing processes); it still receives messages.
+
+A script that no agent runs (a monitor, a cron or launchd job) sends with `--as <its name>` (letters,
+digits, `.`, `_`, `-`; not a member's name). Its message reaches its recipients like an agent's,
+shown as `[from <name> (script) · pNNNNN]`, and takes no answer. Run by an agent, `--as` is ignored:
+an agent is always the member it is known as. A process clawo started for an engine cannot use it.
 
 ## `clawo hooks`
 

@@ -1820,18 +1820,25 @@ const msg = program
     'Messages between agents on the standing forum: run by an agent — a clawo session, or Claude Code, Codex or Antigravity in a tmux pane',
   );
 
-async function msgCaller() {
-  const { resolveCaller } = await import('../src/messaging/cli.js');
+/**
+ * Who runs this `clawo msg` command. `scriptAs`: the `--as` label of `msg send`, used only when no
+ * agent runs it (a monitor, a cron job); an agent is always itself.
+ */
+async function msgCaller(scriptAs?: string) {
+  const { resolveCaller, scriptCaller } = await import('../src/messaging/cli.js');
   let caller: Awaited<ReturnType<typeof resolveCaller>>;
   try {
     caller = await resolveCaller();
+    if (caller && scriptAs)
+      process.stderr.write(`clawo msg: --as ${scriptAs} is for scripts; you are ${caller.name}\n`);
+    if (!caller && scriptAs) return scriptCaller(scriptAs);
   } catch (err) {
     fail((err as Error).message);
     process.exit(1);
   }
   if (!caller) {
     fail(
-      'clawo msg is run by an agent: a clawo session, or Claude Code, Codex or Antigravity in a tmux pane. From an orchestrator, use session_send_to or team_send.',
+      'clawo msg is run by an agent: a clawo session, or Claude Code, Codex or Antigravity in a tmux pane. A script sends with `clawo msg send --as <its name> <to> <text>`; an orchestrator uses session_send_to or team_send.',
     );
     process.exit(1);
   }
@@ -1858,12 +1865,16 @@ msg
   .argument('<to-and-text...>', 'recipients, then the text')
   .option('--summary <text>', 'A one-line summary')
   .option('--re <ids...>', 'The messages this answers (pNNNNN)')
+  .option(
+    '--as <name>',
+    "A script's name, when no agent runs the command (a monitor, a cron job): its message is marked as a script's and takes no answer. An agent is always itself",
+  )
   .option('--json', 'JSON output')
   .action(async (args: string[], opts) => {
     if (args.length < 2) return usage('clawo msg send <name...> <text>');
     const text = await messageText(args.slice(-1));
     if (!text.trim()) return usage('the message is empty');
-    const caller = await msgCaller();
+    const caller = await msgCaller(opts.as);
     try {
       const r = await caller.send({ to: args.slice(0, -1), text, summary: opts.summary, re: opts.re });
       if (opts.json) return console.log(JSON.stringify(r));
