@@ -1,7 +1,7 @@
 /** How a forum was used: who posted and read what, how ASKs were answered, and whether named agents saw their posts. */
 
 import { viewOf } from './store.js';
-import { isReservedForumName, KNOWN_TAGS, type ForumEvent, type ForumPost } from './types.js';
+import { isReservedForumName, KNOWN_TAGS, type ForumDeliveryVia, type ForumEvent, type ForumPost } from './types.js';
 import { answers, forumTeamOf } from './view.js';
 
 export interface ForumMetrics {
@@ -43,7 +43,7 @@ export interface ForumMetrics {
      * name it. `cli`: at the top of its next forum command, for an engine that
      * takes nothing mid-turn. `turn`: handed to it with a turn.
      */
-    via?: 'push' | 'digest' | 'brief' | 'cli' | 'turn' | 'read';
+    via?: ForumDeliveryVia | 'read';
     latencyMs?: number;
     /**
      * Set when the named agent never saw it and an agent that started after the
@@ -114,7 +114,9 @@ export function forumMetrics(runId: string): ForumMetrics {
   const team = teamList.length ? new Set(teamList) : undefined;
   const byTime = (a: { ts: string }, b: { ts: string }) => (a.ts < b.ts ? -1 : 1);
   const seen = view.events
-    .filter((e): e is Extract<ForumEvent, { id: string }> => e.type === 'read' || e.type === 'delivered')
+    .filter(
+      (e): e is Extract<ForumEvent, { type: 'read' | 'delivered' }> => e.type === 'read' || e.type === 'delivered',
+    )
     .sort(byTime);
   const joins = view.events.filter((e) => e.type === 'join');
   const mentions: ForumMetrics['mentions'] = [];

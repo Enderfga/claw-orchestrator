@@ -220,7 +220,7 @@ import {
 } from './run-ledger.js';
 import { checkBudget, isBudgetExceeded } from './budget.js';
 import { withFileLock } from './kernel/file-lock.js';
-import { InboxManager, type SessionLookup } from './inbox-manager.js';
+import { Messaging, type SessionHost as MessagingHost, type TurnInbox } from './messaging/index.js';
 import { compileSafeRegex, sanitizeCwd, validateImagePaths, validateName } from './validation.js';
 import { defaultEngine, sessionDefaults } from './clawo-config.js';
 import {
@@ -1507,7 +1507,7 @@ export class SessionManager {
   private _pidCommands = new Map<number, string>();
   private _circuitBreaker = new CircuitBreaker();
   /** Messages between plain sessions, on this manager's session forum (made by the first message). */
-  private _inbox: InboxManager;
+  private _messaging: Messaging;
   /** cwd → detected language, so the manifest probe runs once per directory. */
   private _repoLangCache = new Map<string, string | undefined>();
   private logger: Logger;
@@ -1518,7 +1518,7 @@ export class SessionManager {
   constructor(config?: Partial<PluginConfig>, logger?: Logger) {
     this.logger = logger || createConsoleLogger('SessionManager');
     // The session forum of this manager, `fm-sessions-<pid>-<start>`: its id now, its files with the first message.
-    this._inbox = new InboxManager({ logger: this.logger });
+    this._messaging = new Messaging({ logger: this.logger });
     this._workspaceLocks = new WorkspaceLocks({ logger: this.logger });
     this.pluginConfig = {
       // CLAUDE_BIN is what PersistentClaudeSession already honours when it gets no
@@ -1935,13 +1935,13 @@ export class SessionManager {
     this.sessions.set(name, managed);
     managed.ledgerMark = this._statsSnapshot(managed);
     session.on(SESSION_EVENT.UNSOLICITED_RESULT, (payload: unknown) => this._onEngineTurn(name, session, payload));
-    // A plain session is on the session forum from start to stop; a run's session is on its run's,
+    // A plain session is on the standing forum from start to stop; a run's session is on its run's,
     // a swarm's worker on its swarm's board.
     if (!fullConfig.ownerRunId && !fullConfig.swarmOf) {
       try {
-        this._inbox.join(name, this._sessionLookup);
+        this._messaging.join(name, this._messagingHost);
       } catch (err) {
-        this.logger.warn(`[SessionManager] ${name}: not on the session forum: ${(err as Error).message}`);
+        this.logger.warn(`[SessionManager] ${name}: not on the standing forum: ${(err as Error).message}`);
       }
     }
 
@@ -2000,6 +2000,8 @@ export class SessionManager {
     const managed = this._getSession(name);
     const releaseChain = await this._acquireSendChain(name, managed);
     let workspaceHold: WorkspaceHold | undefined;
+    let msgInbox: TurnInbox | undefined;
+    let msgDispatched = false;
 
     try {
       managed.lastActivity = Date.now();
@@ -2012,7 +2014,16 @@ export class SessionManager {
       }
       const swarm = this._swarmFor(name, managed);
       const swarmInbox = swarm?.inboxFor(name, !!message.trim());
-      const sent = swarmInbox ? (message.trim() ? `${swarmInbox.text}\n\n${message}` : swarmInbox.text) : message;
+      let sent = swarmInbox ? (message.trim() ? `${swarmInbox.text}\n\n${message}` : swarmInbox.text) : message;
+      // The messages waiting for the session go in front of every turn of it, held for this turn
+      // until it is dispatched. A turn with no message of its own was started for them.
+      const forMessages = !message.trim() && !swarmInbox;
+      msgInbox = swarm ? undefined : this._messaging.turnInbox(name);
+      if (msgInbox) sent = sent.trim() ? `${msgInbox.text}\n\n${sent}` : msgInbox.text;
+      // Started for messages that were handed over meanwhile: nothing to send.
+      if (forMessages && !msgInbox) return { output: '', sessionId: this._managedResumeId(managed), events: [] };
+      const turnId = Messaging.turnId();
+      const answerTo = msgInbox?.replyTo ?? replyTo;
 
       // Spend cap, enforced here rather than per-engine. Claude Code also gets
       // --max-budget-usd (an in-CLI stop is cheaper than an after-the-fact one),
@@ -2108,11 +2119,7 @@ export class SessionManager {
 
       // A plain session answers a message by writing a `<new-forum-post>` block: it goes back to
       // the sender, as the block is completed and from the whole reply.
-      const relay = this._inbox.replyRelay(name, {
-        replyTo,
-        canReceive: (to) => this._sessionLookup.exists(to),
-        logger: this.logger,
-      });
+      const relay = this._messaging.replyRelay(name, { replyTo: answerTo, answers: msgInbox?.ids });
       let streamed = '';
       if (options.onEvent || options.onChunk || relay || swarm) {
         // A throwing user callback must not corrupt the turn or leave the
@@ -2198,6 +2205,8 @@ export class SessionManager {
         };
         onDispatch?.();
         swarm?.handed(name, swarmInbox?.ids ?? []);
+        if (msgInbox) this._messaging.handed(name, msgInbox.ids, turnId);
+        msgDispatched = true;
         const lineage = this._lineage(name);
         let result!: Awaited<ReturnType<ISession['send']>>;
         // A turn refused on a usage limit goes on on the session's next engine and is
@@ -2332,6 +2341,12 @@ export class SessionManager {
             }
           }
           const value = structured?.structuredOutput;
+          // Its answers go back to whoever they answer; one turn started for a sender's messages answers with its text.
+          this._messaging.turnEnded(
+            name,
+            { turn: turnId, text: result.text, error: turnError, forMessages, inbox: msgInbox },
+            relay,
+          );
           // A swarm member's posts go on the board and its actions run; the caller sees the rest.
           const said = swarm ? swarm.turnEnded(name, { text: result.text, error: turnError }) : result.text;
           return {
@@ -2351,6 +2366,7 @@ export class SessionManager {
           };
         }
 
+        this._messaging.turnEnded(name, { turn: turnId, text: '', forMessages, inbox: msgInbox }, relay);
         swarm?.turnEnded(name, { text: '' });
         return {
           output: '',
@@ -2362,6 +2378,7 @@ export class SessionManager {
         };
       } catch (err) {
         turnError = (err as Error).message;
+        if (msgDispatched) this._messaging.turnEnded(name, { turn: turnId, error: turnError, inbox: msgInbox });
         swarm?.turnEnded(name, { text: '', error: turnError });
         throw err;
       } finally {
@@ -2383,7 +2400,11 @@ export class SessionManager {
       }
     } finally {
       if (workspaceHold) this._releaseWhenIdle(managed, workspaceHold);
+      // Messages held for a turn that was never sent wait again.
+      if (msgInbox && !msgDispatched) this._messaging.released(name, msgInbox.ids);
       releaseChain();
+      // Free now: what waits for the session is handed over (a turn of its own where the wake rules allow).
+      this._messaging.idle(name);
     }
   }
 
@@ -3324,14 +3345,16 @@ export class SessionManager {
     // The target is on the session forum under its own name (it joined as it started); the forum
     // records where the conversation went.
     if (!target.config.ownerRunId) {
-      await this._inbox
-        .note(
+      try {
+        this._messaging.note(
           `INFO: ${name} handed off to ${targetName} (${opts.engine})`,
           `Session ${name} (${fromEngine}) handed its conversation to ${targetName} (${opts.engine}): ` +
             `${rendered.turns} turns carried, ${rendered.omitted} left out. ${name} keeps running.`,
           { kind: 'handoff', from: name, to: targetName, engine: opts.engine },
-        )
-        .catch((err: Error) => this.logger.warn(`[SessionManager] handoff of ${name} not recorded: ${err.message}`));
+        );
+      } catch (err) {
+        this.logger.warn(`[SessionManager] handoff of ${name} not recorded: ${(err as Error).message}`);
+      }
     }
 
     const out = {
@@ -3536,6 +3559,12 @@ export class SessionManager {
       });
       if (kept.length > ENGINE_TURNS_KEPT) kept.splice(0, kept.length - ENGINE_TURNS_KEPT);
       this.logger.info(`[SessionManager] ${name}: a turn the engine started ended (${failed ? 'failed' : 'ok'})`);
+      // Its answers go out as any turn's do: a message handed mid-turn that the engine ran as a turn
+      // of its own is answered here.
+      this._messaging.turnEnded(name, {
+        text: turn.text,
+        ...(failed ? { error: String(turn.text || event.result || 'the engine turn failed') } : {}),
+      });
       // A swarm member's turn, whoever started it: its posts and actions count as any turn's.
       this._swarmFor(name, managed)?.turnEnded(name, {
         text: turn.text,
@@ -3952,7 +3981,7 @@ export class SessionManager {
     // Off the session forum. Its unread mail was for this conversation: a stop that ends it ends
     // the mail too, so a later session that takes the name does not receive it; a stop that keeps
     // the session resumable leaves the mail waiting for it.
-    this._inbox.leave(name, { expire: !opts.keepPersisted });
+    this._messaging.leave(name, { expire: !opts.keepPersisted });
     this._removeSession(name);
     // Remove PID tracking
     this._forgetPid(name);
@@ -4953,15 +4982,15 @@ export class SessionManager {
             `${limit.resetsAt ? `, ${record.from} resets ${limit.resetsAt}` : ''}`,
         );
         if (!managed.config.ownerRunId && !managed.config.executorOf) {
-          await this._inbox
-            .note(
+          try {
+            this._messaging.note(
               `INFO: ${name} moved from ${record.from} to ${label}`,
               `Session ${name} hit a usage limit on ${record.from} (${limit.message}) and goes on on ${label}, with its conversation carried over.`,
               { kind: 'failover', session: name, from: record.from, to: label },
-            )
-            .catch((err: Error) =>
-              this.logger.warn(`[SessionManager] failover of ${name} not recorded: ${err.message}`),
             );
+          } catch (err) {
+            this.logger.warn(`[SessionManager] failover of ${name} not recorded: ${(err as Error).message}`);
+          }
         }
         return record;
       } catch (err) {
@@ -5191,15 +5220,31 @@ export class SessionManager {
       const status = m.session.isBusy ? 'busy' : m.session.isPaused ? 'paused' : 'idle';
       teammates.push(`- ${sessionName} (${eng}, ${status}, ${stats.turns} turns)`);
     }
-    return teammates.length > 0
-      ? `Virtual team (${teammates.length} sessions):\n${teammates.join('\n')}`
-      : 'No other active sessions';
+    // Everyone else on the standing forum: sessions of other clawo processes, agents in terminals.
+    const own = this._messaging.memberName(name);
+    const elsewhere: string[] = [];
+    try {
+      for (const m of this._messaging.who()) {
+        if (m.local || m.name === own || m.state === 'absent') continue;
+        const what =
+          m.kind === 'tty'
+            ? `${m.agent ?? 'agent'} in a terminal${m.where ? ` (${m.where})` : ''}`
+            : m.kind === 'remote'
+              ? 'remote agent'
+              : `${m.engine ?? 'session'} in another clawo process`;
+        elsewhere.push(`- ${m.name} (${what}, ${m.state})`);
+      }
+    } catch (err) {
+      this.logger.warn(`[SessionManager] team_list: the standing forum could not be read: ${(err as Error).message}`);
+    }
+    const all = [...teammates, ...elsewhere];
+    return all.length > 0 ? `Virtual team (${all.length} members):\n${all.join('\n')}` : 'No other active sessions';
   }
 
   async teamSend(name: string, teammate: string, message: string): Promise<SendResult> {
     const managed = this._getSession(name);
 
-    if (!this.sessions.has(teammate)) {
+    if (!this.sessions.has(teammate) && !this._messaging.resolve(teammate)) {
       throw new Error(`Target session '${teammate}' not found. Use team_list to see available sessions.`);
     }
     const deliveryResult = await this.sessionSendTo(name, teammate, message, `team message from ${name}`);
@@ -5310,7 +5355,7 @@ export class SessionManager {
     }
     this.sessions.clear();
     // Every session off the session forum, and its spool retired; its record stays in the clawo home.
-    this._inbox.close();
+    this._messaging.close();
     for (const adapter of this._claudeGoals.values()) adapter.detach();
     this._claudeGoals.clear();
     for (const { adapter } of this._nativeGoals.values()) adapter.detach?.();
@@ -6266,8 +6311,8 @@ export class SessionManager {
   private _removeSession(name: string): void {
     this._detachEngine(name);
     this.sessions.delete(name);
-    // Off the session forum; its mail waits for a session under the name (a restart, a resume).
-    this._inbox.leave(name);
+    // Off the standing forum; its mail waits for a session under the name (a restart, a resume).
+    this._messaging.leave(name);
   }
 
   /** What is bound to the session's engine process: its goals, and its workspace waits and holds, whatever its turn is doing. */
@@ -6914,24 +6959,28 @@ export class SessionManager {
     this.kernel.handle<Fanout>(id, LEGACY_NODE)?.abort();
   }
 
-  // ─── Inbox (cross-session messaging) — on the session forum, through InboxManager ────
+  // ─── Messages (cross-session) — on the standing forum, through Messaging ────
   //
   // Only plain sessions take part. A session a run's mode started (`ownerRunId`) belongs to that run:
-  // it is not on the session forum, a broadcast and `team_list` pass it over, and a message to or
+  // it is not on the standing forum, a broadcast and `team_list` pass it over, and a message to or
   // from it is refused with the way to reach it, the run's forum.
 
-  /** The plain sessions, as the inbox sees them. */
-  private get _sessionLookup(): SessionLookup {
-    const plain = (name: string) => {
-      const managed = this.sessions.get(name);
-      return managed && !managed.config.ownerRunId ? managed : undefined;
-    };
+  /** What messaging needs of this manager. */
+  private get _messagingHost(): MessagingHost {
     return {
-      getSession: plain,
-      exists: (name) => !!plain(name),
-      allNames: () => [...this.sessions.keys()].filter((name) => !!plain(name)),
-      deliver: (name, text, context) => this._deliverInboxTurn(name, text, context?.replyTo),
-      deliverMidTurn: (name, text) => this.deliverMidTurn(name, text),
+      state: (name) => {
+        const m = this.sessions.get(name);
+        if (!m || !m.session.isReady) return 'absent';
+        const running = (m.session as { turnRunning?: boolean }).turnRunning;
+        return !m.sendChain && !m.orchestration && !(running ?? m.session.isBusy) ? 'idle' : 'busy';
+      },
+      canSteer: (name) => typeof this.sessions.get(name)?.session.deliverMidTurn === 'function',
+      steer: (name, text) => this.deliverMidTurn(name, text),
+      startTurn: (name) => this._deliverInboxTurn(name, ''),
+      describe: (name) => {
+        const m = this.sessions.get(name);
+        return m ? { engine: this._engineOf(m), readOnly: readsOnly(m.config) } : undefined;
+      },
     };
   }
 
@@ -6961,37 +7010,39 @@ export class SessionManager {
   }
 
   /**
-   * An inbox delivery is a turn like any other — capped, written to the run
-   * ledger and kept in the handoff record — that its sender does not wait on.
+   * A turn for the messages waiting for a session — capped, written to the run
+   * ledger and kept in the handoff record like any other — that nobody waits on.
    * Resolves once the turn reaches the engine; a refusal before that (spend cap,
-   * session stopped) rejects, and the message stays unread. A failure after it
-   * belongs to the turn and is recorded with it. `replyTo`: see `_sendTurn`.
+   * session stopped) rejects, and the messages keep waiting. A failure after it
+   * belongs to the turn and is recorded with it.
    */
-  private _deliverInboxTurn(name: string, text: string, replyTo?: string): Promise<void> {
+  private _deliverInboxTurn(name: string, text: string): Promise<void> {
     return new Promise((resolve, reject) => {
       let dispatched = false;
-      this._sendOrOrchestrate(
-        name,
-        text,
-        {},
-        () => {
-          dispatched = true;
-          resolve();
-        },
-        replyTo,
-      ).then(
+      this._sendOrOrchestrate(name, text, {}, () => {
+        dispatched = true;
+        resolve();
+      }).then(
         () => resolve(),
         (err: Error) => {
           if (!dispatched) reject(err);
-          else this.logger.warn(`[SessionManager] inbox turn on '${name}' failed: ${err.message}`);
+          else this.logger.warn(`[SessionManager] message turn on '${name}' failed: ${err.message}`);
         },
       );
     });
   }
 
+  /** The plain sessions of this manager (on the standing forum). */
+  private _plainSessions(): string[] {
+    return [...this.sessions.keys()].filter(
+      (n) => !this.sessions.get(n)?.config.ownerRunId && this._messaging.isMember(n),
+    );
+  }
+
   /**
-   * A message from one plain session to another (`*`: to every other plain session), posted on the
-   * session forum. `delivered`: a recipient got it now; `queued`: a recipient's copy waits unread.
+   * A message from one plain session to another — a session of this manager, or anyone else on the
+   * standing forum (a session of another clawo process, an agent in a terminal) — or with `*` to
+   * every other plain session here. `delivered`: a recipient got it now; `queued`: a recipient's copy waits.
    */
   async sessionSendTo(
     from: string,
@@ -7001,24 +7052,41 @@ export class SessionManager {
   ): Promise<{ delivered: boolean; queued: boolean }> {
     if (!this.sessions.has(from)) throw new Error(`Sender session '${from}' not found`);
     this._refuseRunSession(from);
-    if (to !== '*') {
-      if (!this.sessions.has(to)) throw new Error(`Target session '${to}' not found`);
-      this._refuseRunSession(to);
+    const sender = this._messaging.memberName(from);
+    if (!sender) throw new Error(`Session '${from}' is not on the standing forum`);
+    let recipients: string[];
+    if (to === '*') {
+      recipients = this._plainSessions()
+        .filter((n) => n !== from)
+        .map((n) => this._messaging.memberName(n)!)
+        .filter(Boolean);
+    } else {
+      if (to === from) throw new Error(`Session '${from}' cannot send a message to itself`);
+      if (this.sessions.has(to)) this._refuseRunSession(to);
+      const member = this._messaging.resolve(to);
+      if (!member || member === sender) throw new Error(`Target session '${to}' not found`);
+      recipients = [member];
     }
-    return this._inbox.sendTo(from, to, message, this._sessionLookup, summary, (name, err) => {
-      this.logger.error(`Broadcast delivery to '${name}' failed:`, err.message);
-    });
+    if (recipients.length === 0) return { delivered: false, queued: false };
+    const r = await this._messaging.sendAndDeliver({ from: sender, to: recipients, text: message, summary });
+    return { delivered: r.delivered.length > 0, queued: r.queued.length > 0 };
   }
 
   /** The messages sent to a session, unread only by default. Writes nothing. */
   sessionInbox(name: string, unreadOnly = true): InboxMessage[] {
-    return this._inbox.inbox(name, unreadOnly);
+    return this._messaging.inbox(name, unreadOnly);
   }
 
-  /** Hand a session its unread messages in one turn; a run's session has none. */
+  /** Hand a session its waiting messages now; a run's session has none. */
   async sessionDeliverInbox(name: string): Promise<number> {
+    if (!this.sessions.has(name)) throw new Error(`Session '${name}' not found`);
     if (this.sessions.get(name)?.config.ownerRunId) return 0;
-    return this._inbox.deliverInbox(name, this._sessionLookup);
+    return this._messaging.deliverNow(name);
+  }
+
+  /** The messaging of this manager: the standing forum and its deliveries. */
+  get messaging(): Messaging {
+    return this._messaging;
   }
 
   // ─── Ultraplan ────────────────────────────────────────────────────────

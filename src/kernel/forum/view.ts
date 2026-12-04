@@ -20,6 +20,7 @@ import {
   type ForumView,
 } from './store.js';
 import {
+  FULL_DELIVERY_VIAS,
   isReservedForumName,
   MENTION_PUSH_TAGS,
   type ForumAuthority,
@@ -82,10 +83,7 @@ export function seenBy(as: string, posts: ForumPost[], events: ForumEvent[]): Se
   const epoch = epochStart(events, as);
   for (const p of posts) if (p.from === as || (epoch && p.ts <= epoch)) seen.add(p.id);
   for (const e of events) {
-    if (
-      e.who === as &&
-      (e.type === 'read' || (e.type === 'delivered' && (e.via === 'push' || e.via === 'cli' || e.via === 'turn')))
-    ) {
+    if (e.who === as && (e.type === 'read' || (e.type === 'delivered' && FULL_DELIVERY_VIAS.has(e.via)))) {
       seen.add(e.id);
     }
   }

@@ -211,7 +211,7 @@ export class BlockRelay {
  * in, or a block they act with, inside text someone else wrote: `forum-post`,
  * `new-forum-post`, `cross-session-message`, `swarm-board`/`swarm-…` and
  * `clawo-…`. Padding that shows as nothing on screen counts
- * (`</​forum-post>` is indistinguishable from the real thing to a reader,
+ * (`</\u200Bforum-post>` is indistinguishable from the real thing to a reader,
  * and a model reads like a reader). Only the bracket is escaped, and only where
  * such a tag starts: these texts routinely carry code, and escaping every `<`
  * would mangle `if (a < b)`.

@@ -1011,17 +1011,45 @@ export interface ForumView {
   events: ForumEvent[];
 }
 
+/** Parsed files by path, kept while their size and mtime stay the same: a long-lived forum is read often. */
+const parsed = new Map<string, { size: number; mtimeMs: number; value: unknown }>();
+const MAX_PARSED = 64;
+
+function cachedRead<T>(file: string, st: fs.Stats | undefined, read: (f: string) => T): T {
+  if (!st) return read(file);
+  const hit = parsed.get(file);
+  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.value as T;
+  const value = read(file);
+  parsed.delete(file);
+  parsed.set(file, { size: st.size, mtimeMs: st.mtimeMs, value });
+  if (parsed.size > MAX_PARSED) parsed.delete(parsed.keys().next().value!);
+  return value;
+}
+
+function statOf(file: string): fs.Stats | undefined {
+  try {
+    return fs.statSync(file);
+  } catch {
+    return undefined;
+  }
+}
+
 export function viewOf(id: string): ForumView {
   // The spool is the live copy; the durable one can trail it by a second, and is all there is once it retires.
   const { spool, store } = forumLocation(id);
-  const pick = (name: string) => {
+  const pick = (name: string): [string, fs.Stats | undefined] => {
     const s = path.join(spool, name);
     const d = path.join(store, name);
-    const sLen = fs.existsSync(s) ? fs.statSync(s).size : -1;
-    const dLen = fs.existsSync(d) ? fs.statSync(d).size : -1;
-    return sLen >= dLen ? s : d;
+    const sSt = statOf(s);
+    const dSt = statOf(d);
+    return (sSt?.size ?? -1) >= (dSt?.size ?? -1) ? [s, sSt] : [d, dSt];
   };
-  return { posts: withVouchedPosts(id, readPosts(pick(POSTS))), events: readJsonl<ForumEvent>(pick(EVENTS)) };
+  const [postsFile, postsSt] = pick(POSTS);
+  const [eventsFile, eventsSt] = pick(EVENTS);
+  // Copies: a caller may sort or filter what it gets.
+  const posts = cachedRead(postsFile, postsSt, readPosts);
+  const events = cachedRead(eventsFile, eventsSt, (f) => readJsonl<ForumEvent>(f));
+  return { posts: withVouchedPosts(id, [...posts]), events: [...events] };
 }
 
 /**

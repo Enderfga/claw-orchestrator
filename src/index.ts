@@ -79,7 +79,8 @@ export { sanitizeCwd, validateRegex, validateName } from './validation.js';
 export type { SafeRegex } from './validation.js';
 export { type Logger, createConsoleLogger, nullLogger } from './logger.js';
 export { CircuitBreaker } from './circuit-breaker.js';
-export { InboxManager, type SessionLookup } from './inbox-manager.js';
+export { InboxManager, type SessionLookup } from './messaging/inbox-compat.js';
+export { Messaging, type MessageView, type MemberView } from './messaging/index.js';
 export type { ISession } from './types.js';
 export * from './types.js';
 

@@ -1,0 +1,144 @@
+/**
+ * The standing forum: one per user on a machine (`fm-agents`), the record and
+ * transport of every message between agents that are not in one run — clawo's
+ * plain sessions in any clawo process, interactive agents in terminal panes,
+ * remote agents through an A2A door. A message is a post the runtime wrote,
+ * addressed by name (`direct`) and visible to its sender and recipients only.
+ */
+
+import { createForum, forumRuntimeAppend, isStandaloneForumId } from '../kernel/forum.js';
+import { escapeAttr, fenceAgentText } from '../kernel/forum/grammar.js';
+import { authorLabel } from '../kernel/forum/render.js';
+import type { ForumPost } from '../kernel/forum/types.js';
+import { MAX_BODY_CHARS } from '../kernel/forum/types.js';
+import type { MessageKind, MessageView } from './types.js';
+
+/** The standing forum's id; `CLAWO_STANDING_FORUM` names another (tests, a second machine-wide group). */
+export function standingForumId(): string {
+  const id = process.env.CLAWO_STANDING_FORUM;
+  return id && isStandaloneForumId(id) ? id : 'fm-agents';
+}
+
+const made = new Set<string>();
+
+/** Make the standing forum if it is not there; once per process. */
+export function ensureStandingForum(id = standingForumId()): string {
+  if (!made.has(id)) {
+    createForum(id, { config: { push: 'none' }, looseNames: true });
+    made.add(id);
+  }
+  return id;
+}
+
+/** Forget what this process made (tests that move the forum's home). */
+export function resetStandingForum(): void {
+  made.clear();
+}
+
+function firstLine(text: string): string {
+  return (
+    text
+      .split('\n')
+      .map((l) => l.trim())
+      .find(Boolean) ?? ''
+  );
+}
+
+export interface MessageInput {
+  from: string;
+  to: string[];
+  text: string;
+  kind?: MessageKind;
+  summary?: string;
+  re?: string[];
+}
+
+/** Post a message on the forum for the runtime; the post, vouched, in the store before this returns. */
+export function postMessage(forumId: string, input: MessageInput): ForumPost {
+  ensureStandingForum(forumId);
+  const kind = input.kind ?? 'message';
+  const to = [...new Set(input.to)].filter((n) => n && n !== input.from);
+  if (to.length === 0) throw new Error('A message needs a recipient other than its sender');
+  const text = input.text;
+  if (!text.trim()) throw new Error('A message needs text');
+  const label = to.length > 3 ? `${to.slice(0, 3).join(', ')} +${to.length - 3}` : to.join(', ');
+  const head = kind === 'reply' ? 'RE' : kind === 'notice' ? 'INFO' : 'MSG';
+  // A message too long for a post body, or with trailing space the body drops, keeps its text in `data`.
+  const kept = text.length > MAX_BODY_CHARS || text.trimEnd() !== text;
+  return forumRuntimeAppend(forumId, {
+    from: input.from,
+    title: `${head} @${label}: ${input.summary?.trim() || firstLine(text)}`,
+    body: text,
+    direct: to,
+    // A name in the text is not a recipient.
+    mentions: false,
+    visibility: 'to',
+    ...(input.re?.length ? { re: input.re } : {}),
+    data: {
+      kind,
+      ...(input.summary !== undefined ? { summary: input.summary } : {}),
+      ...(kept ? { text } : {}),
+    },
+  }).post;
+}
+
+/** What kind of message a post is (an older post with no kind is a message). */
+export function kindOf(p: ForumPost): MessageKind {
+  const k = p.data?.kind;
+  return k === 'reply' || k === 'notice' ? k : 'message';
+}
+
+/** A message's text as its sender wrote it. */
+export function textOf(p: ForumPost): string {
+  const data = p.data ?? {};
+  if (typeof data.text === 'string') return data.text;
+  return kindOf(p) === 'reply' && !p.body ? p.title : p.body;
+}
+
+export function viewOfMessage(p: ForumPost, read: boolean): MessageView {
+  const summary = p.data?.summary;
+  return {
+    id: p.id,
+    from: p.from,
+    to: p.direct ?? p.to,
+    text: textOf(p),
+    ...(typeof summary === 'string' ? { summary } : {}),
+    kind: kindOf(p),
+    re: p.re,
+    timestamp: p.ts,
+    read,
+  };
+}
+
+/** The line under what a member is handed, saying how it answers. */
+export function answerHint(ids: string[], by: 'block' | 'cli'): string {
+  const id = ids[ids.length - 1] ?? 'pNNNNN';
+  if (by === 'cli') {
+    return `To answer, run: clawo msg reply ${id} "your answer". To write to anyone: clawo msg send <name> "text" (clawo msg who lists who is here).`;
+  }
+  return `To answer, write <new-forum-post re="${id}">your answer</new-forum-post> in your reply; it goes back to the sender. To write to someone else: <new-forum-post to="name">text</new-forum-post>.`;
+}
+
+/**
+ * Messages as a member is handed them: each in its own envelope with who sent
+ * it, then one line on how to answer. A block or envelope a sender wrote is
+ * shown, not acted on (fenced), and a sender's name is never one it chose for
+ * itself: it is the name the runtime posted under.
+ */
+export function renderMessages(forumId: string, posts: ForumPost[], by: 'block' | 'cli'): string {
+  const parts = posts.map((p) => {
+    const summary = p.data?.summary;
+    const attrs = [
+      `from="${escapeAttr(authorLabel(forumId, p))}"`,
+      `id="${escapeAttr(p.id)}"`,
+      ...(typeof summary === 'string' && summary ? [`summary="${escapeAttr(summary)}"`] : []),
+      ...(p.re.length ? [`re="${escapeAttr(p.re.join(' '))}"`] : []),
+      ...(kindOf(p) !== 'message' ? [`kind="${kindOf(p)}"`] : []),
+    ];
+    return `<cross-session-message ${attrs.join(' ')}>\n${fenceAgentText(textOf(p))}\n</cross-session-message>`;
+  });
+  return `${parts.join('\n\n')}\n${answerHint(
+    posts.map((p) => p.id),
+    by,
+  )}`;
+}

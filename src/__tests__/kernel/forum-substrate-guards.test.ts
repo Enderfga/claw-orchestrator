@@ -26,8 +26,8 @@ process.env.CLAWO_WF_DIR = path.join(ROOT, 'wf');
 process.env.CLAWO_FORUM_SPOOL_ROOT = path.join(ROOT, 'spool');
 
 const forum = await import('../../kernel/forum.js');
-const { InboxManager } = await import('../../inbox-manager.js');
-type SessionLookup = import('../../inbox-manager.js').SessionLookup;
+const { InboxManager } = await import('../../messaging/inbox-compat.js');
+type SessionLookup = import('../../messaging/inbox-compat.js').SessionLookup;
 const { atomicWriteJson, runDir } = await import('../../kernel/store.js');
 const { MAX_BODY_CHARS } = await import('../../kernel/forum/types.js');
 
@@ -199,7 +199,8 @@ describe('a post routed while another member’s delivery is awaited', () => {
     holds.set('a', held.wait);
     const sending = im.sendTo('c', '*', 'hello, everyone', lookup);
     await waitFor(() => turns.a.length === 1);
-    expect(await im.deliverInbox('b', lookup)).toBe(1);
+    // b's own delivery may have handed it over already: a flush meanwhile hands over what is left, never it again.
+    expect(await im.deliverInbox('b', lookup)).toBeLessThanOrEqual(1);
     held.open();
     await sending;
     expect(turns.b).toHaveLength(1);

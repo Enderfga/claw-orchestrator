@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { InboxManager, type SessionLookup } from '../inbox-manager.js';
+import { InboxManager, type SessionLookup } from '../messaging/inbox-compat.js';
 import type { ISession } from '../types.js';
 
 function fakeSession(opts: { busy?: boolean; ready?: boolean; throwOnSend?: boolean } = {}) {
@@ -77,7 +77,9 @@ describe('InboxManager', () => {
       },
     };
     expect(await im.sendTo('a', 'b', 'x', lookup)).toEqual({ delivered: false, queued: true });
-    expect(seen).toEqual(['b']);
+    // Asked of b only; a declined attempt hands nothing over, so it may be asked again.
+    expect(new Set(seen)).toEqual(new Set(['b']));
+    expect(im.inbox('b').map((m) => m.text)).toEqual(['x']);
   });
 
   it('delivers immediately to an idle, ready session', async () => {

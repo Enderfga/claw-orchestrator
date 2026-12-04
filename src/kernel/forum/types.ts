@@ -101,14 +101,32 @@ export interface ForumPost {
  * digest. `brief`: listed in the brief the agent read when it joined (the title,
  * as a digest gives it). `cli`: shown in full at the top of the agent's next
  * forum command, for an engine that takes nothing mid-turn. `turn`: handed to it
- * as (part of) a turn prompt.
+ * as (part of) a turn prompt. `socket`: written to an interactive Claude Code's
+ * own message socket. `hook`: handed over by the agent's engine hook (before a
+ * model call, after a tool call, or as its turn ends). `keyboard`: typed into an
+ * interactive agent's empty input box.
  */
-export type ForumDeliveryVia = 'push' | 'digest' | 'brief' | 'cli' | 'turn';
+export type ForumDeliveryVia = 'push' | 'digest' | 'brief' | 'cli' | 'turn' | 'socket' | 'hook' | 'keyboard';
+
+/** How a post reached a member in full, as opposed to listed by title (`digest`, `brief`). */
+export const FULL_DELIVERY_VIAS: ReadonlySet<ForumDeliveryVia> = new Set([
+  'push',
+  'cli',
+  'turn',
+  'socket',
+  'hook',
+  'keyboard',
+]);
 
 export type ForumEvent =
   | { ts: string; type: 'read'; who: string; id: string }
   | { ts: string; type: 'list'; who: string }
-  | { ts: string; type: 'delivered'; who: string; id: string; via: ForumDeliveryVia }
+  /** `turn`: the turn it was handed over with, settled by a `settled` event when that turn ends. */
+  | { ts: string; type: 'delivered'; who: string; id: string; via: ForumDeliveryVia; turn?: string }
+  /** The turn `turn` of `who` ended (`ok`: without an error); what it was handed over with is settled. */
+  | { ts: string; type: 'settled'; who: string; turn: string; ok: boolean }
+  /** A post for `who` that was not handed over in time; its sender was told. */
+  | { ts: string; type: 'expired'; who: string; id: string }
   /**
    * `cwd`: the directory the agent works in, where its score is read. `push` and
    * `canRead`: the member's own push rule and whether it reads the forum, when
