@@ -25,8 +25,12 @@ import { recordRuntimeEvents, viewOf } from '../kernel/forum/store.js';
 import type { ForumPost } from '../kernel/forum/types.js';
 import { isReservedForumName } from '../kernel/forum/types.js';
 import { isVouched } from '../kernel/forum/view.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { forumLocation } from '../kernel/forum/store.js';
+import { TtyEndpoint } from './adapters/tty.js';
 import { Deliverer } from './deliverer.js';
-import { clearPending, memberKey, paneKey, pendingMarkerPath } from './markers.js';
+import { clearPending, isBusyMarked, memberKey, paneKey, pendingMarkerPath } from './markers.js';
 import { WakePolicy } from './policy.js';
 import {
   ensureStandingForum,
@@ -45,6 +49,9 @@ export { standingForumId } from './standing.js';
 
 /** Default time a message waits to be handed over before it expires. */
 export const DEFAULT_EXPIRE_MS = 6 * 3600_000;
+/** How often the delivery lease is kept fresh, and how old it is when nobody holds it. */
+const LEASE_BEAT_MS = 5_000;
+const LEASE_STALE_MS = 15_000;
 
 /** What the session manager does for messaging. */
 export interface SessionHost {
@@ -154,6 +161,10 @@ export class Messaging {
   private readonly inFlight = new Map<string, Set<string>>();
   private host?: SessionHost;
   private closed = false;
+  /** Terminal agents this process delivers to while it holds the forum's delivery lease, by name: their agent pid. */
+  private readonly ttyRegistered = new Map<string, number>();
+  private leaseTimer?: NodeJS.Timeout;
+  private holdsLease = false;
 
   constructor(opts: MessagingOptions = {}) {
     this.forumId = opts.forumId ?? standingForumId();
@@ -241,8 +252,112 @@ export class Messaging {
 
   close(): void {
     for (const s of [...this.memberOf.keys()]) this.leave(s);
+    this.stopTtyDelivery();
     this.deliverer.stop();
     this.closed = true;
+  }
+
+  // ─── Terminal agents ────────────────────────────────────────────────────
+
+  /**
+   * Deliver to the forum's interactive agents in terminals from this process, while it holds the
+   * forum's delivery lease (one process at a time; `clawo serve`, an MCP server, or a `clawo msg
+   * deliver` started when no clawo process ran). The lease is a file with the holder's pid, kept
+   * fresh every few seconds; one whose holder is gone, or that went stale, is taken over.
+   */
+  startTtyDelivery(): void {
+    if (this.leaseTimer || this.closed) return;
+    const beat = (): void => {
+      try {
+        this.holdsLease = this.takeLease();
+        if (this.holdsLease) this.syncTtyMembers();
+        else this.dropTtyMembers();
+      } catch (err) {
+        this.logger?.warn(`[messaging] terminal delivery: ${(err as Error).message}`);
+      }
+    };
+    beat();
+    this.leaseTimer = setInterval(beat, LEASE_BEAT_MS);
+    this.leaseTimer.unref();
+  }
+
+  /** Whether this process delivers to terminal agents now. */
+  get deliversToTerminals(): boolean {
+    return this.holdsLease;
+  }
+
+  stopTtyDelivery(): void {
+    if (this.leaseTimer) clearInterval(this.leaseTimer);
+    this.leaseTimer = undefined;
+    this.dropTtyMembers();
+    if (this.holdsLease) {
+      try {
+        const f = this.leasePath();
+        if (Number(fs.readFileSync(f, 'utf8').trim()) === process.pid) fs.unlinkSync(f);
+      } catch {
+        // Taken over or gone.
+      }
+    }
+    this.holdsLease = false;
+  }
+
+  private leasePath(): string {
+    return path.join(forumLocation(this.forumId).store, 'deliverer.lease');
+  }
+
+  /** Hold the lease: keep ours fresh, or take one nobody holds. */
+  private takeLease(): boolean {
+    ensureStandingForum(this.forumId);
+    const file = this.leasePath();
+    try {
+      const st = fs.statSync(file);
+      const pid = Number(fs.readFileSync(file, 'utf8').trim());
+      if (pid === process.pid) {
+        const now = new Date();
+        fs.utimesSync(file, now, now);
+        return true;
+      }
+      if (pidAlive(pid) && Date.now() - st.mtimeMs < LEASE_STALE_MS) return false;
+    } catch {
+      // None yet.
+    }
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, String(process.pid), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    // Two takers at once: the one whose write landed last holds it.
+    return Number(fs.readFileSync(file, 'utf8').trim()) === process.pid;
+  }
+
+  /** An endpoint for every terminal agent on record (a new one when its agent restarted); those gone, pruned once nothing waits for them. */
+  private syncTtyMembers(): void {
+    const members = readMembers(this.forumId);
+    for (const m of Object.values(members)) {
+      if (m.kind !== 'tty' || !m.tty) continue;
+      if (!pidAlive(m.tty.agentPid) && pendingFor(this.forumId, m.name).pending.length === 0) {
+        removeMember(this.forumId, m.name);
+        continue;
+      }
+      if (this.ttyRegistered.get(m.name) === m.tty.agentPid) continue;
+      this.deliverer.add(m.name, new TtyEndpoint(this.forumId, m));
+      this.ttyRegistered.set(m.name, m.tty.agentPid);
+    }
+    for (const name of [...this.ttyRegistered.keys()]) {
+      if (members[name]?.kind === 'tty') continue;
+      this.deliverer.remove(name);
+      this.ttyRegistered.delete(name);
+    }
+  }
+
+  private dropTtyMembers(): void {
+    for (const name of this.ttyRegistered.keys()) this.deliverer.remove(name);
+    this.ttyRegistered.clear();
+  }
+
+  /** Hand terminal agents what waits for them now, from this process (a `clawo msg` with no clawo running). */
+  async deliverToTerminals(names?: string[]): Promise<void> {
+    this.syncTtyMembers();
+    const which = names ?? [...this.ttyRegistered.keys()];
+    await Promise.all(which.filter((n) => this.ttyRegistered.has(n)).map((n) => this.deliverer.pump(n)));
   }
 
   // ─── Turns ──────────────────────────────────────────────────────────────
@@ -538,7 +653,9 @@ export class Messaging {
       let state: MemberState = 'absent';
       if (local && this.host && session) state = this.host.state(session);
       else if (m.kind === 'session') state = m.host && pidAlive(m.host.pid) ? 'idle' : 'absent';
-      else if (m.kind === 'tty') state = m.tty && pidAlive(m.tty.agentPid) ? 'idle' : 'absent';
+      else if (m.kind === 'tty')
+        state =
+          !m.tty || !pidAlive(m.tty.agentPid) ? 'absent' : isBusyMarked(this.forumId, m.tty.pane) ? 'busy' : 'idle';
       else state = 'idle';
       return {
         name: m.name,

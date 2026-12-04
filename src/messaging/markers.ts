@@ -15,12 +15,24 @@ export function memberKey(member: string): string {
   return `m-${encodeURIComponent(member)}`;
 }
 
+/** The key of a pane in marker file names: `%3522` → `pane-3522`. */
 export function paneKey(pane: string): string {
-  return `pane-${pane.replace(/^%/, '')}`;
+  const m = /^%?(\d+)$/.exec(pane);
+  if (!m) throw new Error(`Not a tmux pane id: ${JSON.stringify(pane)}`);
+  return `pane-${m[1]}`;
 }
 
+function checkedKey(key: string): string {
+  // eslint-disable-next-line no-control-regex
+  if (!key || key === '.' || key === '..' || /[/\\\u0000]/.test(key)) {
+    throw new Error(`Not a pending-marker key: ${JSON.stringify(key)}`);
+  }
+  return key;
+}
+
+/** `<forum store>/pending/<key>`: messages may wait for the member with this key. */
 export function pendingMarkerPath(forumId: string, key: string): string {
-  return path.join(forumLocation(forumId).store, 'pending', key);
+  return path.join(forumLocation(forumId).store, 'pending', checkedKey(key));
 }
 
 export function busyMarkerPath(forumId: string, pane: string): string {
@@ -65,8 +77,11 @@ export function clearBusy(forumId: string, pane: string): void {
   remove(busyMarkerPath(forumId, pane));
 }
 
+/** A busy marker older than this was left by a turn that never ended, and is ignored. */
+export const BUSY_MAX_AGE_MS = 30 * 60_000;
+
 /** Whether a pane's agent is in a turn, by its marker (older than `maxAgeMs`: a hook that never ran Stop). */
-export function isBusyMarked(forumId: string, pane: string, maxAgeMs = 30 * 60_000): boolean {
+export function isBusyMarked(forumId: string, pane: string, maxAgeMs = BUSY_MAX_AGE_MS): boolean {
   try {
     return Date.now() - fs.statSync(busyMarkerPath(forumId, pane)).mtimeMs < maxAgeMs;
   } catch {

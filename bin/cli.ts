@@ -1812,4 +1812,196 @@ program
     }
   });
 
+// ─── Messages between agents (the standing forum) ────────────────────────────
+
+const msg = program
+  .command('msg')
+  .description(
+    'Messages between agents on the standing forum: run by an agent — a clawo session, or Claude Code, Codex or Antigravity in a tmux pane',
+  );
+
+async function msgCaller() {
+  const { resolveCaller } = await import('../src/messaging/cli.js');
+  const caller = await resolveCaller();
+  if (!caller) {
+    fail(
+      'clawo msg is run by an agent: a clawo session, or Claude Code, Codex or Antigravity in a tmux pane. From an orchestrator, use session_send_to or team_send.',
+    );
+  }
+  // What waits for a terminal agent is shown first, once: its pull, whatever else reaches it.
+  const waiting = await caller!.takeWaiting();
+  if (waiting) process.stdout.write(`${waiting}\n\n`);
+  return caller!;
+}
+
+async function messageText(parts: string[]): Promise<string> {
+  if (parts.length === 1 && parts[0] === '-') {
+    const chunks: Buffer[] = [];
+    for await (const c of process.stdin) chunks.push(c as Buffer);
+    return Buffer.concat(chunks).toString('utf8');
+  }
+  return parts.join(' ');
+}
+
+msg
+  .command('send')
+  .description(
+    'Send a message: the last argument is the text ("-" reads it from stdin), the ones before it who it is for',
+  )
+  .argument('<to-and-text...>', 'recipients, then the text')
+  .option('--summary <text>', 'A one-line summary')
+  .option('--re <ids...>', 'The messages this answers (pNNNNN)')
+  .option('--json', 'JSON output')
+  .action(async (args: string[], opts) => {
+    if (args.length < 2) return usage('clawo msg send <name...> <text>');
+    const text = await messageText(args.slice(-1));
+    if (!text.trim()) return usage('the message is empty');
+    const caller = await msgCaller();
+    try {
+      const r = await caller.send({ to: args.slice(0, -1), text, summary: opts.summary, re: opts.re });
+      if (opts.json) return console.log(JSON.stringify(r));
+      console.log(
+        `sent ${r.id}${r.delivered.length ? `; handed to ${r.delivered.join(', ')}` : ''}${r.queued.length ? `; waits for ${r.queued.join(', ')} (handed over as soon as they can take it)` : ''}`,
+      );
+    } catch (err) {
+      fail((err as Error).message);
+    }
+  });
+
+msg
+  .command('reply')
+  .description('Answer a message you received')
+  .argument('<id>', 'The message (pNNNNN)')
+  .argument('<text...>', 'The answer ("-" reads it from stdin)')
+  .option('--json', 'JSON output')
+  .action(async (id: string, parts: string[], opts) => {
+    const text = await messageText(parts);
+    if (!text.trim()) return usage('the answer is empty');
+    const caller = await msgCaller();
+    try {
+      const r = await caller.reply(id, text);
+      if (opts.json) return console.log(JSON.stringify(r));
+      console.log(`sent ${r.id}${r.queued.length ? `; waits for ${r.queued.join(', ')}` : ''}`);
+    } catch (err) {
+      fail((err as Error).message);
+    }
+  });
+
+msg
+  .command('inbox')
+  .description('The messages sent to you: those not handed to you yet, or --all')
+  .option('--all', 'Every message, handed or not')
+  .option('--json', 'JSON output')
+  .action(async (opts) => {
+    const caller = await msgCaller();
+    const list = await caller.inbox(!!opts.all);
+    if (opts.json) return console.log(JSON.stringify(list, null, 2));
+    if (!list.length) return console.log(opts.all ? 'No messages.' : 'Nothing new.');
+    for (const m of list) {
+      console.log(
+        `${m.id} ${m.from}${m.kind !== 'message' ? ` (${m.kind})` : ''}: ${m.summary ?? m.text.split('\n')[0].slice(0, 100)}`,
+      );
+    }
+  });
+
+msg
+  .command('read')
+  .description('One message in full')
+  .argument('<id>', 'The message (pNNNNN)')
+  .option('--json', 'JSON output')
+  .action(async (id: string, opts) => {
+    const caller = await msgCaller();
+    try {
+      const m = await caller.read(id);
+      if (opts.json) return console.log(JSON.stringify(m, null, 2));
+      const { formatMessage } = await import('../src/messaging/cli.js');
+      console.log(formatMessage(m));
+    } catch (err) {
+      fail((err as Error).message);
+    }
+  });
+
+msg
+  .command('who')
+  .description('Who is on the standing forum: kind, engine or agent, idle or busy, messages waiting')
+  .option('--json', 'JSON output')
+  .action(async (opts) => {
+    const caller = await msgCaller();
+    const members = await caller.who();
+    if (opts.json) return console.log(JSON.stringify({ you: caller.name, members }, null, 2));
+    console.log(`You are ${caller.name}.`);
+    for (const m of members.filter((x) => x.state !== 'absent' || x.pending > 0)) {
+      const what =
+        m.kind === 'tty'
+          ? `${m.agent ?? 'agent'} in ${m.where ?? 'a terminal'}`
+          : m.kind === 'remote'
+            ? 'remote agent'
+            : `${m.engine ?? 'session'}${m.local ? '' : ''}`;
+      console.log(`- ${m.name}: ${what}, ${m.state}${m.pending ? `, ${m.pending} waiting` : ''}`);
+    }
+  });
+
+msg
+  .command('deliver')
+  .description(
+    'Deliver to terminal agents until nothing has waited for them for a while (started by clawo msg when no clawo process does)',
+  )
+  .option('--idle <seconds>', 'Stop after this long with nothing waiting', '300')
+  .action(async (opts) => {
+    const { runDeliverer } = await import('../src/messaging/cli.js');
+    await runDeliverer({ idleMs: Number(opts.idle) * 1000 });
+  });
+
+program
+  .command('hook')
+  .description("clawo's engine hook (run by the clawo-hook shim; the engine's payload on stdin)")
+  .argument('<engine>', 'agy | codex')
+  .argument('<event>', 'pre | stop (agy); prompt | post | stop (codex)')
+  .action(async (engine: string, event: string) => {
+    const { hookCommand } = await import('../src/messaging/cli.js');
+    const chunks: Buffer[] = [];
+    for await (const c of process.stdin) chunks.push(c as Buffer);
+    const out =
+      (engine === 'agy' || engine === 'codex') && ['pre', 'stop', 'prompt', 'post'].includes(event)
+        ? await hookCommand(engine, event as 'pre' | 'stop' | 'prompt' | 'post', Buffer.concat(chunks).toString('utf8'))
+        : '{}';
+    process.stdout.write(`${out}\n`);
+  });
+
+program
+  .command('hooks')
+  .description("Install clawo's engine hooks for agy and Codex, so agents get messages without anything typed")
+  .argument('<action>', 'install | uninstall | status')
+  .action(async (action: string) => {
+    const hooks = await import('../src/messaging/hooks.js');
+    try {
+      if (action === 'install') {
+        const r = await hooks.installHooks();
+        console.log(`shim: ${r.shim}`);
+        console.log(`agy: ${r.agy} (PreInvocation, Stop)`);
+        console.log(
+          `codex: ${r.codex} (UserPromptSubmit, PostToolUse, Stop)${r.trusted.length ? `; trusted: ${r.trusted.join(', ')}` : ''}`,
+        );
+        console.log(`the files as they were: ${r.backup}`);
+        console.log('An agy or Codex already running takes the hooks when it starts again.');
+        return;
+      }
+      if (action === 'uninstall') {
+        const r = hooks.uninstallHooks();
+        return console.log(`removed clawo's hooks; the files as they were: ${r.backup}`);
+      }
+      if (action === 'status') {
+        const st = hooks.hooksStatus();
+        console.log(
+          `shim: ${st.shim ? 'installed' : 'missing'}${st.idleMs !== undefined ? ` (${st.idleMs.toFixed(1)} ms with nothing to do)` : ''}`,
+        );
+        console.log(`agy: ${st.agy ? 'registered' : 'not registered'}`);
+        return console.log(`codex: ${st.codex ? 'registered' : 'not registered'}`);
+      }
+      return usage('clawo hooks install | uninstall | status');
+    } catch (err) {
+      fail((err as Error).message);
+    }
+  });
+
 program.parseAsync().catch((e: unknown) => fail(e instanceof Error ? e.message : e));

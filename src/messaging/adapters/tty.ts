@@ -19,7 +19,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { MemberRecord } from '../../kernel/forum/members.js';
-import { forumLocation } from '../../kernel/forum/store.js';
 import {
   agentOf,
   boxState,
@@ -36,76 +35,20 @@ import {
 import type { Batch, DeliverOutcome, Endpoint, MemberState } from '../types.js';
 import { writeCcSocket } from './cc-socket.js';
 
-// ─── Markers ────────────────────────────────────────────────────────────────
+// ─── Markers (markers.ts) ───────────────────────────────────────────────────
 
-/** A busy marker older than this was left by a turn that never ended, and is ignored. */
-export const BUSY_MAX_AGE_MS = 30 * 60_000;
-
-/** The key of a pane in marker file names: `%3522` → `pane-3522`. */
-export function paneKey(pane: string): string {
-  const m = /^%?(\d+)$/.exec(pane);
-  if (!m) throw new Error(`Not a tmux pane id: ${JSON.stringify(pane)}`);
-  return `pane-${m[1]}`;
-}
-
-/**
- * The file that says the agent in `pane` is in a turn: `<forum store>/busy/pane-<id>`.
- * The agent's engine hook creates it as a turn starts and removes it as the turn ends.
- */
-export function busyMarkerPath(forumId: string, pane: string): string {
-  return path.join(forumLocation(forumId).store, 'busy', paneKey(pane));
-}
-
-function touch(file: string): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, `${process.pid} ${new Date().toISOString()}\n`, { mode: 0o600 });
-}
-
-function remove(file: string): void {
-  fs.rmSync(file, { force: true });
-}
-
-export function markBusy(forumId: string, pane: string): void {
-  touch(busyMarkerPath(forumId, pane));
-}
-
-export function clearBusy(forumId: string, pane: string): void {
-  remove(busyMarkerPath(forumId, pane));
-}
-
-/** The pane's busy marker exists and was written within `maxAgeMs`. */
-export function isBusyMarked(forumId: string, pane: string, maxAgeMs = BUSY_MAX_AGE_MS): boolean {
-  try {
-    return Date.now() - fs.statSync(busyMarkerPath(forumId, pane)).mtimeMs < maxAgeMs;
-  } catch {
-    return false;
-  }
-}
-
-function pendingKey(key: string): string {
-  // eslint-disable-next-line no-control-regex
-  if (!key || key === '.' || key === '..' || /[/\\\u0000]/.test(key)) {
-    throw new Error(`Not a pending-marker key: ${JSON.stringify(key)}`);
-  }
-  return key;
-}
-
-/**
- * The file that says messages wait for a member: `<forum store>/pending/<key>`
- * (a terminal agent's key is its pane key, `pane-<id>`). Touched when a message
- * for the member is posted; its hook clears it after handing them over.
- */
-export function pendingMarkerPath(forumId: string, key: string): string {
-  return path.join(forumLocation(forumId).store, 'pending', pendingKey(key));
-}
-
-export function touchPending(forumId: string, key: string): void {
-  touch(pendingMarkerPath(forumId, key));
-}
-
-export function clearPending(forumId: string, key: string): void {
-  remove(pendingMarkerPath(forumId, key));
-}
+export {
+  BUSY_MAX_AGE_MS,
+  busyMarkerPath,
+  clearBusy,
+  clearPending,
+  isBusyMarked,
+  markBusy,
+  paneKey,
+  pendingMarkerPath,
+  touchPending,
+} from '../markers.js';
+import { BUSY_MAX_AGE_MS, isBusyMarked } from '../markers.js';
 
 // ─── Long messages ──────────────────────────────────────────────────────────
 

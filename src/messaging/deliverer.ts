@@ -204,6 +204,9 @@ export class Deliverer {
         out.turn,
       );
     }
-    if (out.via === 'turn' && wakers.length) this.policy.noteWake(name, [...new Set(wakers.map((p) => p.from))]);
+    // A wake of an idle member, however it went in (a turn of its own, its socket, its keyboard), counts.
+    if (wakers.length && (out.via === 'turn' || out.via === 'socket' || out.via === 'keyboard')) {
+      this.policy.noteWake(name, [...new Set(wakers.map((p) => p.from))]);
+    }
   }
 }

@@ -45,6 +45,7 @@ import { runReport } from './kernel/projections.js';
 import { GOAL_ENGINES, type RunState, type WorkflowSpec } from './kernel/types.js';
 import { AUTOLOOP_TIMEOUT_SCHEMA, validateAutoloopTimeoutConfig } from './autoloop/types.js';
 import type { ForumConfig } from './kernel/forum.js';
+import { MSG_TOOLS } from './messaging/tools.js';
 import { partialResults, type ToolUpdate } from './turn-stream.js';
 
 // ─── Standalone Export ───────────────────────────────────────────────────────
@@ -654,7 +655,7 @@ const plugin = {
     registerTool({
       name: 'team_send',
       description:
-        'Send a message to another active session, as session_send_to does, with the summary "team message from <name>": an idle session gets it as a new turn, a busy Claude Code or codex-app session in the turn in flight, any other waits in its inbox.',
+        'Send a message from a session to another member of the standing forum, as session_send_to does, with the summary "team message from <name>".',
       parameters: {
         type: 'object',
         properties: {
@@ -673,6 +674,45 @@ const plugin = {
         return { ok: true, ...result };
       },
     });
+
+    // ─── Tools: msg_send, msg_inbox, msg_who — as the agent that runs this server ─
+
+    for (const tool of MSG_TOOLS) {
+      registerTool({
+        name: tool.name,
+        description: `${tool.description} Acts as the agent that runs this MCP server: an interactive Claude Code, Codex or Antigravity agent in a tmux pane, or the clawo session whose engine started it. From an orchestrator, use session_send_to.`,
+        parameters: tool.inputSchema as never,
+        execute: async (_id, args) => {
+          const { resolveCaller } = await import('./messaging/cli.js');
+          const caller = await resolveCaller();
+          if (!caller) {
+            throw new Error(
+              `${tool.name} acts as the agent running clawo's MCP server, and none was found (an interactive agent in a tmux pane, or a clawo session); from an orchestrator, use session_send_to`,
+            );
+          }
+          // msg_inbox is the caller's pull: what waits for it is handed over here.
+          const waiting = tool.name === 'msg_inbox' ? await caller.takeWaiting() : '';
+          const extra = waiting ? { waitingForYou: waiting } : {};
+          const list = (v: unknown): string[] =>
+            Array.isArray(v) ? v.map(String) : typeof v === 'string' ? v.split(/[\s,]+/).filter(Boolean) : [];
+          if (tool.name === 'msg_send') {
+            const r = await caller.send({
+              to: list(args.to),
+              text: String(args.text ?? ''),
+              ...(typeof args.summary === 'string' ? { summary: args.summary } : {}),
+              ...(args.re !== undefined ? { re: list(args.re) } : {}),
+            });
+            return { ok: true, you: caller.name, ...r, ...extra };
+          }
+          if (tool.name === 'msg_inbox') {
+            if (typeof args.id === 'string' && args.id)
+              return { ok: true, message: await caller.read(args.id), ...extra };
+            return { ok: true, you: caller.name, messages: await caller.inbox(args.all === true), ...extra };
+          }
+          return { ok: true, you: caller.name, members: await caller.who(), ...extra };
+        },
+      });
+    }
 
     // ─── Tool: session_update_tools ───────────────────────────────────────
 
@@ -2140,7 +2180,7 @@ const plugin = {
     registerTool({
       name: 'session_send_to',
       description:
-        'Send a cross-session message from one session to another, recorded on the session forum. An idle target gets it as a new turn; a busy Claude Code or codex-app target gets it in the turn in flight; any other target keeps it in its inbox until session_deliver_inbox. The target can answer with a <new-forum-post> block in its reply, which comes back to the sender the same way (a busy sender gets it mid-turn, an idle one in its inbox). Use "*" to send to every other session. Sessions that a council, autoloop or workflow run started are refused: reach them with workflow_forum post on their run.',
+        'Send a message from a session to another member of the standing forum: a session of this or another clawo process, an interactive Claude Code, Codex or Antigravity agent in a terminal, or a remote agent. It is handed over as soon as the recipient can take it: mid-turn where its engine takes it (Claude Code, codex-app, OpenCode 2, agy and Codex with clawo hooks), as a turn of its own when it is idle, or with its next turn. The recipient answers with a <new-forum-post> block in its reply (or clawo msg reply), and the answer comes back the same way, waking an idle sender. Use "*" to send to every other session of this server. Sessions that a council, autoloop or workflow run started are refused: reach them with workflow_forum post on their run.',
       parameters: {
         type: 'object',
         properties: {

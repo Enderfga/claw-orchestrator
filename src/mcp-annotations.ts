@@ -31,6 +31,7 @@ export const TOOL_ANNOTATIONS: Record<string, ToolAnnotation> = {
   session_inbox: { readOnlyHint: true, idempotentHint: true },
   coding_agents_list: { readOnlyHint: true, idempotentHint: true },
   team_list: { readOnlyHint: true, idempotentHint: true },
+  msg_who: { readOnlyHint: true, idempotentHint: true },
   council_status: { readOnlyHint: true, idempotentHint: true },
   council_review: { readOnlyHint: true, idempotentHint: true },
   ultraplan_status: { readOnlyHint: true, idempotentHint: true },
@@ -72,6 +73,9 @@ export const TOOL_ANNOTATIONS: Record<string, ToolAnnotation> = {
   session_send: { openWorldHint: true },
   session_handoff: { openWorldHint: true },
   team_send: { openWorldHint: true },
+  msg_send: { openWorldHint: true },
+  // Hands the caller what waits for it, which counts as handed over.
+  msg_inbox: { idempotentHint: false },
   session_send_to: { openWorldHint: true },
   session_deliver_inbox: { openWorldHint: true },
   council_start: { openWorldHint: true },

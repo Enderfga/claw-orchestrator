@@ -1534,6 +1534,8 @@ export class SessionManager {
     this.logger = logger || createConsoleLogger('SessionManager');
     // The session forum of this manager, `fm-sessions-<pid>-<start>`: its id now, its files with the first message.
     this._messaging = new Messaging({ logger: this.logger });
+    // This process delivers to the agents in terminals while it holds the forum's delivery lease.
+    this._messaging.startTtyDelivery();
     this._workspaceLocks = new WorkspaceLocks({ logger: this.logger });
     this.pluginConfig = {
       // CLAUDE_BIN is what PersistentClaudeSession already honours when it gets no
