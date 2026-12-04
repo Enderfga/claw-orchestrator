@@ -145,17 +145,17 @@ engine, so one dropdown switches between Claude, Codex, Antigravity and Grok mod
 
 ## Engine compatibility
 
-| Engine      | CLI            | Tested version                                                                            |
-| ----------- | -------------- | ----------------------------------------------------------------------------------------- |
-| Claude Code | `claude`       | 2.1.336                                                                                   |
-| Codex       | `codex`        | 0.172.0                                                                                   |
-| Antigravity | `agy`          | 1.5.24                                                                                    |
-| Grok Build  | `grok`         | 1.0.97                                                                                    |
-| Cursor      | `cursor-agent` | 2026.12.01                                                                                |
-| OpenCode    | `opencode`     | 1.19.6, 2.4.2                                                                             |
-| ACP agent   | any            | Kimi Code 2.3.1, dsh 0.2.1-rc.2, Grok Build 1.0.97, Cursor 2026.12.01, Antigravity 1.5.24 |
-| Custom CLI  | any            | —                                                                                         |
-| A2A agent   | any            | A2A 1.0, JSON-RPC binding (`@a2a-js/sdk` 1.3.0 and its samples)                           |
+| Engine      | CLI            | Tested version                                                                             |
+| ----------- | -------------- | ------------------------------------------------------------------------------------------ |
+| Claude Code | `claude`       | 2.1.336                                                                                    |
+| Codex       | `codex`        | 0.174.0                                                                                    |
+| Antigravity | `agy`          | 1.5.24                                                                                     |
+| Grok Build  | `grok`         | 1.0.100                                                                                    |
+| Cursor      | `cursor-agent` | 2026.12.02                                                                                 |
+| OpenCode    | `opencode`     | 1.19.6, 2.4.4                                                                              |
+| ACP agent   | any            | Kimi Code 2.3.1, dsh 0.2.1-rc.2, Grok Build 1.0.100, Cursor 2026.12.02, Antigravity 1.5.24 |
+| Custom CLI  | any            | —                                                                                          |
+| A2A agent   | any            | A2A 1.0, JSON-RPC binding (`@a2a-js/sdk` 1.3.0 and its samples)                            |
 
 An agent that serves the Agent Client Protocol on stdio runs as
 [`engine: 'acp'`](./skills/references/multi-engine.md#acp-agents-engine-acp); any other coding CLI that runs as a

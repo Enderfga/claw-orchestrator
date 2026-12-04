@@ -221,9 +221,10 @@ continues under another account by its own session id. Accounts are listed in
 
 ### OpenAI Codex (`engine: 'codex'`)
 
-Wraps the `codex exec` subcommand. Each `send()` spawns a new process. Tested with `codex` CLI **0.172.0**.
+Wraps the `codex exec` subcommand. Each `send()` spawns a new process. Tested with `codex` CLI **0.174.0**.
 
 - Non-interactive execution via `codex exec --sandbox workspace-write --skip-git-repo-check --json`
+- No approval is ever asked: every `codex exec` run of clawo's (`exec`, `exec resume`, `exec fork`, `exec review`, `codex_resume`, `codex_review`) passes `-c approval_policy="never"`, and the sandbox mode is the boundary. Up to 0.172 `codex exec` forced that itself; from 0.174 it takes the user's configured approval policy and reviewer. Measured on 0.174.0: with `approval_policy = "on-request"` and `approvals_reviewer = "auto_review"` configured, a read-only run asked for escalation, was approved and wrote a file; with `never` it is refused in the sandbox and asks nothing
 - Real `usage` from the `turn.completed` JSON event (input, output, cached, reasoning tokens). **These are cumulative over the thread, not per turn**, so they replace the session totals rather than being added to them; subtracting consecutive values gives one turn's prompt
 - `contextPercent` is the per-turn prompt measured against **codex's own context limit** (`model_context_window`, read from the thread's rollout file), not the model's published window in the registry. Resuming a thread also seeds the token baseline from the rollout, so the first send does not count the whole thread history as one prompt. This is best-effort: an unreadable or `--ephemeral` thread falls back to the registry window
 - `item.completed` parsing distinguishes `reasoning` / `todo_list` (logged, not counted) from real tool items (`command_execution`, `file_change`, `mcp_tool_call`, `web_search`, which increment `toolCalls`; a non-zero `command_execution.exit_code` increments `toolErrors`)
@@ -296,7 +297,7 @@ await manager.startSession({
 
 ### OpenAI Codex App-Server (`engine: 'codex-app'`)
 
-Wraps `codex app-server --listen stdio:// --enable goals` as a long-running JSON-RPC subprocess. **Required for `/goal` long-horizon objective support** — Codex's exec subcommand has no goal surface. Goals are stable and on by default since 0.172; `--enable goals` stays for older builds. Tested with `codex` CLI **0.172.0**.
+Wraps `codex app-server --listen stdio:// --enable goals` as a long-running JSON-RPC subprocess. **Required for `/goal` long-horizon objective support** — Codex's exec subcommand has no goal surface. Goals are stable and on by default since 0.172; `--enable goals` stays for older builds. Tested with `codex` CLI **0.174.0**.
 
 - Long-running subprocess; one `codex app-server` per session
 - JSON-RPC 2.0 over stdio with v2 protocol method names (`initialize`, `thread/start`, `turn/start`, ...). `initialize` declares `capabilities.experimentalApi`, which plan mode, `thread/sample`, `thread/settings/update`, `thread/memoryMode/set` and the background-terminal RPCs need
@@ -765,7 +766,7 @@ await manager.startSession({
 Wraps xAI's **Grok Build** CLI. Each `send()` spawns `grok -p --output-format streaming-json` with
 the message on stdin, which prints one JSON object per line and exits: the reply as `text` pieces, a
 `usage` event per request, tool calls, and an `end` event with the rest. Tested with `grok`
-**1.0.97**. Since 2026-11-30 Grok Build is also the name of the former Cursor desktop app, and this CLI is
+**1.0.100**. Since 2026-11-30 Grok Build is also the name of the former Cursor desktop app, and this CLI is
 its terminal product.
 
 - **The message is never an argument.** `-p` with no value reads the prompt from stdin, so a
@@ -968,7 +969,7 @@ await manager.startSession({
 
 Wraps the [Cursor Agent](https://cursor.com/cli) CLI in print mode. Each `send()` spawns
 `cursor-agent -p … --trust --output-format stream-json --stream-partial-output --model <id>`.
-Tested with `cursor-agent` **2026.12.01**.
+Tested with `cursor-agent` **2026.12.02**.
 
 - **Cursor is now Grok Build** (2026-11-30): the desktop app was renamed, and the CLI is still
   `cursor-agent`, installed from `cursor.com/install`. The Cursor CLI can switch its commands to the unified

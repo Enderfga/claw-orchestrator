@@ -360,7 +360,7 @@ import {
   type Transcript,
 } from './handoff.js';
 import { PersistentGeminiSession } from './persistent-gemini-session.js';
-import { PersistentCodexSession } from './persistent-codex-session.js';
+import { CODEX_EXEC_NO_APPROVALS, PersistentCodexSession } from './persistent-codex-session.js';
 import { PersistentCodexAppServerSession, type ThreadGoal } from './persistent-codex-app-session.js';
 import type { GoalSession } from './kernel/nodes/goal.js';
 import { ClaudeGoalSession, type ClaudeGoalOpen } from './claude-goal-session.js';
@@ -5954,7 +5954,7 @@ export class SessionManager {
     const args: string[] = ['exec', 'resume'];
     if (opts.last) args.push('--last');
     else if (opts.sessionId) args.push(opts.sessionId);
-    args.push('--skip-git-repo-check', '--json', '-c', 'sandbox_mode="workspace-write"');
+    args.push('--skip-git-repo-check', '--json', '-c', 'sandbox_mode="workspace-write"', ...CODEX_EXEC_NO_APPROVALS);
     if (opts.model) args.push('--model', opts.model);
     const run = await this._runCodexOnce(args, opts.message, {
       cwd: opts.cwd ? path.resolve(opts.cwd) : undefined,
@@ -6006,7 +6006,7 @@ export class SessionManager {
       throw new Error(`codexReview: invalid commit ref '${opts.commit}'`);
     }
     // No --ephemeral: the review's usage is read from its rollout.
-    const args: string[] = ['exec', 'review', '--json', '--skip-git-repo-check'];
+    const args: string[] = ['exec', 'review', '--json', '--skip-git-repo-check', ...CODEX_EXEC_NO_APPROVALS];
     if (opts.uncommitted) args.push('--uncommitted');
     if (opts.base) args.push('--base', opts.base);
     if (opts.commit) args.push('--commit', opts.commit);

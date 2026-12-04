@@ -244,6 +244,7 @@
       "account/read": "support: session_command status, the sign-in kind and plan (its address and ids are left out)",
       "account/securitySetup/read": "skip: a security reminder for the person signed in, shown by a client",
       "account/sendAddCreditsNudgeEmail": "skip: sends an email to the account owner, an outward send",
+      "account/voiceSettings/*": "skip: the voice a client speaks in and listens with, a person's setting for voice chat",
       "account/workspaceMessages/read": "skip: messages a workspace administrator posts for its people, shown as client banners",
       "accountSession/*": "skip: the machine's saved logins; switching changes the account every Codex process uses (a global write)",
       "app/list": "skip: the connector directory for a client's picker; enabling one needs a person to sign in; /apps lists the installed",

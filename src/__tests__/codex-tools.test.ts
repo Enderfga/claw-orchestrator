@@ -113,6 +113,8 @@ describe('codex_resume', () => {
       '--json',
       '-c',
       'sandbox_mode="workspace-write"',
+      '-c',
+      'approval_policy="never"',
       '--model',
       'gpt-5.5',
       '--output-last-message',
@@ -229,7 +231,15 @@ describe('codex_review', () => {
     const r = await p;
 
     const args = mockSpawn.mock.calls[0][1] as string[];
-    expect(args.slice(0, 5)).toEqual(['exec', 'review', '--json', '--skip-git-repo-check', '--uncommitted']);
+    expect(args.slice(0, 7)).toEqual([
+      'exec',
+      'review',
+      '--json',
+      '--skip-git-repo-check',
+      '-c',
+      'approval_policy="never"',
+      '--uncommitted',
+    ]);
     expect(args.slice(-3)).toEqual(['--output-last-message', lastMessagePath(args), '-']);
     expect(args).not.toContain('--ephemeral');
     expect(proc.stdin.written).toBe('Review add.py. One sentence.');
@@ -272,6 +282,8 @@ describe('codex_review', () => {
       'review',
       '--json',
       '--skip-git-repo-check',
+      '-c',
+      'approval_policy="never"',
       '--base',
       'main',
       '--title',

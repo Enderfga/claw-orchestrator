@@ -153,6 +153,13 @@ const SKILLS_CACHE_MS = 60_000;
 
 const ZERO: CodexTokenTotals = { input: 0, cached: 0, output: 0 };
 
+/**
+ * The approval policy every `codex exec` run of clawo's states (`exec`, `exec resume`, `exec fork`,
+ * `exec review`): none of them can answer an approval request. A local `-c` override also becomes
+ * the thread's saved policy, so a thread clawo resumes keeps it.
+ */
+export const CODEX_EXEC_NO_APPROVALS: readonly string[] = ['-c', 'approval_policy="never"'];
+
 export class PersistentCodexSession extends BaseOneShotSession {
   /** Commands are app-server RPCs, run on a short-lived app-server: slash text reaches the model as text. */
   readonly commandStyle = 'rpc' as const;
@@ -468,6 +475,14 @@ export class PersistentCodexSession extends BaseOneShotSession {
       args.push('--sandbox', sandbox, '--skip-git-repo-check', '--json');
       if (this.options.cwd) args.push('-C', this.options.cwd);
     }
+    // Nothing here can answer an approval request, so none may be asked. Up to
+    // 0.172 `codex exec` forced `never` itself; from 0.174 it takes the user's
+    // configured policy and reviewer (a resumed or forked thread its saved ones).
+    // Measured on 0.174.0: with `on-request` and `approvals_reviewer =
+    // "auto_review"` in the user's config, a read-only session asked for
+    // escalation, was approved and wrote a file; with the defaults it asked and
+    // was refused, a wasted step. Stated on every turn, like the sandbox.
+    args.push(...CODEX_EXEC_NO_APPROVALS);
     // Structured output: Codex 0.132+ accepts `--output-schema <FILE>` on both
     // `exec` and `exec resume`, enforcing the model's final response shape.
     // The engine-agnostic `jsonSchema` config is inline; Codex needs a path.

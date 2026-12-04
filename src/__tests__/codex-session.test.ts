@@ -332,6 +332,25 @@ describe('PersistentCodexSession', () => {
     expect(args2).toContain('sandbox_mode="read-only"');
   });
 
+  it("asks for no approval on any turn: codex exec takes the user's policy from 0.174 on", async () => {
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp', sandboxMode: 'read-only' });
+    await session.start();
+    const p1 = session.send('first', { waitForComplete: true });
+    setTimeout(() => runTurn(mockProc, 'thread-ap'), 10);
+    await p1;
+    const proc2 = createMockProcess();
+    mockSpawn.mockReturnValue(proc2);
+    const p2 = session.send('second', { waitForComplete: true });
+    setTimeout(() => runTurn(proc2, 'thread-ap'), 10);
+    await p2;
+    for (const call of mockSpawn.mock.calls.slice(0, 2)) {
+      const args = call[1] as string[];
+      const i = args.indexOf('approval_policy="never"');
+      expect(i).toBeGreaterThan(0);
+      expect(args[i - 1]).toBe('-c');
+    }
+  });
+
   it('restates workspace-write on resume so write sessions are unaffected', async () => {
     const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
     await session.start();
@@ -384,7 +403,7 @@ describe('PersistentCodexSession', () => {
     await p;
 
     const argv = mockSpawn.mock.calls[0][1] as string[];
-    const ci = argv.indexOf('-c');
+    const ci = argv.findIndex((a, i) => a === '-c' && argv[i + 1]?.startsWith('model_reasoning_effort='));
     expect(ci).toBeGreaterThanOrEqual(0);
     expect(argv[ci + 1]).toBe('model_reasoning_effort=max');
     session.stop();
@@ -401,7 +420,7 @@ describe('PersistentCodexSession', () => {
     await p;
 
     const argv = mockSpawn.mock.calls[0][1] as string[];
-    expect(argv[argv.indexOf('-c') + 1]).toBe('model_reasoning_effort=ultra');
+    expect(argv).toContain('model_reasoning_effort=ultra');
     session.stop();
   });
 
@@ -471,7 +490,7 @@ describe('PersistentCodexSession', () => {
     await p;
 
     const argv = mockSpawn.mock.calls[0][1] as string[];
-    expect(argv).not.toContain('-c');
+    expect(argv.some((a) => a.startsWith('model_reasoning_effort'))).toBe(false);
     session.stop();
   });
 

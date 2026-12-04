@@ -50,10 +50,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A swarm's board keeps who was handed what in the forum's own record; an older swarm's state goes on it once
   as it reloads.
 - The session's MCP server for delegation is `bin/member-mcp.js`, which also serves the messaging tools.
-- Tested with Claude Code 2.1.336 and agy 1.5.24; the `agy-acp` preset is verified against agy 1.5.24.
+- Tested with Claude Code 2.1.336, Codex 0.174.0, agy 1.5.24, Grok Build 1.0.100, Cursor 2026.12.02 and OpenCode 2.4.4;
+  the `agy-acp`, `grok` and `cursor` presets are verified against them.
 
 ### Fixed
 
+- Codex 0.174 made `codex exec` take the user's configured approval policy and reviewer, where it used to ask for
+  nothing. Every `codex exec` run of clawo's (`codex` sessions, `codex_resume`, `codex_review`) now states
+  `approval_policy="never"`, so the session's sandbox mode stays the boundary whatever the user's Codex config says.
 - A message to a busy session whose engine takes nothing mid-turn waited until someone called
   `session_deliver_inbox`; it is now handed over when the session's turn ends.
 - An answer written in a turn the engine started itself was dropped; it is sent.
