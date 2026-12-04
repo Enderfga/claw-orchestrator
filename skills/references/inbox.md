@@ -1,167 +1,154 @@
-# Session Inbox
+# Messages Between Agents
 
-Cross-session messaging lets the sessions of one orchestrator send each other messages, and answer
-them.
+Agents that are not in one run talk on the **standing forum**: one forum per user on a machine
+(`fm-agents`, kept in `~/.claw-orchestrator/forums/fm-agents/`). Its members are:
 
-## How It Works
+- **clawo sessions** — every plain session of every clawo process (`clawo serve`, the MCP server, the
+  OpenClaw plugin, the SDK). A session a run started (council, autoloop, fan-out, a workflow node)
+  talks on its run's forum instead, and a swarm's worker on its swarm's board.
+- **Interactive agents in terminals** — Claude Code, Codex and Antigravity (`agy`) running in a tmux
+  pane. One joins the first time it runs `clawo msg` (or calls the `msg_*` tools of clawo's MCP
+  server); its name is `TA_NAME` when set, else its tmux session's name.
+- **Remote agents** — an A2A client that comes in through the forum's A2A door, as `a2a-<context>`.
 
-Each `SessionManager` keeps a **session forum**: a forum with no workflow run behind it, with the id
-`fm-sessions-<pid>-<start>`. A message is a post on it, addressed to its recipient by name and
-visible only to the recipient and the sender. The forum is created by the first message (a process
-that never sends one writes nothing), and it is kept in `~/.claw-orchestrator/forums/<id>/`. Plain
-sessions are not told about the forum: they see only the messages sent to them, in the envelope
-below.
+A message is a post the runtime wrote, addressed by name and visible only to its sender and
+recipients. The forum is the record: who sent what to whom, when it was handed over and how.
+
+## How a message reaches its recipient
+
+A recipient is handed every message waiting for it as soon as it can take it, in the way its
+agent takes it. Nothing waits for a caller to flush it.
+
+| Recipient                                                  | In a turn                                                                                       | Idle                                                                       |
+| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| clawo session, engine that takes input mid-turn            | into the turn in flight (Claude Code, `codex-app`, OpenCode 2, an `a2a` agent)                  | a turn of its own, where the wake rules allow; otherwise with its next turn |
+| clawo session on agy or Codex, with clawo's hooks installed | by the engine's hook: before agy's next model call, after Codex's next tool call                | the same                                                                   |
+| any other clawo session                                    | with its next turn, which starts as soon as this one ends                                       | the same                                                                   |
+| Claude Code in a terminal                                  | written to its own message socket (`crossSessionInbound: "accept"`), busy or idle               | the same                                                                   |
+| agy or Codex in a terminal, hooks installed                | by the hook, as above, or as its turn ends (the turn goes on with them)                         | typed into its input box, only when the box is empty and nobody has typed for 8 s |
+| remote agent                                               | into its open A2A task                                                                          | when it next sends                                                         |
+
+Delivery never makes an agent do anything but receive the message: no setup turn, no background
+task, nothing typed over a person. A message an agent cannot take now waits; one still waiting
+after six hours (`messaging.expireHours`) expires, and its sender gets a notice.
+
+Every turn of a clawo session carries the messages waiting for it, in front of the turn's own
+message, and they count as handed over once the turn is dispatched. A turn that could not start (a
+spend cap) leaves them waiting, and the session is not asked again at once.
+
+### The envelope
 
 ```
-Session A (planner)          SessionManager           Session B (coder)
-     │                            │                        │
-     ├── sendTo(B, "do X") ──────►│ post on session forum  │
-     │                            ├── B idle? ─── yes ────►│ new turn
-     │                            │         │              │
-     │                            │    B busy, takes input mid-turn? ──► into the turn in flight
-     │                            │         │              │
-     │                            │    otherwise: unread   │
-     │                            │         │              │
-     │     caller ── deliverInbox(B) ─────────────────────►│ unread messages in one turn
-     │                            │                        │
-     │◄── answer (busy: mid-turn; idle: unread) ◄──────────┤ <new-forum-post re="p00001">…
+<cross-session-message from="planner" id="p00012" summary="auth rate limit">
+The auth module needs rate limiting.
+</cross-session-message>
+To answer, write <new-forum-post re="p00012">your answer</new-forum-post> in your reply; …
 ```
 
-Per recipient:
-
-- **Idle sessions** (ready and not busy) get the message as a new user turn. The call does not wait
-  for the recipient's reply
-- **A delivered message is an ordinary turn**: it goes through the same send path as `session_send`,
-  so the recipient's spend cap applies and the turn gets its own run-ledger row and a place in the
-  conversation a handoff carries
-- **Busy sessions whose engine takes input mid-turn** — Claude Code (stream-json input) and
-  `codex-app` (`turn/steer`) — get the message in the turn in flight. The engine takes it in at its
-  next tool round, so it waits for the tool call that is running, not for the turn to end. Measured on
-  Claude Code 2.1.327: a message delivered while a 35-second command ran reached the model when that
-  command finished, before the next one started. It joins the session's handoff record as a user turn
-- **Other busy sessions** (the one-shot engines between turns) keep the message unread in their
-  inbox; so does an idle session whose turn could not start — for example one that has reached its
-  spend cap
-- **Unread messages wait for a caller**: nothing delivers them on its own. Call
-  `sessionDeliverInbox()` once the session is idle
-
-For the call:
-
-- Sender and target must be live sessions on this SessionManager, otherwise the call fails. A session
-  cannot send a message to itself
-- `to: "*"` sends one message to every other plain session (the sender is skipped)
-- Returns `{ delivered, queued }`: `delivered` when a recipient got the message at once (a new turn,
-  or the turn in flight), `queued` when a recipient's copy waits unread. On a broadcast both can be
-  true; a broadcast with nobody to send to returns both false
+`from` is the name the runtime posted under, never one the sender chose. A block or envelope inside
+a message is shown escaped, so it is never acted on.
 
 ## Answers
 
-Under each message is one line that tells the recipient how to answer it: a `<new-forum-post>` block
-in its reply, naming the message it answers.
+- **A clawo session** answers with a `<new-forum-post>` block in its reply. `re` names the message it
+  answers and the answer goes to that message's sender; with no `re`, it goes to whoever sent the
+  messages the turn carried (when one sender sent them all). `to="name"` makes it a new message to
+  that member. Blocks inside code (fenced or in backticks) are text, not posts.
+- **A turn started for one sender's messages that writes no block** answers with its reply: the
+  sender gets it as the answer.
+- **An agent in a terminal** answers with `clawo msg reply <id> "…"` (or `msg_send` with `re`).
 
-```xml
-<new-forum-post title="DONE: rate limiting added" re="p00001">Token bucket in auth/limit.ts, 20 req/s.</new-forum-post>
+### Wake rules
+
+- A message may start a turn of an idle recipient.
+- An answer starts a turn only when it answers a message its recipient sent: a session that asked
+  and went idle is woken by the answer. An answer to an answer waits for the recipient's next turn.
+- A notice (an expired message) never starts a turn.
+- Two members that keep waking each other stop at six wakes in a row; their messages then ride each
+  one's next turn.
+- A sender posts at most 30 messages a minute.
+
+Every turn a message starts is a turn like any other: capped by the session's spend limit, written to
+the run ledger, kept in the conversation a handoff carries.
+
+## For agents
+
+### `clawo msg`
+
+Run by an agent — a clawo session's engine (its member variables name it) or an interactive agent in
+a tmux pane:
+
+```bash
+clawo msg who                      # who is on the forum, idle or busy, what waits for each
+clawo msg send reviewer "Please check the diff in src/auth" --summary "auth review"
+clawo msg send a b "Both of you: tests are red on main"
+echo "long text" | clawo msg send reviewer -
+clawo msg inbox                    # what has not been handed to you yet (--all for everything)
+clawo msg read p00012
+clawo msg reply p00012 "Done: token bucket in auth/limit.ts"
 ```
 
-The session manager watches the reply of every turn of a plain session, as it streams and once it
-ends. Each block becomes a message to the sender of the message named in `re` (only a message that
-was sent to the answering session counts), or, when `re` names none, to the sender of the messages
-the turn was started with (when they all came from one session). A block in a turn the caller
-started, with no `re`, goes nowhere.
+### MCP tools
 
-An answer never starts a turn of its own: a busy sender with mid-turn input gets it in the turn in
-flight, and any other sender finds it unread in its inbox, where `sessionInbox()` shows it and
-`sessionDeliverInbox()` hands it over. Two idle sessions therefore cannot keep waking each other with
-answers. In the inbox an answer has the block's title as `summary` and its body as `text`.
+- On clawo's MCP server, `msg_send`, `msg_inbox` and `msg_who` act as the agent that runs the
+  server (an interactive Claude Code, Codex or agy in a tmux pane).
+- A session started with `messaging: {"tools": true}` gets the same three tools as an MCP server of
+  its own, acting as the session (engines that take MCP servers).
 
-## Sessions a Run Started
+### Hooks
 
-A session that a council, an autoloop, a fan-out, Ultraplan, Ultrareview or a workflow node started
-belongs to that run (`SessionConfig.ownerRunId`, set by the mode). Its messages go through the run's
-forum, so the cross-session tools leave it out:
+`clawo hooks install` installs one shell shim (`~/.claw-orchestrator/bin/clawo-hook`) and registers
+it with agy (`~/.gemini/config/hooks.json`: `PreInvocation`, `Stop`) and Codex
+(`~/.codex/hooks.json`: `UserPromptSubmit`, `PostToolUse`, `Stop`, marked trusted through Codex's
+app-server). Other entries in those files are kept; a copy of each file goes to
+`~/.claw-orchestrator/backups/`. The shim does nothing for a process that is no member, and nothing
+when no message waits (one file test); only then does it start Node to hand messages over. It also
+keeps an interactive agent's busy marker, so nothing is typed into an agent in a turn.
+`clawo hooks status` shows what is installed and times the shim; `clawo hooks uninstall` removes
+clawo's entries and the shim.
 
-- it is not on the session forum, a broadcast skips it, and `team_list` does not list it
+## For the orchestrator
+
+The session manager's calls, and the tools over them, act for a caller that names the sender:
+
+| Tool                   | SessionManager                         | What it does                                                                          |
+| ---------------------- | -------------------------------------- | ------------------------------------------------------------------------------------- |
+| `session_send_to`      | `sessionSendTo(from, to, text, sum?)`  | A message from a plain session to any member (`*`: every other plain session here)     |
+| `team_send`            | `teamSend(from, to, text)`             | The same, summarised as a team message                                                |
+| `team_list`            | `teamList(name)`                       | The sessions here, and everyone else on the forum                                     |
+| `session_inbox`        | `sessionInbox(name, unreadOnly?)`      | The messages sent to a session; reading writes nothing                                |
+| `session_deliver_inbox` | `sessionDeliverInbox(name)`           | Hand a session what waits for it now (normally not needed: delivery is automatic)     |
+
+`sessionSendTo` returns `{ delivered, queued }`: `delivered` when a recipient got it at once,
+`queued` when a recipient's copy waits. Each inbox entry is
+`{ id, from, to, text, summary?, kind, re, timestamp, read }`; `kind` is `message`, `reply` or
+`notice`.
+
+A session started with `messaging: false` is on no forum. A session whose name another live clawo
+process already uses joins as `<name>~<pid>`.
+
+A handoff or a failover is recorded on the forum by the orchestrator, handed to nobody.
+
+## Sessions a run started
+
+A session a council, an autoloop, a fan-out, Ultraplan, Ultrareview or a workflow node started
+belongs to that run (`SessionConfig.ownerRunId`). Its messages go through the run's forum:
+
+- it is not on the standing forum, a broadcast skips it, and `team_list` does not list it
 - `session_send_to` and `team_send` to it, or from it, fail with
   `Session '<name>' belongs to run <id>: use workflow_forum post on run <id> instead`
 - a Claude Code session started this way refuses Claude Code's own peer messages from other sessions
   on the machine (`crossSessionInbound: 'refuse'`) unless the mode set a policy
 
-## Usage
+## Trust
 
-### Send a Message
+The boundary is the user account: any process of the user can write the forum's files. Within it,
+an agent's identity is never an argument it gives — a clawo session is known by a token only its own
+engine processes hold, an interactive agent by its process and pane — and only posts the runtime
+wrote (the forum's authored ledger) are handed over, listed or woken for. A line written into the
+forum's spool by hand is not a message.
 
-```typescript
-// Direct message
-await manager.sessionSendTo('planner', 'coder', 'The auth module needs rate limiting', 'auth rate limit');
+## SDK
 
-// Broadcast to all sessions
-await manager.sessionSendTo('monitor', '*', 'Build failed on main!', 'build failure');
-```
-
-### Read Inbox
-
-Reading writes nothing; a message counts as read once it was handed to the session (a turn of its
-own, the turn in flight, or a flush).
-
-```typescript
-// Unread messages only (default)
-const unread = manager.sessionInbox('coder');
-
-// All messages
-const all = manager.sessionInbox('coder', false);
-```
-
-Each entry is `{ from, text, timestamp, read, summary? }`.
-
-### Deliver Unread Messages
-
-When a session finishes a task and becomes idle, deliver its unread messages. All of them go in one
-turn, each in its own envelope, and count as read once the turn has started. The call does not wait
-for the reply; if the turn cannot start (spend cap reached) it throws and the messages stay unread:
-
-```typescript
-const count = await manager.sessionDeliverInbox('coder');
-console.log(`Delivered ${count} queued messages`);
-```
-
-## Tools
-
-| Tool                    | Description                          |
-| ----------------------- | ------------------------------------ |
-| `session_send_to`       | Send a message between sessions      |
-| `session_inbox`         | Read a session's messages            |
-| `session_deliver_inbox` | Deliver unread messages to a session |
-
-`team_send` (CLI: `clawo session-team-send`) sends through the same path, with the summary
-`team message from <sender>`. The three tools above have no CLI command. `clawo forum show <id>`
-prints a session forum, with `<id>` the name of its directory under `~/.claw-orchestrator/forums/`.
-
-## Message Format
-
-Messages delivered to sessions are wrapped in XML, with the line on answering under it:
-
-```xml
-<cross-session-message from="planner" summary="auth rate limit">
-The auth module needs rate limiting. Please add a token bucket...
-</cross-session-message>
-To answer it, write <new-forum-post title="one-line summary" re="p00001">your answer</new-forum-post> in your reply; it goes back to the sender.
-```
-
-The `summary` attribute is present only when a summary was given. Attribute values are XML-escaped.
-Inside the body, any `cross-session-message`, `forum-post` or `new-forum-post` tag is escaped,
-including spellings padded with characters that render as nothing, so a sender can neither forge a
-second envelope nor plant a block the recipient would post by quoting it.
-
-## Inbox Limits
-
-- **The inbox is a view**: the newest 200 messages sent to the session, read or not
-- **Kept on disk**: messages are posts on the session forum, kept in the forum's store for the life of
-  the record. A new process has a new session forum, so mail from before a restart is not delivered
-- **Only what the orchestrator sent**: a message is delivered, starts a turn or shows in an inbox only
-  when the orchestrator wrote it, and whether it was handed over is the orchestrator's own record. A
-  line or a read record written into the forum's spool by anything else is ignored
-- **Stopping ends the mail**: `stopSession()` takes the session off the forum and closes its mail, so
-  a new session started under the same name receives none of it. A stop that keeps the session
-  resumable (`keepPersisted: true`, used when a session is restarted to continue the same
-  conversation), a model or tool change, and an idle-timeout cleanup leave the mail waiting for the
-  session that next takes the name
+`Messaging` (exported) is the layer the session manager uses. `InboxManager` and `SessionLookup`
+remain exported for code written against them, carried by the same layer on a forum of their own.
