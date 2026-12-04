@@ -12,8 +12,9 @@
  *   message                → one turn of that session.
  *   task                   → that turn's lifecycle: SUBMITTED while an earlier
  *                            task of the context runs, WORKING, then COMPLETED,
- *                            FAILED or CANCELED. clawo never asks its client for
- *                            input, so no task enters INPUT_REQUIRED.
+ *                            FAILED or CANCELED. A coding session never asks its
+ *                            client for input, so on `/a2a` no task enters
+ *                            INPUT_REQUIRED.
  *   CancelTask             → the turn interrupted (`interruptSession`).
  *   artifact `reply`       → the reply text, streamed as it arrives, plus the
  *                            images the engine generated.
@@ -21,6 +22,13 @@
  * A message carrying the `taskId` of a running task goes into that turn
  * (`deliverMidTurn`) on an engine that takes input mid-turn. Usage, engine and
  * model are in each task's metadata under the session extension's URI.
+ *
+ * What the agent offers is its catalog (`A2aCatalog`): by default clawo's
+ * engines, one skill each. A forum's A2A door (src/messaging/a2a-door.ts) is the
+ * same agent over another catalog — the forum's members as skills — and another
+ * manager, whose turns can put a status on their task (`A2A_STATUS_EVENT`),
+ * INPUT_REQUIRED when a member asks the client something. A message naming that
+ * task answers it, and the task goes back to WORKING.
  *
  * Push notifications are not offered (the card says `pushNotifications: false`,
  * and their methods answer PushNotificationNotSupportedError): streaming and
@@ -48,6 +56,7 @@ import {
   A2A_VERSION_HEADER,
   A2aError,
   CLAWO_SESSION_EXTENSION,
+  INTERRUPTED_STATES,
   TASK_STATES,
   isTerminal,
   majorMinor,
@@ -92,6 +101,23 @@ export interface A2aManager {
   hasSession(name: string): boolean;
   listPersistedSessions(): Array<{ name: string; cwd: string; engine?: EngineType; model?: string }>;
   getVersion(): string;
+}
+
+/** The `onEvent` type a manager raises to put a status on the turn's task. */
+export const A2A_STATUS_EVENT = 'a2a_status';
+
+/**
+ * A status for the task of the turn in flight: `text` the agent's message to
+ * the client, `inputRequired` when it waits on the client's answer (a message
+ * naming the task). Never terminal: the turn's end decides how the task ends.
+ */
+export interface A2aStatusEvent {
+  type: typeof A2A_STATUS_EVENT;
+  text: string;
+  inputRequired?: boolean;
+  /** Metadata of the status message. */
+  metadata?: Record<string, unknown>;
+  [key: string]: unknown;
 }
 
 // ─── Constants ──────────────────────────────────────────────────────────────
@@ -180,35 +206,71 @@ export function _resetInstalledEngines(): void {
   installedCache = undefined;
 }
 
-export interface CardOptions {
+/** Which card is being built: the server checks a bearer token (`auth`), and the card is the authenticated extended one. */
+export interface CardView {
+  auth: boolean;
+  extended: boolean;
+}
+
+/** What a context's first message's skill names (`A2aCatalog.resolveSkill`). */
+export interface ResolvedSkill {
+  /** The skill as the context records it. */
+  skill: string;
+  /** What the skill runs on (an engine, a forum member): a later message's skill must resolve to the same. */
+  target: string;
+  /** The `startSession` fields that select it. */
+  start: Record<string, unknown>;
+  /** Why a new context cannot start on the skill; undefined when it can. */
+  error?: string;
+}
+
+/**
+ * What one A2A agent of this server offers: its card's name and skills, and what
+ * a context's skill starts. `/a2a` offers clawo's engines (`ENGINE_CATALOG`); a
+ * forum's door offers the forum's members (src/messaging/a2a-door.ts).
+ */
+export interface A2aCatalog {
+  name: string;
+  description: string;
+  /** The path of the JSON-RPC endpoint on this server. */
+  rpcPath: string;
+  /** The directory, under the A2A root, its contexts' first messages are kept in. */
+  contextsDir: string;
+  /**
+   * A context is a session of its own: the session extension takes session_start
+   * fields and per-message `effort`, `model` and `plan`, and a message may carry
+   * images. Otherwise it takes `skill` and `timeout` only, and a message is text.
+   */
+  sessionFields: boolean;
+  skills(view: CardView): AgentSkill[];
+  resolveSkill(skillId: string | undefined): ResolvedSkill;
+  /** The session extension as the card declares it. */
+  extension(view: CardView): { description: string; params?: Record<string, unknown> };
+}
+
+export interface CardOptions extends CardView {
   /** `http(s)://host[:port]` the client reached this server at. */
   baseUrl: string;
-  /** The server checks a bearer token. */
-  auth: boolean;
-  /** The authenticated extended card (every skill), rather than the public one. */
-  extended: boolean;
   version: string;
-  engines: EngineType[];
-  defaultEngine: EngineType;
 }
 
 const labelOf = (engine: EngineType) => SKILL_ENGINES.find((e) => e.engine === engine)?.label ?? engine;
 
-function skillsOf(opts: CardOptions): AgentSkill[] {
+function engineSkills(view: CardView): AgentSkill[] {
   const coding: AgentSkill = {
     id: DEFAULT_SKILL,
     name: 'Coding session',
     description:
-      `A coding session on the server's default engine${opts.extended || !opts.auth ? ` (${labelOf(opts.defaultEngine)})` : ''}. ` +
+      `A coding session on the server's default engine${view.extended || !view.auth ? ` (${labelOf(defaultEngine())})` : ''}. ` +
       'Each context is one session that keeps its conversation; each message is one turn of it.' +
-      (opts.auth && !opts.extended ? ' The skill for each engine is in the authenticated extended card.' : ''),
+      (view.auth && !view.extended ? ' The skill for each engine is in the authenticated extended card.' : ''),
     tags: ['coding', 'agent', 'session'],
     examples: ['Fix the failing test in src/parser.ts and explain the cause.'],
   };
-  if (opts.auth && !opts.extended) return [coding];
+  if (view.auth && !view.extended) return [coding];
   return [
     coding,
-    ...opts.engines.map((engine) => ({
+    ...installedSkillEngines().map((engine) => ({
       id: engine,
       name: labelOf(engine),
       description: `A coding session on ${labelOf(engine)}, chosen with the session extension: message metadata {"${CLAWO_SESSION_EXTENSION}": {"skill": "${engine}"}}.`,
@@ -217,17 +279,50 @@ function skillsOf(opts: CardOptions): AgentSkill[] {
   ];
 }
 
-/** The public card, or the extended one, as `opts` asks. */
-export function buildAgentCard(opts: CardOptions): AgentCard {
-  const card: AgentCard = {
-    name: 'claw-orchestrator',
+/** clawo's engines, a skill each: what `/a2a` offers. */
+export const ENGINE_CATALOG: A2aCatalog = {
+  name: 'claw-orchestrator',
+  description:
+    'Coding agents on Claude Code, Codex, Antigravity, Grok Build, Cursor and OpenCode behind one A2A agent. ' +
+    "A context is one coding session on the server's machine; a message is a turn; a task is that turn, " +
+    'its artifact the reply. The session extension picks the engine (skill) and the session fields.',
+  rpcPath: A2A_RPC_PATH,
+  contextsDir: 'contexts',
+  sessionFields: true,
+  skills: engineSkills,
+  resolveSkill(skillId) {
+    const skill = skillId ?? DEFAULT_SKILL;
+    const engines = installedSkillEngines();
+    const offered = skill === DEFAULT_SKILL || engines.includes(skill as EngineType);
+    return {
+      skill,
+      target: skillEngine(skill),
+      start: skill === DEFAULT_SKILL ? {} : { engine: skill },
+      ...(offered
+        ? {}
+        : { error: `unknown skill "${skill}"; this agent has ${[DEFAULT_SKILL, ...engines].join(', ')}` }),
+    };
+  },
+  extension: (view) => ({
     description:
-      'Coding agents on Claude Code, Codex, Antigravity, Grok Build, Cursor and OpenCode behind one A2A agent. ' +
-      "A context is one coding session on the server's machine; a message is a turn; a task is that turn, " +
-      'its artifact the reply. The session extension picks the engine (skill) and the session fields.',
+      "Message metadata under this URI: `skill` (a skill id: the engine of the context's session), any session_start field for the session the context's first message starts (model, cwd, permissionMode, sandboxMode, …), and per message `effort`, `model`, `plan`, `timeout`. Each task's metadata under it carries engine, model, session and usage.",
+    ...(view.extended || !view.auth
+      ? { params: { defaultSkill: DEFAULT_SKILL, defaultEngine: defaultEngine(), engines: installedSkillEngines() } }
+      : {}),
+  }),
+};
+
+/** The public card, or the extended one, as `opts` asks, of the agent `catalog` makes. */
+export function buildAgentCard(opts: CardOptions, catalog: A2aCatalog = ENGINE_CATALOG): AgentCard {
+  const view: CardView = { auth: opts.auth, extended: opts.extended };
+  const extension = catalog.extension(view);
+  const media = catalog.sessionFields ? Object.keys(IMAGE_MEDIA) : [];
+  const card: AgentCard = {
+    name: catalog.name,
+    description: catalog.description,
     supportedInterfaces: [
       {
-        url: `${opts.baseUrl}${A2A_RPC_PATH}`,
+        url: `${opts.baseUrl}${catalog.rpcPath}`,
         protocolBinding: A2A_JSONRPC_BINDING,
         protocolVersion: A2A_PROTOCOL_VERSION,
       },
@@ -242,18 +337,15 @@ export function buildAgentCard(opts: CardOptions): AgentCard {
       extensions: [
         {
           uri: CLAWO_SESSION_EXTENSION,
-          description:
-            "Message metadata under this URI: `skill` (a skill id: the engine of the context's session), any session_start field for the session the context's first message starts (model, cwd, permissionMode, sandboxMode, …), and per message `effort`, `model`, `plan`, `timeout`. Each task's metadata under it carries engine, model, session and usage.",
+          description: extension.description,
           required: false,
-          ...(opts.extended || !opts.auth
-            ? { params: { defaultSkill: DEFAULT_SKILL, defaultEngine: opts.defaultEngine, engines: opts.engines } }
-            : {}),
+          ...(extension.params ? { params: extension.params } : {}),
         },
       ],
     },
-    defaultInputModes: ['text/plain', 'application/json', ...Object.keys(IMAGE_MEDIA)],
-    defaultOutputModes: ['text/plain', ...Object.keys(IMAGE_MEDIA)],
-    skills: skillsOf(opts),
+    defaultInputModes: ['text/plain', 'application/json', ...media],
+    defaultOutputModes: ['text/plain', ...media],
+    skills: catalog.skills(view),
   };
   if (opts.auth) {
     card.securitySchemes = {
@@ -283,12 +375,14 @@ export function requestBaseUrl(headers: http.IncomingHttpHeaders, fallbackHost: 
 
 /**
  * `GET /.well-known/agent-card.json`: the public card, with the caching headers
- * the spec asks for (§8.6) and a 304 for a matching `If-None-Match`.
+ * the spec asks for (§8.6) and a 304 for a matching `If-None-Match`. `catalog`:
+ * the agent whose card it is (clawo's engines by default); `extended`: the
+ * request carried the server's token, and is given the extended card, not cached.
  */
 export function serveAgentCard(
   req: http.IncomingMessage,
   res: http.ServerResponse,
-  opts: Omit<CardOptions, 'extended' | 'baseUrl' | 'engines' | 'defaultEngine'> & { fallbackHost: string },
+  opts: Omit<CardOptions, 'extended' | 'baseUrl'> & { fallbackHost: string; catalog?: A2aCatalog; extended?: boolean },
 ): void {
   req.resume();
   if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -296,21 +390,23 @@ export function serveAgentCard(
     res.end(JSON.stringify({ ok: false, error: 'The agent card is read with GET' }));
     return;
   }
-  const card = buildAgentCard({
-    baseUrl: requestBaseUrl(req.headers, opts.fallbackHost),
-    auth: opts.auth,
-    extended: false,
-    version: opts.version,
-    engines: installedSkillEngines(),
-    defaultEngine: defaultEngine(),
-  });
+  const extended = opts.extended === true;
+  const card = buildAgentCard(
+    {
+      baseUrl: requestBaseUrl(req.headers, opts.fallbackHost),
+      auth: opts.auth,
+      extended,
+      version: opts.version,
+    },
+    opts.catalog,
+  );
   const body = JSON.stringify(card);
   const etag = `W/"${crypto.createHash('sha256').update(body).digest('hex').slice(0, 16)}"`;
   const headers = {
     'Content-Type': 'application/json',
-    'Cache-Control': 'public, max-age=300',
+    'Cache-Control': extended ? 'private, no-store' : 'public, max-age=300',
     ETag: etag,
-    Vary: 'Host, X-Forwarded-Proto',
+    Vary: extended ? 'Host, X-Forwarded-Proto, Authorization' : 'Host, X-Forwarded-Proto',
   };
   if (req.headers['if-none-match'] === etag) {
     res.writeHead(304, headers);
@@ -415,16 +511,16 @@ interface SavedContext {
 }
 
 /**
- * Where a context's first message is kept: `<root>/contexts/<session>.json`,
- * owner-only, outside every context's working directory, so no agent edits the
- * settings its session starts with.
+ * Where a context's first message is kept: `<root>/<dir>/<session>.json` (`dir`
+ * the catalog's `contextsDir`), owner-only, outside every context's working
+ * directory, so no agent edits the settings its session starts with.
  */
-function savedContextFile(sessionName: string): string {
-  return path.join(ownDir('contexts'), `${sessionName}.json`);
+function savedContextFile(dir: string, sessionName: string): string {
+  return path.join(ownDir(dir), `${sessionName}.json`);
 }
 
-function saveContext(sessionName: string, saved: SavedContext): void {
-  const file = savedContextFile(sessionName);
+function saveContext(dir: string, sessionName: string, saved: SavedContext): void {
+  const file = savedContextFile(dir, sessionName);
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(saved), { mode: 0o600 });
   fs.renameSync(tmp, file);
@@ -435,8 +531,8 @@ function saveContext(sessionName: string, saved: SavedContext): void {
  * that is not this user's own file, or not one this server wrote, is refused:
  * the context's session would otherwise start without its settings.
  */
-function loadContext(sessionName: string): SavedContext | undefined {
-  const file = savedContextFile(sessionName);
+function loadContext(dir: string, sessionName: string): SavedContext | undefined {
+  const file = savedContextFile(dir, sessionName);
   let saved: Partial<SavedContext> | undefined;
   try {
     if (ownedBy(fs.lstatSync(file), 'file')) saved = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<SavedContext>;
@@ -460,8 +556,12 @@ function skillEngine(skill: string): string {
   return skill === DEFAULT_SKILL ? defaultEngine() : skill;
 }
 
-/** The session extension's metadata of a request: the message's, else the request's. */
-function readExtension(message: Message, requestMetadata: unknown): SessionExtension {
+/**
+ * The session extension's metadata of a request: the message's, else the
+ * request's. `sessionFields: false` (a catalog whose contexts are no session of
+ * their own) takes `skill` and `timeout` only.
+ */
+function readExtension(message: Message, requestMetadata: unknown, sessionFields = true): SessionExtension {
   const raw =
     (isObject(message.metadata) ? message.metadata[CLAWO_SESSION_EXTENSION] : undefined) ??
     (isObject(requestMetadata) ? requestMetadata[CLAWO_SESSION_EXTENSION] : undefined);
@@ -469,6 +569,9 @@ function readExtension(message: Message, requestMetadata: unknown): SessionExten
   if (!isObject(raw)) throw invalid(`metadata["${CLAWO_SESSION_EXTENSION}"] must be an object`);
   const out: SessionExtension = { fields: {}, turn: {} };
   for (const [key, value] of Object.entries(raw)) {
+    if (!sessionFields && key !== 'skill' && key !== 'timeout') {
+      throw invalid(`"${key}" is not a field of this agent's session extension: it takes "skill" and "timeout"`);
+    }
     if (key === 'skill') {
       if (typeof value !== 'string' || !value) throw invalid('the session extension\'s "skill" must be a skill id');
       out.skill = value;
@@ -567,17 +670,22 @@ export interface A2aServerOptions {
   auth: () => boolean;
   /** `host:port` the server listens on, for a request without a Host header. */
   fallbackHost: string;
+  /** What the agent offers; clawo's engines (`ENGINE_CATALOG`) by default. */
+  catalog?: A2aCatalog;
 }
 
 export class A2aServer {
   private readonly tasks = new Map<string, TaskRecord>();
   private readonly contexts = new Map<string, ContextRecord>();
   private changes = 0;
+  readonly catalog: A2aCatalog;
 
   constructor(
     private readonly manager: A2aManager,
     private readonly options: A2aServerOptions,
-  ) {}
+  ) {
+    this.catalog = options.catalog ?? ENGINE_CATALOG;
+  }
 
   /** The JSON-RPC endpoint: one request, answered as JSON or as an event stream. */
   async handle(
@@ -649,7 +757,7 @@ export class A2aServer {
               begin();
             }
             try {
-              await record.done;
+              await this.endedOrWaiting(record);
             } finally {
               clearInterval(keepalive);
             }
@@ -721,14 +829,15 @@ export class A2aServer {
 
   /** The card for this request: public or extended. */
   card(headers: http.IncomingHttpHeaders, extended: boolean): AgentCard {
-    return buildAgentCard({
-      baseUrl: requestBaseUrl(headers, this.options.fallbackHost),
-      auth: this.options.auth(),
-      extended,
-      version: this.manager.getVersion(),
-      engines: installedSkillEngines(),
-      defaultEngine: defaultEngine(),
-    });
+    return buildAgentCard(
+      {
+        baseUrl: requestBaseUrl(headers, this.options.fallbackHost),
+        auth: this.options.auth(),
+        extended,
+        version: this.manager.getVersion(),
+      },
+      this.catalog,
+    );
   }
 
   /** The record of task `id`, or TaskNotFoundError. */
@@ -736,6 +845,27 @@ export class A2aServer {
     const record = this.tasks.get(id);
     if (!record) throw new A2aError(A2A_ERROR.TaskNotFound, `Task not found: ${id}`);
     return record;
+  }
+
+  /**
+   * Settles when the task ends, or waits on its client (INPUT_REQUIRED,
+   * AUTH_REQUIRED): where a blocking SendMessage answers.
+   */
+  private endedOrWaiting(record: TaskRecord): Promise<void> {
+    if (INTERRUPTED_STATES.has(record.task.status.state)) return Promise.resolve();
+    return new Promise((resolve) => {
+      const listener: Listener = (event) => {
+        if ('statusUpdate' in event && INTERRUPTED_STATES.has(event.statusUpdate.status.state)) {
+          record.listeners.delete(listener);
+          resolve();
+        }
+      };
+      record.listeners.add(listener);
+      void record.done.then(() => {
+        record.listeners.delete(listener);
+        resolve();
+      });
+    });
   }
 
   // ── SendMessage / SendStreamingMessage ────────────────────────────────
@@ -757,7 +887,7 @@ export class A2aServer {
     if (typeof msg.messageId !== 'string' || !msg.messageId) throw invalid('message.messageId is required');
     const role = msg.role as string;
     if (role !== 'ROLE_USER' && role !== 'user') throw invalid('message.role must be ROLE_USER');
-    const ext = readExtension(msg, params.metadata);
+    const ext = readExtension(msg, params.metadata, this.catalog.sessionFields);
     const extensionUsed =
       ext.skill !== undefined || Object.keys(ext.fields).length > 0 || Object.keys(ext.turn).length > 0;
 
@@ -779,6 +909,9 @@ export class A2aServer {
     let parts: { text: string; images: string[] };
     try {
       parts = readParts(msg.parts, () => {
+        if (!this.catalog.sessionFields) {
+          throw new A2aError(A2A_ERROR.ContentTypeNotSupported, 'this agent takes text and JSON; images are not taken');
+        }
         imageDir ??= fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-a2a-'));
         return imageDir;
       });
@@ -840,7 +973,7 @@ export class A2aServer {
     // restart, or a context forgotten past the cap. Its session starts again
     // with what its first message set, and the session layer resumes its
     // conversation by name when it is on disk or still live.
-    const saved = loadContext(sessionName);
+    const saved = loadContext(this.catalog.contextsDir, sessionName);
     const persisted =
       this.manager.listPersistedSessions().find((p) => p.name === sessionName) ??
       (this.manager.hasSession(sessionName) ? { name: sessionName } : undefined);
@@ -855,11 +988,8 @@ export class A2aServer {
       };
       this.checkLater(context, ext);
     } else {
-      const skill = ext.skill ?? DEFAULT_SKILL;
-      const engines = installedSkillEngines();
-      if (skill !== DEFAULT_SKILL && !engines.includes(skill as EngineType)) {
-        throw invalid(`unknown skill "${skill}"; this agent has ${[DEFAULT_SKILL, ...engines].join(', ')}`);
-      }
+      const resolved = this.catalog.resolveSkill(ext.skill);
+      if (resolved.error) throw invalid(resolved.error);
       const fields = { ...ext.fields };
       if (typeof fields.cwd === 'string') {
         if (!path.isAbsolute(fields.cwd)) throw invalid('"cwd" must be an absolute path on the server');
@@ -870,13 +1000,14 @@ export class A2aServer {
       const start: Record<string, unknown> = {
         ...fields,
         name: sessionName,
-        ...(skill === DEFAULT_SKILL ? {} : { engine: skill }),
+        ...resolved.start,
         ...(ext.turn.model && fields.model === undefined ? { model: ext.turn.model } : {}),
         ...(ext.turn.effort && fields.effort === undefined ? { effort: ext.turn.effort } : {}),
       };
-      start.cwd ??= contextDir(sessionName);
-      const first: SavedContext = { skill, engine: skillEngine(skill), fields: ext.fields, start };
-      saveContext(sessionName, first);
+      // A session works in a directory; a context that is no session of its own has none.
+      if (this.catalog.sessionFields) start.cwd ??= contextDir(sessionName);
+      const first: SavedContext = { skill: resolved.skill, engine: resolved.target, fields: ext.fields, start };
+      saveContext(this.catalog.contextsDir, sessionName, first);
       context = { id, sessionName, ...first, tail: Promise.resolve(), active: 0 };
     }
     this.contexts.set(id, context);
@@ -891,7 +1022,11 @@ export class A2aServer {
 
   /** A later message of `context`: a skill or session field it gives must be the one the context started with. */
   private checkLater(context: ContextRecord, ext: SessionExtension): void {
-    if (ext.skill !== undefined && ext.skill !== context.skill && skillEngine(ext.skill) !== context.engine) {
+    if (
+      ext.skill !== undefined &&
+      ext.skill !== context.skill &&
+      this.catalog.resolveSkill(ext.skill).target !== context.engine
+    ) {
       throw invalid(
         `context ${context.id} runs on ${context.engine ? `"${context.engine}"` : 'an engine this agent did not choose'}; a context's skill is set by its first message`,
       );
@@ -947,6 +1082,8 @@ export class A2aServer {
           `the session of task ${task.id} cannot take a message mid-turn; send it without taskId to queue it as the next task of context ${task.contextId}`,
         );
       }
+      // The answer the task waited on: it works again.
+      if (task.status.state === 'TASK_STATE_INPUT_REQUIRED') this.setState(record, 'TASK_STATE_WORKING');
     }
     task.history = [...(task.history ?? []), stored];
     return record;
@@ -989,7 +1126,12 @@ export class A2aServer {
           streamed += chunk;
         },
         onEvent: (event) => {
-          if (event.type !== 'tool_use' || isTerminal(task.status.state)) return;
+          if (isTerminal(task.status.state)) return;
+          if (event.type === A2A_STATUS_EVENT) {
+            this.putStatus(record, event as A2aStatusEvent);
+            return;
+          }
+          if (event.type !== 'tool_use') return;
           const tool = event.tool as { name?: unknown } | undefined;
           const name =
             typeof event.name === 'string' ? event.name : typeof tool?.name === 'string' ? tool.name : 'tool';
@@ -1124,6 +1266,21 @@ export class A2aServer {
     }
   }
 
+  /** A status the turn puts on its task (`A2aStatusEvent`): WORKING with a message, or INPUT_REQUIRED. */
+  private putStatus(record: TaskRecord, event: A2aStatusEvent): void {
+    const task = record.task;
+    if (isTerminal(task.status.state) || record.cancelRequested || typeof event.text !== 'string') return;
+    const message = agentMessage(task, event.text);
+    if (isObject(event.metadata)) message.metadata = event.metadata;
+    task.status = {
+      state: event.inputRequired ? 'TASK_STATE_INPUT_REQUIRED' : 'TASK_STATE_WORKING',
+      message,
+      timestamp: nowIso(),
+    };
+    record.changed = ++this.changes;
+    this.emit(record, { statusUpdate: { taskId: task.id, contextId: task.contextId, status: task.status } });
+  }
+
   private emit(record: TaskRecord, event: StreamResponse): void {
     for (const listener of [...record.listeners]) {
       try {
@@ -1154,9 +1311,13 @@ export class A2aServer {
       record.listeners.delete(listener);
       if (!res.writableEnded) res.end();
     };
+    // The stream ends where the task ends or waits on its client; an answer opens another.
     const listener: Listener = (event) => {
       write(event);
-      if ('statusUpdate' in event && isTerminal(event.statusUpdate.status.state)) close();
+      if ('statusUpdate' in event) {
+        const state = event.statusUpdate.status.state;
+        if (isTerminal(state) || INTERRUPTED_STATES.has(state)) close();
+      }
     };
     write({ task: view(record.task) });
     if (isTerminal(record.task.status.state)) {
