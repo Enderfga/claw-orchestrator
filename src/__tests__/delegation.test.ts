@@ -336,7 +336,7 @@ describe('a delegating session', () => {
   it('gets the delegation tools as an MCP server of its own, which stays off its config', async () => {
     await start({ mcpServers: { docs: { command: 'docs-mcp' } } });
     const server = delegateServer('p')!;
-    expect(server.args.at(-1)).toMatch(/bin[\\/]delegate-mcp\.(js|ts)$/);
+    expect(server.args.at(-1)).toMatch(/bin[\\/]member-mcp\.(js|ts)$/);
     expect(server.env.CLAWO_DELEGATE_URL).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
     expect(server.env.CLAWO_DELEGATE_TOKEN).toMatch(/^[0-9a-f]{64}$/);
     expect(server.env.CLAWO_DELEGATE_READ_ONLY).toBeUndefined();

@@ -1,7 +1,7 @@
 /**
  * Delegation: a session's agent hands work to another engine itself, mid-turn
  * (`delegation` on session_start). The session gets clawo's delegation tools as
- * an MCP server of its own (bin/delegate-mcp.ts, given through `mcpServers`);
+ * an MCP server of its own (bin/member-mcp.ts, given through `mcpServers`);
  * each tool call reaches the session manager's delegation endpoint with that
  * session's delegation token, and the session manager starts the child — a
  * session of its own, `<parent>-d<n>`, on the engine the agent named, in the
@@ -89,17 +89,20 @@ export function childSessionName(parent: string, n: number, given?: string): str
 }
 
 /**
- * How the delegate MCP server is launched: the built `bin/delegate-mcp.js`
+ * How the session MCP server is launched: the built `bin/member-mcp.js`
  * beside this module's tree, or, in a source checkout run through tsx, the
  * `.ts` file under tsx.
  */
 export function delegateMcpLaunch(): { command: string; args: string[] } {
-  const built = fileURLToPath(new URL('../bin/delegate-mcp.js', import.meta.url));
+  const built = fileURLToPath(new URL('../bin/member-mcp.js', import.meta.url));
   if (fs.existsSync(built)) return { command: process.execPath, args: [built] };
-  const source = fileURLToPath(new URL('../bin/delegate-mcp.ts', import.meta.url));
+  const source = fileURLToPath(new URL('../bin/member-mcp.ts', import.meta.url));
   if (fs.existsSync(source)) return { command: process.execPath, args: ['--import', 'tsx', source] };
-  throw new Error('delegation needs the delegate MCP server (bin/delegate-mcp.js), which this install lacks');
+  throw new Error("a session's tools need its MCP server (bin/member-mcp.js), which this install lacks");
 }
+
+/** The MCP server name of a session that has the messaging tools and does not delegate. */
+export const MEMBER_SERVER = 'clawo-member';
 
 /** The environment variable that tells the delegate MCP server its tools run read-only children. */
 export const DELEGATE_READ_ONLY_ENV = 'CLAWO_DELEGATE_READ_ONLY';
@@ -132,23 +135,27 @@ export function engineAllowed(target: FallbackTarget, engines: string[] | undefi
   });
 }
 
-/** What the endpoint does with a call: the parent session the token belongs to, the tool, its arguments. */
-export type DelegateHandler = (
-  parent: string,
-  tool: DelegateToolName,
-  args: Record<string, unknown>,
-) => Promise<unknown>;
+/**
+ * What the endpoint does with a call: the session the token belongs to, the route (a delegation
+ * tool, or another route the endpoint was given), its arguments.
+ */
+export type DelegateHandler = (parent: string, tool: string, args: Record<string, unknown>) => Promise<unknown>;
+
+/** Whether the endpoint serves a route. */
+export type RouteFilter = (route: string) => boolean;
+
+const isDelegateTool: RouteFilter = (route) => DELEGATE_TOOLS.some((t) => t.name === route);
 
 /** The longest request body the endpoint reads. */
 const MAX_BODY = 1_000_000;
 
 /**
- * The delegation endpoint: a loopback HTTP server of the session manager's own,
- * so delegation works however clawo runs (`clawo serve`, the MCP stdio server,
- * the OpenClaw plugin, the SDK). Each call is `POST /<tool>` with a session's
- * delegation token; a token names one session, and a call acts for that
- * session only. Tokens are kept as their SHA-256, so a lookup compares no
- * secret.
+ * A session's endpoint: a loopback HTTP server of the session manager's own, so
+ * what a session's agent calls back works however clawo runs (`clawo serve`, the
+ * MCP stdio server, the OpenClaw plugin, the SDK) — the delegation tools, and
+ * the messaging routes (`msg/…`, `hook/…`). Each call is `POST /<route>` with a
+ * session's token; a token names one session, and a call acts for that session
+ * only. Tokens are kept as their SHA-256, so a lookup compares no secret.
  */
 export class DelegationEndpoint {
   private _server?: http.Server;
@@ -159,7 +166,10 @@ export class DelegationEndpoint {
   /** session → token. */
   private readonly _tokens = new Map<string, string>();
 
-  constructor(private readonly handle: DelegateHandler) {}
+  constructor(
+    private readonly handle: DelegateHandler,
+    private readonly serves: RouteFilter = isDelegateTool,
+  ) {}
 
   /** The endpoint's URL, starting it on first use. */
   async url(): Promise<string> {
@@ -217,9 +227,9 @@ export class DelegationEndpoint {
     };
     const bearer = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1];
     const session = bearer ? this._byHash.get(hash(bearer)) : undefined;
-    if (!session) return send(401, { ok: false, error: 'not a delegation token' });
+    if (!session) return send(401, { ok: false, error: 'not a session token' });
     const tool = (req.url ?? '').replace(/^\/+/, '').split('?')[0];
-    if (req.method !== 'POST' || !DELEGATE_TOOLS.some((t) => t.name === tool)) {
+    if (req.method !== 'POST' || !this.serves(tool)) {
       return send(404, { ok: false, error: `no tool ${tool}` });
     }
     let raw = '';
@@ -232,7 +242,7 @@ export class DelegationEndpoint {
       if (!args || typeof args !== 'object' || Array.isArray(args)) {
         return send(400, { ok: false, error: 'the arguments must be an object' });
       }
-      send(200, await this.handle(session, tool as DelegateToolName, args as Record<string, unknown>));
+      send(200, await this.handle(session, tool, args as Record<string, unknown>));
     } catch (err) {
       send(200, { ok: false, error: (err as Error).message });
     }

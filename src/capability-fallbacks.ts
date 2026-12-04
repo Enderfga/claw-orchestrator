@@ -113,6 +113,8 @@ export function asideSessionConfig(config: SessionConfig, engine: EngineType): S
   ] as const) {
     delete (out as unknown as Record<string, unknown>)[key];
   }
+  // A throwaway session answers one question: it is nobody other agents write to.
+  out.messaging = false;
   if (engine === 'acp') {
     out.permissionMode = 'plan';
     delete out.sandboxMode;

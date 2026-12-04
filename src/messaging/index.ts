@@ -326,6 +326,28 @@ export class Messaging {
     });
   }
 
+  /**
+   * What an engine hook of `session` hands its agent now (before a model call, after a tool call, as
+   * a turn ends): the messages waiting for it, recorded handed over by the hook. Undefined when none.
+   * Only in a turn: an idle session gets them with its next turn, or a turn of its own.
+   */
+  claimForHook(session: string): string | undefined {
+    const name = this.memberOf.get(session);
+    if (!name || !this.host || this.host.state(session) !== 'busy') return undefined;
+    const held = this.inFlight.get(name);
+    const { pending } = pendingFor(this.forumId, name, { expireMs: this.expireMs });
+    const posts = held?.size ? pending.filter((p) => !held.has(p.id)) : pending;
+    if (posts.length === 0) return undefined;
+    const text = renderMessages(this.forumId, posts, 'block');
+    recordDelivered(
+      this.forumId,
+      name,
+      posts.map((p) => p.id),
+      'hook',
+    );
+    return text;
+  }
+
   /** The session may be idle now: hand it what waits. */
   idle(session: string): void {
     const name = this.memberOf.get(session);

@@ -191,6 +191,12 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
       fallbackEngines: { type: 'array', items: { type: 'string' } },
     },
   },
+  messaging: {
+    type: ['boolean', 'object'],
+    description:
+      'The standing forum: a plain session is on it by default, so other agents — sessions of any clawo process, interactive Claude Code, Codex and Antigravity agents in terminals, remote agents — can send it messages and it can answer (a <new-forum-post> block in its reply). Its messages are handed to it mid-turn where its engine takes it, as a turn of its own when it is idle, or with its next turn. false: not on it. {"tools":true}: its agent also gets msg_send, msg_inbox and msg_who as an MCP server, to write to anyone first (engines that take MCP servers).',
+    properties: { tools: { type: 'boolean' } },
+  },
   delegation: {
     type: ['boolean', 'object'],
     description:

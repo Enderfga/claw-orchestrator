@@ -443,6 +443,11 @@ export interface SessionConfig {
    * child may run on and how deep and wide delegation goes.
    */
   delegation?: DelegationSpec | boolean;
+  /**
+   * The standing forum (src/messaging): a plain session is on it unless this is `false`.
+   * `{ tools: true }`: its agent also gets the messaging tools as an MCP server.
+   */
+  messaging?: boolean | { tools?: boolean };
   /** Set on a session another session's agent delegated to: that session. */
   delegatedBy?: string;
   /**

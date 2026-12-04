@@ -14,6 +14,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   execEngine,
   killEngineTree,
+  runWithSessionEnv,
   spawnEngine,
   STOPPED_ENGINE_GRACE_MS,
   STOPPED_ENGINE_KILL_WAIT_MS,
@@ -500,6 +501,8 @@ import {
   DEFAULT_DELEGATION_DEPTH,
   DELEGATE_READ_ONLY_ENV,
   DELEGATE_SERVER,
+  DELEGATE_TOOLS,
+  MEMBER_SERVER,
   delegateMcpLaunch,
   delegateTarget,
   DelegationEndpoint,
@@ -544,9 +547,21 @@ interface DelegateTask {
 /** The longest reply a delegate tool call hands back; the rest stays in the child's conversation. */
 const DELEGATE_REPLY_CHARS = 20_000;
 
+/** The messaging routes of the sessions' endpoint (`clawo msg` inside a session, its hooks). */
+const MEMBER_ROUTES: ReadonlySet<string> = new Set([
+  'msg/send',
+  'msg/reply',
+  'msg/inbox',
+  'msg/read',
+  'msg/who',
+  'hook/claim',
+]);
+
 interface ManagedSession {
   session: ISession;
   config: SessionConfig;
+  /** What the session's engine processes are told of it (`CLAWO_MEMBER_*`): a plain session's only. */
+  memberEnv?: Record<string, string>;
   created: string;
   lastActivity: number;
   cwd: string;
@@ -1881,10 +1896,15 @@ export class SessionManager {
     const schema =
       fullConfig.jsonSchema === undefined ? undefined : loadJsonSchema(fullConfig.jsonSchema, fullConfig.cwd);
     const forEngine = schema ? { ...fullConfig, jsonSchema: schema.text } : fullConfig;
-    // Only a delegating session awaits here (the endpoint starts on first use), as with accounts above.
+    // Only a session with tools of its own awaits here (the endpoint starts on first use), as with accounts above.
+    const memberTools =
+      typeof fullConfig.messaging === 'object' &&
+      fullConfig.messaging?.tools === true &&
+      !fullConfig.ownerRunId &&
+      !fullConfig.swarmOf;
     const session = this._createSession(
       engine,
-      fullConfig.delegation ? await this._withDelegateServer(name, forEngine) : forEngine,
+      fullConfig.delegation || memberTools ? await this._withSessionServer(name, forEngine, memberTools) : forEngine,
     );
     const versionCommand = versionCommandOf(session, engine, fullConfig);
     void noteEngineVersion(versionCommand, engine);
@@ -1899,10 +1919,23 @@ export class SessionManager {
 
     session.on(SESSION_EVENT.LOG, (...args: unknown[]) => this.logger.info(`[Session:${name}]`, ...args));
 
+    // A plain session is on the standing forum from start to stop (a run's session is on its run's,
+    // a swarm's worker on its swarm's board), and its engine processes know it: they act as it.
+    const plain = !fullConfig.ownerRunId && !fullConfig.swarmOf && fullConfig.messaging !== false;
+    let memberEnv: Record<string, string> | undefined;
+    if (plain) {
+      try {
+        this._messaging.join(name, this._messagingHost);
+        memberEnv = await this._memberEnv(name);
+      } catch (err) {
+        this.logger.warn(`[SessionManager] ${name}: not on the standing forum: ${(err as Error).message}`);
+      }
+    }
     try {
-      await runInLineage(this._lineage(name, fullConfig), () => session.start());
+      await runInLineage(this._lineage(name, fullConfig), () => runWithSessionEnv(memberEnv, () => session.start()));
     } catch (err) {
       this._circuitBreaker.recordFailure(engine);
+      if (plain) this._messaging.leave(name);
       throw err;
     }
 
@@ -1920,6 +1953,7 @@ export class SessionManager {
     const fresh: ManagedSession = {
       session,
       config: fullConfig,
+      ...(memberEnv ? { memberEnv } : {}),
       created: persisted?.originalCreated || new Date().toISOString(),
       lastActivity: Date.now(),
       cwd: fullConfig.cwd,
@@ -1935,15 +1969,8 @@ export class SessionManager {
     this.sessions.set(name, managed);
     managed.ledgerMark = this._statsSnapshot(managed);
     session.on(SESSION_EVENT.UNSOLICITED_RESULT, (payload: unknown) => this._onEngineTurn(name, session, payload));
-    // A plain session is on the standing forum from start to stop; a run's session is on its run's,
-    // a swarm's worker on its swarm's board.
-    if (!fullConfig.ownerRunId && !fullConfig.swarmOf) {
-      try {
-        this._messaging.join(name, this._messagingHost);
-      } catch (err) {
-        this.logger.warn(`[SessionManager] ${name}: not on the standing forum: ${(err as Error).message}`);
-      }
-    }
+    // Registered on the standing forum before its engine started (above): what waits for it goes in now.
+    if (plain) this._messaging.idle(name);
 
     // A coordinator leads its swarm from its start: the one it left open, or a new one.
     if (fullConfig.swarm && !this._swarms.get(name)?.memberOf(name)) this._attachSwarm(name, managed);
@@ -2216,12 +2243,16 @@ export class SessionManager {
           let limit: UsageLimit | undefined;
           let refusal: { error: unknown } | undefined;
           try {
-            result = await runInLineage(lineage, () => managed.session.send(outgoing, sendOpts));
+            result = await runInLineage(lineage, () =>
+              runWithSessionEnv(managed.memberEnv, () => managed.session.send(outgoing, sendOpts)),
+            );
             // An account that refused the turn: continue the conversation under the next
             // account in the rotation and send the turn again, at most once per account.
             for (let tries = this._rotationSize(); tries > 0; tries--) {
               if (!(await this._rotateAfterTurn(name, managed))) break;
-              result = await runInLineage(lineage, () => managed.session.send(outgoing, sendOpts));
+              result = await runInLineage(lineage, () =>
+                runWithSessionEnv(managed.memberEnv, () => managed.session.send(outgoing, sendOpts)),
+              );
             }
             limit = this._turnLimit(managed, { result }, startedAt);
           } catch (err) {
@@ -2259,7 +2290,9 @@ export class SessionManager {
             result,
             schema,
             async (retry) => {
-              const r = await runInLineage(lineage, () => managed.session.send(retry, sendOpts));
+              const r = await runInLineage(lineage, () =>
+                runWithSessionEnv(managed.memberEnv, () => managed.session.send(retry, sendOpts)),
+              );
               return 'text' in r ? r : { text: '', event: { type: 'result' } };
             },
             // The retry is a turn: it runs only under the spend cap.
@@ -2451,31 +2484,124 @@ export class SessionManager {
   // ─── Delegation ────────────────────────────────────────────────────────────
 
   /**
-   * The session's config as its engine gets it: its MCP servers with the
-   * delegation tools' server added, which reaches the delegation endpoint with
-   * this session's token. The token and the server stay off the session's own
-   * config, so neither is persisted nor handed to an executor or a child.
+   * The session's config as its engine gets it: its MCP servers with the session's own server added
+   * — the delegation tools when it delegates, the messaging tools when it asked for them — which
+   * reaches the session endpoint with this session's token. The token and the server stay off the
+   * session's own config, so neither is persisted nor handed to an executor or a child.
    */
-  private async _withDelegateServer(name: string, config: SessionConfig): Promise<SessionConfig> {
-    this._delegation ??= new DelegationEndpoint((parent, tool, args) => this._delegateCall(parent, tool, args));
-    const url = await this._delegation.url();
+  private async _withSessionServer(name: string, config: SessionConfig, memberTools: boolean): Promise<SessionConfig> {
+    const endpoint = this._endpoint();
+    const url = await endpoint.url();
     const launch = delegateMcpLaunch();
     const readOnly = readsOnly(config);
+    const delegates = !!config.delegation;
     return {
       ...config,
       mcpServers: {
         ...config.mcpServers,
-        [DELEGATE_SERVER]: {
+        [delegates ? DELEGATE_SERVER : MEMBER_SERVER]: {
           command: launch.command,
           args: launch.args,
           env: {
-            CLAWO_DELEGATE_URL: url,
-            CLAWO_DELEGATE_TOKEN: this._delegation.token(name),
-            ...(readOnly ? { [DELEGATE_READ_ONLY_ENV]: '1' } : {}),
+            ...(delegates
+              ? {
+                  CLAWO_DELEGATE_URL: url,
+                  CLAWO_DELEGATE_TOKEN: endpoint.token(name),
+                  ...(readOnly ? { [DELEGATE_READ_ONLY_ENV]: '1' } : {}),
+                }
+              : {}),
+            ...(memberTools
+              ? { CLAWO_MEMBER_TOOLS: '1', CLAWO_MEMBER_URL: url, CLAWO_MEMBER_TOKEN: endpoint.token(name) }
+              : {}),
           },
         },
       },
     };
+  }
+
+  /** The sessions' endpoint: the delegation tools and the messaging routes, each call with a session's token. */
+  private _endpoint(): DelegationEndpoint {
+    this._delegation ??= new DelegationEndpoint(
+      (session, route, args) =>
+        MEMBER_ROUTES.has(route)
+          ? this._memberCall(session, route, args)
+          : this._delegateCall(session, route as DelegateToolName, args),
+      (route) => MEMBER_ROUTES.has(route) || DELEGATE_TOOLS.some((t) => t.name === route),
+    );
+    return this._delegation;
+  }
+
+  /** What a plain session's engine processes are told: who they act for, and where to call back. */
+  private async _memberEnv(name: string): Promise<Record<string, string> | undefined> {
+    const member = this._messaging.memberName(name);
+    if (!member) return undefined;
+    const endpoint = this._endpoint();
+    return {
+      CLAWO_MEMBER_URL: await endpoint.url(),
+      CLAWO_MEMBER_TOKEN: endpoint.token(name),
+      CLAWO_MEMBER_NAME: member,
+      CLAWO_MEMBER_FORUM: this._messaging.forumId,
+    };
+  }
+
+  /** One messaging call of a session's agent, its CLI or its engine's hook (the endpoint has checked its token). */
+  private async _memberCall(session: string, route: string, args: Record<string, unknown>): Promise<unknown> {
+    const messaging = this._messaging;
+    const member = messaging.memberName(session);
+    if (!member) throw new Error(`session '${session}' is not on the standing forum`);
+    const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined);
+    const list = (v: unknown): string[] =>
+      Array.isArray(v)
+        ? v.filter((x): x is string => typeof x === 'string')
+        : typeof v === 'string'
+          ? v.split(/[\s,]+/).filter(Boolean)
+          : [];
+    switch (route) {
+      case 'msg/send': {
+        const text = str(args.text);
+        if (!text) throw new Error('text is required');
+        const names = list(args.to);
+        if (!names.length) throw new Error('to names no one');
+        const to = names.map((n) => {
+          const m = messaging.resolve(n);
+          if (!m) throw new Error(`nobody named '${n}' is on the forum (clawo msg who lists who is)`);
+          return m;
+        });
+        const r = await messaging.sendAndDeliver({
+          from: member,
+          to,
+          text,
+          ...(str(args.summary) ? { summary: str(args.summary) } : {}),
+          ...(list(args.re).length ? { re: list(args.re) } : {}),
+        });
+        return { ok: true, id: r.post.id, delivered: r.delivered, queued: r.queued };
+      }
+      case 'msg/reply': {
+        const id = str(args.id);
+        const text = str(args.text);
+        if (!id || !text) throw new Error('id and text are required');
+        const asked = messaging.read(session, id);
+        if (!asked || asked.from === member) throw new Error(`no message ${id} was sent to you`);
+        const r = await messaging.sendAndDeliver({ from: member, to: [asked.from], text, kind: 'reply', re: [id] });
+        return { ok: true, id: r.post.id, delivered: r.delivered, queued: r.queued };
+      }
+      case 'msg/inbox':
+        return { ok: true, member, messages: messaging.inbox(session, args.all !== true) };
+      case 'msg/read': {
+        const id = str(args.id);
+        const m = id ? messaging.read(session, id) : undefined;
+        if (!m) throw new Error(`no message ${id ?? ''} for you`);
+        return { ok: true, message: m };
+      }
+      case 'msg/who':
+        return { ok: true, you: member, members: messaging.who() };
+      case 'hook/claim': {
+        const text = messaging.claimForHook(session);
+        return { ok: true, ...(text ? { text } : {}) };
+      }
+      default:
+        throw new Error(`no route ${route}`);
+    }
   }
 
   /** One delegate tool call of the session `parent`'s agent (the endpoint has checked its token). */
@@ -3243,7 +3369,7 @@ export class SessionManager {
     const held = new WorkspaceHeldGoal(
       surface,
       () => this._holdWorkspace(name, managed, 'goal', turnWritesWorkspace(managed.config)),
-      (fn) => runInLineage(this._lineage(name), fn),
+      (fn) => runInLineage(this._lineage(name), () => runWithSessionEnv(managed.memberEnv, fn)),
     );
     this._heldGoals.set(name, held);
     return held;
@@ -4313,7 +4439,9 @@ export class SessionManager {
       if (held) managed.ledgerMark = before;
       const startedAt = Date.now();
       const outcome = await runInLineage(this._lineage(name), () =>
-        runCommand(cmd, argText, { timeout: opts.timeout || TURN_TIMEOUT_MS }),
+        runWithSessionEnv(managed.memberEnv, () =>
+          runCommand(cmd, argText, { timeout: opts.timeout || TURN_TIMEOUT_MS }),
+        ),
       );
       if (outcome.startedTurn) {
         this._recordRunTurn(

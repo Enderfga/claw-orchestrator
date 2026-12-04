@@ -300,6 +300,7 @@ export function failoverConfig(config: SessionConfig, target: FallbackTarget): P
     fallbackEngines: config.fallbackEngines,
     mcpServers: config.mcpServers,
     delegation: config.delegation,
+    messaging: config.messaging,
     delegatedBy: config.delegatedBy,
     swarm: config.swarm,
     swarmOf: config.swarmOf,

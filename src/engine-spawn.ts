@@ -29,6 +29,7 @@
  * byte-identical argv.
  */
 import crossSpawn from 'cross-spawn';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { statSync } from 'node:fs';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { execFileSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
@@ -250,11 +251,32 @@ export class EngineProcessSet {
 }
 
 /**
+ * What an engine process of a session is told about the session: its member name, forum and
+ * endpoint (`CLAWO_MEMBER_*`), so a clawo it runs (`clawo msg`), its member MCP server and its
+ * engine's hooks act as that session.
+ */
+const sessionEnv = new AsyncLocalStorage<Readonly<Record<string, string>>>();
+
+/** Run `fn` as work of a session whose engine processes get `env` (`CLAWO_MEMBER_*`). */
+export function runWithSessionEnv<T>(env: Readonly<Record<string, string>> | undefined, fn: () => T): T {
+  return sessionEnv.run(env ?? {}, fn);
+}
+
+/** The variables that say which member a process acts for: never inherited, only given. */
+export const MEMBER_ENV_PREFIX = 'CLAWO_MEMBER_';
+
+/**
  * The environment an engine runs with: the given one (or the server's), minus the server's credential, PWD at
- * cwd, and the lineage of the session it runs for (`CLAWO_WORKSPACE_LINEAGE`, src/workspace-lock.ts).
+ * cwd, the lineage of the session it runs for (`CLAWO_WORKSPACE_LINEAGE`, src/workspace-lock.ts), that
+ * session's member variables, and `CLAWO_HEADLESS=1`: it is an engine clawo runs, never an agent at a terminal.
  */
 function engineEnv(base: NodeJS.ProcessEnv | undefined, cwd: string | undefined): NodeJS.ProcessEnv {
   const env = withoutServerCredential(base ?? process.env);
+  // A member identity is given for the session the process runs for, never carried in from the
+  // environment clawo itself was started in (an agent's own, say).
+  for (const key of Object.keys(env)) if (key.startsWith(MEMBER_ENV_PREFIX)) delete env[key];
+  Object.assign(env, sessionEnv.getStore() ?? {});
+  env.CLAWO_HEADLESS = '1';
   // `cwd` moves the process but leaves the inherited PWD naming the parent's
   // directory, and some engines trust PWD: opencode resolves its project from
   // it, so a session started by a server ran in the server's directory.
