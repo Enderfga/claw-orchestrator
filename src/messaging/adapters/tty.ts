@@ -211,6 +211,47 @@ export interface TtyIdentity {
 }
 
 /**
+ * The member a tmux target (a pane, a window, a session, `session:window`) would be, when its
+ * pane runs an interactive agent: named as that agent names itself when it joins (its tmux
+ * session, or `session:window` when the session has another agent window). For a sender that
+ * writes to an agent that has not joined yet.
+ */
+export async function paneMember(target: string, opts: { runner?: TtyRunner } = {}): Promise<TtyIdentity | undefined> {
+  const runner = opts.runner ?? defaultTtyRunner;
+  const info = await paneInfo(target, runner);
+  if (!info) return undefined;
+  const table = await psTable(runner);
+  const found = agentOf(info.panePid, table, runner);
+  if (!found) return undefined;
+  const session = info.group || info.session;
+  const window = info.autoRename ? info.windowIndex : info.windowName;
+  const out =
+    (await runner.tmux(['list-panes', '-s', '-t', `=${info.session}`, '-F', '#{window_id}\t#{pane_pid}'])) ?? '';
+  const agentWindows = new Set<string>();
+  for (const line of out.split('\n')) {
+    const [wid, pid] = line.split('\t');
+    if (wid && pid && /^\d+$/.test(pid.trim()) && agentOf(Number(pid.trim()), table, runner)) agentWindows.add(wid);
+  }
+  const name = agentWindows.size > 1 ? `${session}:${window}` : session;
+  const sock = found.agent === 'claude' ? ccSocketOf(found.pid, runner) : undefined;
+  return {
+    name,
+    record: {
+      name,
+      kind: 'tty',
+      tty: {
+        agent: found.agent,
+        pane: info.pane,
+        agentPid: found.pid,
+        tmuxSession: session,
+        window,
+        ...(sock ? { sock } : {}),
+      },
+    },
+  };
+}
+
+/**
  * Who the calling process is on the forum when it runs under an interactive
  * agent in a tmux pane (a `clawo msg` run by that agent's shell tool); undefined
  * otherwise, and under a one-shot agent run.

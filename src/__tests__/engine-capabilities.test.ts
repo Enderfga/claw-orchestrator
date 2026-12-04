@@ -92,6 +92,7 @@ describe('engine_capabilities', () => {
       images: true,
       nativeGoal: true,
       midTurnSteering: true,
+      messagesMidTurn: 'steer',
       resume: true,
       fork: true,
       readOnly: 'plan mode (--permission-mode plan)',
@@ -112,6 +113,8 @@ describe('engine_capabilities', () => {
       plan: 'fallback',
       nativeGoal: false,
       midTurnSteering: false,
+      // codex exec: its hooks hand a message over after a tool call.
+      messagesMidTurn: 'hook',
       fork: true,
       mcpServers: ['stdio', 'http'],
     });

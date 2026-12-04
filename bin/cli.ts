@@ -1960,6 +1960,38 @@ msg
   });
 
 program
+  .command('tty')
+  .description(
+    'Type into an interactive agent in a tmux pane, by the same rules as message delivery: only into an empty box nobody is typing in',
+  )
+  .argument('<action>', 'type | state')
+  .requiredOption('--pane <target>', 'A tmux target: pane (%12), window, session, or session:window')
+  .argument('[text...]', 'What to type (type); a command such as /compact is typed as one')
+  .option('--wait <seconds>', 'How long to wait for the box to be free', '30')
+  .action(async (action: string, words: string[], opts) => {
+    const tty = await import('../src/messaging/tty.js');
+    const info = await tty.paneInfo(opts.pane);
+    if (!info) return fail(`no tmux pane ${opts.pane}`);
+    if (action === 'state') {
+      const box = await tty.boxState(info.pane);
+      const quiet = await tty.keysQuiet(info.pane);
+      return console.log(JSON.stringify({ pane: info.pane, box, quiet }));
+    }
+    if (action !== 'type') return usage('clawo tty type | state --pane <target>');
+    const text = words.join(' ');
+    if (!text.trim()) return usage('nothing to type');
+    const deadline = Date.now() + Number(opts.wait) * 1000;
+    for (;;) {
+      if ((await tty.boxState(info.pane)) === 'empty' && (await tty.keysQuiet(info.pane))) break;
+      if (Date.now() > deadline) return fail(`the box of ${info.pane} was not free for ${opts.wait}s; nothing typed`);
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    const r = await tty.typeText(info.pane, text);
+    if (r !== 'sent') return fail(`typing into ${info.pane}: ${r}`);
+    console.log(`typed into ${info.pane}`);
+  });
+
+program
   .command('hook')
   .description("clawo's engine hook (run by the clawo-hook shim; the engine's payload on stdin)")
   .argument('<engine>', 'agy | codex')

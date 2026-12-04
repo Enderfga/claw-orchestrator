@@ -32,6 +32,9 @@ import {
 /** How a capability is had: the engine's own, or clawo's built from what every engine has. */
 export type CapabilityRoute = 'native' | 'fallback';
 
+/** Engines whose own hooks hand a session its messages mid-turn (src/messaging/hooks.ts): agy before a model call, `codex exec` after a tool call. */
+const HOOK_ENGINES: ReadonlySet<string> = new Set(['agy', 'codex']);
+
 export interface EngineCapabilities {
   engine: EngineType;
   /** A form of the engine with capabilities of its own: a `custom` engine is `one-shot` or `persistent`. */
@@ -78,6 +81,13 @@ export interface EngineCapabilities {
   nativeGoal: boolean;
   /** A message to a busy session reaches the turn in flight (`deliverMidTurn`). */
   midTurnSteering: boolean;
+  /**
+   * How a message from another agent (the standing forum) reaches a session of this engine while
+   * it is in a turn: `steer` (into the turn, `deliverMidTurn`), `hook` (the engine's own hook hands
+   * it over — before a model call or after a tool call — once `clawo hooks install` has run), or
+   * `next-turn` (it waits for the turn to end, and goes in with the next one).
+   */
+  messagesMidTurn: 'steer' | 'hook' | 'next-turn';
   /** A session resumes a stored conversation by id. */
   resume: boolean;
   /** `forkSession` branches a resumed conversation. */
@@ -146,6 +156,12 @@ export function describeCapabilities(session: ISession, ctx: DescribeContext): E
       session instanceof PersistentCodexAppServerSession ||
       typeof session.nativeGoalSession === 'function',
     midTurnSteering: typeof session.deliverMidTurn === 'function',
+    messagesMidTurn:
+      typeof session.deliverMidTurn === 'function'
+        ? 'steer'
+        : HOOK_ENGINES.has(engine)
+          ? 'hook'
+          : 'next-turn',
     resume,
     fork: !!session.forksConversation,
     ...(readOnlyOf(session, engine, custom) ? { readOnly: readOnlyOf(session, engine, custom) } : {}),

@@ -17,7 +17,7 @@ import path from 'node:path';
 import { pidAlive, readMembers, upsertMember } from '../kernel/forum/members.js';
 import { pendingFor, recordDelivered, tryClaimSync } from '../kernel/forum/ledger.js';
 import { forumLocation, viewOf } from '../kernel/forum/store.js';
-import { ttyIdentity } from './adapters/tty.js';
+import { paneMember, ttyIdentity } from './adapters/tty.js';
 import { runHook, sessionClaimer, type HookClaimer, type HookEngine, type HookEvent } from './hooks.js';
 import { Messaging, type MemberView, type MessageView } from './index.js';
 import { clearPending, paneKey } from './markers.js';
@@ -98,8 +98,12 @@ async function ttyCaller(): Promise<Caller | undefined> {
   const me = await ttyIdentity();
   if (!me) return undefined;
   const forumId = ensureStandingForum(standingForumId());
-  let name = me.name;
-  const existing = readMembers(forumId)[name];
+  // Already on record for this pane and agent (it joined before, or someone wrote to it first): that name.
+  const known = Object.values(readMembers(forumId)).find(
+    (m) => m.kind === 'tty' && m.tty?.pane === me.record.tty.pane && m.tty.agentPid === me.record.tty.agentPid,
+  );
+  let name = known?.name ?? me.name;
+  const existing = known ? undefined : readMembers(forumId)[name];
   // A name a live clawo session holds is not taken over by an agent in a terminal.
   if (existing && existing.kind !== 'tty' && existing.host && pidAlive(existing.host.pid)) {
     name = `${name}~${paneKey(me.record.tty.pane)}`;
@@ -117,10 +121,23 @@ async function ttyCaller(): Promise<Caller | undefined> {
     // Not all of it went in (an agent in a turn, a box in use): a deliverer stays for the rest.
     if (terminals.some((n) => pendingFor(forumId, n).pending.length > 0)) spawnDeliverer();
   };
-  const resolve = (n: string): string => {
+  /** A member's name, or a tmux target whose pane runs an agent (put on the forum if it is not yet). */
+  const resolve = async (n: string): Promise<string> => {
     const m = messaging.resolve(n);
-    if (!m) throw new Error(`nobody named '${n}' is on the forum (clawo msg who lists who is)`);
-    return m;
+    if (m) return m;
+    const target = await paneMember(n).catch(() => undefined);
+    if (target) {
+      const onRecord = Object.values(readMembers(forumId)).find(
+        (r) =>
+          r.kind === 'tty' && r.tty?.pane === target.record.tty.pane && r.tty.agentPid === target.record.tty.agentPid,
+      );
+      if (onRecord) return onRecord.name;
+      upsertMember(forumId, target.record);
+      return target.name;
+    }
+    throw new Error(
+      `nobody named '${n}' is on the forum, and no agent runs in a tmux target by that name (clawo msg who lists who is)`,
+    );
   };
   const sendAs = async (input: Parameters<Messaging['send']>[0]) => {
     const r = messaging.send(input, { kick: false });
@@ -135,10 +152,10 @@ async function ttyCaller(): Promise<Caller | undefined> {
   return {
     name,
     kind: 'tty',
-    send: (a) =>
+    send: async (a) =>
       sendAs({
         from: name,
-        to: a.to.map(resolve),
+        to: await Promise.all(a.to.map(resolve)),
         text: a.text,
         ...(a.summary ? { summary: a.summary } : {}),
         ...(a.re?.length ? { re: a.re } : {}),
