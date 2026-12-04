@@ -412,6 +412,7 @@ export async function boxState(pane: string, runner: TtyRunner = defaultTtyRunne
  * installed) and a long turn are seen as busy too.
  */
 export function workingOnScreen(agent: string, capture: string): boolean {
+  // eslint-disable-next-line no-control-regex -- the escape sequences of a captured screen
   const text = capture.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
   if (agent === 'agy') return /^\s*[\u2801-\u28FF]\s+\S/mu.test(text);
   return /esc to interrupt/i.test(text);
