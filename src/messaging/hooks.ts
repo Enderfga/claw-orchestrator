@@ -76,9 +76,10 @@ elif [ -z "$CLAWO_HEADLESS" ] && [ -n "$TMUX_PANE" ]; then
   p=pane-\${TMUX_PANE#%}
   m=${q(store)}/pending/$p
   b=${q(store)}/busy/$p
-  # An interactive agent in a turn is never typed into: its hooks say when it is in one.
+  # An interactive agent in a turn is never typed into: its hooks say when it is in one, the marker
+  # refreshed at every model call and tool call, so a long turn stays marked.
   case "$ev" in
-    pre|prompt|post) [ -e "$b" ] || { mkdir -p ${q(`${store}/busy`)} 2>/dev/null; : > "$b"; } ;;
+    pre|prompt|post) : > "$b" 2>/dev/null || { mkdir -p ${q(`${store}/busy`)} 2>/dev/null; : > "$b"; } ;;
     stop) rm -f "$b" ;;
   esac
 else

@@ -2598,7 +2598,7 @@ export class SessionManager {
         return { ok: true, message: m };
       }
       case 'msg/who':
-        return { ok: true, you: member, members: messaging.who() };
+        return { ok: true, you: member, members: await messaging.whoNow() };
       case 'hook/claim': {
         const text = messaging.claimForHook(session);
         return { ok: true, ...(text ? { text } : {}) };
@@ -5356,7 +5356,7 @@ export class SessionManager {
     const own = this._messaging.memberName(name);
     const elsewhere: string[] = [];
     try {
-      for (const m of this._messaging.who()) {
+      for (const m of await this._messaging.whoNow()) {
         if (m.local || m.name === own || m.state === 'absent') continue;
         const what =
           m.kind === 'tty'

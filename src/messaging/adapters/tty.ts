@@ -18,11 +18,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { MemberRecord } from '../../kernel/forum/members.js';
+import { readMembers, type MemberRecord } from '../../kernel/forum/members.js';
 import {
   agentOf,
   boxState,
   ccSocketOf,
+  claudeSessionStatus,
   defaultTtyRunner,
   flattenForKeys,
   keysQuiet,
@@ -30,6 +31,7 @@ import {
   paneInfo,
   psTable,
   typeText,
+  workingNow,
   type TtyRunner,
 } from '../tty.js';
 import type { Batch, DeliverOutcome, Endpoint, MemberState } from '../types.js';
@@ -110,6 +112,8 @@ export interface TtyEndpointOptions {
   /** Where long messages are written. */
   spillDir?: string;
   inlineMax?: number;
+  /** Claude Code's own record of its state (`~/.claude/sessions/<pid>.json`); injectable for tests. */
+  claudeStatus?: (pid: number) => 'busy' | 'idle' | undefined;
 }
 
 type TtyRecord = NonNullable<MemberRecord['tty']>;
@@ -153,19 +157,31 @@ export class TtyEndpoint implements Endpoint {
     return ccSocketOf(agentPid, this.runner);
   }
 
-  private busyMarked(): boolean {
-    return isBusyMarked(this.forumId, this.tty.pane, this.busyMaxAgeMs);
+  /**
+   * Whether its agent is in a turn, by every signal there is, any one enough: Claude Code's own
+   * session record; the busy marker its hooks keep; what its screen shows (agy's spinner, Codex's
+   * and Claude Code's `esc to interrupt`), for an agent with no hooks or a turn longer than the
+   * marker is trusted for.
+   */
+  private async busyNow(): Promise<boolean> {
+    if (this.tty.agent === 'claude') {
+      const status = this.opts.claudeStatus
+        ? this.opts.claudeStatus(this.tty.agentPid)
+        : claudeSessionStatus(this.tty.agentPid);
+      if (status) return status === 'busy';
+    }
+    if (isBusyMarked(this.forumId, this.tty.pane, this.busyMaxAgeMs)) return true;
+    return workingNow(this.tty.pane, this.tty.agent, this.runner);
   }
 
   /**
-   * `absent`: its agent is gone, or its pane runs another. `busy`: in a turn
-   * (its busy marker), or — for an agent reached by keyboard — its box is not
-   * empty. An agent reached through its socket is idle whatever its box holds:
-   * the socket never touches the box.
+   * `absent`: its agent is gone, or its pane runs another. `busy`: in a turn (`busyNow`), or —
+   * for an agent reached by keyboard — its box is not empty. An agent reached through its socket
+   * is otherwise idle whatever its box holds: the socket never touches the box.
    */
   async state(): Promise<MemberState> {
     if (!(await this.live())) return 'absent';
-    if (this.busyMarked()) return 'busy';
+    if (await this.busyNow()) return 'busy';
     if (this.socket()) return 'idle';
     return (await boxState(this.tty.pane, this.runner)) === 'empty' ? 'idle' : 'busy';
   }
@@ -176,6 +192,18 @@ export class TtyEndpoint implements Endpoint {
   }
 
   /**
+   * Where a Claude Code that gets these through its socket can answer with its own SendMessage:
+   * the sender's socket, when one Claude Code in a terminal sent them all. Otherwise none, and it
+   * answers with `clawo msg reply`.
+   */
+  private replyAddress(batch: Batch): string | undefined {
+    if (batch.senders.length !== 1) return undefined;
+    const sender = readMembers(this.forumId)[batch.senders[0]];
+    const sock = sender?.tty?.agent === 'claude' ? sender.tty.sock : undefined;
+    return sock && this.runner.exists(sock) ? `uds:${sock}` : undefined;
+  }
+
+  /**
    * Through the socket while the agent is in a turn (the message waits in its
    * queue) or when it may be given a turn (`wake`); else by keyboard to an idle
    * agent that may be given a turn, its box empty and nobody pressing keys
@@ -183,15 +211,19 @@ export class TtyEndpoint implements Endpoint {
    */
   async deliver(batch: Batch, opts: { wake: boolean }): Promise<DeliverOutcome> {
     if (!(await this.live())) return 'pending';
-    const busy = this.busyMarked();
+    const busy = await this.busyNow();
     let payload: string | undefined;
     const text = (): string => (payload ??= this.payload(batch.text));
     const sock = this.socket();
-    if (sock && (busy || opts.wake) && (await writeCcSocket(sock, text()))) return { via: 'socket' };
+    if (sock && (busy || opts.wake) && (await writeCcSocket(sock, text(), this.replyAddress(batch)))) {
+      return { via: 'socket' };
+    }
     if (busy || !opts.wake) return 'pending';
     const { pane } = this.tty;
     if ((await boxState(pane, this.runner)) !== 'empty') return 'pending';
     if (!(await keysQuiet(pane, this.quietSecs, this.runner))) return 'pending';
+    // Looked at once more just before typing: an agent that started a turn meanwhile is not typed into.
+    if (await workingNow(pane, this.tty.agent, this.runner)) return 'pending';
     // Typed, a slash command would run, not be read.
     if (runsAsCommand(text())) return 'pending';
     const r = await typeText(pane, text(), this.runner);

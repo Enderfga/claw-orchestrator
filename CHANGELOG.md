@@ -37,8 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `session_send_to`, `team_send` and `team_list` reach every member of the standing forum, not only this
   server's sessions; waiting messages no longer need `session_deliver_inbox` to be handed over.
-- A message arrives as `<cross-session-message from id summary re kind>`; `session_inbox` entries carry `id`,
-  `to`, `kind` and `re`.
+- A clawo session gets a message as `<cross-session-message from id summary re kind>`; an agent in a terminal
+  gets it plainly, `[from <name> · <id>] text`, with one line on how to answer. `session_inbox` entries carry
+  `id`, `to`, `kind` and `re`.
+- Whether an agent in a terminal is in a turn is read from every sign there is: Claude Code's own session
+  record, the busy marker clawo's hooks keep (refreshed at each model call and tool call), and its screen
+  (agy's spinner, Codex's `esc to interrupt`), so an agent started before the hooks, or in a long turn, is not
+  typed into.
 - One grammar for the blocks agents write: a swarm's action blocks count only at the start of a line, and a
   `<new-forum-post>` anywhere outside code (fenced or in backticks), so a block quoted from an example is not
   posted. The examples in briefs and hints are in backticks.

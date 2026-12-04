@@ -171,7 +171,7 @@ async function ttyCaller(): Promise<Caller | undefined> {
       if (!m) throw new Error(`no message ${id} for you`);
       return m;
     },
-    who: async () => messaging.who(),
+    who: () => messaging.whoNow(),
     takeWaiting: async () => {
       const r = tryClaimSync(forumId, name, () => {
         const { pending } = pendingFor(forumId, name, { expireMs: messaging.expireMs });

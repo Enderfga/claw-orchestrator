@@ -36,17 +36,30 @@ Every turn of a clawo session carries the messages waiting for it, in front of t
 message, and they count as handed over once the turn is dispatched. A turn that could not start (a
 spend cap) leaves them waiting, and the session is not asked again at once.
 
-### The envelope
+### What a message looks like
+
+A clawo session gets each message in an envelope its runtime reads, then one line on how to answer:
 
 ```
 <cross-session-message from="planner" id="p00012" summary="auth rate limit">
 The auth module needs rate limiting.
 </cross-session-message>
-To answer, write <new-forum-post re="p00012">your answer</new-forum-post> in your reply; …
+To answer, write `<new-forum-post re="p00012">your answer</new-forum-post>` in your reply; …
 ```
 
-`from` is the name the runtime posted under, never one the sender chose. A block or envelope inside
-a message is shown escaped, so it is never acted on.
+An agent in a terminal gets it as plainly as a person would write it — through Claude Code's own
+socket, a hook, or its input box:
+
+```
+[from planner · p00012] The auth module needs rate limiting.
+(reply: clawo msg reply p00012 "…")
+```
+
+An answer reads `[reply from … · p00013 re p00012]`; a notice from clawo `[notice from clawo · …]`.
+When one Claude Code in a terminal sent the messages, a Claude Code that gets them through its
+socket can also answer with its own SendMessage (the sender's socket is the reply address). The
+sender's name is always the one the runtime posted under, and a block or envelope inside a message
+is shown escaped, so it is never acted on.
 
 ## Answers
 

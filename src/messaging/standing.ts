@@ -131,12 +131,16 @@ export function answerHint(ids: string[], by: 'block' | 'cli'): string {
 }
 
 /**
- * Messages as a member is handed them: each in its own envelope with who sent
- * it, then one line on how to answer. A block or envelope a sender wrote is
- * shown, not acted on (fenced), and a sender's name is never one it chose for
- * itself: it is the name the runtime posted under.
+ * Messages as a member is handed them. A clawo session gets each in a `<cross-session-message>`
+ * envelope (it answers with a reply block, and its runtime reads the envelope), then one line on
+ * how to answer. An agent in a terminal gets them as plainly as a person would write them — one
+ * header line each, `[from <name> · <id>]`, then the text, and a short line on how to answer: its
+ * own socket or input box shows them as they are, and an envelope inside Claude Code's own would
+ * be noise. A block or envelope a sender wrote is shown, not acted on (fenced), and a sender's name
+ * is the one the runtime posted under.
  */
 export function renderMessages(forumId: string, posts: ForumPost[], by: 'block' | 'cli'): string {
+  if (by === 'cli') return renderPlain(forumId, posts);
   const parts = posts.map((p) => {
     const summary = p.data?.summary;
     const attrs = [
@@ -152,4 +156,17 @@ export function renderMessages(forumId: string, posts: ForumPost[], by: 'block' 
     posts.map((p) => p.id),
     by,
   )}`;
+}
+
+/** Messages for an agent in a terminal: a header line each, the text, and how to answer. */
+function renderPlain(forumId: string, posts: ForumPost[]): string {
+  const parts = posts.map((p) => {
+    const kind = kindOf(p);
+    const who = kind === 'notice' ? 'clawo' : authorLabel(forumId, p);
+    const head = `[${kind === 'reply' ? 'reply from' : kind === 'notice' ? 'notice from' : 'from'} ${who} · ${p.id}${p.re.length ? ` re ${p.re.join(' ')}` : ''}]`;
+    return `${head} ${fenceAgentText(textOf(p).trim())}`;
+  });
+  const answerable = posts.filter((p) => kindOf(p) !== 'notice');
+  const last = answerable[answerable.length - 1];
+  return last ? `${parts.join('\n\n')}\n(reply: clawo msg reply ${last.id} "…")` : parts.join('\n\n');
 }

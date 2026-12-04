@@ -16,6 +16,7 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { exec } from '../kernel/exec.js';
 import { pidAlive, type TtyAgent } from '../kernel/forum/members.js';
@@ -402,6 +403,41 @@ async function capture(pane: string, runner: TtyRunner): Promise<string[] | null
 export async function boxState(pane: string, runner: TtyRunner = defaultTtyRunner): Promise<BoxState> {
   const lines = await capture(pane, runner);
   return lines === null ? 'nobox' : boxStateOf(lines.join('\n'));
+}
+
+/**
+ * Whether a captured screen shows the agent at work: agy's status line, a braille spinner at the
+ * start of a line (`⣯  Running command... 6s`); Codex's and Claude Code's `esc to interrupt`.
+ * Read beside the hooks' busy marker, so an agent with no hooks (started before they were
+ * installed) and a long turn are seen as busy too.
+ */
+export function workingOnScreen(agent: string, capture: string): boolean {
+  const text = capture.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  if (agent === 'agy') return /^\s*[\u2801-\u28FF]\s+\S/mu.test(text);
+  return /esc to interrupt/i.test(text);
+}
+
+/** Whether the pane's agent shows it is at work now. */
+export async function workingNow(pane: string, agent: string, runner: TtyRunner = defaultTtyRunner): Promise<boolean> {
+  const lines = await capture(pane, runner);
+  return lines !== null && workingOnScreen(agent, lines.join('\n'));
+}
+
+/**
+ * An interactive Claude Code's own record of whether it is in a turn: `status` in
+ * `~/.claude/sessions/<pid>.json` (`busy`, `shell` or `idle`). Undefined when it has none.
+ */
+export function claudeSessionStatus(pid: number, home = os.homedir()): 'busy' | 'idle' | undefined {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'sessions', `${pid}.json`), 'utf8')) as {
+      status?: unknown;
+    };
+    if (raw.status === 'idle') return 'idle';
+    if (raw.status === 'busy' || raw.status === 'shell') return 'busy';
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The latest input time (epoch seconds) of the tmux clients showing `pane`; 0 when none. */

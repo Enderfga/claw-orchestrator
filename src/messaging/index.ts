@@ -37,6 +37,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { forumLocation } from '../kernel/forum/store.js';
 import { TtyEndpoint } from './adapters/tty.js';
+import { claudeSessionStatus } from './tty.js';
 import { Deliverer } from './deliverer.js';
 import { clearPending, isBusyMarked, memberKey, paneKey, pendingMarkerPath } from './markers.js';
 import { WakePolicy } from './policy.js';
@@ -690,9 +691,7 @@ export class Messaging {
       let state: MemberState = 'absent';
       if (local && this.host && session) state = this.host.state(session);
       else if (m.kind === 'session') state = m.host && pidAlive(m.host.pid) ? 'idle' : 'absent';
-      else if (m.kind === 'tty')
-        state =
-          !m.tty || !pidAlive(m.tty.agentPid) ? 'absent' : isBusyMarked(this.forumId, m.tty.pane) ? 'busy' : 'idle';
+      else if (m.kind === 'tty') state = this.ttyStateQuick(m);
       else state = 'idle';
       return {
         name: m.name,
@@ -707,6 +706,36 @@ export class Messaging {
         local,
       };
     });
+  }
+
+  /** A terminal agent's state from what costs nothing to read: its pid, Claude Code's own record, the hooks' marker. */
+  private ttyStateQuick(m: MemberRecord): MemberState {
+    if (!m.tty || !pidAlive(m.tty.agentPid)) return 'absent';
+    if (m.tty.agent === 'claude') {
+      const status = claudeSessionStatus(m.tty.agentPid);
+      if (status) return status;
+    }
+    return isBusyMarked(this.forumId, m.tty.pane) ? 'busy' : 'idle';
+  }
+
+  /**
+   * Everyone on the forum, a terminal agent's state read as its delivery reads it: whether its pane
+   * still runs it, and every sign of a turn (its screen included).
+   */
+  async whoNow(): Promise<MemberView[]> {
+    const members = readMembers(this.forumId);
+    const quick = this.who();
+    return Promise.all(
+      quick.map(async (v) => {
+        const m = members[v.name];
+        if (m?.kind !== 'tty' || v.state === 'absent') return v;
+        try {
+          return { ...v, state: await new TtyEndpoint(this.forumId, m).state() };
+        } catch {
+          return v;
+        }
+      }),
+    );
   }
 
   /** The deliverer, for endpoints other than sessions (terminal agents, remote agents). */

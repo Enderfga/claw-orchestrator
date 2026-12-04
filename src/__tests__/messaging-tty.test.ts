@@ -744,6 +744,34 @@ describe('TtyEndpoint', () => {
       }
     });
 
+    it('gives the sender’s socket as the reply address when one Claude Code in a terminal sent it', async () => {
+      const s = await listenSocket();
+      const senderSock = path.join(ROOT, 'sender.sock');
+      fs.writeFileSync(senderSock, '');
+      try {
+        const f = new FakeTty();
+        f.sockets.add(s.path);
+        f.sockets.add(senderSock);
+        ensureStandingForum(FORUM);
+        upsertMember(FORUM, {
+          name: 'lead',
+          kind: 'tty',
+          tty: { agent: 'claude', pane: '%9', agentPid: 209, tmuxSession: 'lead', sock: senderSock },
+        });
+        const cc = record('work', { agent: 'claude', pane: '%1', agentPid: 201, tmuxSession: 'work', sock: s.path });
+        const b = { posts: [], text: '[from lead · p00001] hi', senders: ['lead'] };
+        expect(await endpoint(cc, f).deliver(b, { wake: true })).toEqual({ via: 'socket' });
+        await until(() => s.lines.length === 1);
+        expect(JSON.parse(s.lines[0]).from).toBe(`uds:${senderSock}`);
+        // From anyone else (an agy, a clawo session), no address: it answers with clawo msg reply.
+        await endpoint(cc, f).deliver({ ...b, senders: ['someone-else'] }, { wake: true });
+        await until(() => s.lines.length === 2);
+        expect(JSON.parse(s.lines[1]).from).toBeUndefined();
+      } finally {
+        await s.close();
+      }
+    });
+
     it('writes to its socket while it is in a turn; an idle one that may not be woken waits', async () => {
       const s = await listenSocket();
       try {
@@ -808,8 +836,9 @@ describe('TtyEndpoint', () => {
       d.stop();
     }
     const [typed] = f.pane('%2').submitted;
-    expect(typed).toContain(`<cross-session-message from="alice" id="${post.id}">`);
-    expect(typed).toContain('please look at the build');
+    // As plainly as a person writes it: who and which message, then the text.
+    expect(typed).toContain(`[from alice · ${post.id}] please look at the build`);
+    expect(typed).not.toContain('cross-session-message');
     expect(typed).toContain(`clawo msg reply ${post.id}`);
     expect(typed).not.toContain('\n');
     expect(pendingFor(FORUM, 'reviewer').pending).toEqual([]);
@@ -863,5 +892,38 @@ describe('ttyIdentity', () => {
     expect(await ttyIdentity({ runner: f, env: {}, pid: 502 })).toBeUndefined();
     expect(await ttyIdentity({ runner: f, env: {}, pid: 221 })).toBeUndefined();
     expect(await ttyIdentity({ runner: f, env: {}, pid: 700 })).toBeUndefined();
+  });
+});
+
+describe('what shows an agent at work', () => {
+  it('reads agy’s spinner and the others’ esc to interrupt, and nothing else', async () => {
+    const { workingOnScreen } = await import('../messaging/tty.js');
+    expect(workingOnScreen('agy', '> do it\n⣯  Running command... 6s\n>\n')).toBe(true);
+    expect(workingOnScreen('agy', '⡿  Syntax validation needed for evaluation\n')).toBe(true);
+    // Idle: the answer, an empty box, a background-task list.
+    expect(workingOnScreen('agy', '  ok\n>\n  ● [10:34:45] chain_tr6\nesc to cancel\n')).toBe(false);
+    expect(workingOnScreen('codex', '• Working (10s • esc to interrupt)\n› Ask Codex\n')).toBe(true);
+    expect(workingOnScreen('codex', '• ok\n  Worked for 31s • 16:24\n› Ask Codex\n')).toBe(false);
+    expect(workingOnScreen('claude', '✻ Thinking… (esc to interrupt)\n❯ \n')).toBe(true);
+  });
+
+  it('takes an interactive Claude Code’s own record of its state', async () => {
+    const { claudeSessionStatus } = await import('../messaging/tty.js');
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-cc-status-'));
+    fs.mkdirSync(path.join(home, '.claude', 'sessions'), { recursive: true });
+    const put = (pid: number, status: string) =>
+      fs.writeFileSync(path.join(home, '.claude', 'sessions', `${pid}.json`), JSON.stringify({ pid, status }));
+    put(1, 'busy');
+    put(2, 'shell');
+    put(3, 'idle');
+    put(4, 'something-new');
+    expect([1, 2, 3, 4, 5].map((pid) => claudeSessionStatus(pid, home))).toEqual([
+      'busy',
+      'busy',
+      'idle',
+      undefined,
+      undefined,
+    ]);
+    fs.rmSync(home, { recursive: true, force: true });
   });
 });
