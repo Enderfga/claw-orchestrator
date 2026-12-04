@@ -20,14 +20,14 @@ Both halves implement **A2A 1.0** (specification release v1.0.1 of
 
 Not implemented, and why:
 
-| Left out                                                          | Why                                                                                                                                                                                                                                  |
-| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| gRPC and HTTP+JSON/REST bindings                                  | The card declares one interface, JSON-RPC; a client picks a binding the card declares (spec §5.2), and both official SDK clients speak JSON-RPC.                                                                                     |
-| Push notifications                                                | The card says `pushNotifications: false` and the four push-config methods answer `PushNotificationNotSupportedError` (-32003). Streams, `SubscribeToTask` and `GetTask` deliver every update without the server calling client URLs. |
-| Protocol 0.3                                                      | A request without `A2A-Version` is a 0.3 request by the spec (§3.6.2) and is refused with `VersionNotSupportedError` (-32009); the client refuses a 0.3 card.                                                                        |
-| Agent Card signatures (JWS)                                       | Cards are not signed, and the client does not verify signatures.                                                                                                                                                                     |
-| Tenants                                                           | The server declares no `tenant` and does not read one. The client sends the `tenant` of the interface it picked when the card declares one.                                                                                          |
-| `TASK_STATE_INPUT_REQUIRED` / `TASK_STATE_AUTH_REQUIRED` (server) | clawo runs headless and never asks its client for input or authorization, so its tasks never enter these states. The client handles both from other agents.                                                                          |
+| Left out                                                          | Why                                                                                                                                                                                                                                                                                       |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| gRPC and HTTP+JSON/REST bindings                                  | The card declares one interface, JSON-RPC; a client picks a binding the card declares (spec §5.2), and both official SDK clients speak JSON-RPC.                                                                                                                                          |
+| Push notifications                                                | The card says `pushNotifications: false` and the four push-config methods answer `PushNotificationNotSupportedError` (-32003). Streams, `SubscribeToTask` and `GetTask` deliver every update without the server calling client URLs.                                                      |
+| Protocol 0.3                                                      | A request without `A2A-Version` is a 0.3 request by the spec (§3.6.2) and is refused with `VersionNotSupportedError` (-32009); the client refuses a 0.3 card.                                                                                                                             |
+| Agent Card signatures (JWS)                                       | Cards are not signed, and the client does not verify signatures.                                                                                                                                                                                                                          |
+| Tenants                                                           | The server declares no `tenant` and does not read one. The client sends the `tenant` of the interface it picked when the card declares one.                                                                                                                                               |
+| `TASK_STATE_INPUT_REQUIRED` / `TASK_STATE_AUTH_REQUIRED` (server) | A coding session (`/a2a`) runs headless and never asks its client for input or authorization, so its tasks never enter these states; a [forum's door](#a-forums-door) puts a task in `INPUT_REQUIRED` when a member asks its client something. The client handles both from other agents. |
 
 ## clawo as an A2A agent
 
@@ -110,7 +110,7 @@ Output modes: `text/plain` and the same image types.
 - A request body is at most 29,010,604 bytes: one image of 20 MB in base64 and 1 MiB besides. A larger one is
   answered with a JSON-RPC `-32600` error (`id: null`).
 
-`SendMessage` waits until the task ends (blocking, the default) or answers at once with the task in progress
+`SendMessage` waits until the task ends or waits on its client (blocking, the default) or answers at once with the task in progress
 (`configuration.returnImmediately: true`). While it waits it writes a space every 20 seconds after the
 response headers, which keeps a client's idle timeout from dropping a long turn and leaves the body valid
 JSON. `historyLength` limits the history in the answer.
@@ -208,6 +208,44 @@ curl -s http://127.0.0.1:18796/a2a -H 'Content-Type: application/json' -H "Autho
   "metadata":{"https://github.com/Enderfga/claw-orchestrator/blob/main/skills/references/a2a.md#session-extension-v1":
   {"skill":"codex","cwd":"/path/to/repo"}}}}}'
 ```
+
+### A forum's door
+
+The standing forum (where clawo's plain sessions, agents in terminal panes and remote agents message each
+other) has an A2A door of its own: one more A2A agent whose skills are the forum's members, so a remote
+client talks to any of them, and every message either way is a post on the forum.
+
+| Path                                              | Method   | Token | What                                                          |
+| ------------------------------------------------- | -------- | ----- | ------------------------------------------------------------- |
+| `/a2a/forums/<forum>/agent-card.json`             | GET/HEAD | no    | The door's card; with the token as a bearer, the extended one |
+| `/a2a/forums/<forum>/.well-known/agent-card.json` | GET/HEAD | no    | The same card, where a client given the door's URL looks      |
+| `/a2a/forums/<forum>`                             | POST     | yes   | The JSON-RPC endpoint, every method above                     |
+
+`<forum>` is `agents` (the standing forum, `fm-agents` or what `CLAWO_STANDING_FORUM` names) or the forum's
+id. A door is served only for a forum on the server's allowlist (`EmbeddedServer` option
+`messaging.a2aForums`, default `['agents']`; `[]` opens none); any other answers 404.
+
+| A2A               | The forum                                                                                                                                       |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| skill             | A member on the forum now (a clawo session of any process, an agent in a terminal), by its member name. Remote members are not skills.          |
+| context           | A remote member `a2a-<contextId>` (kind `remote`), talking to the member its first message's `skill` names.                                     |
+| message           | A post from that remote member to the member.                                                                                                   |
+| task              | The wait for the member's answer: a reply whose `re` names the post or a follow-up of it. It completes with the answer as its `reply` artifact. |
+| message to a task | A follow-up post to the member, `re` the post in flight and any question it answers; a task in `INPUT_REQUIRED` goes back to `WORKING`.         |
+| `CancelTask`      | Stops the wait. The post stays on the forum, and an answer that comes later waits for the context's next task.                                  |
+
+While a task is open, other posts to its remote member come into it as status updates: a message from the
+member the context talks to is a question for the client, and puts the task in `INPUT_REQUIRED` (a blocking
+`SendMessage` answers there, and a stream ends there); anything else is a `WORKING` status carrying the text,
+prefixed with its sender. Each status message's `metadata` names the post under the session extension's URI:
+`{ "post": { "id", "from", "kind", "re" } }`. Posts that come while no task is open wait on the forum for the
+next one.
+
+The public card lists one placeholder skill, `members`; the members are in the extended card. The session
+extension takes `skill` (a context's first message, required) and `timeout` (how long a task waits for its
+answer, in milliseconds; 30 minutes by default) only. Messages are text: images are refused with
+`ContentTypeNotSupportedError`. clawo's `a2a` engine reaches a member with
+`{"url": "https://<host>/a2a/forums/agents", "tokenEnv": "…", "skill": "<member>"}`.
 
 ## The `a2a` engine
 

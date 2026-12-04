@@ -39,6 +39,8 @@ import { MAX_UPLOAD_BODY_BYTES } from './ultraapp/files.js';
 import { streamSend, wantsEventStream } from './turn-stream.js';
 import { A2A_MAX_BODY_BYTES, A2aServer, serveAgentCard, writeRpcError } from './a2a/server.js';
 import { A2A_ERROR, A2A_RPC_PATH, AGENT_CARD_PATH } from './a2a/protocol.js';
+import { ForumA2aManager, ForumDoorCatalog, forumDoorPath } from './messaging/a2a-door.js';
+import { standingForumId, type Messaging } from './messaging/index.js';
 
 import {
   DEFAULT_SERVER_PORT,
@@ -145,6 +147,35 @@ const READ_ROUTE_PATTERN =
 
 function isReadRoute(path: string): boolean {
   return READ_ROUTES.has(path) || READ_ROUTE_PATTERN.test(path);
+}
+
+/**
+ * A forum's A2A door: its JSON-RPC endpoint `/a2a/forums/<forum>`, and its card
+ * at `<endpoint>/agent-card.json` or `<endpoint>/.well-known/agent-card.json`
+ * (where a client given the endpoint's URL looks). `<forum>` is a forum id, or
+ * `agents` for the standing forum.
+ */
+const FORUM_DOOR_ROUTE = /^\/a2a\/forums\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})(\/(?:\.well-known\/)?agent-card\.json)?$/;
+
+/** The forums whose door the server opens by default: the standing forum. */
+const DEFAULT_A2A_FORUMS = ['agents'];
+
+/** A JSON-RPC endpoint of an A2A agent: `/a2a`, or a forum's door. */
+function isA2aRpcPath(path: string): boolean {
+  if (path === A2A_RPC_PATH) return true;
+  const door = FORUM_DOOR_ROUTE.exec(path);
+  return !!door && !door[2];
+}
+
+export interface EmbeddedServerOptions {
+  messaging?: {
+    /**
+     * The forums whose A2A door the server opens (`/a2a/forums/<forum>`):
+     * forum ids, `agents` for the standing forum. Default `['agents']`; `[]`
+     * opens none.
+     */
+    a2aForums?: string[];
+  };
 }
 
 /** A Host header naming this machine by a loopback name, with or without a port. */
@@ -364,17 +395,44 @@ export class EmbeddedServer {
 
   private tools: ReadonlyMap<string, HttpTool> = new Map();
   private a2a?: A2aServer;
+  /** The open forum doors, by forum id. */
+  private doors = new Map<string, A2aServer>();
+  private readonly a2aForums: string[];
 
   /** The plugin's tools, for `GET /tool` and `POST /tool/<name>`. */
   setTools(tools: ReadonlyMap<string, HttpTool>): void {
     this.tools = tools;
   }
 
-  constructor(manager: SessionManager, port?: number, host?: string) {
+  constructor(manager: SessionManager, port?: number, host?: string, options: EmbeddedServerOptions = {}) {
     this.manager = manager;
     this.port = port || DEFAULT_SERVER_PORT;
     this.host = host || process.env.OPENCLAW_SERVER_HOST || '127.0.0.1';
     this._rateLimit = parseInt(process.env.OPENCLAW_RATE_LIMIT || '', 10) || RATE_LIMIT_MAX_REQUESTS;
+    this.a2aForums = [...(options.messaging?.a2aForums ?? DEFAULT_A2A_FORUMS)];
+  }
+
+  /**
+   * The A2A door of the forum a door route names (`agents`: the standing forum),
+   * opened on first use; undefined when the forum is not on the allowlist, or is
+   * not the forum this server's messaging carries.
+   */
+  private forumDoor(segment: string): A2aServer | undefined {
+    const messaging = (this.manager as { messaging?: Messaging }).messaging;
+    if (!messaging) return undefined;
+    const idOf = (name: string) => (name === 'agents' ? standingForumId() : name);
+    const forumId = idOf(segment);
+    if (forumId !== messaging.forumId || !this.a2aForums.some((f) => idOf(f) === forumId)) return undefined;
+    let door = this.doors.get(forumId);
+    if (!door) {
+      door = new A2aServer(new ForumA2aManager(messaging, { getVersion: () => this.manager.getVersion() }), {
+        auth: () => !!this.authToken,
+        fallbackHost: `${this.host}:${this.port}`,
+        catalog: new ForumDoorCatalog(messaging, { rpcPath: forumDoorPath(forumId) }),
+      });
+      this.doors.set(forumId, door);
+    }
+    return door;
   }
 
   private _checkRateLimit(ip: string): boolean {
@@ -671,6 +729,29 @@ export class EmbeddedServer {
       return;
     }
 
+    // A forum door's card, the same way: public without the token. The members,
+    // its skills, are in the extended card: given here to a request that carries
+    // the token as a bearer, and to GetExtendedAgentCard.
+    const doorCard = FORUM_DOOR_ROUTE.exec(path);
+    if (doorCard?.[2]) {
+      const door = this.forumDoor(doorCard[1]);
+      if (!door) {
+        req.resume();
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: `No A2A door for forum ${doorCard[1]}` }));
+        return;
+      }
+      const token = this.controlToken();
+      serveAgentCard(req, res, {
+        auth: !!this.authToken,
+        extended: !!token && sameSecret(req.headers.authorization, `Bearer ${token}`),
+        version: this.manager.getVersion(),
+        fallbackHost: `${this.host}:${this.port}`,
+        catalog: door.catalog,
+      });
+      return;
+    }
+
     // Auth: accept Bearer header, `clawo_auth` cookie, or `?token=` query.
     // We re-read ~/.openclaw/server-token PER REQUEST (64-byte read, kernel
     // page cache, microseconds). Necessary because another clawo instance
@@ -772,7 +853,7 @@ export class EmbeddedServer {
         if (body.length > bodyLimit) {
           aborted = true;
           body = '';
-          if (path === A2A_RPC_PATH) {
+          if (isA2aRpcPath(path)) {
             // An A2A client reads a JSON-RPC error; the rest of the body is read and dropped so it can.
             writeRpcError(res, null, A2A_ERROR.InvalidRequest, `the request is over ${bodyLimit} bytes`);
             return;
@@ -788,7 +869,7 @@ export class EmbeddedServer {
         try {
           parsed = JSON.parse(body || '{}');
         } catch {
-          if (path === A2A_RPC_PATH) {
+          if (isA2aRpcPath(path)) {
             writeRpcError(res, null, A2A_ERROR.ParseError, 'Invalid JSON');
             return;
           }
@@ -823,7 +904,7 @@ export class EmbeddedServer {
       // Every body, before any route sees it. See rejectCustomEngineOverHttp.
       const customEngineRejection = rejectCustomEngineOverHttp(body);
       if (customEngineRejection) {
-        if (path === A2A_RPC_PATH) writeRpcError(res, body, A2A_ERROR.InvalidParams, customEngineRejection);
+        if (isA2aRpcPath(path)) writeRpcError(res, body, A2A_ERROR.InvalidParams, customEngineRejection);
         else json(400, { ok: false, error: customEngineRejection });
         return;
       }
@@ -1061,6 +1142,18 @@ export class EmbeddedServer {
           fallbackHost: `${this.host}:${this.port}`,
         });
         await this.a2a.handle(body, headers, query, res);
+        return;
+      }
+
+      // A forum's door: its members as the skills of one A2A agent (src/messaging/a2a-door.ts).
+      const doorRpc = FORUM_DOOR_ROUTE.exec(path);
+      if (doorRpc && !doorRpc[2]) {
+        const door = this.forumDoor(doorRpc[1]);
+        if (!door) {
+          json(404, { ok: false, error: `No A2A door for forum ${doorRpc[1]}` });
+          return;
+        }
+        await door.handle(body, headers, query, res);
         return;
       }
 
