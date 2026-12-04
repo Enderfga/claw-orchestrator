@@ -331,7 +331,17 @@ async function main(): Promise<void> {
     return;
   }
   if (mode === 'closed-iterations') {
+    // The chat returns after its own Planner turn; the iterations it starts run
+    // on in the background until the Planner's last reply.
+    const handle = mgr.getAutoloop(runId);
+    if (!handle) throw new Error('closed-iterations: missing live handle after start');
+    const closed = new Promise<void>((resolve) => {
+      handle.dispatcher.on('planner_reply', (text: unknown) => {
+        if (text === 'closed-iterations: ledger closed') resolve();
+      });
+    });
     await mgr.autoloopChat(runId, `close ${closeCount} iterations then park`);
+    await closed;
     const ledgerIter = path.join(workspace, 'tasks', runId, 'iter');
     const target = closeCount!;
     for (let i = 0; i < target; i++) {

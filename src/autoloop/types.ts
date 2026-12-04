@@ -20,6 +20,40 @@ export interface AutoloopRoleBinding {
 /** The rebound roles of a run. */
 export type AutoloopRoleBindings = Partial<Record<AutoloopRoleName, AutoloopRoleBinding>>;
 
+/**
+ * What became of one operator chat message by the time `autoloopChat` returns.
+ * It returns once this message's Planner turn has finished and the runner-bound
+ * controls that turn emitted have been handled (a control that fails is logged
+ * as a run error, not returned), without waiting for Coder or Reviewer work the
+ * turn started.
+ *
+ * - `completed`: the Planner turn that handled this message finished. The reply
+ *   is that turn's prose, and is `''` when the turn had none (a control-only
+ *   turn, for example).
+ * - `parked`: the run is paused, so the message was parked. It is listed under
+ *   `parked` in `autoloopStatus` and delivered once, in order, on resume; its
+ *   reply then reaches chat history and the `planner_reply` event, not this call.
+ * - `send_timeout`: the Planner turn for this message hit the send timeout and
+ *   the run is paused awaiting a resume (`pending_dispatch`).
+ * - `pending`: the message was not handed to the Planner: the run stopped
+ *   first, or handing over a message queued before it failed. That error goes
+ *   to the caller of that message when it is a waiting chat, and to the run's
+ *   error log otherwise. This message stays queued and is delivered once on the
+ *   run's next delivery or resume.
+ * - `unconfirmed`: the run stopped while the Planner had the message. It is not
+ *   resent; `unconfirmed_chat` in `autoloopStatus` reports it.
+ */
+export type AutoloopChatStatus = 'completed' | 'parked' | 'send_timeout' | 'pending' | 'unconfirmed';
+
+/** What `autoloopChat` returns. */
+export interface AutoloopChatResult {
+  /** The reply of the Planner turn that handled this message; `''` unless `status` is `completed`, or when that turn had no prose. */
+  reply: string;
+  status: AutoloopChatStatus;
+  /** Id of the chat envelope, as `parked` in `autoloopStatus` lists it. */
+  msg_id: string;
+}
+
 /** Identity of one parked message, as `autoloopStatus` reports it. */
 export interface AutoloopParkedMessage {
   msg_id: string;

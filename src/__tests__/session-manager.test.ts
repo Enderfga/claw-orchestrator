@@ -5063,7 +5063,7 @@ describe('SessionManager', () => {
 
       const result = await mgr.autoloopChat(runId, 'submit fixture via manager');
 
-      expect(result).toEqual({ reply: expect.any(String) });
+      expect(result).toEqual({ reply: expect.any(String), status: 'completed', msg_id: expect.any(String) });
       expect(result.reply).toContain('Planner control error');
       expect(result.reply).toContain('Submitting the small fixture task.');
       expect(result.reply).toContain('send_directive constraints must be an array of strings');
