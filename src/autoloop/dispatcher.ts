@@ -286,7 +286,9 @@ interface DecisionLogEntry {
     | 'phase_error'
     | 'send_timeout'
     | 'policy_silence_blocked'
-    | 'planner_control_error';
+    | 'planner_control_error'
+    | 'coder_control_error'
+    | 'reviewer_control_error';
   actor: 'planner' | 'runner' | 'dispatcher';
   payload: Record<string, unknown>;
 }
@@ -298,6 +300,21 @@ const PLANNER_CONTROL_GENERIC_DETAIL = 'Planner control rejected';
 const PLANNER_CONTROL_DETAIL_LIMIT = 4;
 const PLANNER_CONTROL_DETAIL_CHARS = 160;
 const PLANNER_CONTROL_DIAGNOSTIC_CHARS = 1024;
+/** Block indices listed in a Coder/Reviewer control-error line; the count is always exact. */
+const ROLE_CONTROL_BLOCK_LIMIT = 8;
+
+/**
+ * Fixed wording for Coder/Reviewer control blocks the parser dropped. Only
+ * block indices and counts are included, never the parser's message or block text.
+ */
+function roleControlErrorLine(role: 'Coder' | 'Reviewer', parseErrors: Array<{ block_index: number }>): string {
+  const blocks = parseErrors.slice(0, ROLE_CONTROL_BLOCK_LIMIT).map((e) => `block ${e.block_index}`);
+  const omitted = parseErrors.length - blocks.length;
+  return (
+    `${role} control error: ${parseErrors.length} autoloop control block(s) could not be parsed and were ignored ` +
+    `(${blocks.join(', ')}${omitted > 0 ? `, +${omitted} more` : ''}).`
+  );
+}
 
 /** Batch phase for projection — selected by the dispatcher/handler branch. */
 type PlannerControlProjectionOrigin = 'validation' | 'effect' | 'parse';
@@ -1698,6 +1715,26 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
     this.appendRoleLog(path.join(this.ledgerDir, 'coder_log.jsonl'), env.iter, coderLog);
     this.config.forum?.coderLog(env.iter, coderLog);
 
+    // A malformed block is dropped by the parser. Record it, so a broken
+    // iter_complete or coder_log is not lost without a trace.
+    const controlError = parsed.parse_errors.length > 0 ? roleControlErrorLine('Coder', parsed.parse_errors) : null;
+    if (controlError) {
+      this.logger.warn?.(`[autoloop] coder emitted ${parsed.parse_errors.length} malformed autoloop block(s)`);
+      for (const { block_index, error } of parsed.parse_errors) {
+        this.logger.warn?.(`[autoloop] coder block ${block_index}: ${error}`);
+      }
+      this.appendDecisionLog({
+        kind: 'coder_control_error',
+        actor: 'dispatcher',
+        payload: {
+          iter: env.iter,
+          dispatch_id: dispatchId,
+          count: parsed.parse_errors.length,
+          blocks: parsed.parse_errors.slice(0, ROLE_CONTROL_BLOCK_LIMIT).map((e) => e.block_index),
+        },
+      });
+    }
+
     const ic = extractIterComplete(parsed.calls);
     if (!ic) {
       // Write-time incomplete handoff: reply is in hand; no later evidence reread.
@@ -1708,7 +1745,11 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
           this.appendChatEntry({ who: 'coder', text: clarificationQ, ts: new Date().toISOString() });
         }
         const q = handoffExcerpt(clarificationQ, false);
-        if (q) return [Msg.directiveAck(env.iter, { understood: false, clarification: q })];
+        if (q) {
+          // The question stays first: the forum titles the ASK post from the first line.
+          const clarification = controlError ? `${q}\n${controlError}` : q;
+          return [Msg.directiveAck(env.iter, { understood: false, clarification })];
+        }
       }
       const body = clarificationQ || parsed.cleaned_reply || replyText;
       if (!parsed.cleaned_reply && !clarificationQ) {
@@ -1719,7 +1760,8 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
       let persistedRel: string | null = null;
       try {
         fs.mkdirSync(path.dirname(replyFile), { recursive: true });
-        fs.writeFileSync(replyFile, body);
+        // The whole reply, control blocks included, so a dropped block can be read.
+        fs.writeFileSync(replyFile, this.stripForum(replyText));
         persistedRel = rel;
       } catch {
         /* write failure → report not persisted; do not probe */
@@ -1727,6 +1769,7 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
       const tail = handoffExcerpt(body, true);
       const clarification = [
         `Coder turn ended without a valid iter_complete (iter=${env.iter}). No review was requested and the iteration was not advanced.`,
+        ...(controlError ? [controlError] : []),
         'You may: (1) send_directive for the same iteration to continue the existing Coder, (2) ask the user, or (3) stop.',
         tail
           ? `Coder reply tail (bounded, truncated excerpt): ${tail}`
@@ -1974,6 +2017,26 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
       extractLogMessages(parsed.calls, 'reviewer_log'),
     );
 
+    // As on the Coder path: a malformed block is dropped by the parser, so
+    // record it rather than let a broken review_complete vanish.
+    const controlError = parsed.parse_errors.length > 0 ? roleControlErrorLine('Reviewer', parsed.parse_errors) : null;
+    if (controlError) {
+      this.logger.warn?.(`[autoloop] reviewer emitted ${parsed.parse_errors.length} malformed autoloop block(s)`);
+      for (const { block_index, error } of parsed.parse_errors) {
+        this.logger.warn?.(`[autoloop] reviewer block ${block_index}: ${error}`);
+      }
+      this.appendDecisionLog({
+        kind: 'reviewer_control_error',
+        actor: 'dispatcher',
+        payload: {
+          iter: env.payload.iter,
+          dispatch_id: dispatchId,
+          count: parsed.parse_errors.length,
+          blocks: parsed.parse_errors.slice(0, ROLE_CONTROL_BLOCK_LIMIT).map((e) => e.block_index),
+        },
+      });
+    }
+
     const rc = extractReviewComplete(parsed.calls);
     if (!rc) {
       // Reviewer didn't emit a verdict — treat as 'hold' with the cleaned
@@ -1981,7 +2044,7 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
       const verdict = Msg.reviewVerdict(env.payload.iter, {
         decision: 'hold',
         metric: null,
-        audit_notes: `[no verdict emitted] ${parsed.cleaned_reply.slice(0, 500)}`,
+        audit_notes: `[no verdict emitted]${controlError ? ` ${controlError}` : ''} ${parsed.cleaned_reply.slice(0, 500)}`,
       });
       this.persistVerdict(env.payload.iter, {
         decision: 'hold',
