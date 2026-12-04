@@ -8,7 +8,7 @@
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { createForum, forumPosts, forumRuntimeAppend } from './kernel/forum/index.js';
-import { pendingFor, recordDelivered, recordSettled } from './kernel/forum/ledger.js';
+import { lastPostId, pendingFor, recordDelivered, recordSettled } from './kernel/forum/ledger.js';
 import { addStandaloneMember, recordRuntimeEvents, viewOf } from './kernel/forum/store.js';
 import type { ForumPost } from './kernel/forum/index.js';
 import { engineAllowed } from './delegation.js';
@@ -787,7 +787,10 @@ export class SwarmRuntime {
     if (!m || m.name === COORDINATOR) throw new Error(`no worker named ${raw}`);
     m.state = 'killed';
     // What it had not been handed is no longer its to read; a worker added again under the name starts clean.
-    recordRuntimeEvents(this.state.board, [{ ts: new Date().toISOString(), type: 'leave', who: m.name, expire: true }]);
+    const upTo = lastPostId(this.state.board);
+    recordRuntimeEvents(this.state.board, [
+      { ts: new Date().toISOString(), type: 'leave', who: m.name, expire: true, ...(upTo ? { upTo } : {}) },
+    ]);
     this.save();
     await this.retire(m, { kill: true });
     const branch = m.workspace.branch ? `; its branch ${m.workspace.branch} is kept` : '';

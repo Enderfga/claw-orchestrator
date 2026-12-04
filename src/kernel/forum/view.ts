@@ -66,6 +66,21 @@ export function visibleTo(p: ForumPost, viewer: string | undefined): boolean {
 
 // ─── Seen and unread ────────────────────────────────────────────────────────
 
+/** Where `name`'s current epoch began: its last leave with `expire`, by time and (when recorded) the last post then. */
+export function epochOf(events: ForumEvent[], name: string): { ts: string; upTo?: string } {
+  let out: { ts: string; upTo?: string } = { ts: '' };
+  for (const e of events) {
+    if (e.type === 'leave' && e.who === name && e.expire) out = { ts: e.ts, ...(e.upTo ? { upTo: e.upTo } : {}) };
+  }
+  return out;
+}
+
+/** Whether a post is from before `name`'s current epoch. */
+export function beforeEpoch(p: ForumPost, epoch: { ts: string; upTo?: string }): boolean {
+  if (epoch.upTo) return Number(p.id.slice(1)) <= Number(epoch.upTo.slice(1));
+  return !!epoch.ts && p.ts <= epoch.ts;
+}
+
 /** When `name`'s current epoch began: its last leave with `expire`. Posts before it are not unread to it. */
 export function epochStart(events: ForumEvent[], name: string): string {
   let start = '';

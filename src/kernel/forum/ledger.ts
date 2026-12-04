@@ -19,7 +19,7 @@ import { pidAlive } from './members.js';
 import { liveHubs } from './registry.js';
 import { appendLine, forumLocation, forumRuntimeEvents, recordRuntimeEvents, viewOf } from './store.js';
 import type { ForumDeliveryVia, ForumEvent, ForumPost } from './types.js';
-import { epochStart, isVouched } from './view.js';
+import { beforeEpoch, epochOf, isVouched } from './view.js';
 
 /** How often a post may be handed over with a turn that never ended before it is no longer handed over again. */
 const MAX_HANDINGS = 2;
@@ -78,13 +78,13 @@ export function isMessageFor(id: string, p: ForumPost, who: string): boolean {
 export function pendingFor(id: string, who: string, opts: PendingOptions = {}): Pending {
   const { posts } = viewOf(id);
   const events = forumRuntimeEvents(id);
-  const epoch = epochStart(events, who);
+  const epoch = epochOf(events, who);
   const { byPost, expired: gone } = deliveries(events, who);
   const now = opts.now ?? Date.now();
   const pending: ForumPost[] = [];
   const expired: ForumPost[] = [];
   for (const p of posts) {
-    if ((epoch && p.ts <= epoch) || gone.has(p.id) || !isMessageFor(id, p, who)) continue;
+    if (beforeEpoch(p, epoch) || gone.has(p.id) || !isMessageFor(id, p, who)) continue;
     const s = byPost.get(p.id);
     if (s && (s.final || !opts.includeUnsettled || s.count >= MAX_HANDINGS)) continue;
     const age = now - Date.parse(p.ts);
@@ -98,10 +98,10 @@ export function pendingFor(id: string, who: string, opts: PendingOptions = {}): 
 export function messagesFor(id: string, who: string, max = 50): Array<{ post: ForumPost; handed: boolean }> {
   const { posts } = viewOf(id);
   const events = forumRuntimeEvents(id);
-  const epoch = epochStart(events, who);
+  const epoch = epochOf(events, who);
   const { byPost, expired } = deliveries(events, who);
   return posts
-    .filter((p) => !(epoch && p.ts <= epoch) && isMessageFor(id, p, who))
+    .filter((p) => !beforeEpoch(p, epoch) && isMessageFor(id, p, who))
     .slice(-max)
     .map((post) => ({ post, handed: byPost.has(post.id) || expired.has(post.id) }));
 }
@@ -133,6 +133,11 @@ export function recordDelivered(id: string, who: string, ids: string[], via: For
 /** Record that `who`'s turn `turn` ended: what it was handed over with is settled. */
 export function recordSettled(id: string, who: string, turn: string, ok: boolean): void {
   record(id, [{ ts: new Date().toISOString(), type: 'settled', who, turn, ok }]);
+}
+
+/** The last post on the forum now: what a leave with `expire` puts behind the member. */
+export function lastPostId(id: string): string | undefined {
+  return viewOf(id).posts.at(-1)?.id;
 }
 
 /** Record posts that expired for `who`. */

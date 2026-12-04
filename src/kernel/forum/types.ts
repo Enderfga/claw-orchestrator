@@ -134,8 +134,12 @@ export type ForumEvent =
    * as the hub.
    */
   | { ts: string; type: 'join'; who: string; cwd?: string; push?: ForumPushMode; canRead?: boolean }
-  /** `expire`: the member's posts so far are behind it; what it has not seen of them is no longer unread. */
-  | { ts: string; type: 'leave'; who: string; expire?: boolean };
+  /**
+   * `expire`: the member's posts so far are behind it; what it has not seen of them is no longer
+   * unread. `upTo`: the last post on the forum then, so a post written in the same millisecond after
+   * it is not taken for one before.
+   */
+  | { ts: string; type: 'leave'; who: string; expire?: boolean; upTo?: string };
 
 /** The tags a title can start with. Anything else counts as `OTHER`. */
 export const FORUM_TAGS = ['WIN', 'FAIL', 'ASK', 'FIX', 'DONE', 'INFO'] as const;

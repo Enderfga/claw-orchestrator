@@ -17,7 +17,7 @@
 
 import crypto from 'node:crypto';
 import { agentBlocks, BlockRelay, withoutBlocks } from '../kernel/forum/grammar.js';
-import { messagesFor, pendingFor, recordDelivered, recordSettled } from '../kernel/forum/ledger.js';
+import { lastPostId, messagesFor, pendingFor, recordDelivered, recordSettled } from '../kernel/forum/ledger.js';
 import { pidAlive, readMembers, removeMember, upsertMember, type MemberRecord } from '../kernel/forum/members.js';
 import { NEW_POST_TAG, replyBlockOf, type ReplyBlock } from '../kernel/forum/post.js';
 import { forumRuntimeAppend } from '../kernel/forum/post.js';
@@ -226,8 +226,15 @@ export class Messaging {
     this.inFlight.delete(name);
     this.deliverer.remove(name);
     try {
+      const upTo = opts.expire ? lastPostId(this.forumId) : undefined;
       recordRuntimeEvents(this.forumId, [
-        { ts: new Date().toISOString(), type: 'leave', who: name, ...(opts.expire ? { expire: true } : {}) },
+        {
+          ts: new Date().toISOString(),
+          type: 'leave',
+          who: name,
+          ...(opts.expire ? { expire: true } : {}),
+          ...(upTo ? { upTo } : {}),
+        },
       ]);
       if (opts.expire) removeMember(this.forumId, name);
     } catch (err) {
