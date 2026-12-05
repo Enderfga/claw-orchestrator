@@ -286,6 +286,14 @@ emitted as well, but an event is easy to miss in a long run, so the count stays
 on the state and shows up in `autoloop_status`. Like `parked`, it is not
 checkpointed.
 
+`autoloop_start`, `autoloop_status` and `autoloop_resume` (a resume of a stored
+run included) return a copy of the run's state, never the object the runner
+writes to, so a caller or tool host that freezes or edits the result does not
+affect the run. A failure inside the runner's activity-lease or stall timer is
+reported like the other background failures (an error log line
+`background runner task failed: …`) instead of escaping the timer, where it
+would end the host process and every run in it.
+
 ## Quick start
 
 Over HTTP, against `clawo serve` (default `127.0.0.1:18796`):

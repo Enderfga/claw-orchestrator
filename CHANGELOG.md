@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A caller can no longer break a live Autoloop run through the state it reads.** `autoloop_start`,
+  `autoloop_status` and `autoloop_resume` returned the runner's own state object. A tool host that froze tool results
+  froze the live run: the next write failed (`Cannot assign to read only property 'unconfirmed_chat'`), and when the
+  activity-lease timer then set `status`, the uncaught `TypeError` ended the Gateway process and every run in it. All
+  three now return a copy, on every path, a resume of a stored run included.
+- **A throw in the runner's activity-lease or stall timer no longer ends the host process.** It is reported through
+  the runner's `error` event and logged as `background runner task failed`, like the deadline and drain paths.
+
 ## [8.3.0] - 2026-12-06
 
 ### Added

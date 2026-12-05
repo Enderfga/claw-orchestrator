@@ -8122,7 +8122,10 @@ export class SessionManager {
       // The parked messages live only in this process's runner, so they are
       // added here rather than checkpointed with the state.
       const parked = runner.parkedMessages();
-      return parked.length > 0 ? { ...runner.state, parked } : runner.state;
+      // A copy: callers (tool hosts included) may freeze or edit what they
+      // get, and the runner keeps writing to its own state.
+      const state = structuredClone(runner.state);
+      return parked.length > 0 ? { ...state, parked } : state;
     }
     // Not running here. The record still holds the last state the loop
     // published, so a historical run opens with its real iteration count and
@@ -8272,7 +8275,7 @@ export class SessionManager {
           live.runner.resumePaused();
           this._autoloopPublishers.get(runId)?.();
         }
-        return live.runner.state;
+        return structuredClone(live.runner.state);
       }
 
       const pending = live.runner.state.pending_dispatch;
@@ -8306,7 +8309,7 @@ export class SessionManager {
         throw new Error(`Autoloop run '${runId}' pending dispatch changed during resume`);
       }
       this._autoloopPublishers.get(runId)?.();
-      return live.runner.state;
+      return structuredClone(live.runner.state);
     }
 
     const record = loadRun(runId);

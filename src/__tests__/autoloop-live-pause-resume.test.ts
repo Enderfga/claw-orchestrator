@@ -528,9 +528,11 @@ describe('Autoloop live pause resume regressions', () => {
     const planner = mockSessions[0];
     await mgr.autoloopChat(runId, 'already-live');
     const before = planner.sendCalls.length;
-    const state = mgr.getAutoloop(runId)!.runner.state;
+    const runner = mgr.getAutoloop(runId)!.runner;
+    const state = runner.state;
     const resumed = await mgr.autoloopResume(runId);
-    expect(resumed).toBe(state);
+    expect(resumed).toEqual(state);
+    expect(mgr.getAutoloop(runId)!.runner).toBe(runner);
     expect(resumed.status).toBe('planning');
     expect(planner.sendCalls).toHaveLength(before);
     expect(createdConfigs.map((config) => config.name)).toEqual([`autoloop-${runId}-planner`]);
@@ -787,7 +789,8 @@ describe('Autoloop live pause resume regressions', () => {
     expect(before.status).toBe('paused');
     expect(before.status_reason).toBe(`awaiting_resume:send_timeout:planner:${before.pending?.dispatch_id}`);
     const observed = await mgr.autoloopResume(runId);
-    expect(observed).toBe(handle.runner.state);
+    expect(observed).toEqual(handle.runner.state);
+    expect(mgr.getAutoloop(runId)!.runner).toBe(handle.runner);
     expect(observed.status).toBe(before.status);
     expect(observed.status_reason).toBe(before.status_reason);
     expect(observed.pending_dispatch).toEqual(before.pending);
@@ -854,6 +857,7 @@ describe('Autoloop live pause resume regressions', () => {
         releaseCoder = resolve;
       });
 
+    const runnerBefore = mgr.getAutoloop(runId)!.runner;
     let settled = false;
     let resolved: Awaited<ReturnType<typeof mgr.autoloopResume>> | undefined;
     const p = mgr.autoloopResume(runId).then((state) => {
@@ -867,7 +871,8 @@ describe('Autoloop live pause resume regressions', () => {
     try {
       await flushUntil(() => settled);
       const live = mgr.getAutoloop(runId)!.runner.state;
-      expect(resolved).toBe(live);
+      expect(resolved).toEqual(live);
+      expect(mgr.getAutoloop(runId)!.runner).toBe(runnerBefore);
       expect(resolved).toMatchObject({
         status: 'running',
         status_reason: null,
@@ -975,6 +980,142 @@ describe('Autoloop live pause resume regressions', () => {
       expect(errorLogs).toHaveLength(1);
     } finally {
       process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  // A tool host may freeze what a tool returns. The state handed out must not
+  // be the object the runner keeps writing to.
+  const deepFreeze = <T>(value: T): T => {
+    if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+      Object.freeze(value);
+      for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+    }
+    return value;
+  };
+
+  it('(p) freezing what autoloopStatus returns leaves the live run writable', async () => {
+    const runId = 'regress-frozen-status';
+    const activityLeaseMs = 60_000;
+    await mgr.autoloopStart({
+      runId,
+      workspace: workspaceFor(runId),
+      activityLeaseMs,
+      autoloopHardTimeoutMs: 600_000,
+    });
+    const handle = mgr.getAutoloop(runId)!;
+    const planner = mockSessions[0];
+    let release!: (value: TurnResult) => void;
+    planner.sendImplementation = () =>
+      new Promise<TurnResult>((resolve) => {
+        release = resolve;
+      });
+    const chat = mgr.autoloopChat(runId, 'hold-for-lease');
+    await flushUntil(() => planner.sendCalls.length === 1);
+
+    const observed = deepFreeze(mgr.autoloopStatus(runId)!);
+    expect(observed).not.toBe(handle.runner.state);
+    expect(Object.isFrozen(handle.runner.state)).toBe(false);
+    expect(Object.isFrozen(handle.runner.state.metric_history)).toBe(false);
+
+    await advanceTo(handle.runner.state.last_activity_at + activityLeaseMs);
+    expect(handle.runner.state).toMatchObject({ status: 'paused', status_reason: 'activity_lease_expired' });
+    expect(observed.status).not.toBe('paused');
+    release({ text: 'ack', event: { type: 'result', result: 'ok' } });
+    await chat;
+  });
+
+  it('(q) freezing what autoloopResume returns leaves the live run writable', async () => {
+    const runId = 'regress-frozen-resume';
+    const { planner } = await startPaused(runId);
+    const resumed = deepFreeze(await mgr.autoloopResume(runId));
+    const handle = mgr.getAutoloop(runId)!;
+    expect(resumed).not.toBe(handle.runner.state);
+    expect(Object.isFrozen(handle.runner.state)).toBe(false);
+    expect(Object.isFrozen(handle.runner.state.metric_history)).toBe(false);
+    await mgr.autoloopChat(runId, 'AFTER-FROZEN-RESUME');
+    await vi.waitFor(() => {
+      expect(textsIncluding(planner, 'AFTER-FROZEN-RESUME')).toEqual(['AFTER-FROZEN-RESUME']);
+    });
+  });
+
+  it('(s) freezing what autoloopStart returns leaves the live run writable', async () => {
+    const runId = 'regress-frozen-start';
+    const started = await mgr.autoloopStart({ runId, workspace: workspaceFor(runId) });
+    const observed = deepFreeze(started.state);
+    const handle = mgr.getAutoloop(runId)!;
+    expect(observed).not.toBe(handle.runner.state);
+    expect(Object.isFrozen(handle.runner.state)).toBe(false);
+    expect(Object.isFrozen(handle.runner.state.metric_history)).toBe(false);
+    const planner = mockSessions[0];
+    await mgr.autoloopChat(runId, 'AFTER-FROZEN-START');
+    await vi.waitFor(() => {
+      expect(textsIncluding(planner, 'AFTER-FROZEN-START')).toEqual(['AFTER-FROZEN-START']);
+    });
+  });
+
+  it('(t) freezing what a stored-run autoloopResume returns leaves the live run writable', async () => {
+    const runId = 'regress-frozen-stored-resume';
+    await startPaused(runId);
+    await mgr.autoloopStop(runId, 'regress-stop');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (mgr as any).kernel.wait(runId);
+    await mgr.shutdown();
+    mockSessions = [];
+    createdConfigs = [];
+    mgr = createManager();
+    const resumed = deepFreeze(await mgr.autoloopResume(runId));
+    const handle = mgr.getAutoloop(runId)!;
+    expect(resumed).not.toBe(handle.runner.state);
+    expect(Object.isFrozen(handle.runner.state)).toBe(false);
+    expect(Object.isFrozen(handle.runner.state.metric_history)).toBe(false);
+    const planner = mockSessions[0];
+    await mgr.autoloopChat(runId, 'AFTER-FROZEN-STORED-RESUME');
+    await vi.waitFor(() => {
+      expect(textsIncluding(planner, 'AFTER-FROZEN-STORED-RESUME')).toEqual(['AFTER-FROZEN-STORED-RESUME']);
+    });
+  }, 60_000);
+
+  it('(r) a throw in the activity-lease timer is logged, not left uncaught', async () => {
+    const runId = 'regress-lease-timer-throw';
+    const errorLogs: string[] = [];
+    const logger: Logger = {
+      debug: () => {},
+      info: () => {},
+      warn: () => {},
+      error: (msg: string) => {
+        errorLogs.push(msg);
+      },
+    };
+    await settleShutdown(mgr);
+    mgr = createManager(logger);
+    const activityLeaseMs = 60_000;
+    await mgr.autoloopStart({
+      runId,
+      workspace: workspaceFor(runId),
+      activityLeaseMs,
+      autoloopHardTimeoutMs: 600_000,
+    });
+    const handle = mgr.getAutoloop(runId)!;
+    const planner = mockSessions[0];
+    let release!: (value: TurnResult) => void;
+    planner.sendImplementation = () =>
+      new Promise<TurnResult>((resolve) => {
+        release = resolve;
+      });
+    const chat = mgr.autoloopChat(runId, 'hold-for-lease');
+    await flushUntil(() => planner.sendCalls.length === 1);
+    const leaseAt = handle.runner.state.last_activity_at + activityLeaseMs;
+    // Any synchronous failure inside the callback; a frozen state is the one seen in the field.
+    const state = handle.runner.state;
+    Object.freeze(state);
+    try {
+      await advanceTo(leaseAt);
+      expect(errorLogs.some((line) => line.includes('background runner task failed'))).toBe(true);
+      expect(errorLogs.some((line) => /read only property 'status'/.test(line))).toBe(true);
+    } finally {
+      // Let the in-flight turn settle; the frozen state makes it fail, which is expected here.
+      release({ text: 'ack', event: { type: 'result', result: 'ok' } });
+      await chat.catch(() => {});
     }
   });
 });

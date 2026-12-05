@@ -317,7 +317,13 @@ export class AutoloopRunner extends EventEmitter {
     this.activityLeaseTimer = setTimeout(
       () => {
         this.activityLeaseTimer = null;
-        this.expireActivityLease();
+        // A throw in a timer callback is uncaught and ends the host process,
+        // taking every other run with it. Report it like the async paths do.
+        try {
+          this.expireActivityLease();
+        } catch (err) {
+          this.emit('error', err);
+        }
       },
       Math.max(0, activityDeadline - Date.now()),
     );
@@ -391,13 +397,17 @@ export class AutoloopRunner extends EventEmitter {
     const stallMs = this.config.stallMs ?? DEFAULT_STALL_MS;
     const intervalMs = this.config.stallCheckIntervalMs ?? DEFAULT_STALL_CHECK_MS;
     this.stallTimer = setInterval(() => {
-      if (this.state.status !== 'running') return;
-      const idleFor = Date.now() - this.state.last_activity_at;
-      if (idleFor < stallMs) return;
-      // Reuse the policy-push pipeline so dedup applies.
-      void this.firePolicyPush('on_stall_30min', this.state.iter).catch((err) => {
+      try {
+        if (this.state.status !== 'running') return;
+        const idleFor = Date.now() - this.state.last_activity_at;
+        if (idleFor < stallMs) return;
+        // Reuse the policy-push pipeline so dedup applies.
+        void this.firePolicyPush('on_stall_30min', this.state.iter).catch((err) => {
+          this.emit('error', err);
+        });
+      } catch (err) {
         this.emit('error', err);
-      });
+      }
     }, intervalMs);
     // Don't keep node alive solely for stall checking.
     this.stallTimer?.unref?.();

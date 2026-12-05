@@ -374,7 +374,9 @@ export function makeAutoloopExecutor(deps: AutoloopNodeDeps) {
     }
     deps.ready(readyKey, {
       plannerSession: handle.dispatcher.sessionNames.planner,
-      state: handle.runner.state,
+      // A copy: autoloop_start and a stored-run resume hand this to the caller,
+      // who may freeze or edit it while the runner keeps writing to its own.
+      state: structuredClone(handle.runner.state),
     });
     handle.runner.releaseRestoredInput?.();
 

@@ -2154,7 +2154,8 @@ describe('SessionManager', () => {
 
         // No override retains the old public behaviour: a live handle is only
         // observed, and its recoverable pause is not discarded.
-        await expect(mgr.autoloopResume(runId)).resolves.toBe(handle.runner.state);
+        await expect(mgr.autoloopResume(runId)).resolves.toEqual(handle.runner.state);
+        expect(mgr.getAutoloop(runId)!.runner).toBe(handle.runner);
         expect(handle.runner.state).toMatchObject({ status: 'paused', pending_dispatch: pending });
         expect(readIfPresent(auditPath)).toBe(historicAudit);
 
@@ -2163,7 +2164,8 @@ describe('SessionManager', () => {
           pendingDispatchId: dispatchId,
         });
 
-        expect(resumed).toBe(handle.runner.state);
+        expect(resumed).toEqual(handle.runner.state);
+        expect(mgr.getAutoloop(runId)!.runner).toBe(handle.runner);
         expect(resumed).toMatchObject({
           run_id: runId,
           status: 'running',
@@ -4618,7 +4620,8 @@ describe('SessionManager', () => {
       await handle.runner.send(AutoloopMsg.sendTimeout(0, pending));
       expect(handle.runner.state).toMatchObject({ status: 'paused', pending_dispatch: pending });
       const sendsBefore = mockSessions[0].sendCalls.length;
-      await expect(mgr.autoloopResume(runId)).resolves.toBe(handle.runner.state);
+      await expect(mgr.autoloopResume(runId)).resolves.toEqual(handle.runner.state);
+      expect(mgr.getAutoloop(runId)!.runner).toBe(handle.runner);
       expect(handle.runner.state).toMatchObject({ status: 'paused', pending_dispatch: pending });
       expect(mockSessions[0].sendCalls).toHaveLength(sendsBefore);
     }, 30_000);
@@ -4843,7 +4846,8 @@ describe('SessionManager', () => {
       );
 
       const resumed = await mgr.autoloopResume(runId);
-      expect(resumed).toBe(handle.runner.state);
+      expect(resumed).toEqual(handle.runner.state);
+      expect(mgr.getAutoloop(runId)!.runner).toBe(handle.runner);
       expect(resumed).toMatchObject({
         status: 'planning',
         status_reason: null,
@@ -5013,10 +5017,11 @@ describe('SessionManager', () => {
       await mgr.autoloopChat(runId, 'U1');
       expect(planner.sendCalls).toHaveLength(sendsAtPause);
 
-      const before = handle.runner.state;
+      const before = structuredClone(handle.runner.state);
       const observed = await mgr.autoloopResume(runId);
-      expect(observed).toBe(before);
-      expect(observed).toBe(handle.runner.state);
+      expect(observed).toEqual(before);
+      expect(observed).toEqual(handle.runner.state);
+      expect(mgr.getAutoloop(runId)!.runner).toBe(handle.runner);
       expect(observed).toMatchObject({ status: 'paused', pending_dispatch: pending });
       expect(planner.sendCalls).toHaveLength(sendsAtPause);
 
