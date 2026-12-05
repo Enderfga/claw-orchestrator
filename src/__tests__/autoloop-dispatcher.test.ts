@@ -1547,6 +1547,209 @@ describe('ClaudeAgentDispatcher — partial Coder terminal handoff', () => {
   });
 });
 
+describe('ClaudeAgentDispatcher — malformed Coder control blocks', () => {
+  const d0 = (goal: string) => Msg.directive(0, { goal, constraints: [], success_criteria: [], max_attempts: 1 });
+  const replyPath = (text: string) => text.match(/persisted at handoff:\s+([^\s"]+\.txt)/)?.[1];
+  const coderControlErrors = (ledgerDir: string) => {
+    const file = path.join(ledgerDir, 'decisions.jsonl');
+    if (!fs.existsSync(file)) return [];
+    return fs
+      .readFileSync(file, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { kind: string; payload: Record<string, unknown> })
+      .filter((row) => row.kind === 'coder_control_error');
+  };
+  // An iter_complete missing its closing brace, after some prose.
+  const MALFORMED = '{"tool":"iter_complete","args":{"summary":"done","eval_output":{"m":1}}';
+  const malformedReply = `Implemented the change.\n\`\`\`autoloop\n${MALFORMED}\n\`\`\``;
+
+  it('names the parse failure in the hand-off, after the status line', async () => {
+    const { dispatcher } = makeDispatcher({}, { sendOutput: malformedReply });
+    await dispatcher.spawnSubagents();
+    const acks = await dispatcher.deliver(d0('g'));
+    expect(acks).toHaveLength(1);
+    expect(acks[0]).toMatchObject({ type: 'directive_ack', payload: { understood: false } });
+    const clarification = (acks[0] as { payload: { clarification: string } }).payload.clarification;
+    const lines = clarification.split('\n');
+    expect(lines[0]).toMatch(/without (a )?valid iter_complete/i);
+    expect(lines[1]).toMatch(/^Coder control error: 1 autoloop control block\(s\) could not be parsed/);
+    expect(lines[1]).toContain('block 0');
+  });
+
+  it('the persisted full reply keeps the malformed control block', async () => {
+    const { dispatcher, workspace } = makeDispatcher({}, { sendOutput: malformedReply });
+    await dispatcher.spawnSubagents();
+    const acks = await dispatcher.deliver(d0('g'));
+    const rel = replyPath((acks[0] as { payload: { clarification: string } }).payload.clarification);
+    expect(rel).toBeTruthy();
+    expect(fs.readFileSync(path.join(workspace, rel!), 'utf8')).toBe(malformedReply);
+  });
+
+  it('lists at most 8 block indices and counts the rest', async () => {
+    const reply = `prose\n${Array.from({ length: 10 }, () => '```autoloop\n{bad\n```').join('\n')}`;
+    const { dispatcher, ledgerDir } = makeDispatcher({}, { sendOutput: reply });
+    await dispatcher.spawnSubagents();
+    const acks = await dispatcher.deliver(d0('g'));
+    const clarification = (acks[0] as { payload: { clarification: string } }).payload.clarification;
+    expect(clarification).toMatch(/10 autoloop control block\(s\) could not be parsed/);
+    expect(clarification).toContain('block 7, +2 more');
+    expect(clarification).not.toContain('block 8');
+    const rows = coderControlErrors(ledgerDir);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].payload).toMatchObject({ count: 10, blocks: [0, 1, 2, 3, 4, 5, 6, 7] });
+  });
+
+  it('writes one coder_control_error row with fixed wording, never the parser message', async () => {
+    const { dispatcher, ledgerDir } = makeDispatcher({}, { sendOutput: malformedReply });
+    await dispatcher.spawnSubagents();
+    await dispatcher.deliver(d0('g'));
+    const rows = coderControlErrors(ledgerDir);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].payload).toMatchObject({ iter: 0, count: 1, blocks: [0] });
+    expect(typeof rows[0].payload.dispatch_id).toBe('string');
+    expect(JSON.stringify(rows[0])).not.toMatch(/Expected|position|JSON at/);
+  });
+
+  it('a block without tool/args counts as malformed too', async () => {
+    const reply = `prose\n\`\`\`autoloop\n{"note":"no tool here"}\n\`\`\``;
+    const { dispatcher, ledgerDir } = makeDispatcher({}, { sendOutput: reply });
+    await dispatcher.spawnSubagents();
+    const acks = await dispatcher.deliver(d0('g'));
+    const clarification = (acks[0] as { payload: { clarification: string } }).payload.clarification;
+    expect(clarification).toMatch(/could not be parsed/);
+    expect(coderControlErrors(ledgerDir)).toHaveLength(1);
+  });
+
+  it('a structured clarification request keeps its question first and names the malformed block', async () => {
+    const ask = plannerControl('request_clarification', { question: 'Which table?' });
+    const reply = `${ask}\n\`\`\`autoloop\n{broken\n\`\`\``;
+    const { dispatcher, ledgerDir } = makeDispatcher({}, { sendOutput: reply });
+    await dispatcher.spawnSubagents();
+    const acks = await dispatcher.deliver(d0('g'));
+    const clarification = (acks[0] as { payload: { clarification: string } }).payload.clarification;
+    const lines = clarification.split('\n');
+    expect(lines[0]).toBe('Which table?');
+    expect(lines[1]).toMatch(/could not be parsed[\s\S]*block 1/);
+    expect(coderControlErrors(ledgerDir)).toHaveLength(1);
+  });
+
+  it('a clarification the hand-off cannot quote falls back to the status hand-off with the error line', async () => {
+    const ask = plannerControl('request_clarification', { question: 'Which\u0007table?' });
+    const reply = `${ask}\n\`\`\`autoloop\n{broken\n\`\`\``;
+    const { dispatcher } = makeDispatcher({}, { sendOutput: reply });
+    await dispatcher.spawnSubagents();
+    const acks = await dispatcher.deliver(d0('g'));
+    const clarification = (acks[0] as { payload: { clarification: string } }).payload.clarification;
+    expect(clarification).toMatch(/without (a )?valid iter_complete/i);
+    expect(clarification).toMatch(/could not be parsed[\s\S]*block 1/);
+  });
+
+  it('a valid iter_complete still advances, and a malformed sibling block is logged', async () => {
+    const ic = plannerControl('iter_complete', { summary: 'ok', eval_output: { metric: 1 }, files_changed: [] });
+    const reply = `done\n\`\`\`autoloop\n{"tool":"coder_log"\n\`\`\`\n${ic}`;
+    const { dispatcher, workspace, ledgerDir } = makeDispatcher({}, { sendOutput: reply });
+    const { execFileSync } = await import('node:child_process');
+    for (const args of [
+      ['init'],
+      ['config', 'user.email', 't@e'],
+      ['config', 'user.name', 't'],
+      ['commit', '--allow-empty', '-m', 'b'],
+    ]) {
+      execFileSync('git', args, { cwd: workspace });
+    }
+    await dispatcher.spawnSubagents();
+    const out = await dispatcher.deliver(d0('g'));
+    expect(out.some((m) => m.type === 'iter_artifacts')).toBe(true);
+    const rows = coderControlErrors(ledgerDir);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].payload).toMatchObject({ count: 1, blocks: [0] });
+  });
+
+  it('a reply whose blocks all parse writes no coder_control_error row', async () => {
+    const log = plannerControl('coder_log', { message: 'working' });
+    const { dispatcher, ledgerDir } = makeDispatcher({}, { sendOutput: `just prose\n${log}` });
+    await dispatcher.spawnSubagents();
+    const acks = await dispatcher.deliver(d0('g'));
+    const clarification = (acks[0] as { payload: { clarification: string } }).payload.clarification;
+    expect(clarification).not.toMatch(/could not be parsed/);
+    expect(coderControlErrors(ledgerDir)).toHaveLength(0);
+  });
+});
+
+describe('ClaudeAgentDispatcher — malformed Reviewer control blocks', () => {
+  const r0 = (ledgerDir: string) => Msg.reviewRequest(0, { iter: 0, ledger_path: ledgerDir, prior_metrics: [] });
+  const reviewerControlErrors = (ledgerDir: string) => {
+    const file = path.join(ledgerDir, 'decisions.jsonl');
+    if (!fs.existsSync(file)) return [];
+    return fs
+      .readFileSync(file, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { kind: string; payload: Record<string, unknown> })
+      .filter((row) => row.kind === 'reviewer_control_error');
+  };
+  const verdictOf = (out: Array<{ type: string }>) =>
+    out.find((m) => m.type === 'review_verdict') as { payload: { decision: string; audit_notes: string } };
+  // A review_complete missing its closing brace, after some prose.
+  const MALFORMED = '{"tool":"review_complete","args":{"decision":"advance","metric":1,"audit_notes":"ok"}';
+  const malformedReply = `Checked the iteration.\n\`\`\`autoloop\n${MALFORMED}\n\`\`\``;
+
+  it('a malformed review_complete holds and names the parse failure in the audit notes', async () => {
+    const { dispatcher, ledgerDir } = makeDispatcher({}, { sendOutput: malformedReply });
+    await dispatcher.spawnSubagents();
+    const verdict = verdictOf(await dispatcher.deliver(r0(ledgerDir)));
+    expect(verdict.payload.decision).toBe('hold');
+    expect(verdict.payload.audit_notes).toMatch(
+      /^\[no verdict emitted\] Reviewer control error: 1 autoloop control block\(s\) could not be parsed/,
+    );
+    expect(verdict.payload.audit_notes).toContain('block 0');
+    expect(verdict.payload.audit_notes).toContain('Checked the iteration.');
+  });
+
+  it('writes one reviewer_control_error row with fixed wording, never the parser message', async () => {
+    const { dispatcher, ledgerDir } = makeDispatcher({}, { sendOutput: malformedReply });
+    await dispatcher.spawnSubagents();
+    await dispatcher.deliver(r0(ledgerDir));
+    const rows = reviewerControlErrors(ledgerDir);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].payload).toMatchObject({ iter: 0, count: 1, blocks: [0] });
+    expect(typeof rows[0].payload.dispatch_id).toBe('string');
+    expect(JSON.stringify(rows[0])).not.toMatch(/Expected|position|JSON at/);
+  });
+
+  it('lists at most 8 block indices and counts the rest', async () => {
+    const reply = `prose\n${Array.from({ length: 10 }, () => '```autoloop\n{bad\n```').join('\n')}`;
+    const { dispatcher, ledgerDir } = makeDispatcher({}, { sendOutput: reply });
+    await dispatcher.spawnSubagents();
+    const verdict = verdictOf(await dispatcher.deliver(r0(ledgerDir)));
+    expect(verdict.payload.audit_notes).toMatch(/10 autoloop control block\(s\) could not be parsed/);
+    expect(verdict.payload.audit_notes).toContain('block 7, +2 more');
+    expect(verdict.payload.audit_notes).not.toContain('block 8');
+    expect(reviewerControlErrors(ledgerDir)[0].payload).toMatchObject({ count: 10, blocks: [0, 1, 2, 3, 4, 5, 6, 7] });
+  });
+
+  it('a valid review_complete still stands, and a malformed sibling block is logged', async () => {
+    const rc = plannerControl('review_complete', { decision: 'advance', metric: 1, audit_notes: 'looks right' });
+    const reply = `done\n\`\`\`autoloop\n{"tool":"reviewer_log"\n\`\`\`\n${rc}`;
+    const { dispatcher, ledgerDir } = makeDispatcher({}, { sendOutput: reply });
+    await dispatcher.spawnSubagents();
+    const verdict = verdictOf(await dispatcher.deliver(r0(ledgerDir)));
+    expect(verdict.payload).toMatchObject({ decision: 'advance', audit_notes: 'looks right' });
+    expect(reviewerControlErrors(ledgerDir)[0].payload).toMatchObject({ count: 1, blocks: [0] });
+  });
+
+  it('a reply whose blocks all parse writes no row and keeps the old hold wording', async () => {
+    const log = plannerControl('reviewer_log', { message: 'reading' });
+    const { dispatcher, ledgerDir } = makeDispatcher({}, { sendOutput: `just prose\n${log}` });
+    await dispatcher.spawnSubagents();
+    const verdict = verdictOf(await dispatcher.deliver(r0(ledgerDir)));
+    expect(verdict.payload.decision).toBe('hold');
+    expect(verdict.payload.audit_notes).toBe('[no verdict emitted] just prose');
+    expect(reviewerControlErrors(ledgerDir)).toHaveLength(0);
+  });
+});
+
 describe('planner-control-feedback', () => {
   const INVALID_CONSTRAINTS_REPLY = [
     'Submitting the small fixture task.',

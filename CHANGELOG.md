@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A malformed Coder control block is no longer dropped without a trace.** When the Coder's turn ends without a
+  valid `iter_complete`, the hand-off to the Planner names the malformed block(s) in a fixed line, and the file
+  announced as the full Coder reply now holds the whole reply, autoloop control blocks included (before, it held
+  the prose with the blocks stripped). A reply with malformed blocks also adds one best-effort `coder_control_error`
+  row to `decisions.jsonl`, as the Planner path already does with `planner_control_error`.
+- **The same for the Reviewer.** A Reviewer reply with malformed control blocks writes one
+  `reviewer_control_error` row to `decisions.jsonl`, and when no valid `review_complete` remains, the `hold`
+  verdict's audit notes name the malformed block(s) in the same fixed line, after `[no verdict emitted]`.
+
 ## [8.2.0] - 2026-12-05
 
 ### Added
