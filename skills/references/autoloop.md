@@ -485,7 +485,20 @@ iteration advance. Structured `request_clarification` keeps a short
 `clarification` question. Any other incomplete turn puts fixed status/decision
 wording, a labelled sanitized truncated reply tail, and a write-time persisted
 path (`iter/<n>/coder_reply_<dispatch_id>.txt`) or generic not-persisted result
-into `clarification`. The runner counts consecutive `phase_error`s and:
+into `clarification`. The persisted file holds the whole reply, autoloop
+control blocks included. A Coder control block that does not parse (bad JSON,
+or no `tool`/`args`) is ignored, as before, but no longer silently:
+`clarification` gets a fixed line, after its first line, naming the block
+indices (at most 8, then a count of the rest), and one best-effort
+`coder_control_error` row per reply (iter, dispatch id, count, block indices)
+goes to `decisions.jsonl`. The row is also written when a valid
+`iter_complete` in the same reply lets the iteration advance. The Reviewer
+path does the same: a reply without a valid `review_complete` is still a
+`hold`, and its audit notes start with `[no verdict emitted]` followed by a
+`Reviewer control error` line when blocks were dropped, and one
+`reviewer_control_error` row goes to `decisions.jsonl` (also when a valid
+`review_complete` in the same reply stands). The runner counts consecutive
+`phase_error`s and:
 
 1. Fires `on_phase_error` on each one (defaults to error / both channels).
 2. After `phaseErrorCircuit` consecutive errors (default **3**) emits a
@@ -518,6 +531,9 @@ decisions:
 | `update_push_policy`     | Planner mutates the policy                         |
 | `policy_silence_blocked` | Planner tried to silence a critical channel        |
 | `phase_error`            | Surfaced from dispatcher to runner                 |
+| `planner_control_error`  | A Planner control block was rejected               |
+| `coder_control_error`    | A Coder reply had malformed control blocks         |
+| `reviewer_control_error` | A Reviewer reply had malformed control blocks      |
 | `send_timeout`           | A role's send hit `send_timeout_ms`; run paused    |
 | `timeout_migration`      | A resume raised `send_timeout_ms` (see above)      |
 | `terminate`              | Run ends (planner reason or `phase_error_circuit`) |
