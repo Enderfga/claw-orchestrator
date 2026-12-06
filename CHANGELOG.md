@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `parked_drops` on the Autoloop status: how many messages were lost during a pause, split into `parked`
+  (evicted from a full buffer) and `incoming` (refused because the buffer held only accepted chat), with
+  `last_at` for the most recent drop. The `error` event still fires; the count is what survives in
+  `autoloop_status`, so a pause that dropped messages is visible without having watched the event stream.
+
 ### Fixed
 
 - **A malformed Coder control block is no longer dropped without a trace.** When the Coder's turn ends without a

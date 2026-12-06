@@ -943,6 +943,20 @@ export class AutoloopRunner extends EventEmitter {
   }
 
   /**
+   * Count a message lost while parked. The `error` event fires alongside this,
+   * but an event is easy to miss in a long run: keeping the count on the state
+   * means a pause that lost messages still shows up in `autoloopStatus`.
+   */
+  private noteParkedDrop(kind: 'parked' | 'incoming'): void {
+    const prev = this.state.parked_drops;
+    this.state.parked_drops = {
+      parked: (prev?.parked ?? 0) + (kind === 'parked' ? 1 : 0),
+      incoming: (prev?.incoming ?? 0) + (kind === 'incoming' ? 1 : 0),
+      last_at: new Date().toISOString(),
+    };
+  }
+
+  /**
    * Park an agent-bound message during a pause. When the buffer is full the
    * oldest message that is not accepted chat is evicted; accepted chat is
    * never dropped.
@@ -953,6 +967,7 @@ export class AutoloopRunner extends EventEmitter {
       const evict = this.pausedBuffer.findIndex((m) => !accepted.has(m.msg_id));
       if (evict >= 0) {
         this.pausedBuffer.splice(evict, 1);
+        this.noteParkedDrop('parked');
         this.emit('error', new Error(`pausedBuffer exceeded ${MAX_PAUSED_BUFFER}; dropping oldest parked message`));
       } else {
         // The acceptance bound equals the buffer bound, so a full buffer of
@@ -960,6 +975,7 @@ export class AutoloopRunner extends EventEmitter {
         if (accepted.has(env.msg_id)) {
           throw new AutoloopRoutingError('pausedBuffer full of accepted chat while parking accepted chat', env);
         }
+        this.noteParkedDrop('incoming');
         this.emit('error', new Error('pausedBuffer full of accepted chat; dropping incoming parked message'));
         return;
       }

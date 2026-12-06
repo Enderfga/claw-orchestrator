@@ -278,6 +278,14 @@ never the message text. The list comes from the process running the loop and is
 not checkpointed, so a run read from its record has none. Resuming delivers them
 and stopping the run discards them; in both cases `parked` is gone.
 
+A message lost during the pause is counted under `parked_drops` on the same
+status: `parked` for one evicted from a full buffer (the oldest message that is
+not accepted chat), `incoming` for one refused because the buffer held only
+accepted chat, and `last_at` for when the last drop happened. An `error` event is
+emitted as well, but an event is easy to miss in a long run, so the count stays
+on the state and shows up in `autoloop_status`. Like `parked`, it is not
+checkpointed.
+
 ## Quick start
 
 Over HTTP, against `clawo serve` (default `127.0.0.1:18796`):
