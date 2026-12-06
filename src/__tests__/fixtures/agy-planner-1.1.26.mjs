@@ -21,6 +21,7 @@ const VALUE_FLAGS = new Set([
   '--effort',
   '--conversation',
   '--print-timeout',
+  '--settings',
 ]);
 
 function fail(message) {
@@ -54,6 +55,18 @@ const conversation = values.get('--conversation');
 if (!prompt.trim()) fail('prompt must not be blank');
 if (outputFormat !== 'stream-json') fail('--output-format must be stream-json');
 if (mode !== 'plan') fail('--mode must be plan');
+// A read-only session allows the five commands that find and read files, as rules in its settings.
+const settings = required('--settings');
+let allow;
+try {
+  allow = JSON.parse(settings).permissions.allow;
+} catch {
+  fail('--settings must be a JSON object with permissions.allow');
+}
+for (const rule of ['command(grep)', 'command(ls)', 'command(git ls-files)', 'command(git cat-file)', 'command(wc)']) {
+  if (!allow.includes(rule)) fail(`--settings must allow ${rule}`);
+}
+if (allow.includes('command(*)')) fail('--settings must not allow command(*)');
 if (!/^\d+s$/.test(printTimeout)) fail('--print-timeout must use seconds');
 if (values.has('--model') && !values.get('--model').trim()) fail('--model must not be blank');
 if (values.has('--effort') && !['low', 'medium', 'high'].includes(values.get('--effort'))) {
