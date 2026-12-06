@@ -104,6 +104,12 @@ const CONTROL_TIMEOUT_MS = 15_000;
 /** Message ids remembered, to tell a command the CLI starts itself from one this session wrote. */
 const WRITTEN_IDS_KEPT = 1_000;
 
+/** The most of a plan-mode turn's plan put in its reply; the rest is cut, and the cut is said. */
+const PLAN_REPLY_MAX_CHARS = 200_000;
+
+/** The tools a plan-mode turn writes its plan file with. */
+const PLAN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
+
 /**
  * An effort as the CLI's `effortLevel` setting takes it: Claude Code's ladder
  * tops out at `max`, so `ultra` (Codex's) clamps to it; `auto` and no effort
@@ -177,6 +183,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   /** The session's `mcpServers` as a `--mcp-config` file of its own, removed when its process ends. */
   private _mcpConfigFile: string | undefined;
   private _isBusy = false;
+  /** A send's turn has ended and its plan is being read: its turn can no longer take a message. */
+  private _readingPlan = false;
   /**
    * A user message was written and its turn's `result` has not come: set by every
    * send, waited on or not (a goal's turns and inbox deliveries are not waited on),
@@ -1279,7 +1287,11 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     if (options.waitForComplete) {
       this._isBusy = true;
       try {
-        return await this._waitForTurnComplete(options.timeout || TURN_TIMEOUT_MS, uuid);
+        return await this._waitForTurnComplete(
+          options.timeout || TURN_TIMEOUT_MS,
+          uuid,
+          this._permissionMode === 'plan' || !!options.plan,
+        );
       } finally {
         this._isBusy = false;
         if (options.callbacks) this._streamCallbacks = null;
@@ -1314,7 +1326,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
 
   /** Mid-turn delivery: only while a message of this session is still unanswered. */
   async deliverMidTurn(text: string): Promise<boolean> {
-    if (!this._isBusy && this._unanswered.size === 0) return false;
+    if ((!this._isBusy || this._readingPlan) && this._unanswered.size === 0) return false;
     return this.injectMessage(text);
   }
 
@@ -1866,12 +1878,43 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         : [];
   }
 
-  private _waitForTurnComplete(timeout: number, uuid: string): Promise<TurnResult> {
+  /**
+   * The session's plan, read with `get_plan`, when it is a file the turn wrote
+   * (`written`, resolved paths): a plan an earlier turn left is not this
+   * turn's. Cut at `PLAN_REPLY_MAX_CHARS`.
+   */
+  private async _planWritten(written: Set<string>): Promise<string | undefined> {
+    let response: unknown;
+    try {
+      response = await this._control('get_plan');
+    } catch (err) {
+      this.emit(SESSION_EVENT.LOG, `[claude] the turn's plan was not read: ${(err as Error).message}`);
+      return undefined;
+    }
+    const r = response && typeof response === 'object' ? (response as Record<string, unknown>) : {};
+    if (r.exists !== true || typeof r.path !== 'string' || typeof r.content !== 'string') return undefined;
+    // `path.resolve` on both sides, no realpath or case folding: a path written
+    // another way (a link, another case) does not match, and the plan is left out.
+    if (!written.has(path.resolve(this.options.cwd || process.cwd(), r.path))) return undefined;
+    const plan = r.content.replace(/\n+$/, '');
+    if (!plan.trim()) return undefined;
+    if (plan.length <= PLAN_REPLY_MAX_CHARS) return plan;
+    // Not between the two halves of a surrogate pair.
+    const high = plan.charCodeAt(PLAN_REPLY_MAX_CHARS - 1);
+    const cut = high >= 0xd800 && high <= 0xdbff ? PLAN_REPLY_MAX_CHARS - 1 : PLAN_REPLY_MAX_CHARS;
+    return `${plan.slice(0, cut)}\n\n[plan cut at ${cut} of ${plan.length} characters]`;
+  }
+
+  private _waitForTurnComplete(timeout: number, uuid: string, planTurn = false): Promise<TurnResult> {
     return new Promise((resolve, reject) => {
       let settled = false;
       let streamedText = '';
       let allAssistantText = '';
       const toolNames: string[] = [];
+      // A plan-mode turn's file writes: the paths of its write tool calls by id,
+      // and those whose call succeeded.
+      const planWrites = new Map<string, string>();
+      const wrotePaths = new Set<string>();
 
       const onText = (chunk: string) => {
         streamedText += chunk;
@@ -1890,8 +1933,21 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       const onToolUse = (event: Record<string, unknown>) => {
         const tool = event.tool as Record<string, string> | undefined;
         toolNames.push(tool?.name || (event.name as string) || 'unknown');
+        if (planTurn && tool && PLAN_WRITE_TOOLS.has(tool.name) && typeof tool.id === 'string') {
+          const filePath = (event.tool as { input?: { file_path?: unknown } }).input?.file_path;
+          if (typeof filePath === 'string' && filePath) {
+            planWrites.set(tool.id, path.resolve(this.options.cwd || process.cwd(), filePath));
+          }
+        }
       };
       this.on(SESSION_EVENT.TOOL_USE, onToolUse);
+
+      const onToolResult = (event: Record<string, unknown>) => {
+        const id = event.tool_use_id;
+        const written = typeof id === 'string' ? planWrites.get(id) : undefined;
+        if (written && event.is_error !== true) wrotePaths.add(written);
+      };
+      if (planTurn) this.on(SESSION_EVENT.TOOL_RESULT, onToolResult);
 
       // Text and tools streamed before a turn this send did not start are that
       // turn's, not this reply's fallback.
@@ -1899,6 +1955,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         streamedText = '';
         allAssistantText = '';
         toolNames.length = 0;
+        planWrites.clear();
+        wrotePaths.clear();
       };
 
       // No longer waiting, so a result that arrives for it later is not this
@@ -1915,6 +1973,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         this.removeListener(SESSION_EVENT.TEXT, onText);
         this.removeListener(SESSION_EVENT.ASSISTANT, onAssistant);
         this.removeListener(SESSION_EVENT.TOOL_USE, onToolUse);
+        this.removeListener(SESSION_EVENT.TOOL_RESULT, onToolResult);
         this.removeListener(SESSION_EVENT.UNSOLICITED_RESULT, onUnsolicited);
         this.removeListener(SESSION_EVENT.TURN_COMPLETE, onTurnComplete);
         this.removeListener(SESSION_EVENT.ERROR, onError);
@@ -1947,11 +2006,25 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         cleanup();
         let text =
           ((event as Record<string, unknown>).result as string) || streamedText || allAssistantText.trim() || '';
-        if (!text && toolNames.length > 0) {
-          const unique = [...new Set(toolNames)];
-          text = `[Agent completed ${toolNames.length} tool calls: ${unique.join(', ')}]`;
-        }
-        resolve(this._notTurns.has(event) ? { text, event, localCommand: true } : { text, event });
+        const finish = (plan: string | undefined) => {
+          // In plan mode the model writes its answer to the plan file and ends
+          // with a summary; headless, it has no ExitPlanMode to hand the plan
+          // over. The plan goes first, so the turn's own reply stays its end.
+          if (plan && !text.includes(plan)) text = text ? `${plan}\n\n${text}` : plan;
+          if (!text && toolNames.length > 0) {
+            const unique = [...new Set(toolNames)];
+            text = `[Agent completed ${toolNames.length} tool calls: ${unique.join(', ')}]`;
+          }
+          resolve(this._notTurns.has(event) ? { text, event, localCommand: true } : { text, event });
+        };
+        // A failed turn (max turns, an error) reports its failure, not a plan.
+        if (wrotePaths.size === 0 || event.is_error || event.stop_reason === 'error') return finish(undefined);
+        this._readingPlan = true;
+        const done = (plan: string | undefined) => {
+          this._readingPlan = false;
+          finish(plan);
+        };
+        this._planWritten(wrotePaths).then(done, () => done(undefined));
       };
 
       const onError = (err: Error) => {

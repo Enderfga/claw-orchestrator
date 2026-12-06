@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A Claude turn in plan mode no longer loses its answer. In plan mode (every read-only Claude session, so every
+  read-only fan-out agent, council seat, Ultraplan planner and Ultrareview reviewer on `claude`, and every `plan`
+  send) Claude Code writes its answer to its plan file and ends the turn with a short summary, since `-p` has no
+  `ExitPlanMode`; only the summary reached the reply, the fan-out's output file and the run record. When the turn
+  wrote the plan file, the reply now carries the plan, read with the `get_plan` control request, ahead of the turn's
+  own text. A plan the turn did not write is left out, and one over 200,000 characters is cut, with the cut stated.
+
 ## [8.3.1] - 2026-12-06
 
 ### Fixed

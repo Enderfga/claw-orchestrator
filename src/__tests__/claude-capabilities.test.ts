@@ -750,4 +750,183 @@ describe('PersistentClaudeSession engine capabilities', () => {
       expect(await readEngineQuota('claude', {})).toBeUndefined();
     });
   });
+
+  describe("a plan-mode turn's plan", () => {
+    // Measured on 2.1.337, `-p` with `--permission-mode plan`: the tool list has
+    // no ExitPlanMode, the model writes its answer to the plan file with Write,
+    // and the turn's result is a one-line summary. `get_plan` returns
+    // `{exists, path, content}`.
+    const PLAN_PATH = '/home/user/.claude/plans/review-the-module.md';
+    const PLAN = '# Findings\n\n1. The cache never expires.\n2. The retry loop has no limit.\n';
+
+    /** A turn that runs the given file tools, each answered by a result, then ends with `reply`. */
+    async function planTurn(
+      session: InstanceType<typeof PersistentClaudeSession>,
+      text: string,
+      tools: Array<{ name: string; path: string; error?: boolean }>,
+      reply: string,
+      options: Record<string, unknown> = {},
+      resultFields: Record<string, unknown> = {},
+    ): Promise<TurnResult> {
+      const pending = session.send(text, { waitForComplete: true, timeout: 5_000, ...options }) as Promise<TurnResult>;
+      for (let i = 0; i < 5 && proc.messages().at(-1)?.text !== text; i++) await flush();
+      const uuid = proc.messages().at(-1)!.uuid;
+      proc.emitLine({ type: 'user', message: { role: 'user', content: text }, uuid, isReplay: true });
+      tools.forEach((t, i) => {
+        const id = `toolu_${i}`;
+        const input = t.name === 'Write' ? { file_path: t.path, content: PLAN } : { file_path: t.path };
+        proc.emitLine({
+          type: 'assistant',
+          message: { role: 'assistant', content: [{ type: 'tool_use', id, name: t.name, input }] },
+        });
+        proc.emitLine({
+          type: 'user',
+          message: {
+            role: 'user',
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: id,
+                content: t.error ? 'Permission denied' : `File created successfully at: ${t.path}`,
+                ...(t.error ? { is_error: true } : {}),
+              },
+            ],
+          },
+        });
+      });
+      proc.emitLine({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: reply }] } });
+      proc.emitLine(turnResult(uuid, { result: reply, ...resultFields }));
+      return pending;
+    }
+
+    it('puts the plan a read-only turn wrote ahead of its reply', async () => {
+      const session = await started({ sandboxMode: 'read-only' });
+      expect(spawnArgs()).toEqual(expect.arrayContaining(['--permission-mode', 'plan']));
+      proc.replies.get_plan = () => ({ response: { exists: true, path: PLAN_PATH, content: PLAN } });
+      const result = await planTurn(
+        session,
+        'review the module',
+        [{ name: 'Write', path: PLAN_PATH }],
+        'Two findings; the full report is in the plan file.',
+      );
+      expect(proc.controls('get_plan')).toHaveLength(1);
+      expect(result.text).toBe(`${PLAN.trimEnd()}\n\nTwo findings; the full report is in the plan file.`);
+    });
+
+    it('puts the plan in the reply of a plan send, written by Edit', async () => {
+      const session = await started();
+      proc.replies.get_plan = () => ({ response: { exists: true, path: PLAN_PATH, content: PLAN } });
+      const result = await planTurn(session, 'plan the fix', [{ name: 'Edit', path: PLAN_PATH }], 'Plan ready.', {
+        plan: true,
+      });
+      expect(proc.controls('set_permission_mode').map((r) => r.mode)).toEqual(['plan', 'acceptEdits']);
+      expect(result.text).toBe(`${PLAN.trimEnd()}\n\nPlan ready.`);
+    });
+
+    it('asks for no plan when the turn wrote none, its write failed, the turn failed, or the session is not in plan mode', async () => {
+      const readOnly = await started({ sandboxMode: 'read-only' });
+      proc.replies.get_plan = () => ({ response: { exists: true, path: PLAN_PATH, content: PLAN } });
+      expect((await planTurn(readOnly, 'look', [], 'Nothing to report.')).text).toBe('Nothing to report.');
+      const failed = await planTurn(readOnly, 'again', [{ name: 'Write', path: PLAN_PATH, error: true }], 'Denied.');
+      expect(failed.text).toBe('Denied.');
+      const stopped = await planTurn(
+        readOnly,
+        'long',
+        [{ name: 'Write', path: PLAN_PATH }],
+        'Stopped.',
+        {},
+        {
+          is_error: true,
+          subtype: 'error_max_turns',
+        },
+      );
+      expect(stopped.text).toBe('Stopped.');
+      const errored = await planTurn(
+        readOnly,
+        'more',
+        [{ name: 'Write', path: PLAN_PATH }],
+        'Broke off.',
+        {},
+        {
+          stop_reason: 'error',
+        },
+      );
+      expect(errored.text).toBe('Broke off.');
+      expect(proc.controls('get_plan')).toHaveLength(0);
+
+      const writer = await started();
+      proc.replies.get_plan = () => ({ response: { exists: true, path: PLAN_PATH, content: PLAN } });
+      const wrote = await planTurn(writer, 'edit it', [{ name: 'Write', path: PLAN_PATH }], 'Done.');
+      expect(wrote.text).toBe('Done.');
+      expect(proc.controls('get_plan')).toHaveLength(0);
+    });
+
+    it('leaves out a plan the turn did not write: another file, or an earlier turn’s plan', async () => {
+      const session = await started({ sandboxMode: 'read-only' });
+      proc.replies.get_plan = () => ({ response: { exists: true, path: PLAN_PATH, content: PLAN } });
+      const first = await planTurn(session, 'look', [{ name: 'Write', path: PLAN_PATH }], 'First answer.');
+      expect(first.text).toBe(`${PLAN.trimEnd()}\n\nFirst answer.`);
+      // The CLI still has the first turn's plan; this turn wrote another file.
+      const second = await planTurn(session, 'again', [{ name: 'Write', path: '/tmp/notes.md' }], 'Second answer.');
+      expect(proc.controls('get_plan')).toHaveLength(2);
+      expect(second.text).toBe('Second answer.');
+    });
+
+    it('matches a relative write path against the session cwd', async () => {
+      const cwd = config().cwd!;
+      const session = await started({ sandboxMode: 'read-only' });
+      proc.replies.get_plan = () => ({ response: { exists: true, path: `${cwd}/notes/plan.md`, content: PLAN } });
+      const result = await planTurn(session, 'look', [{ name: 'Write', path: 'notes/plan.md' }], 'Summary.');
+      expect(result.text).toBe(`${PLAN.trimEnd()}\n\nSummary.`);
+    });
+
+    it('takes no message into a turn that has ended while its plan is read', async () => {
+      const session = await started({ sandboxMode: 'read-only' });
+      let delivered: Promise<boolean> | undefined;
+      let messages = -1;
+      // Asked while the get_plan request is being written: the turn's result has come.
+      proc.replies.get_plan = () => {
+        messages = proc.messages().length;
+        delivered = session.deliverMidTurn('a message for the next turn');
+        return { response: { exists: true, path: PLAN_PATH, content: PLAN } };
+      };
+      const result = await planTurn(session, 'review', [{ name: 'Write', path: PLAN_PATH }], 'Summary.');
+      expect(await delivered).toBe(false);
+      expect(proc.messages()).toHaveLength(messages);
+      expect(result.text).toBe(`${PLAN.trimEnd()}\n\nSummary.`);
+    });
+
+    it('keeps the reply alone when get_plan fails or returns no text', async () => {
+      const session = await started({ sandboxMode: 'read-only' });
+      proc.replies.get_plan = () => ({ error: 'Unsupported control request subtype: get_plan' });
+      const failed = await planTurn(session, 'one', [{ name: 'Write', path: PLAN_PATH }], 'Reply one.');
+      expect(failed.text).toBe('Reply one.');
+      proc.replies.get_plan = () => ({ response: { exists: true, path: PLAN_PATH, content: { text: PLAN } } });
+      const notText = await planTurn(session, 'two', [{ name: 'Write', path: PLAN_PATH }], 'Reply two.');
+      expect(notText.text).toBe('Reply two.');
+      proc.replies.get_plan = () => ({ response: { exists: false } });
+      const none = await planTurn(session, 'three', [{ name: 'Write', path: PLAN_PATH }], 'Reply three.');
+      expect(none.text).toBe('Reply three.');
+    });
+
+    it('cuts a plan longer than 200,000 characters, and says so', async () => {
+      const PLAN_REPLY_MAX_CHARS = 200_000;
+      const session = await started({ sandboxMode: 'read-only' });
+      const long = 'x'.repeat(PLAN_REPLY_MAX_CHARS + 5);
+      proc.replies.get_plan = () => ({ response: { exists: true, path: PLAN_PATH, content: long } });
+      const result = await planTurn(session, 'long one', [{ name: 'Write', path: PLAN_PATH }], 'Summary.');
+      const [plan, rest] = result.text.split('\n\n[plan cut');
+      expect(plan).toBe('x'.repeat(PLAN_REPLY_MAX_CHARS));
+      expect(rest).toBe(` at ${PLAN_REPLY_MAX_CHARS} of ${PLAN_REPLY_MAX_CHARS + 5} characters]\n\nSummary.`);
+      // A character outside the BMP across the limit is left out whole, not halved.
+      const split = `${'y'.repeat(PLAN_REPLY_MAX_CHARS - 1)}\u{1F600}tail`;
+      proc.replies.get_plan = () => ({ response: { exists: true, path: PLAN_PATH, content: split } });
+      const whole = await planTurn(session, 'emoji one', [{ name: 'Write', path: PLAN_PATH }], 'Summary.');
+      const [kept] = whole.text.split('\n\n[plan cut');
+      expect(kept).toBe('y'.repeat(PLAN_REPLY_MAX_CHARS - 1));
+      expect(whole.text).toContain(
+        `[plan cut at ${PLAN_REPLY_MAX_CHARS - 1} of ${PLAN_REPLY_MAX_CHARS + 5} characters]`,
+      );
+    });
+  });
 });
