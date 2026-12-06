@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `parked_drops` on the Autoloop status: how many messages were lost during a pause, split into `parked`
+  (evicted from a full buffer) and `incoming` (refused because the buffer held only accepted chat), with
+  `last_at` for the most recent drop. The `error` event still fires; the count is what survives in
+  `autoloop_status`, so a pause that dropped messages is visible without having watched the event stream.
+
 ## [8.2.0] - 2026-12-05
 
 ### Added

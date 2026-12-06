@@ -93,6 +93,14 @@ export interface AutoloopState {
    */
   parked?: AutoloopParkedMessage[];
   /**
+   * Messages lost while the run was paused: evicted from a full buffer
+   * (`parked`) or refused because the buffer held only accepted chat
+   * (`incoming`). Present only once a drop has happened; never carries message
+   * text. The `error` event fires as well, but an event is easy to miss in a
+   * long run, so the count also lives on the state `autoloopStatus` reports.
+   */
+  parked_drops?: { parked: number; incoming: number; last_at: string };
+  /**
    * Phase-error circuit breaker — incremented on every `phase_error` message,
    * cleared on each successful (non-error) `iter_done`. When it reaches
    * `AutoloopConfig.phaseErrorCircuit`, the runner auto-terminates.

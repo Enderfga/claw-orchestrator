@@ -564,6 +564,14 @@ describe('Autoloop pending chat — runner level', () => {
       'pausedBuffer full of accepted chat; dropping incoming parked message',
     ]);
 
+    // The drops are also counted on the state `autoloopStatus` reports, so a
+    // pause that lost messages does not depend on someone having watched the
+    // error event stream.
+    expect(runner.state.parked_drops).toMatchObject({ parked: 3, incoming: 1 });
+    expect(runner.state.parked_drops?.last_at).toEqual(expect.any(String));
+    // Identity only: the counter never carries message text.
+    expect(JSON.stringify(runner.state.parked_drops)).not.toContain('a9');
+
     // A runner control message is not parked and still works with a full buffer.
     await runner.send(Msg.resume(0));
     await vi.waitFor(() => expect(deliveredChatTexts(delivered)).toHaveLength(1000));
