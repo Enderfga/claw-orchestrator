@@ -301,7 +301,7 @@ For "let the model commission an ultrareview before merging":
 
 ## Tool annotations
 
-`clawo-mcp` advertises [tool annotations](https://modelcontextprotocol.io/specification/server/tools#annotations) so hosts can prefer safer tools when reasoning:
+`clawo-mcp` advertises [tool annotations](https://modelcontextprotocol.io/specification/latest/server/tools#annotations) so hosts can prefer safer tools when reasoning:
 
 | Annotation                        | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
