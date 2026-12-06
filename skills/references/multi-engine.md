@@ -468,7 +468,7 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.25
   the agent's own and that of every agent it started, a `/boost` or `/teamwork`
   worker's included (measured on agy 1.5.19). clawo continues such a turn in the
   same conversation, naming the refused tool and telling the agent to go on without
-  it (in a read-only session, with `read_file` and the commands its settings allow) and to tell the agents
+  it (in a read-only session, with `read_file` and the commands it allows) and to tell the agents
   it hands work to the same, at most twice within the send's timeout. The reply is
   the text of every part, in order; the refused tool names are exposed as
   `SendResult.permissionDenials`. Without a conversation id, or with less than 30
@@ -511,16 +511,22 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.25
     edits them when the file is inside a version-controlled repository or the change
     only adds content;
   - `sandboxMode: 'read-only'` → `--mode plan` (takes precedence). Plan mode refuses shell commands and edits, and
-    a headless agy turn whose tool is refused ends with no reply (measured on 1.5.16). So every read-only turn tells
-    the agent what it has: `read_file`, which reads one file by its exact path and cannot list a directory or search
-    (the only file tool the model is given on 1.5.25; the `init` event's list of 60 names `view_file`, `grep_search`,
-    `list_dir` and `find_by_name`, which the model cannot call), so it works from the paths it is given and asks for
-    others in its answer. A session whose `settings` allow commands (`"permissions": {"allow": ["command(grep)"]}`)
-    runs them in plan mode, and the note names them instead; such a rule is the caller's choice and not a read-only
-    boundary, since it covers every option of its command (`command(git diff)` lets `git diff --output=f` write), and
-    `command(*)` also approves a command's request to run outside agy's terminal sandbox, which then wrote to the
-    workspace, the home directory and git (measured). A turn a refused tool ended is continued as described under
-    **Refused tools** above.
+    a headless agy turn whose tool is refused ends with no reply (measured on 1.5.16). The only file tool the model is
+    given in plan mode is `read_file`, which reads one file by its exact path and cannot list a directory or search
+    (measured on 1.5.25: the `init` event's list of 60 names `view_file`, `grep_search`, `list_dir` and
+    `find_by_name`, which the model cannot call, and a custom agent that lists them does not get them either). So a
+    read-only session allows five commands that find and read files and write nothing — `grep`, `ls`,
+    `git ls-files`, `git cat-file`, `wc` — as `command(<name>)` rules merged into its `--settings` beside the
+    caller's own rules (kept as they are; settings that cannot be read fail the turn). Measured on 1.5.25: each runs
+    plainly, while `ls > f`, `grep … | tee f`, `ls ; touch f`, `find … -fprint f` and `… | xargs -0 touch` are not
+    run (redirection, a pipe into a command not allowed, chaining, and `find`/`touch`/`xargs` are refused) and no
+    file appears. Every read-only turn tells the agent this: `read_file` for reading, those commands for listing and
+    searching, and to ask in its answer for paths it still lacks. A caller may allow more commands in `settings`,
+    and the note names them too; such a rule is the caller's choice and not a read-only boundary, since it covers
+    every option of its command (`command(git diff)` lets `git diff --output=f` write), and `command(*)` also
+    approves a command's request to run outside agy's terminal sandbox, which then wrote to the workspace, the home
+    directory and git (measured). A turn a refused tool ended is continued as described under **Refused tools**
+    above.
 
   Since agy reads only the last `--settings` it is given, the Default mode is merged
   into the session's own `settings`, which must then be a JSON object, inline or in a

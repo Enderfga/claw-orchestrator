@@ -186,12 +186,24 @@ describe('PersistentAgySession', () => {
       expect(spawnArgs).toContain('--mode');
       expect(spawnArgs).toContain('plan');
       expect(spawnArgs).not.toContain('--dangerously-skip-permissions');
-      // Told that shell and edits are refused, so it reads with its file tools instead of ending empty.
+      // Told what it has — read_file and the five commands that find and read files — instead of ending empty.
       const prompt = spawnArgs[spawnArgs.indexOf('-p') + 1];
-      expect(prompt.startsWith('This session is read-only: shell commands and file edits are refused')).toBe(true);
+      expect(
+        prompt.startsWith('This session is read-only: file edits are refused, and so are shell commands other than'),
+      ).toBe(true);
       expect(prompt.endsWith('\n\nhello')).toBe(true);
-      // No command allow-rule: `command(*)` also approves running outside the terminal sandbox.
-      expect(spawnArgs.join(' ')).not.toContain('command(');
+      // Only those five as allow-rules, never `command(*)`, which also approves running outside the terminal sandbox.
+      const settings = JSON.parse(spawnArgs[spawnArgs.indexOf('--settings') + 1]) as {
+        permissions: { allow: string[] };
+      };
+      expect(settings.permissions.allow).toEqual([
+        'command(grep)',
+        'command(ls)',
+        'command(git ls-files)',
+        'command(git cat-file)',
+        'command(wc)',
+      ]);
+      expect(spawnArgs.join(' ')).not.toContain('command(*)');
     });
 
     it('sends a writable session its message as given', async () => {

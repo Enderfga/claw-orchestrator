@@ -292,8 +292,20 @@ export function agyReadOnlyNote(allowedCommands: readonly string[] = []): string
   );
 }
 
-/** The read-only note of a session whose settings allow no shell command. */
-export const AGY_READ_ONLY_NOTE = agyReadOnlyNote();
+/**
+ * The shell commands every read-only session allows, as `command(<name>)` rules
+ * merged into its `--settings` beside the caller's own: what finding and reading
+ * files takes, and nothing that writes. Measured on agy 1.5.25 in plan mode:
+ * each runs plainly; `ls > f`, `grep … | tee f`, `ls ; touch f`,
+ * `find … -fprint f` and `git ls-files -z | xargs -0 touch` are not run (agy
+ * refuses redirection, a pipe into a command not allowed, and chaining; `find`,
+ * `touch` and `xargs` are not allowed), and no file appeared. None of the five
+ * has an option that writes a file.
+ */
+export const AGY_READ_ONLY_COMMANDS: readonly string[] = ['grep', 'ls', 'git ls-files', 'git cat-file', 'wc'];
+
+/** The read-only note of a session with no commands of its own beyond the default ones. */
+export const AGY_READ_ONLY_NOTE = agyReadOnlyNote(AGY_READ_ONLY_COMMANDS);
 
 /**
  * The shell commands a session's agy `settings` allow: `command(<name>)` rules
@@ -669,9 +681,18 @@ export class PersistentAgySession extends BaseOneShotSession {
       : planned;
   }
 
-  /** The shell commands the session's settings allow, read once: what the read-only note may name. */
+  /**
+   * The shell commands a read-only session allows, read once: the default ones, then the caller's own
+   * (`command(x)` rules in its settings) — what the note names and what `--settings` carries.
+   */
   private _allowedCommands(): string[] {
-    this._allowed ??= agyAllowedCommands(this.options.settings);
+    if (!this._allowed) {
+      const own = agyAllowedCommands(this.options.settings);
+      this._allowed =
+        this.options.sandboxMode === 'read-only'
+          ? [...AGY_READ_ONLY_COMMANDS, ...own.filter((c) => !AGY_READ_ONLY_COMMANDS.includes(c))]
+          : own;
+    }
     return this._allowed;
   }
   private _allowed: string[] | undefined;
@@ -849,7 +870,8 @@ export class PersistentAgySession extends BaseOneShotSession {
     const added: Record<string, unknown> = {};
     if (agentMode !== undefined) added.agentMode = agentMode;
     if (this._orchestrator) added.orchestrator = this._orchestrator.labels;
-    if (!Object.keys(added).length) return given;
+    const readOnly = this.options.sandboxMode === 'read-only';
+    if (!Object.keys(added).length && !readOnly) return given;
     let base: Record<string, unknown> = {};
     if (given) {
       const trimmed = given.trim();
@@ -858,7 +880,9 @@ export class PersistentAgySession extends BaseOneShotSession {
       const refused = new Error(
         agentMode !== undefined
           ? `agy settings must be a JSON object, inline or in a file, for permissionMode '${this.options.permissionMode}'`
-          : 'agy settings must be a JSON object, inline or in a file, beside orchestratorRoles',
+          : readOnly
+            ? 'agy settings must be a JSON object, inline or in a file, for a read-only session'
+            : 'agy settings must be a JSON object, inline or in a file, beside orchestratorRoles',
       );
       let parsed: unknown;
       try {
@@ -868,6 +892,16 @@ export class PersistentAgySession extends BaseOneShotSession {
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw refused;
       base = parsed as Record<string, unknown>;
+    }
+    if (readOnly) {
+      // The default read-only commands, beside whatever rules the caller wrote (kept as they are).
+      const perms = (base.permissions && typeof base.permissions === 'object' ? base.permissions : {}) as Record<
+        string,
+        unknown
+      >;
+      const allow = Array.isArray(perms.allow) ? (perms.allow as unknown[]) : [];
+      const rules = AGY_READ_ONLY_COMMANDS.map((c) => `command(${c})`);
+      added.permissions = { ...perms, allow: [...allow, ...rules.filter((r) => !allow.includes(r))] };
     }
     return JSON.stringify({ ...base, ...added });
   }

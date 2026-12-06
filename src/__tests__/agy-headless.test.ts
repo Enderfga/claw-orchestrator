@@ -24,6 +24,7 @@ const {
   PersistentAgySession,
   agyPrefixPrompt,
   AGY_READ_ONLY_NOTE,
+  AGY_READ_ONLY_COMMANDS,
   agyReadOnlyNote,
   agyAllowedCommands,
   agyDenialContinuation,
@@ -802,12 +803,18 @@ describe('Orchestrator roles', () => {
 });
 
 describe('the read-only note names what the model has', () => {
-  it('names read_file, never the four tools agy 1.5.25 lists but does not give the model', () => {
+  it('names read_file and the default commands, never the four tools agy 1.5.25 lists but does not give the model', () => {
     expect(AGY_READ_ONLY_NOTE).toContain('`read_file`');
-    expect(AGY_READ_ONLY_NOTE).toContain('ask for them in your answer');
+    expect(AGY_READ_ONLY_NOTE).toContain(
+      'shell commands other than `grep`, `ls`, `git ls-files`, `git cat-file`, `wc`',
+    );
     for (const t of ['view_file', 'grep_search', 'list_dir', 'find_by_name'])
       expect(AGY_READ_ONLY_NOTE).not.toContain(t);
-    expect(AGY_READ_ONLY_NOTE).toContain('shell commands and file edits are refused');
+    expect(AGY_READ_ONLY_COMMANDS).toEqual(['grep', 'ls', 'git ls-files', 'git cat-file', 'wc']);
+    // With no command at all (not a read-only session's case), the note says so and asks for paths.
+    const bare = agyReadOnlyNote();
+    expect(bare).toContain('shell commands and file edits are refused');
+    expect(bare).toContain('ask for them in your answer');
   });
 
   it('names the commands the settings allow instead of saying every command is refused', () => {
@@ -836,17 +843,63 @@ describe('the read-only note names what the model has', () => {
     expect(agyAllowedCommands(JSON.stringify({ permissions: { allow: 'command(grep)' } }))).toEqual([]);
   });
 
-  it('puts the settings-aware note on a read-only turn', async () => {
+  it("allows the default commands on a read-only turn, beside the caller's own rules, and names them all", async () => {
     const s = await started({
       sandboxMode: 'read-only',
-      settings: JSON.stringify({ permissions: { allow: ['command(grep)'] } }),
+      settings: JSON.stringify({
+        permissions: { allow: ['command(rg)', 'command(grep)'], deny: ['command(rm)'] },
+        theme: 'x',
+      }),
     });
     const usage = { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 };
     script({ lines: [init(), result('q7.txt line 1', usage)] });
     await s.send('Which files mention needle?', { waitForComplete: true });
-    const prompt = argsOf(0)[1];
-    expect(prompt).toContain('shell commands other than `grep`');
+    const args = argsOf(0);
+    expect(args).toEqual(expect.arrayContaining(['--mode', 'plan']));
+    expect(JSON.parse(args[args.indexOf('--settings') + 1])).toEqual({
+      theme: 'x',
+      permissions: {
+        deny: ['command(rm)'],
+        allow: [
+          'command(rg)',
+          'command(grep)',
+          'command(ls)',
+          'command(git ls-files)',
+          'command(git cat-file)',
+          'command(wc)',
+        ],
+      },
+    });
+    const prompt = args[1];
+    expect(prompt).toContain('shell commands other than `grep`, `ls`, `git ls-files`, `git cat-file`, `wc`, `rg`');
     expect(prompt.endsWith('\n\nWhich files mention needle?')).toBe(true);
     s.stop();
+  });
+
+  it("allows the default commands with no settings of the caller's, and none on a session that is not read-only", async () => {
+    const usage = { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 };
+    const ro = await started({ sandboxMode: 'read-only' });
+    script({ lines: [init(), result('ok', usage)] });
+    await ro.send('hi', { waitForComplete: true });
+    const a = argsOf(0);
+    expect(JSON.parse(a[a.indexOf('--settings') + 1])).toEqual({
+      permissions: {
+        allow: ['command(grep)', 'command(ls)', 'command(git ls-files)', 'command(git cat-file)', 'command(wc)'],
+      },
+    });
+    ro.stop();
+    mockSpawn.mockClear();
+    const rw = await started({ settings: JSON.stringify({ permissions: { allow: ['command(grep)'] } }) });
+    script({ lines: [init(), result('ok', usage)] });
+    await rw.send('hi', { waitForComplete: true });
+    const b = argsOf(0);
+    expect(JSON.parse(b[b.indexOf('--settings') + 1])).toEqual({ permissions: { allow: ['command(grep)'] } });
+    expect(b[1]).not.toContain('read-only');
+    rw.stop();
+    // Settings that cannot be read fail a read-only turn: running without the rules would leave the agent blind.
+    const bad = await started({ sandboxMode: 'read-only', settings: '{not json' });
+    script({ lines: [init(), result('ok', usage)] });
+    await expect(bad.send('hi', { waitForComplete: true })).rejects.toThrow(/for a read-only session/);
+    bad.stop();
   });
 });
