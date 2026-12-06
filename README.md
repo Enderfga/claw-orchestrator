@@ -147,13 +147,13 @@ engine, so one dropdown switches between Claude, Codex, Antigravity and Grok mod
 
 | Engine      | CLI            | Tested version                                                                             |
 | ----------- | -------------- | ------------------------------------------------------------------------------------------ |
-| Claude Code | `claude`       | 2.1.336                                                                                    |
+| Claude Code | `claude`       | 2.1.337                                                                                    |
 | Codex       | `codex`        | 0.174.0                                                                                    |
-| Antigravity | `agy`          | 1.5.24                                                                                     |
-| Grok Build  | `grok`         | 1.0.100                                                                                    |
-| Cursor      | `cursor-agent` | 2026.12.02                                                                                 |
-| OpenCode    | `opencode`     | 1.19.6, 2.4.4                                                                              |
-| ACP agent   | any            | Kimi Code 2.3.1, dsh 0.2.1-rc.2, Grok Build 1.0.100, Cursor 2026.12.02, Antigravity 1.5.24 |
+| Antigravity | `agy`          | 1.5.25                                                                                     |
+| Grok Build  | `grok`         | 1.0.104                                                                                    |
+| Cursor      | `cursor-agent` | 2026.12.04                                                                                 |
+| OpenCode    | `opencode`     | 1.19.6, 2.4.5                                                                              |
+| ACP agent   | any            | Kimi Code 2.3.1, dsh 0.2.1-rc.2, Grok Build 1.0.104, Cursor 2026.12.04, Antigravity 1.5.25 |
 | Custom CLI  | any            | —                                                                                          |
 | A2A agent   | any            | A2A 1.0, JSON-RPC binding (`@a2a-js/sdk` 1.3.0 and its samples)                            |
 

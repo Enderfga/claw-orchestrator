@@ -31,6 +31,7 @@
       "--system-prompt-snapshot": "supported: systemPromptSnapshot",
       "--teleport": "skip: resumes a cloud session locally, interactive",
       "--tmux": "skip: TUI option for --worktree in a terminal",
+      "--tree-ready-file": "skip: a host still writing a new git worktree tells the CLI to wait for it (SDK only, needs --project-config-root); clawo creates a run's worktree before it starts the engine",
       "--agent-color": "skip: a teammate launch flag of Claude's agent teams; clawo sessions are not teammates",
       "--agent-id": "skip: a teammate launch flag of Claude's agent teams; clawo sessions are not teammates",
       "--agent-name": "skip: a teammate launch flag of Claude's agent teams; clawo sessions are not teammates",
@@ -98,6 +99,7 @@
       "--workload": "skip: billing-header attribution tag for SDK daemons"
     },
     "commands": {
+      "accept-program": "skip: lets Claude Code run a program that moved or was newly installed (git, bwrap), a trust decision for the person on the machine",
       "agents": "skip: manages CLI background agents; the wrapper runs its own processes",
       "attach": "skip: opens a background session in a terminal",
       "auth": "skip: `auth status --json` checks the default login, not the credential a session runs under (account env in --settings, gateway key); a failed login fails the first turn with an auth error",

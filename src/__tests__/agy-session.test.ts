@@ -1027,7 +1027,9 @@ describe('PersistentAgySession', () => {
         '`Bash` was refused in this read-only session, and the refusal ended the turn, yours and that of any agent ' +
           'working for you, before it was done.',
       );
-      expect(prompt).toContain('using only file tools that read (view_file, grep_search, list_dir, find_by_name)');
+      // The tool the model has (agy 1.5.25), not the four the init event lists and the model cannot call.
+      expect(prompt).toContain('reading files with `read_file` (one file by its exact path)');
+      expect(prompt).not.toContain('view_file');
     });
 
     it('continues a turn agy ended on a refused tool after the agent had replied, as when an agent it started ran a command', async () => {

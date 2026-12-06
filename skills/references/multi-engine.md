@@ -433,7 +433,7 @@ await manager.codexGoal('codex-goal-task', { action: 'set', objective: 'build a 
 
 Wraps Google's **Antigravity CLI** (`agy`) — the successor to Gemini CLI (consumer
 Gemini CLI tiers stopped serving 2026-06-18). Each `send()` spawns a new process
-in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.17**.
+in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.25**.
 
 - One-shot execution per message (no persistent subprocess)
 - **Structured output and real usage** — `--output-format stream-json` emits an
@@ -468,7 +468,7 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.17
   the agent's own and that of every agent it started, a `/boost` or `/teamwork`
   worker's included (measured on agy 1.5.19). clawo continues such a turn in the
   same conversation, naming the refused tool and telling the agent to go on without
-  it (in a read-only session, with the file tools that read) and to tell the agents
+  it (in a read-only session, with `read_file` and the commands its settings allow) and to tell the agents
   it hands work to the same, at most twice within the send's timeout. The reply is
   the text of every part, in order; the refused tool names are exposed as
   `SendResult.permissionDenials`. Without a conversation id, or with less than 30
@@ -512,10 +512,15 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.17
     only adds content;
   - `sandboxMode: 'read-only'` → `--mode plan` (takes precedence). Plan mode refuses shell commands and edits, and
     a headless agy turn whose tool is refused ends with no reply (measured on 1.5.16). So every read-only turn tells
-    the agent to read with its file tools, and a turn a refused tool ended is continued as described under
-    **Refused tools** above. Allowing commands instead is not
-    read-only: an allow rule such as `command(*)` also approves a command's request to run outside agy's terminal
-    sandbox, which then wrote to the workspace, the home directory and git (measured).
+    the agent what it has: `read_file`, which reads one file by its exact path and cannot list a directory or search
+    (the only file tool the model is given on 1.5.25; the `init` event's list of 60 names `view_file`, `grep_search`,
+    `list_dir` and `find_by_name`, which the model cannot call), so it works from the paths it is given and asks for
+    others in its answer. A session whose `settings` allow commands (`"permissions": {"allow": ["command(grep)"]}`)
+    runs them in plan mode, and the note names them instead; such a rule is the caller's choice and not a read-only
+    boundary, since it covers every option of its command (`command(git diff)` lets `git diff --output=f` write), and
+    `command(*)` also approves a command's request to run outside agy's terminal sandbox, which then wrote to the
+    workspace, the home directory and git (measured). A turn a refused tool ended is continued as described under
+    **Refused tools** above.
 
   Since agy reads only the last `--settings` it is given, the Default mode is merged
   into the session's own `settings`, which must then be a JSON object, inline or in a
@@ -766,7 +771,7 @@ await manager.startSession({
 Wraps xAI's **Grok Build** CLI. Each `send()` spawns `grok -p --output-format streaming-json` with
 the message on stdin, which prints one JSON object per line and exits: the reply as `text` pieces, a
 `usage` event per request, tool calls, and an `end` event with the rest. Tested with `grok`
-**1.0.100**. Since 2026-11-30 Grok Build is also the name of the former Cursor desktop app, and this CLI is
+**1.0.104**. Since 2026-11-30 Grok Build is also the name of the former Cursor desktop app, and this CLI is
 its terminal product.
 
 - **The message is never an argument.** `-p` with no value reads the prompt from stdin, so a
@@ -969,7 +974,7 @@ await manager.startSession({
 
 Wraps the [Cursor Agent](https://cursor.com/cli) CLI in print mode. Each `send()` spawns
 `cursor-agent -p … --trust --output-format stream-json --stream-partial-output --model <id>`.
-Tested with `cursor-agent` **2026.12.02**.
+Tested with `cursor-agent` **2026.12.04**.
 
 - **Cursor is now Grok Build** (2026-11-30): the desktop app was renamed, and the CLI is still
   `cursor-agent`, installed from `cursor.com/install`. The Cursor CLI can switch its commands to the unified

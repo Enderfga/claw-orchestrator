@@ -264,10 +264,61 @@ function agyPrintTimeoutSec(timeoutMs: number): number {
  * instead is not read-only: `command(*)` also approves a command's request to
  * run outside the terminal sandbox (`BypassSandbox`), which then wrote to the
  * workspace, the home directory and git.
+ *
+ * The file tool the note names is the one the model has. Measured on agy 1.5.25
+ * (gemini-4-neon, -carbon and -hydrogen): asked in plan mode to list its tools,
+ * the model names 18, with `read_file` (one file by its exact path; a directory
+ * is an error) and `run_command`, and none of `view_file`, `grep_search`,
+ * `list_dir` or `find_by_name`, which the `init` event's list of 60 still
+ * carries. A session whose `settings` allow commands (`command(grep)` in
+ * `permissions.allow`) runs those in plan mode, so the note names them instead
+ * of saying every command is refused; such a rule is not a read-only boundary
+ * (it covers every option of its command: `command(git diff)` lets
+ * `git diff --output=f` write), so it is the caller's, never the wrapper's.
  */
-export const AGY_READ_ONLY_NOTE =
-  'This session is read-only: shell commands and file edits are refused, and a refused tool ends your turn with no ' +
-  'answer. Read with your file tools (view_file, grep_search, list_dir, find_by_name) and give your answer as text.';
+export function agyReadOnlyNote(allowedCommands: readonly string[] = []): string {
+  const commands = allowedCommands.map((c) => `\`${c}\``).join(', ');
+  const refused = commands
+    ? `file edits are refused, and so are shell commands other than ${commands} (run them plainly: no ` +
+      'redirection, pipe or chaining)'
+    : 'shell commands and file edits are refused';
+  const reading = commands
+    ? 'Your file tool is `read_file`, which reads one file by its exact path; list and search with the commands above.'
+    : 'Your file tool is `read_file`, which reads one file by its exact path and cannot list a directory or search ' +
+      'for text: work from the paths you are given, and when you need others, ask for them in your answer.';
+  return (
+    `This session is read-only: ${refused}, and a refused tool ends your turn with no answer. ${reading} ` +
+    'Give your answer as text.'
+  );
+}
+
+/** The read-only note of a session whose settings allow no shell command. */
+export const AGY_READ_ONLY_NOTE = agyReadOnlyNote();
+
+/**
+ * The shell commands a session's agy `settings` allow: `command(<name>)` rules
+ * in `permissions.allow`, inline JSON or a file. Settings that cannot be read
+ * allow none here (the turn itself refuses them where a mode is merged in).
+ */
+export function agyAllowedCommands(settings: string | undefined): string[] {
+  if (!settings) return [];
+  let parsed: unknown;
+  try {
+    const trimmed = settings.trim();
+    parsed = JSON.parse(trimmed.startsWith('{') ? trimmed : fs.readFileSync(trimmed, 'utf8'));
+  } catch {
+    return [];
+  }
+  const allow = (parsed as { permissions?: { allow?: unknown } } | null)?.permissions?.allow;
+  if (!Array.isArray(allow)) return [];
+  const out: string[] = [];
+  for (const rule of allow) {
+    const m = typeof rule === 'string' ? /^command\((.+)\)$/.exec(rule.trim()) : null;
+    const name = m?.[1].trim();
+    if (name && name !== '*' && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
 
 /**
  * Continuations a turn gets after agy ended it on a refused tool. A headless run
@@ -286,13 +337,19 @@ export const AGY_DENIAL_CONTINUATIONS = 2;
  * agents working for this one, since the refusal ended their turns too and the
  * same tool would end the next one.
  */
-export function agyDenialContinuation(denied: string[], readOnly: boolean): string {
+export function agyDenialContinuation(
+  denied: string[],
+  readOnly: boolean,
+  allowedCommands: readonly string[] = [],
+): string {
   const tools = denied.length ? denied.map((t) => `\`${t}\``).join(', ') : 'The tool you called';
+  const commands = allowedCommands.map((c) => `\`${c}\``).join(', ');
   return readOnly
     ? `${tools} was refused in this read-only session, and the refusal ended the turn, yours and that of any agent ` +
-        'working for you, before it was done. Continue the same task from where it stopped, using only file tools ' +
-        'that read (view_file, grep_search, list_dir, find_by_name); tell any agent you hand work to that the same ' +
-        'holds; and give your answer as text.'
+        'working for you, before it was done. Continue the same task from where it stopped, reading files with ' +
+        '`read_file` (one file by its exact path)' +
+        (commands ? ` and running only ${commands}, plainly` : ', and asking in your answer for paths you lack') +
+        '; tell any agent you hand work to that the same holds; and give your answer as text.'
     : `${tools} was refused in this session, and the refusal ended the turn, yours and that of any agent working ` +
         'for you, before it was done. Continue the same task from where it stopped without it; tell any agent you ' +
         'hand work to that the same holds; and give your answer as text.';
@@ -607,8 +664,17 @@ export class PersistentAgySession extends BaseOneShotSession {
   private _turnPrompt(message: string, turn: AgyTurnOptions): string {
     const commands = this._readsCommands(turn);
     const planned = turn.plan && agyLeadingCommand(message) !== 'plan' ? `/plan ${message}` : message;
-    return this.options.sandboxMode === 'read-only' ? agyPrefixPrompt(planned, AGY_READ_ONLY_NOTE, commands) : planned;
+    return this.options.sandboxMode === 'read-only'
+      ? agyPrefixPrompt(planned, agyReadOnlyNote(this._allowedCommands()), commands)
+      : planned;
   }
+
+  /** The shell commands the session's settings allow, read once: what the read-only note may name. */
+  private _allowedCommands(): string[] {
+    this._allowed ??= agyAllowedCommands(this.options.settings);
+    return this._allowed;
+  }
+  private _allowed: string[] | undefined;
 
   /** The alias of AGY_ALIAS_CHAINS a turn names, this send's or the session's, else undefined. */
   private _chainAlias(turn: AgyTurnOptions): string | undefined {
@@ -873,7 +939,7 @@ export class PersistentAgySession extends BaseOneShotSession {
         if (failure !== undefined) throw failure;
         return agyJoinedTurn(parts, refused, attempt > 0);
       }
-      next = agyDenialContinuation(denied!, this.options.sandboxMode === 'read-only');
+      next = agyDenialContinuation(denied!, this.options.sandboxMode === 'read-only', this._allowedCommands());
     }
   }
 

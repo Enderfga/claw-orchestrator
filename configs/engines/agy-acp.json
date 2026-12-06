@@ -4,8 +4,8 @@
   "description": "Google Antigravity CLI served over the Agent Client Protocol (`agy acp`): one long-lived agy process per session, where agy forwards its questions and permission requests to the client. Start with engine 'acp'; for print-mode turns use engine 'agy'.",
   "provenance": {
     "maintainer": "Enderfga",
-    "verifiedAgainst": "1.5.24",
-    "verifiedOn": "2026-12-04",
+    "verifiedAgainst": "1.5.25",
+    "verifiedOn": "2026-12-06",
     "sourceUrl": "https://antigravity.google/cli"
   },
   "acp": {

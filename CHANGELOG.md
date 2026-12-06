@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The read-only note of an `agy` session named file tools the model does not have (`view_file`, `grep_search`,
+  `list_dir`, `find_by_name`: listed by agy's `init` event, not given to the model since agy 1.2.7), so a read-only
+  agent that had to find files answered that it could not. The note and the continuation after a refused tool now
+  name `read_file`, say it reads one file by its exact path, and tell the agent to ask for paths it lacks; when the
+  session's `settings` allow shell commands (`command(grep)` in `permissions.allow`), they name those commands
+  instead of saying every command is refused. Measured on agy 1.5.25 (#198).
 - **A malformed Coder control block is no longer dropped without a trace.** When the Coder's turn ends without a
   valid `iter_complete`, the hand-off to the Planner names the malformed block(s) in a fixed line, and the file
   announced as the full Coder reply now holds the whole reply, autoloop control blocks included (before, it held
