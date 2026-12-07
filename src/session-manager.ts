@@ -179,7 +179,7 @@ import {
   ULTRAREVIEW_FORUM_NORMS,
 } from './kernel/templates/index.js';
 import type { KernelEvent, RunRecord, RunState, WorkflowSpec } from './kernel/types.js';
-import type { PermissionLimits } from './kernel/limits.js';
+import { TOOL_LIST_ENGINES, toolLimitsProblem, type PermissionLimits } from './kernel/limits.js';
 import { normalizeAgentSpec, type AgentSpecParent } from './kernel/agent-spec.js';
 import { councilInjectPost, councilNodeId, councilReviewsOf } from './kernel/nodes/council.js';
 import { isTerminalRunState } from './kernel/types.js';
@@ -411,6 +411,7 @@ import { PersistentA2aSession } from './persistent-a2a-session.js';
 import { resolveCustomEngine } from './engine-presets.js';
 import {
   DEFAULT_EXECUTOR_ROUNDS,
+  executorEngines,
   executorSessionName,
   executorPlacement,
   executorTaskBlocks,
@@ -449,6 +450,7 @@ import {
   runAsWorkflow,
   runMode,
   sessionLimits,
+  type ChildLimits,
   type ModeHost,
   type ModeMemberUsage,
   type ModeSend,
@@ -569,6 +571,7 @@ import { UltraappStore, defaultStoreRoot } from './ultraapp/store.js';
 import type { UltraappRouter } from './ultraapp/router.js';
 import { mcpServersUnsupported, normalizeMcpServers } from './mcp-servers.js';
 import {
+  agentCommandProblem,
   childSessionName,
   DEFAULT_DELEGATION_CHILDREN,
   DEFAULT_DELEGATION_DEPTH,
@@ -679,6 +682,16 @@ function commandArg(raw: unknown): string | undefined {
   if (raw === undefined || raw === null || raw === '') return undefined;
   if (typeof raw !== 'string' || !raw.trim()) throw new Error('command must name an engine command, e.g. "/boost"');
   return raw.trim();
+}
+
+/**
+ * Why a command an agent asks to have run is refused (`agentCommandProblem`): `command` with the
+ * task it goes with, or a task that is itself a command (`/teamwork …`). `spec`: the delegating
+ * session's, whose `modes` a command's mode is held to. Undefined when it may run, or none is asked for.
+ */
+function agentCommandOf(command: string | undefined, task: string, spec?: DelegationSpec): string | undefined {
+  const text = command !== undefined ? `${command} ${task}` : leadingCommandWord(task) !== undefined ? task : undefined;
+  return text === undefined ? undefined : agentCommandProblem(text, Object.values(SOURCE_NATIVE_MODES), spec);
 }
 
 /** The minutes a delegate call gives a task, held to what a mode may take; undefined for none. */
@@ -1977,6 +1990,9 @@ export class SessionManager {
     // omit a key (MCP session_start, HTTP /session/start, auto-resume by name)
     // leave it absent, so the persisted/default fallback below still applies.
     const worksFor = config.executorOf ?? config.delegatedBy;
+    // Started for another session's work, which holds it: as above, a swarm's worker, and an agent of
+    // a run started for a session (a mode, a delegated job).
+    const startedFor = worksFor ?? config.swarmOf ?? this._runParentOf(config.ownerRunId);
     const fullConfig: SessionConfig = {
       // Configured defaults first: anything below, and anything the caller set,
       // goes over them.
@@ -1996,10 +2012,13 @@ export class SessionManager {
       autoCompactPercent: config.autoCompactPercent ?? persisted?.autoCompactPercent ?? configured.autoCompactPercent,
       chrome: config.chrome ?? persisted?.chrome ?? configured.chrome,
       claudeAccount: config.claudeAccount ?? persisted?.claudeAccount ?? configured.claudeAccount,
-      // A session that works for another (an executor, an agent another session delegated to)
-      // takes neither from the defaults file or the registry: only what its parent gave it.
-      executor: worksFor ? config.executor : (config.executor ?? persisted?.executor ?? configured.executor),
-      delegation: worksFor ? config.delegation : (config.delegation ?? persisted?.delegation ?? configured.delegation),
+      // A session that works for another (an executor, an agent another session delegated to, a
+      // swarm's worker, an agent of a run started for a session) takes neither from the defaults
+      // file or the registry: only what its parent gave it.
+      executor: startedFor ? config.executor : (config.executor ?? persisted?.executor ?? configured.executor),
+      delegation: startedFor
+        ? config.delegation
+        : (config.delegation ?? persisted?.delegation ?? configured.delegation),
       fallbackEngines: config.fallbackEngines ?? persisted?.fallbackEngines ?? configured.fallbackEngines,
       ...config,
       ...(resumeId ? { resumeSessionId: resumeId } : {}),
@@ -2080,6 +2099,19 @@ export class SessionManager {
         throw new Error(
           `mcpServers.${DELEGATE_SERVER} is the name of the delegation tools' server; name yours otherwise`,
         );
+      }
+      // An agent that delegates by reply blocks hands out work in its reply text, which a reply held to a
+      // schema cannot carry: on its engine, or on one it may move to at a usage limit.
+      if (fullConfig.jsonSchema !== undefined) {
+        const onBlocks = [{ engine }, ...normalizeFallbackEngines(fullConfig.fallbackEngines)].find((t) =>
+          channelsOf(t.engine, { ...fullConfig, engine: t.engine }).includes('blocks'),
+        );
+        if (onBlocks) {
+          throw new Error(
+            `delegation and jsonSchema cannot be combined on ${onBlocks.engine}: its agent delegates by reply blocks, ` +
+              'which a reply held to a schema cannot carry',
+          );
+        }
       }
       fullConfig.delegation = delegation;
     }
@@ -2297,7 +2329,8 @@ export class SessionManager {
    * A send, through the session's executor when it is orchestrated (a plan-only send never is), and
    * as a mode when it asks for one or the session runs every message as one (`mode-runner.ts`). A
    * session's mode leaves alone a plan, a command of the send's own, a message that is itself a
-   * command, and a turn started for the messages waiting for it.
+   * command, and a turn started for the messages waiting for it. On a session that delegates by
+   * reply blocks, a turn run as a mode or through a command is the first of `_orchestrate`'s rounds.
    */
   private _sendOrOrchestrate(
     name: string,
@@ -2319,13 +2352,21 @@ export class SessionManager {
           new Error(`a mode cannot run on session '${name}', whose ${clash} decides how its messages run`),
         );
       }
-      return runMode(this._modeHost, name, message, options, mode, onDispatch).then((r) => {
-        this._recordModeTurn(name, message, r);
-        return r;
-      });
+      const run = (): Promise<SendResult> =>
+        runMode(this._modeHost, name, message, options, mode, onDispatch).then((r) => {
+          this._recordModeTurn(name, message, r);
+          return r;
+        });
+      return this._delegatesByBlocks(managed)
+        ? this._orchestrate(name, message, options, undefined, undefined, run)
+        : run();
     }
     if (options.command !== undefined) {
-      return this._sendWithCommand(name, managed, message, options, onDispatch, replyTo);
+      const run = (): Promise<SendResult> =>
+        this._sendWithCommand(name, managed, message, options, onDispatch, replyTo);
+      return this._delegatesByBlocks(managed) && !managed.config.executor
+        ? this._orchestrate(name, message, options, undefined, undefined, run)
+        : run();
     }
     if ((managed.config.executor || this._delegatesByBlocks(managed)) && !options.plan) {
       return this._orchestrate(name, message, options, onDispatch, replyTo);
@@ -3220,26 +3261,42 @@ export class SessionManager {
 
   /**
    * A workflow the session's agent wrote, sent with the session's token (the endpoint has checked
-   * it): started for a session that may start agents (`delegation`), held to that session.
+   * it): started for a session that may start agents (`delegation`), as one of its delegations —
+   * the mode `workflow` on clawo's route, held to `delegation.modes`, its agents at a time and its
+   * spend, held to the session as an agent's workflow is, and kept with its agents (`delegate_list`,
+   * `delegate_wait`, `delegate_stop`). Answers once the run has started.
    */
   private async _workflowCall(session: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const spec = this.sessions.get(session)?.config.delegation;
-    if (!spec || typeof spec !== 'object') {
+    const managed = this.sessions.get(session);
+    const spec = managed?.config.delegation;
+    if (!managed || !spec || typeof spec !== 'object') {
       throw new Error(`session '${session}' does not delegate, so its agent starts no workflow`);
     }
     if (!args.spec || typeof args.spec !== 'object' || Array.isArray(args.spec)) {
       throw new Error('spec must be a workflow spec: { name, nodes }');
     }
-    const record = await this.workflowStart(args.spec as WorkflowSpec, {
-      fromSession: session,
-      ...(args.contract !== undefined ? { contract: args.contract } : {}),
-    });
+    const workflow = args.spec as Record<string, unknown>;
+    const out = await this._delegate(
+      session,
+      managed,
+      spec,
+      {
+        task: typeof workflow.name === 'string' && workflow.name.trim() ? `workflow ${workflow.name}` : 'workflow',
+        mode: {
+          verb: 'workflow',
+          route: 'clawo',
+          workflow,
+          ...(args.contract !== undefined ? { contract: args.contract } : {}),
+        },
+        ...(args.name !== undefined ? { name: args.name } : {}),
+        ...(args.timeoutMinutes !== undefined ? { timeoutMinutes: args.timeoutMinutes } : {}),
+      },
+      0,
+    );
+    const record = typeof out.runId === 'string' ? this.kernel.get(out.runId) : undefined;
     return {
-      ok: true,
-      runId: record.runId,
-      workflow: record.workflow,
-      state: record.state,
-      nodes: Object.keys(record.nodes),
+      ...out,
+      ...(record ? { workflow: record.workflow, state: record.state, nodes: Object.keys(record.nodes) } : {}),
     };
   }
 
@@ -3382,6 +3439,9 @@ export class SessionManager {
     if (opts && command !== undefined) {
       throw new Error('command and mode cannot be combined: a mode runs its own command where it has one');
     }
+    // A command, or a task that is itself one, is held as a mode is, and never runs in a paid cloud.
+    const commandProblem = opts ? undefined : agentCommandOf(command, args.task, spec);
+    if (commandProblem) throw new Error(commandProblem);
     // An agent it already has, by that name: the task goes to it.
     const existing = given
       ? this._delegatesOf(parent).find((c) => c === childSessionName(parent, 0, given))
@@ -3396,6 +3456,14 @@ export class SessionManager {
         command,
         ...(minutes ? { timeoutMs: minutes * 60_000 } : {}),
       });
+    }
+    // A name a run of the session holds while it runs is that run's: another agent by it could not be told apart.
+    const named = given ? this._agentName(parent, childSessionName(parent, 0, given)) : undefined;
+    const holder = named ? managed.delegateRuns?.get(named) : undefined;
+    if (holder && !holder.task.done) {
+      throw new Error(
+        `'${named}' is a run of this session still on its task: delegate_wait for it, or give the agent another name`,
+      );
     }
 
     const target =
@@ -3426,11 +3494,19 @@ export class SessionManager {
       // the mode, clawo's version runs there rather than a child on another engine (whose quota is
       // then not read). A route the agent gave still wins.
       const honour = !!target && (!opts.route || opts.route === 'auto');
-      let decision = await decideModeRoute(
-        honour ? { ...this._modeHost, readQuota: undefined } : this._modeHost,
-        view,
-        opts,
-      );
+      // The agent's slot is held while the route is decided (auto may read a source's quota), so
+      // concurrent calls count it, until the child it starts or the run takes it over.
+      managed.delegatesStarting = (managed.delegatesStarting ?? 0) + 1;
+      let decision: ModeRouteDecision;
+      try {
+        decision = await decideModeRoute(
+          honour ? { ...this._modeHost, readQuota: undefined } : this._modeHost,
+          view,
+          opts,
+        );
+      } finally {
+        managed.delegatesStarting -= 1;
+      }
       if (honour) {
         const label = String(args.engine).trim();
         if (decision.kind === 'source') {
@@ -3452,8 +3528,11 @@ export class SessionManager {
       if (opts.verb === 'goal' || decision.kind === 'clawo') {
         return this._delegateRun(parent, managed, view, args.task, opts, decision, given, wait);
       }
-      // The engine that runs it natively: the one named, the session's own, or the source.
-      childTarget = decision.kind === 'native' ? (target ?? this._ownTarget(managed)) : delegateTarget(decision.engine);
+      // The engine that runs it natively: the one named, the session's own, or the source. A source
+      // that is the engine decided for (Claude Code's workflow, moved to a child with ultracode) is
+      // the one named, or the session's own: its model and effort kept.
+      const own = decision.kind === 'native' || decision.engine === view.target;
+      childTarget = own ? (target ?? this._ownTarget(managed)) : delegateTarget(decision.engine);
       mode = { opts, decision };
     }
     const engineTarget = childTarget!;
@@ -3464,7 +3543,6 @@ export class SessionManager {
     const cfg = managed.config;
     // The child works as the session does: in its directory, read-only when it is, on its fallback
     // engines, and its turns return once the background work they leave has reported back.
-    const readOnly = readsOnly(cfg);
     const childConfig: Partial<SessionConfig> & { name: string } = {
       name: child,
       engine: engineTarget.engine,
@@ -3476,9 +3554,7 @@ export class SessionManager {
       cwd: managed.cwd,
       ...(cfg.addDir?.length ? { addDir: cfg.addDir } : {}),
       // No further than the session: its own limits on its engine, the same reach in another's words.
-      ...(readOnly
-        ? readOnlyOn(engineTarget.engine)
-        : childLimits(sessionLimits(cfg, this._engineOf(managed)), engineTarget.engine)),
+      ...this._heldChild(managed, engineTarget.engine),
       ...(cfg.fallbackEngines?.length ? { fallbackEngines: cfg.fallbackEngines } : {}),
       // Claude Code's workflows are a setting of the session that runs them.
       ...(mode?.decision.setting === 'ultracode' ? { ultracode: true } : {}),
@@ -3486,12 +3562,16 @@ export class SessionManager {
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
       ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),
       awaitBackground: true,
-      noSessionPersistence: true,
+      // Kept out of the registry only: the engine keeps its conversation (a Codex rollout, a
+      // persisted thread), which is what its live spend, sub-agents and reviewers are read from.
+      skipPersistence: true,
       delegatedBy: parent,
     };
     // The root's limits hold for the whole tree. The last level gets no delegation: it works on
     // its own. Every other level delegates by the channels its engine has.
     if (depth < maxDepth) childConfig.delegation = spec;
+    // A run that ended under the name the agent gave answers to it no more: the name is this agent's.
+    if (named && managed.delegateRuns?.get(named)?.task.done) managed.delegateRuns.delete(named);
 
     // A tool call is answered within what its engine waits for it: the child's start comes off the wait.
     const startedAt = Date.now();
@@ -3564,6 +3644,7 @@ export class SessionManager {
       ...(cfg.permissionMode ? { permissionMode: cfg.permissionMode } : {}),
       ...(sandboxMode ? { sandboxMode } : {}),
       ...(spec.engines ? { engines: spec.engines } : {}),
+      ...(Array.isArray(spec.modes) ? { modes: spec.modes } : {}),
       ...(left !== undefined ? { maxBudgetUsd: left } : {}),
       runsCommands:
         !readOnly &&
@@ -3607,12 +3688,18 @@ export class SessionManager {
       ...own,
       engine: target.engine,
       target: key,
-      config: { ...own.config, engine: target.engine, model: target.model, ultracode: undefined },
+      // The child that runs the mode is a new session, started with ultracode where the mode needs it.
+      config: {
+        ...own.config,
+        engine: target.engine,
+        model: target.model,
+        ultracode: target.engine === 'claude' ? true : undefined,
+      },
       ...(native ? { nativeModes: native } : { nativeModes: undefined }),
     };
   }
 
-  /** The session's own engine as a child takes it: engine, model, preset. */
+  /** The session's own engine as a child takes it: engine, model, effort, preset. */
   private _ownTarget(managed: ManagedSession): FallbackTarget {
     const cfg = managed.config;
     const engine = this._engineOf(managed);
@@ -3630,6 +3717,7 @@ export class SessionManager {
     return {
       engine,
       ...(!preset && cfg.model ? { model: cfg.model } : {}),
+      ...(cfg.effort ? { effort: cfg.effort } : {}),
       ...(engine === 'acp' && preset ? { acpAgent: preset } : {}),
       ...(engine === 'custom' && preset ? { customEngine: preset } : {}),
       ...(engine === 'a2a' && preset ? { a2aAgent: preset } : {}),
@@ -3742,6 +3830,12 @@ export class SessionManager {
   ): Promise<Record<string, unknown>> {
     const managed = this._getSession(child);
     const agent = this._agentName(parent, child);
+    // A command, or a task that is itself one, as a delegate call's: a mode's own command is clawo's.
+    const spec = this.sessions.get(parent)?.config.delegation;
+    const commandProblem = how.mode
+      ? undefined
+      : agentCommandOf(how.command, message, typeof spec === 'object' ? spec : undefined);
+    if (commandProblem) throw new Error(commandProblem);
     const busy = (): void => {
       if (managed.delegateTask && !managed.delegateTask.done) {
         throw new Error(`'${agent}' is still on its task; delegate_wait for it`);
@@ -4277,8 +4371,8 @@ export class SessionManager {
           .filter((c) => hasBudgetCap(c.cap))
           .map((c) => c.cap - this._treeSpentUsd(c.name, c.managed));
         // A swarm's worker hands its mode only to the engines the swarm's workers may run on, an executor
-        // only to its own and `executor.engines` when the spec lists them, and a run's member (a fan-out
-        // agent, a seat, a node) only to those the session that started the run may delegate to.
+        // only to its own and `executor.engines`, and a run's member (a fan-out agent, a seat, a node)
+        // only to those the session that started the run may delegate to.
         const ownerParent = cfg.ownerRunId ? this.kernel.get(cfg.ownerRunId)?.parentSession : undefined;
         const parentDelegation = ownerParent ? this.sessions.get(ownerParent)?.config.delegation : undefined;
         const executorSpec = cfg.executorOf
@@ -4287,9 +4381,7 @@ export class SessionManager {
         const heldTo = cfg.swarmOf
           ? (this.sessions.get(cfg.swarmOf)?.config.swarm as SwarmSpec | undefined)?.engines
           : executorSpec
-            ? executorSpec.engines?.length
-              ? [executorSpec.engine, ...executorSpec.engines]
-              : undefined
+            ? executorEngines(executorSpec)
             : typeof parentDelegation === 'object'
               ? parentDelegation.engines
               : undefined;
@@ -4451,7 +4543,7 @@ export class SessionManager {
 
   /**
    * A mode's child on the engine that runs it natively: in the session's directory, held to
-   * reading when the session is and otherwise to how far the session may go (`childLimits`), on
+   * reading when the session is and otherwise to how far the session may go (`_heldChild`), on
    * its `fallbackEngines`, working for it as a delegated agent does (its spend in the session's
    * tree and under its caps; stopped with it), waiting for the background work its turns leave
    * running, and not kept in the registry.
@@ -4464,7 +4556,6 @@ export class SessionManager {
   ): Promise<void> {
     const managed = this._getSession(parent);
     const cfg = managed.config;
-    const readOnly = readsOnly(cfg);
     await this.startSession({
       name: child,
       engine: target.engine,
@@ -4475,18 +4566,38 @@ export class SessionManager {
       ...(target.a2aAgent ? { a2aAgent: target.a2aAgent } : {}),
       cwd: managed.cwd,
       ...(cfg.addDir?.length ? { addDir: cfg.addDir } : {}),
-      ...(readOnly
-        ? readOnlyOn(target.engine)
-        : childLimits(sessionLimits(cfg, this._engineOf(managed)), target.engine)),
+      ...this._heldChild(managed, target.engine),
       ...(cfg.fallbackEngines?.length ? { fallbackEngines: cfg.fallbackEngines } : {}),
       ...(ultracode ? { ultracode: true } : {}),
       ...(cfg.ownerRunId ? { ownerRunId: cfg.ownerRunId } : {}),
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
       ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),
       awaitBackground: true,
-      noSessionPersistence: true,
+      // Out of the registry only: the engine keeps the conversation its spend is read from.
+      skipPersistence: true,
       delegatedBy: parent,
     });
+  }
+
+  /**
+   * How far an agent the session starts on `engine` itself (a delegate, a mode's child) may go:
+   * where the session only reads, reading, with the tools it denies on an engine that takes tool
+   * lists; otherwise `childLimits`. Throws when the session denies tools and an agent on `engine`
+   * cannot be held to that, read-only or not: reading reaches the network, MCP servers and the
+   * shell's reads all the same.
+   */
+  private _heldChild(managed: ManagedSession, engine: EngineType): ChildLimits {
+    const cfg = managed.config;
+    const limits = sessionLimits(cfg, this._engineOf(managed));
+    if (!readsOnly(cfg)) return childLimits(limits, engine);
+    const problem = toolLimitsProblem(engine, limits);
+    if (problem) throw new Error(problem);
+    return {
+      ...readOnlyOn(engine),
+      ...(TOOL_LIST_ENGINES.has(engine) && limits.disallowedTools
+        ? { disallowedTools: [...limits.disallowedTools] }
+        : {}),
+    };
   }
 
   /** The session's spend cap, held to what the planner, its executor and their delegates have spent together. */
@@ -5027,6 +5138,9 @@ export class SessionManager {
    * go back to it in its next turn, which checks the work, for up to
    * `maxRounds` rounds. The conversation record keeps the user's message and the
    * final answer; every turn has its own ledger row, on the session that ran it.
+   * `first`: the first turn, run another way (as a mode, or through a command),
+   * which records itself; its blocks are run only when the session's own agent
+   * wrote them, never when a mode's child or run did.
    */
   private async _orchestrate(
     name: string,
@@ -5034,6 +5148,7 @@ export class SessionManager {
     options: SendOptions,
     onDispatch?: () => void,
     replyTo?: string,
+    first?: () => Promise<SendResult>,
   ): Promise<SendResult> {
     const managed = this._getSession(name);
     const prior = managed.orchestrateChain ?? Promise.resolve();
@@ -5103,27 +5218,39 @@ export class SessionManager {
             this._orchestrationWrites(managed, spec, executorName),
           )
         : undefined;
-      let reply = await this._sendTurn(
-        name,
-        spec ? plannerMessage(message, spec, managed.cwd) : message,
-        options,
-        onDispatch,
-        replyTo,
-        { record: false },
-      );
+      const opening = first
+        ? await first()
+        : await this._sendTurn(
+            name,
+            spec ? plannerMessage(message, spec, managed.cwd) : message,
+            options,
+            onDispatch,
+            replyTo,
+            { record: false },
+          );
+      let reply = opening;
+      // A first turn run another way is in the conversation record already; its reply is the session's
+      // own agent's on the session's own turn only (a command, a mode's native route).
+      let recorded = !!first;
+      const ownOpening = !opening.mode || opening.mode.route.kind === 'native';
       add(reply);
       recordExchange(live, 'user', message);
       recordExchange(live, 'assistant', reply.output);
       while (!reply.error && !state.aborted) {
         // Executor tasks only on a session with an executor; delegate blocks on one that takes them.
         const pending = spec ? executorTaskBlocks(reply.output) : [];
-        const asked = blocks ? delegateBlocks(reply.output) : [];
+        const asked = blocks && (rounds > 0 || ownOpening) ? delegateBlocks(reply.output) : [];
         if (!pending.length && !asked.length) break;
         if (rounds >= maxRounds) {
           stopped = true;
           break;
         }
         rounds++;
+        // The first turn's own record gives way to the user's message and the final answer, as below.
+        if (recorded) {
+          if (managed.transcript) dropLastTurns(managed.transcript, 1);
+          recorded = false;
+        }
         const outcomes: ExecutorOutcome[] = [];
         for (const block of pending) {
           // `pending` is empty without an executor; this narrows `spec` for the compiler.
@@ -5139,9 +5266,11 @@ export class SessionManager {
             ...(block.command ? { command: block.command } : {}),
           };
           // A task that cannot run as it says, or names an engine the executor may not run on, is said back to
-          // the planner, which can hand it out again in a way that can run.
+          // the planner, which can hand it out again in a way that can run. A command it goes through, or one
+          // it is, never runs in a paid cloud or posts outside: the planner is an agent.
           try {
-            const problem = executorTaskProblem(block);
+            const problem =
+              executorTaskProblem(block) ?? (block.mode ? undefined : agentCommandOf(block.command, task));
             if (problem) throw new Error(problem);
             executorPlacement(spec, engine);
           } catch (err) {
@@ -5192,14 +5321,17 @@ export class SessionManager {
         recordExchange(live, 'user', report);
         recordExchange(live, 'assistant', reply.output);
       }
-      const answer = withoutDelegateBlocks(withoutTasks(reply.output));
-      if (!reply.error && !reply.localCommand) {
+      // A first turn run another way that handed out nothing is answered as it ran.
+      const answer = first && rounds === 0 ? reply.output : withoutDelegateBlocks(withoutTasks(reply.output));
+      if (!recorded && !reply.error && !reply.localCommand) {
         managed.transcript ??= newTranscript();
         recordExchange(managed.transcript, 'user', message);
         recordExchange(managed.transcript, 'assistant', answer);
       }
       return {
         ...reply,
+        // What the mode the send ran as came to, when a report turn answered after it.
+        ...(reply.mode === undefined && opening.mode ? { mode: opening.mode } : {}),
         output: answer,
         usage: {
           tokensIn: total.tokensIn,
@@ -5946,7 +6078,8 @@ export class SessionManager {
    * The session an agent's workflow is held to: its directory, whether it only
    * reads, its permission mode and the sandbox its turns run in (the engine's
    * default included: Codex runs `workspace-write` when none is set), the
-   * engines it may delegate to, and what is left under the spend caps over it.
+   * engines it may delegate to and the modes it may run, and what is left under
+   * the spend caps over it.
    */
   private _agentSpecParent(name: string, managed: ManagedSession): AgentSpecParent {
     const cfg = managed.config;
@@ -5963,6 +6096,9 @@ export class SessionManager {
       ...(cfg.permissionMode ? { permissionMode: cfg.permissionMode } : {}),
       ...(sandboxMode ? { sandboxMode } : {}),
       ...(typeof cfg.delegation === 'object' && cfg.delegation.engines ? { engines: cfg.delegation.engines } : {}),
+      ...(typeof cfg.delegation === 'object' && Array.isArray(cfg.delegation.modes)
+        ? { modes: cfg.delegation.modes }
+        : {}),
       ...(left.length ? { maxBudgetUsd: Math.max(0, Math.min(...left)) } : {}),
       runsCommands:
         !readOnly &&
@@ -6200,8 +6336,12 @@ export class SessionManager {
     }
     // A mode running off it stops with it: a workflow run is cancelled (a mode's child is one of its delegates).
     await managed.modeInterrupt?.().catch(() => undefined);
-    // So do the runs started for it (a mode, a delegated job); their ends tell it nothing now.
-    for (const job of managed.delegateRuns?.values() ?? []) job.task.quiet = true;
+    // So do the runs started for it (a mode, a delegated job); their ends tell it nothing now. A
+    // delegated run still starting, not linked to it yet, is cancelled once it has started.
+    for (const job of managed.delegateRuns?.values() ?? []) {
+      job.task.quiet = true;
+      if (!job.task.done) await job.cancel?.().catch(() => undefined);
+    }
     for (const runId of this._runningRuns(name, managed)) this.kernel.cancel(runId);
     // The sessions its agent delegated to stop with it, their own children first.
     for (const child of this._delegatesOf(name)) {

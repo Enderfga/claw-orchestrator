@@ -258,7 +258,7 @@ describe('a swarm worker', () => {
     });
     expect(host.session('m').allowedEngines).toEqual(['codex']);
 
-    // An executor's tasks: its own engine and executor.engines, when the spec lists them.
+    // An executor's tasks: its own engine and executor.engines; its own alone when the spec lists none.
     await mgr.startSession({
       name: 'o',
       cwd: tmpDir,
@@ -268,7 +268,7 @@ describe('a swarm worker', () => {
     });
     expect(host.session('o-executor').allowedEngines).toEqual(['codex', 'grok']);
     await mgr.startSession({ name: 'q', cwd: tmpDir, engine: 'agy', executor: 'codex', noSessionPersistence: true });
-    expect(host.session('q-executor').allowedEngines).toBeUndefined();
+    expect(host.session('q-executor').allowedEngines).toEqual(['codex']);
   });
 
   it('is handed no posts in front of a command its send runs, nor of a message that is a command', async () => {

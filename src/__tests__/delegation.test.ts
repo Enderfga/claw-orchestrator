@@ -408,7 +408,7 @@ describe('a delegating session', () => {
       sandboxMode: 'workspace-write',
       permissionMode: 'bypassPermissions',
       delegatedBy: 'p',
-      noSessionPersistence: true,
+      skipPersistence: true,
     });
     expect(mgr.getStatus('p-d1').delegatedBy).toBe('p');
     expect(mgr.getStatus('p').delegates).toEqual([
