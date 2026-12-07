@@ -82,21 +82,28 @@ export class CodexAppClient extends EventEmitter implements CodexRpc {
       this.stderrTail = (this.stderrTail + sanitizeSecrets(data.toString())).slice(-2000);
     });
     proc.stdin?.on('error', () => {});
-    const end = (reason: string): void => {
-      if (this.closed) return;
-      this.closed = true;
-      for (const p of this.pending.values()) {
-        if (p.timer) clearTimeout(p.timer);
-        const tail = this.stderrTail.trim();
-        p.reject(
-          new Error(`codex app-server ${reason} before answering ${p.method}${tail ? `: ${tail.slice(-500)}` : ''}`),
-        );
-      }
-      this.pending.clear();
-      this.emit('close');
-    };
-    proc.on('exit', (code) => end(`exited (code=${code})`));
-    proc.on('error', (err) => end(`failed (${err.message})`));
+    proc.on('exit', (code) => this.end(`exited (code=${code})`));
+    proc.on('error', (err) => this.end(`failed (${err.message})`));
+  }
+
+  /** The server's process id. */
+  get pid(): number | undefined {
+    return this.proc.pid;
+  }
+
+  /** The connection is over: what waits on it fails now, and `'close'` is emitted, once. */
+  private end(reason: string): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const p of this.pending.values()) {
+      if (p.timer) clearTimeout(p.timer);
+      const tail = this.stderrTail.trim();
+      p.reject(
+        new Error(`codex app-server ${reason} before answering ${p.method}${tail ? `: ${tail.slice(-500)}` : ''}`),
+      );
+    }
+    this.pending.clear();
+    this.emit('close');
   }
 
   /** Spawn `codex app-server --listen stdio://` and initialize it. */
@@ -174,10 +181,16 @@ export class CodexAppClient extends EventEmitter implements CodexRpc {
     });
   }
 
-  /** Kill the server and what it started; SIGKILL for a group that ignored the SIGTERM. */
+  /**
+   * Kill the server and what it started; SIGKILL for a group that ignored the
+   * SIGTERM. What waits on it (a request, a turn's end) fails at once rather
+   * than when the process is seen to exit: a job closed to stop it ends now.
+   */
   close(): void {
     this.rl.close();
-    if (this.closed && this.proc.exitCode !== null) return;
+    const ended = this.closed;
+    this.end('was closed');
+    if (ended && this.proc.exitCode !== null) return;
     const proc = this.proc;
     killEngineTree(proc);
     const escalate = setTimeout(() => {

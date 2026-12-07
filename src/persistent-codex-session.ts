@@ -63,7 +63,7 @@ import { sanitizeSecrets } from './sanitize.js';
 import { withPlanInstruction } from './capability-fallbacks.js';
 import { codexConfigArgs, codexFeatureArgs } from './codex-config.js';
 import { McpSecretFiles, codexMcp, refuseConfiguredMcpNames } from './mcp-servers.js';
-import { CodexAppClient, withCodexAppClient } from './codex-app-client.js';
+import { CodexAppClient } from './codex-app-client.js';
 import {
   CODEX_INIT_PROMPT,
   codexBuiltinCommands,
@@ -89,6 +89,7 @@ import {
   lastTotals,
   readFileSlice,
   reviewRolloutUsage,
+  rolloutTotals,
   subAgentThreadIds,
   type CodexTokenTotals,
 } from './codex-rollout.js';
@@ -157,6 +158,23 @@ const THREAD_JOB_TIMEOUT_MS = 600_000;
 const SKILLS_CACHE_MS = 60_000;
 
 const ZERO: CodexTokenTotals = { input: 0, cached: 0, output: 0 };
+
+/**
+ * A job on a short-lived app-server that works on a thread (a review, a
+ * compaction, a side question, a rewind, `/inject`, `/shell`), held by the
+ * session while it runs: its server is what `pid`, `interruptRun` and `stop`
+ * reach, and a review's reviewer is what `liveSpend` reads.
+ */
+interface ThreadJob {
+  /** The server, once it is open. */
+  client?: CodexAppClient;
+  /** Interrupted or stopped: the server is closed, and one still opening does no work. */
+  stopped: boolean;
+  /** The thread the job works on. */
+  threadId?: string;
+  /** When the review the job runs began: its reviewer's rollout is read from then. */
+  reviewSince?: number;
+}
 
 /**
  * The approval policy every `codex exec` run of clawo's states (`exec`, `exec resume`, `exec fork`,
@@ -297,6 +315,10 @@ export class PersistentCodexSession extends BaseOneShotSession {
   private _contextTokens = 0;
   /** `skills/list`, reused for a minute. */
   private _skills?: { at: number; skills: CodexSkill[] };
+  /** The thread job running now (`_runJob`). */
+  private _job?: ThreadJob;
+  /** Every short-lived app-server the session has open: `stop()` closes them. */
+  private readonly _appClients = new Set<CodexAppClient>();
 
   constructor(config: SessionConfig, codexBin?: string) {
     super(config, codexBin || process.env.CODEX_BIN || 'codex', {
@@ -850,27 +872,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
         this.emit(SESSION_EVENT.LOG, `[codex-stderr] ${sanitized}`);
       });
 
-      proc.on('close', (code) => {
-        clearTimeout(timer);
-        this.currentProc = null;
-
-        if (settled) {
-          // A timed-out turn's process may still have written the file.
-          takeLastMessage();
-          return;
-        }
-        settled = true;
-
-        // Drain any final partial line as an event attempt.
-        if (stdoutBuf.trim()) handleEvent(stdoutBuf);
-
-        // One expression for the outcome: it feeds the counter here and the
-        // `stop_reason` below. Classifying on the exit code alone reported
-        // `end_turn` for a `turn.failed` that exits 0 — the same turn the reject
-        // below has always treated as a failure.
-        const ok = !turnError && code === 0;
-        this._recordTurnComplete(ok);
-
+      /** What the turn spent, its sub-agents' included, added to the session's. */
+      const account = (): void => {
         // Real usage from `turn.completed`. Falls back to zero rather than
         // estimated tokens — better to have an honest "0" than a guess that
         // misleads cost reporting.
@@ -890,6 +893,10 @@ export class PersistentCodexSession extends BaseOneShotSession {
             cached: lastUsage.cached_input_tokens ?? 0,
             output: (lastUsage.output_tokens ?? 0) + (lastUsage.reasoning_output_tokens ?? 0),
           };
+        } else {
+          // Ended with no `turn.completed` (interrupted, stopped at a spend cap,
+          // timed out, failed): what it spent is what its rollout recorded.
+          this._mainTotalsFromRollout();
         }
         // A fresh session has no rollout to read until its first turn has
         // created one; retry now that the thread id is known. Read before the
@@ -898,6 +905,31 @@ export class PersistentCodexSession extends BaseOneShotSession {
         this._updateCost();
         // The sub-agents' usage, which `turn.completed` leaves out.
         this._readSubAgents();
+      };
+
+      proc.on('close', (code) => {
+        clearTimeout(timer);
+        this.currentProc = null;
+
+        if (settled) {
+          // A timed-out turn's process may still have written the file.
+          takeLastMessage();
+          // What it spent until it stopped counts all the same.
+          account();
+          return;
+        }
+        settled = true;
+
+        // Drain any final partial line as an event attempt.
+        if (stdoutBuf.trim()) handleEvent(stdoutBuf);
+
+        // One expression for the outcome: it feeds the counter here and the
+        // `stop_reason` below. Classifying on the exit code alone reported
+        // `end_turn` for a `turn.failed` that exits 0 — the same turn the reject
+        // below has always treated as a failure.
+        const ok = !turnError && code === 0;
+        this._recordTurnComplete(ok);
+        account();
         // The context is the turn's last request, which only the rollout records.
         const lastRequestPrompt = this._lastRequestPrompt();
         if (lastRequestPrompt !== undefined) this._noteContext(lastRequestPrompt);
@@ -1019,6 +1051,28 @@ export class PersistentCodexSession extends BaseOneShotSession {
   }
 
   /**
+   * The main thread's total after a turn that ended with no `turn.completed`
+   * (interrupted, stopped at a spend cap, timed out, failed): the newest its
+   * rollout recorded. A lower bound, as codex may not have written the count of
+   * its last request; the next `turn.completed`, thread-cumulative, brings the
+   * rest. Never moves a count back. Nothing for a thread that keeps no rollout.
+   */
+  private _mainTotalsFromRollout(): void {
+    if (this.options.noSessionPersistence || !this.codexThreadId) return;
+    const file = this._liveRollout(this.codexThreadId);
+    const recorded = file ? rolloutTotals(file) : undefined;
+    if (!recorded) return;
+    const now = this._mainTotals;
+    this._mainTotals = {
+      input: Math.max(now.input, recorded.input),
+      cached: Math.max(now.cached, recorded.cached),
+      output: Math.max(now.output, recorded.output),
+    };
+    // The next turn's prompt is what its cumulative count adds to this one.
+    if (recorded.input > (this._prevCumulativeIn ?? 0)) this._prevCumulativeIn = recorded.input;
+  }
+
+  /**
    * Read the sub-agents' usage from their rollouts: their ids from what the
    * main rollout gained since the last read, each one's total from its own.
    * Best effort; an `--ephemeral` thread has no rollouts.
@@ -1049,9 +1103,18 @@ export class PersistentCodexSession extends BaseOneShotSession {
    * which codex writes as the turn goes (`codex exec --json` reports usage only
    * once the turn completes): the main thread's total beyond its total when
    * the turn began, and the sub-agents the turn has started, each at the model
-   * it ran on. Undefined when no turn is running or the thread keeps no rollout.
+   * it ran on. While a review runs on a short-lived app-server, its reviewer's
+   * spend, read from the reviewer's rollout. Undefined when no turn or review is
+   * running or the thread keeps no rollout.
    */
   liveSpend(): number | undefined {
+    const review = this._job;
+    if (!this.currentProc && review?.reviewSince !== undefined && review.threadId) {
+      const reviewer = reviewRolloutUsage(review.threadId, review.reviewSince);
+      if (!reviewer.totals) return 0;
+      const cost = codexCostParts(reviewer.model ?? this._billedModel(), reviewer.totals);
+      return cost.input + cost.cached + cost.output;
+    }
     if (!this.currentProc || this.options.noSessionPersistence || !this.codexThreadId) return undefined;
     const file = this._liveRollout(this.codexThreadId);
     if (!file) return undefined;
@@ -1108,9 +1171,64 @@ export class PersistentCodexSession extends BaseOneShotSession {
 
   // ── The short-lived app-server ─────────────────────────────────────────
 
+  /** The process of the turn running now, else the app-server of the thread job running now. */
+  override get pid(): number | undefined {
+    return super.pid ?? this._job?.client?.pid;
+  }
+
+  /** A thread job keeps the session busy as a turn does: the thread is loaded in another process. */
+  override get isBusy(): boolean {
+    return super.isBusy || !!this._job;
+  }
+
+  /**
+   * Stop the turn running now, or else the thread job (a review, a compaction,
+   * …): its app-server is closed, which ends the job's turn. False when neither runs.
+   */
+  override interruptRun(): boolean {
+    if (super.interruptRun()) return true;
+    const job = this._job;
+    if (!job || job.stopped) return false;
+    job.stopped = true;
+    job.client?.close();
+    return true;
+  }
+
   override stop(): void {
     super.stop();
+    if (this._job) this._job.stopped = true;
+    for (const client of this._appClients) client.close();
     this._mcpSecrets.dispose();
+  }
+
+  /**
+   * Run `fn` on a short-lived app-server, closed whatever happens; `stop()`
+   * closes it too. `job`: a thread job, given the server as it opens, and
+   * refused then if it was stopped while the server started.
+   */
+  private async _appClient<T>(fn: (client: CodexAppClient) => Promise<T>, job?: ThreadJob): Promise<T> {
+    const client = await CodexAppClient.open(this.codexClientOptions());
+    this._appClients.add(client);
+    try {
+      if (job) job.client = client;
+      if (!this.isReady || job?.stopped) throw new Error('the session was stopped or interrupted');
+      return await fn(client);
+    } finally {
+      this._appClients.delete(client);
+      client.close();
+    }
+  }
+
+  /** Run `fn` as the session's thread job (`ThreadJob`). No turn or other job may be running. */
+  private async _runJob<T>(what: string, fn: (client: CodexAppClient, job: ThreadJob) => Promise<T>): Promise<T> {
+    if (this.isBusy) throw new Error(`${what}: a turn is running on the thread; wait for it to end`);
+    const job: ThreadJob = { stopped: false };
+    this._job = job;
+    try {
+      return await this._appClient((client) => fn(client, job), job);
+    } finally {
+      if (this._job === job) this._job = undefined;
+    }
   }
 
   /** Spawn options for a short-lived app-server that sees what this session's turns see. */
@@ -1151,21 +1269,49 @@ export class PersistentCodexSession extends BaseOneShotSession {
     return this.codexThreadId;
   }
 
-  /** Run `fn` with this session's thread loaded on a short-lived app-server. No turn may be running. */
+  /** Run `fn` with this session's thread loaded on a short-lived app-server, as its thread job. */
   private async _withThread<T>(what: string, fn: (client: CodexAppClient, threadId: string) => Promise<T>): Promise<T> {
     const threadId = this._requireThread(what);
-    if (this.isBusy) throw new Error(`${what}: a turn is running on the thread; wait for it to end`);
-    return withCodexAppClient(this.codexClientOptions(), async (client) => {
-      await client.request('thread/resume', {
-        threadId,
-        ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
-        ...(this.options.model ? { model: this.options.model } : {}),
-        sandbox: this.options.sandboxMode || 'workspace-write',
-        approvalPolicy: 'never',
-        excludeTurns: true,
-      });
+    return this._runJob(what, async (client, job) => {
+      job.threadId = await this._loadThread(client, threadId);
       return fn(client, threadId);
     });
+  }
+
+  /** Load the session's thread on `client` (`thread/resume`), as its turns run: in its directory, sandbox and model. */
+  private async _loadThread(client: CodexAppClient, threadId: string): Promise<string> {
+    await client.request('thread/resume', {
+      threadId,
+      ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
+      ...(this.options.model ? { model: this.options.model } : {}),
+      sandbox: this.options.sandboxMode || 'workspace-write',
+      approvalPolicy: 'never',
+      excludeTurns: true,
+    });
+    return threadId;
+  }
+
+  /**
+   * A thread of its own for a review on a session whose thread has not started
+   * (`thread/start`): in the session's directory, on its model, with its
+   * instructions, read-only, as a review only reads (a writable `thread/start` in
+   * a git repository would also record the project as trusted in the user's
+   * config). Kept on disk, so the reviewer's spend can be read from its rollout.
+   * The session's own thread still starts with its first message, with all
+   * that turn sets (`--add-dir`, `--profile`, a fork).
+   */
+  private async _startReviewThread(client: CodexAppClient): Promise<string> {
+    const instructions = this.options.appendSystemPrompt?.trim();
+    const resp = (await client.request('thread/start', {
+      ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
+      ...(this.options.model ? { model: this.options.model } : {}),
+      sandbox: 'read-only',
+      approvalPolicy: 'never',
+      ...(instructions ? { developerInstructions: instructions } : {}),
+    })) as { thread?: { id?: unknown } } | undefined;
+    const id = resp?.thread?.id;
+    if (typeof id !== 'string' || !id) throw new Error('codex app-server did not return a thread id from thread/start');
+    return id;
   }
 
   /**
@@ -1353,6 +1499,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
     // The reverted thread goes on in a rollout file of its own: read that one from now on.
     this._rolloutRead = false;
     this._rolloutPath = undefined;
+    this._liveRolloutPath = undefined;
     this._rolloutScanOffset = 0;
     return { ok: true, turnsRemoved: turns, filesRestored: false };
   }
@@ -1379,9 +1526,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
 
   private async _listSkills(): Promise<CodexSkill[]> {
     if (this._skills && Date.now() - this._skills.at < SKILLS_CACHE_MS) return this._skills.skills;
-    const skills = await withCodexAppClient(this.codexClientOptions(), (client) =>
-      listCodexSkills(client, this.options.cwd),
-    );
+    const skills = await this._appClient((client) => listCodexSkills(client, this.options.cwd));
     this._skills = { at: Date.now(), skills };
     return skills;
   }
@@ -1482,8 +1627,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
       else if (codexCommandReadsStoredThread(name)) {
         // The stored thread is read as it is, a turn in flight or not: nothing is loaded.
         const threadId = this._requireThread(`/${name}`);
-        outcome = await withCodexAppClient(this.codexClientOptions(), (client) => run(client, threadId));
-      } else outcome = await withCodexAppClient(this.codexClientOptions(), (client) => run(client, this.codexThreadId));
+        outcome = await this._appClient((client) => run(client, threadId));
+      } else outcome = await this._appClient((client) => run(client, this.codexThreadId));
       if (outcome) return outcome;
     }
     const skill = (await this._listSkills()).find((s) => s.name === name && s.enabled);
@@ -1510,27 +1655,48 @@ export class PersistentCodexSession extends BaseOneShotSession {
   }
 
   /**
-   * `review/start` on the thread, loaded on a short-lived app-server: inline,
-   * as the TUI's /review. The answer is the `exitedReviewMode` item. The
-   * reviewer reports no usage while it runs, so its rollout is read after.
-   * Counted as a turn of this session.
+   * `review/start` on a short-lived app-server: inline on the session's thread,
+   * as the TUI's /review, or, before the session's first message, on a thread
+   * started for it (`_startReviewThread`). The answer is the `exitedReviewMode`
+   * item. The reviewer reports no usage, so its rollout is read: while it runs
+   * (`liveSpend`) and once it ends, stopped or not. Counted as a turn of this session.
    */
   private async _runReview(args: string | undefined, timeout: number): Promise<CommandOutcome> {
+    if (this.options.noSessionPersistence) {
+      throw new Error(
+        "/review runs on a short-lived codex app-server and is billed from its reviewer's rollout, " +
+          'and an ephemeral session (noSessionPersistence) keeps no rollout to load its thread from or read the spend in',
+      );
+    }
+    const target = codexReviewTarget(args);
     const since = Date.now();
-    const turn = await this._withThread('/review', (client, threadId) =>
-      this._threadTurn(
-        client,
-        threadId,
-        () => client.request('review/start', { threadId, target: codexReviewTarget(args) }),
-        Math.max(timeout, THREAD_JOB_TIMEOUT_MS),
-      ),
-    );
+    let reviewed: string | undefined;
+    let turn: Awaited<ReturnType<PersistentCodexSession['_threadTurn']>>;
+    try {
+      turn = await this._runJob('/review', async (client, job) => {
+        const threadId = this.codexThreadId
+          ? await this._loadThread(client, this.codexThreadId)
+          : await this._startReviewThread(client);
+        reviewed = job.threadId = threadId;
+        job.reviewSince = since;
+        return this._threadTurn(
+          client,
+          threadId,
+          () => client.request('review/start', { threadId, target }),
+          Math.max(timeout, THREAD_JOB_TIMEOUT_MS),
+        );
+      });
+    } catch (err) {
+      // Stopped (an interrupt, a spend cap, the session's stop) or failed once it ran: its spend still counts.
+      if (reviewed) {
+        this._addReviewerUsage(reviewed, since);
+        this._recordTurnComplete(false);
+      }
+      throw err;
+    }
     const ok = turn.status === 'completed';
     this._recordTurnComplete(ok);
-    if (this.codexThreadId) {
-      const reviewer = reviewRolloutUsage(this.codexThreadId, since);
-      if (reviewer.totals) this._addExtraUsage(reviewer.totals, reviewer.model);
-    }
+    if (reviewed) this._addReviewerUsage(reviewed, since);
     const text = turn.review ?? turn.answer ?? '';
     this._addHistory({ text, code: ok ? 0 : 1 });
     return {
@@ -1540,6 +1706,12 @@ export class PersistentCodexSession extends BaseOneShotSession {
       startedTurn: true,
       ...(ok ? {} : { error: turn.error ?? `the review ended ${turn.status}` }),
     };
+  }
+
+  /** The spend of the reviewer a review of `threadId` that began at `since` ran, from its rollout. */
+  private _addReviewerUsage(threadId: string, since: number): void {
+    const reviewer = reviewRolloutUsage(threadId, since);
+    if (reviewer.totals) this._addExtraUsage(reviewer.totals, reviewer.model);
   }
 
   /**
