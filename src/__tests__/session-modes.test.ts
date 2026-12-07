@@ -10,6 +10,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -65,6 +66,8 @@ interface Spec {
   rpc?: { costUsd: number };
   /** Background work its turns left running, not reported back. */
   background?: number;
+  /** What each turn does to the session's directory. */
+  onSend?: (cwd: string) => void;
 }
 
 class FakeSession extends EventEmitter implements ISession {
@@ -144,6 +147,7 @@ class FakeSession extends EventEmitter implements ISession {
   async send(message: string | unknown[], options?: SessionSendOptions): Promise<TurnResult> {
     this.sends.push({ message: String(message), timeout: options?.timeout });
     if (this.spec.hold) await new Promise<void>((r) => this.waiting.push(r));
+    this.spec.onSend?.(this.config.cwd ?? ROOT);
     this.turns++;
     this.cost += this.spec.turnCost ?? 0;
     const event = {
@@ -311,6 +315,46 @@ describe('a send with a mode, on its native route', () => {
     expect(out.mode).toMatchObject({ route: { kind: 'native', rpc: 'review' }, costUsd: 0.4 });
     expect(out.mode!.members[0]).toMatchObject({ name: 'cx', costUsd: 0.4, tokensIn: 10, tokensOut: 2 });
     expect(out.usage).toEqual({ tokensIn: 10, tokensOut: 2, costUsd: 0.4 });
+  });
+});
+
+describe("a native mode's contract", () => {
+  it('refutes a turn that changed the tests the contract runs, as a run is refuted', async () => {
+    const repo = fs.mkdtempSync(path.join(ROOT, 'repo-'));
+    const git = (...a: string[]) => execFileSync('git', ['-C', repo, ...a], { stdio: 'pipe' });
+    git('init', '-q');
+    fs.mkdirSync(path.join(repo, 'test'));
+    fs.writeFileSync(path.join(repo, 'test', 'a.test.js'), 'assert(false)\n');
+    git('add', '-A');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'base');
+    const contract = { checks: [{ id: 'tests', type: 'command', cmd: 'true' }] } as never;
+    // The turn "passes" by rewriting the test.
+    await start(
+      't',
+      'agy',
+      { cwd: repo },
+      {
+        nativeModes: { boost: { command: 'boost', completes: 'turn', readOnlyOk: true, verified: true } },
+        commands: [{ name: 'boost', source: 'builtin', startsTurn: true }],
+        onSend: (cwd) => fs.writeFileSync(path.join(cwd, 'test', 'a.test.js'), 'assert(true)\n'),
+      },
+    );
+    const out = await mgr.sendMessage('t', 'make the test pass', {
+      mode: { verb: 'boost', route: 'native', contract },
+    });
+    expect(out.mode!.verdict).toBe('refuted');
+    // Left as it was, the same contract verifies.
+    await start(
+      'u',
+      'agy',
+      { cwd: repo },
+      {
+        nativeModes: { boost: { command: 'boost', completes: 'turn', readOnlyOk: true, verified: true } },
+        commands: [{ name: 'boost', source: 'builtin', startsTurn: true }],
+      },
+    );
+    const fine = await mgr.sendMessage('u', 'leave it', { mode: { verb: 'boost', route: 'native', contract } });
+    expect(fine.mode!.verdict).toBe('verified');
   });
 });
 

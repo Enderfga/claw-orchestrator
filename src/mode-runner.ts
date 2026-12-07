@@ -75,6 +75,19 @@ import type {
   SessionConfig,
 } from './types.js';
 import { captureBaseline } from './verify/baseline.js';
+import { normalizeContract } from './verify/contract.js';
+import { protectedPathsFor, protectsFiles, snapshotTests, type TestSnapshot } from './verify/protected-tests.js';
+
+/**
+ * The tests in `cwd` as a contract's protected-tests check compares them, when the contract
+ * protects files (`protectsFiles`); `null` when they could not be recorded, undefined when the
+ * contract protects none or cannot be read (its own verification refuses it then).
+ */
+async function testSnapshotFor(contract: unknown, cwd: string): Promise<TestSnapshot | null | undefined> {
+  const normalized = normalizeContract(contract);
+  if (!normalized || !protectsFiles(normalized)) return undefined;
+  return (await snapshotTests(cwd, protectedPathsFor([normalized], cwd))) ?? null;
+}
 import type { AcceptanceContract } from './verify/contract.js';
 
 /** The longest `text` a mode returns; the whole text is written to a file beside it. */
@@ -268,6 +281,7 @@ export interface ModeHost {
     contract: AcceptanceContract,
     baseSha: string | undefined,
     agent: ModeCheckAgent | undefined,
+    baseTests?: TestSnapshot | null,
   ): Promise<{ passed: boolean }>;
   /** Hold the session's send chain while a mode runs off it; resolves to its release. */
   hold(name: string): Promise<() => void>;
@@ -714,6 +728,9 @@ async function runOnSession(
     awaitBackground: true,
   };
   const baseSha = opts.contract ? await captureBaseline(view.cwd) : undefined;
+  // The tests as the mode finds them, for the contract's protected-tests check, as a run's are:
+  // an agent that edits the tests its contract runs does not get them to pass that way.
+  const baseTests = opts.contract ? await testSnapshotFor(opts.contract, view.cwd) : undefined;
   // What the session had spent before the mode, for a native turn that ends with no result to read
   // its spend from (stopped at a cap, failed mid-way): the difference is the mode's.
   const before = decision.kind === 'native' ? host.spend(name) : undefined;
@@ -831,7 +848,7 @@ async function runOnSession(
     verdict = 'not-run';
     if (!error) {
       try {
-        const passed = (await host.verify(view.cwd, opts.contract, baseSha, worker)).passed;
+        const passed = (await host.verify(view.cwd, opts.contract, baseSha, worker, baseTests)).passed;
         // A contract the agent wrote is its own assessment, whoever runs its checks.
         verdict = !passed ? 'refuted' : opts.contractBy === 'agent' ? 'self-assessed' : 'verified';
       } catch {

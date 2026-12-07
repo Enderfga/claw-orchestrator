@@ -205,6 +205,7 @@ import {
 } from './kernel/forum.js';
 import { runContract } from './verify/runner.js';
 import { chooseCheckEnv } from './verify/check-env.js';
+import type { TestSnapshot } from './verify/protected-tests.js';
 import {
   evidenceDir,
   listEvidence,
@@ -4530,8 +4531,16 @@ export class SessionManager {
           ...(cfg.launcher?.length ? { launcher: cfg.launcher } : {}),
         };
       },
-      verify: async (cwd, contract, baseSha, agent) => ({
-        passed: (await this.verifyRun({ cwd, contract, baseSha, ...(agent ? { agent } : {}) })).passed,
+      verify: async (cwd, contract, baseSha, agent, baseTests) => ({
+        passed: (
+          await this.verifyRun({
+            cwd,
+            contract,
+            baseSha,
+            ...(agent ? { agent } : {}),
+            ...(baseTests !== undefined ? { baseTests } : {}),
+          })
+        ).passed,
       }),
       hold: (name) => this._acquireSendChain(name, this._getSession(name)),
       onInterrupt: (name, cancel) => {
@@ -6406,6 +6415,8 @@ export class SessionManager {
     label?: string;
     /** The agent that did the work (a mode's session or child): a sandboxed one gets its checks a minimal environment. */
     agent?: ModeCheckAgent;
+    /** The tests as the work found them: the contract's protected-tests check compares the tree with them. */
+    baseTests?: TestSnapshot | null;
   }): Promise<EvidenceBundle> {
     const contract = normalizeContract(args.contract);
     if (!contract) {
@@ -6431,6 +6442,7 @@ export class SessionManager {
       cwd: args.cwd,
       artifactDir: evidenceDir(dir, evidenceId),
       baseSha: args.baseSha,
+      ...(args.baseTests !== undefined ? { baseTests: args.baseTests } : {}),
       ...(checkEnv.env ? { env: checkEnv.env } : {}),
       logger: this.logger,
     });
