@@ -152,13 +152,22 @@ function sandboxed(a: AgentLike): boolean {
 export function sandboxedAgents(spec: { nodes: readonly unknown[] }): string[] {
   const out: string[] = [];
   for (const raw of spec.nodes) {
-    const node = raw as AgentLike & { id?: string; kind?: string; agents?: AgentLike[] };
+    const node = raw as AgentLike & {
+      id?: string;
+      kind?: string;
+      agents?: AgentLike[];
+      agent?: AgentLike;
+      coordinator?: AgentLike;
+    };
     if ((node.kind === 'agent' || node.kind === 'goal') && sandboxed(node)) out.push(String(node.id));
     if ((node.kind === 'fanout' || node.kind === 'council') && Array.isArray(node.agents)) {
       node.agents.forEach((a, i) => {
         if (sandboxed(a)) out.push(`${node.id}/${(a as { name?: string }).name ?? i}`);
       });
     }
+    // A map node's items all run as its agent; a swarm's workers as its coordinator is held.
+    if (node.kind === 'map' && node.agent && sandboxed(node.agent)) out.push(`${node.id}/agent`);
+    if (node.kind === 'swarm' && node.coordinator && sandboxed(node.coordinator)) out.push(`${node.id}/coordinator`);
   }
   return out;
 }

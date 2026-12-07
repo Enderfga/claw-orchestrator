@@ -42,6 +42,10 @@ export interface SessionManagerLike {
   rotateClaudeAccount?(name: string): Promise<boolean>;
   /** Stop the session's turn, or a turn of it still waiting for its workspace. */
   interruptSession?(name: string): Promise<{ interrupted: boolean }>;
+  /** Sessions that may still start; a `map` node starts no more items at once. Without it, no bound is known. */
+  freeSessionSlots?(): number;
+  /** The swarm a coordinator session leads, live or the last it led (`SwarmRuntime.statusOf`), for the `swarm` node. */
+  swarmStatus?(name: string): Record<string, unknown> | undefined;
 }
 
 export interface AgentStepArgs {
@@ -73,6 +77,9 @@ export interface AgentStepResult {
   sessionName: string;
   durationMs: number;
   costUsd?: number;
+  /** With `jsonSchema` in the config: the value the session read from the reply, and why there is none. */
+  structuredOutput?: unknown;
+  structuredOutputError?: string;
   /**
    * How `ok` was decided. `counter` means the engine's own verdict moved;
    * `no-throw` means this manager could not report stats and we fell back.
@@ -148,6 +155,8 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
       sessionName,
       durationMs: Date.now() - startedAt,
       costUsd: after && before ? Math.max(0, after.costUsd - before.costUsd) : after?.costUsd,
+      ...(result.structuredOutput !== undefined ? { structuredOutput: result.structuredOutput } : {}),
+      ...(result.structuredOutputError ? { structuredOutputError: result.structuredOutputError } : {}),
       okSource,
     };
   } catch (err) {

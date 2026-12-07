@@ -65,6 +65,14 @@ export interface FanoutAgentSpec extends AgentBinding {
    * matters here because every agent shares the one project directory.
    */
   sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+  /** Claude Code's ultracode (dynamic workflows) for this agent's session; Claude engine only. */
+  ultracode?: boolean;
+  /**
+   * The reply is a JSON value that conforms to this JSON Schema (JSON text, or a
+   * file path relative to the agent's directory): the session reads it, and it is
+   * the agent's `structured` result.
+   */
+  jsonSchema?: string;
 }
 
 export interface FanoutConfig {
@@ -158,6 +166,12 @@ export interface FanoutAgentResult {
   workspaceWaitMs?: number;
   /** A goal agent: the child run its goal ran in, and how the goal ended. */
   goal?: { runId: string; status?: string; tokensUsed?: number; threadId?: string };
+  /** With `jsonSchema`: the value the reply carries, checked, and why there is none. */
+  structured?: unknown;
+  structuredError?: string;
+  /** An agent in a worktree of its own (kernel `workspace: 'worktree'`): its branch, and the commit its work was saved as. */
+  branch?: string;
+  commit?: string;
 }
 
 export interface FanoutSession {
@@ -293,6 +307,8 @@ export class Fanout {
         customEngine: spec.customEngine,
         ...(spec.acpAgent === undefined ? {} : { acpAgent: spec.acpAgent }),
         ...(spec.fallbackEngines?.length ? { fallbackEngines: spec.fallbackEngines } : {}),
+        ...(spec.ultracode ? { ultracode: true } : {}),
+        ...(spec.jsonSchema !== undefined ? { jsonSchema: spec.jsonSchema } : {}),
         ...(this.config.workspaceLock ? { workspaceLock: this.config.workspaceLock } : {}),
         // A writable agent waits at most for the turns of the agents ahead of it in its workspace.
         workspaceLockTimeoutMs:
@@ -332,6 +348,8 @@ export class Fanout {
         ok,
         output: result.output || (ok ? '' : streamed),
         ...(error ? this._failure(error, timeoutMs) : {}),
+        ...(result.structuredOutput !== undefined ? { structured: result.structuredOutput } : {}),
+        ...(result.structuredOutputError ? { structuredError: result.structuredOutputError } : {}),
         durationMs: Date.now() - start,
         ...(result.usage ? { costUsd: this._charge(result.usage.costUsd) } : {}),
         ...(result.workspaceWaitMs ? { workspaceWaitMs: result.workspaceWaitMs } : {}),

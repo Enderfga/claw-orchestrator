@@ -47,13 +47,17 @@ export function makeSubflowExecutor(kernel: RunKernel, resolve?: WorkflowResolve
     // its agents on a different engine than the parent was told to use — and
     // `kernel/nodes/council.ts` reads them straight out of `ctx.secrets`.
     const forum = childBinding(ctx, spec.id);
-    const record = await kernel.start(child, {
+    // A subflow of an agent's workflow is the agent's too, whatever it says of itself.
+    const authored = ctx.record.spec.authoredBy === 'agent' ? { ...child, authoredBy: 'agent' as const } : child;
+    const record = await kernel.start(authored, {
       cwd: ctx.cwd,
       secrets: ctx.secrets,
       // The child works in the parent's tree; the tests as the parent found them are the reference.
       baseTests: ctx.record.baseTests,
       // On a parent whose agents share a forum, the child's agents are on it too.
       ...(forum ? { forum } : {}),
+      // The session that started the parent run counts the child in its tree too.
+      ...(ctx.parentSession ? { parentSession: ctx.parentSession } : {}),
     });
     // Recorded now, not with the result: a parent cancelled while the child is
     // still running has to be able to find it.

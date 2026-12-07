@@ -103,6 +103,11 @@ export interface RunReport {
     nodeContractHashes?: Record<string, string>;
     /** The latest resume whose declared rules differed from the run's; the verdict is under the run's. */
     contractDrift?: ContractDrift;
+    /**
+     * An agent-written workflow's own contract passed: the outcome is
+     * `unverified` because nothing independent of the agent checked the work.
+     */
+    selfAssessed?: true;
   };
 }
 
@@ -140,8 +145,89 @@ export function runReport(record: RunRecord, opts: { detached?: boolean } = {}):
           }
         : {}),
       ...(drift ? { contractDrift: drift } : {}),
+      ...(record.selfAssessed?.passed ? { selfAssessed: true as const } : {}),
     },
   };
+}
+
+// ─── Workflow primitives ────────────────────────────────────────────────────
+
+/**
+ * What a status view shows of a node the workflow primitives added: a map's
+ * items, a swarm's end, a verifier's pick among a fan-out's candidates, the
+ * branches of a fan-out's worktree agents. Undefined for any other node, or
+ * one that has not published anything yet.
+ */
+export type PrimitiveView =
+  | { kind: 'map'; items: number; failed: number; truncated?: number }
+  | { kind: 'swarm'; swarmId?: string; state?: string; summary?: string; reason?: string; turns?: number }
+  | {
+      kind: 'candidates';
+      winner?: string;
+      branch?: string;
+      decidedBy?: string;
+      reason?: string;
+      landed?: { sha?: string; files: number };
+    }
+  | { kind: 'branches'; branches: Array<{ agent: string; branch: string; commit?: string; ok: boolean }> };
+
+export function primitiveView(record: RunRecord, nodeId: string): PrimitiveView | undefined {
+  const declared = record.spec?.nodes?.find((n) => n.id === nodeId);
+  const data = record.nodes?.[nodeId]?.data as Record<string, unknown> | undefined;
+  if (!declared || !data) return undefined;
+  switch (declared.kind) {
+    case 'map': {
+      const results = Array.isArray(data.results) ? (data.results as Array<{ ok?: boolean }>) : [];
+      return {
+        kind: 'map',
+        items: results.length,
+        failed: results.filter((r) => !r.ok).length,
+        ...(typeof data.truncated === 'number' ? { truncated: data.truncated } : {}),
+      };
+    }
+    case 'swarm': {
+      const s = (k: string) => (typeof data[k] === 'string' ? (data[k] as string) : undefined);
+      return {
+        kind: 'swarm',
+        ...(s('swarmId') ? { swarmId: s('swarmId') } : {}),
+        ...(s('state') ? { state: s('state') } : {}),
+        ...(s('summary') ? { summary: s('summary') } : {}),
+        ...(s('reason') ? { reason: s('reason') } : {}),
+        ...(typeof data.turns === 'number' ? { turns: data.turns } : {}),
+      };
+    }
+    case 'verifier': {
+      const sel = data.selection as
+        | {
+            winner?: string;
+            branch?: string;
+            decidedBy?: string;
+            reason?: string;
+            landed?: { sha?: string; files?: string[] };
+          }
+        | undefined;
+      if (!sel) return undefined;
+      return {
+        kind: 'candidates',
+        ...(sel.winner ? { winner: sel.winner } : {}),
+        ...(sel.branch ? { branch: sel.branch } : {}),
+        ...(sel.decidedBy ? { decidedBy: sel.decidedBy } : {}),
+        ...(sel.reason ? { reason: sel.reason } : {}),
+        ...(sel.landed
+          ? { landed: { ...(sel.landed.sha ? { sha: sel.landed.sha } : {}), files: sel.landed.files?.length ?? 0 } }
+          : {}),
+      };
+    }
+    case 'fanout': {
+      const results = Array.isArray(data.results) ? (data.results as FanoutAgentResult[]) : [];
+      const branches = results
+        .filter((r) => r.branch)
+        .map((r) => ({ agent: r.agent, branch: r.branch!, ...(r.commit ? { commit: r.commit } : {}), ok: r.ok }));
+      return branches.length ? { kind: 'branches', branches } : undefined;
+    }
+    default:
+      return undefined;
+  }
 }
 
 /** A run whose process stopped reads as running; this says it is waiting for a resume. */

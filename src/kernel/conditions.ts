@@ -3,11 +3,17 @@
  *
  * A workflow spec can arrive from a tool call, which means it can arrive from an
  * agent. If routing accepted a JS expression the kernel would be an arbitrary
- * code execution surface. These six closed forms cover the branching the six
- * built-in modes actually do (retry-on-red, loop-while-under-N, skip-if-verified)
- * and nothing else is evaluated.
+ * code execution surface. These seven closed forms cover the branching the
+ * built-in modes do (retry-on-red, loop-while-under-N, skip-if-verified, and a
+ * branch on an agent's structured answer) and nothing else is evaluated.
+ *
+ * `structured_eq` compares one field of a node's validated structured output
+ * (`jsonSchema`) with a JSON scalar, by strict equality. It reads a value, it
+ * never evaluates one: no operators, no comparison of objects, no paths beyond
+ * a node's own output.
  */
 
+import { structuredField } from './structured.js';
 import type { RouterCondition, RunRecord } from './types.js';
 
 /**
@@ -34,5 +40,18 @@ export function evaluateCondition(record: RunRecord, cond: RouterCondition, dept
       // Empty `all` is false, not true: a route that names no condition is a
       // spec mistake, and vacuous truth here means an unconditional loop.
       return cond.all.length > 0 && cond.all.every((c) => evaluateCondition(record, c, depth + 1));
+    case 'structured_eq': {
+      // A node that has not succeeded on its latest visit has no answer to branch on.
+      if (record.nodes[cond.node]?.state !== 'succeeded') return false;
+      const value = structuredField(record, cond.node, cond.field);
+      return value !== undefined && isScalar(cond.value) && value === cond.value;
+    }
+    default:
+      return false;
   }
+}
+
+/** A JSON scalar: what `structured_eq` compares with. */
+export function isScalar(v: unknown): v is string | number | boolean | null {
+  return v === null || typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v));
 }
