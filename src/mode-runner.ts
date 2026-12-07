@@ -383,6 +383,38 @@ function answerNode(spec: WorkflowSpec, verb: ModeVerb): string | undefined {
   return undefined;
 }
 
+/**
+ * Where a template's run holds its work so far, newest first, for a run that stopped before its
+ * final answer (at its cap, its time, an interrupt): deep research's draft, boost's last improver
+ * or its implementer, teamwork's integrator, review's findings, best-of-n's candidates.
+ */
+const PARTIAL_ANSWER: Readonly<Partial<Record<ModeVerb, RegExp>>> = {
+  'deep-research': /^draft$/,
+  boost: /^(?:improve-\d+|implement)$/,
+  teamwork: /^integrate$/,
+  review: /^review$/,
+  'best-of-n': /^candidates$/,
+};
+
+/** The newest node of the template's partial answers that has an output, and that output. */
+function partialAnswer(
+  host: ModeHost,
+  spec: WorkflowSpec,
+  record: RunRecord,
+  verb: ModeVerb,
+): { node: string; text: string } | undefined {
+  const pattern = PARTIAL_ANSWER[verb];
+  if (!pattern) return undefined;
+  const nodes = spec.nodes ?? [];
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const id = nodes[i].id;
+    if (!pattern.test(id) || record.nodes?.[id]?.state !== 'succeeded') continue;
+    const text = host.nodeOutput(record.runId, id);
+    if (text?.trim()) return { node: id, text };
+  }
+  return undefined;
+}
+
 /** The files a run's branch changed since the commit it started from. */
 async function branchChanges(repo: string, base: string, head: string): Promise<string[]> {
   const r = await exec('git', ['-C', repo, 'diff', '--name-only', base, head], { timeoutMs: 60_000 });
@@ -1006,10 +1038,14 @@ export async function runAsWorkflow(
     opts.verb === 'goal' && answer
       ? (record.nodes?.[answer]?.data as { lastMessage?: unknown } | undefined)?.lastMessage
       : undefined;
-  const raw =
+  const final =
     (typeof lastMessage === 'string' && lastMessage.trim() ? lastMessage : undefined) ??
-    (answer ? host.nodeOutput(runId, answer) : undefined) ??
-    '';
+    (answer ? host.nodeOutput(runId, answer) : undefined);
+  // A run stopped before its answer still hands back the work it has, said to be partial.
+  const partial = final?.trim() ? undefined : partialAnswer(host, spec, record, opts.verb);
+  const raw = partial
+    ? `[partial: the run stopped before its final answer; this is the output of its '${partial.node}' step]\n\n${partial.text}`
+    : (final ?? '');
   const structured = answer ? record.nodes?.[answer]?.structured : undefined;
   const contract = spec.contract !== undefined;
   const template = decision.kind === 'clawo' && opts.verb !== 'workflow' && !!MODE_TEMPLATES[opts.verb];

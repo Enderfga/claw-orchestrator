@@ -511,6 +511,39 @@ describe("clawo's route", () => {
     expect(host.interrupt).toBeUndefined();
   });
 
+  it('hands back the work so far, said to be partial, from a run stopped before its final answer', async () => {
+    const { MODE_TEMPLATES } = await import('../kernel/templates/modes.js');
+    (MODE_TEMPLATES as Record<string, unknown>)['deep-research'] = (input: ModeTemplateInput): WorkflowSpec => ({
+      name: 'mode-deep-research',
+      cwd: input.cwd,
+      nodes: [
+        { id: 'draft', kind: 'agent', prompt: 'draft', engine: 'claude' },
+        { id: 'critic-1', kind: 'agent', prompt: 'critique', engine: 'claude' },
+        { id: 'critic-2', kind: 'agent', prompt: 'critique', engine: 'claude' },
+        { id: 'answer', kind: 'agent', prompt: 'answer', engine: 'claude' },
+      ],
+    });
+    view('a', 'claude');
+    host.outputs = { draft: 'the cited draft', 'critic-1': 'a critique' };
+    host.run = {
+      state: 'failed',
+      outcome: 'unverified',
+      error: "the run's budget is spent: $2.01 of $2.00 (maxBudgetUsd), before node 'critic-2'",
+      costUsd: 2.01,
+      nodes: { draft: { state: 'succeeded' }, 'critic-1': { state: 'succeeded' } } as never,
+    };
+    const out = await runMode(host, 'a', 'x', {}, 'deep-research@clawo');
+    expect(out.mode!.status).toBe('budgetLimited');
+    expect(out.mode!.text).toMatch(
+      /^\[partial: the run stopped before its final answer; this is the output of its 'draft' step\]/,
+    );
+    expect(out.mode!.text).toContain('the cited draft');
+    // A step that did not succeed is no answer.
+    host.run = { ...host.run, nodes: { draft: { state: 'failed' } } as never };
+    expect((await runMode(host, 'a', 'x', {}, 'deep-research@clawo')).mode!.text).toBe('');
+    delete (MODE_TEMPLATES as Record<string, unknown>)['deep-research'];
+  });
+
   it('reports a failed run, one stopped at its cap, and the verdict of a contract', async () => {
     view('a', 'claude');
     host.run = { state: 'failed', outcome: 'unverified', error: 'node work failed', costUsd: 0 };
