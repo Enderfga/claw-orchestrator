@@ -33,7 +33,7 @@
 
 import { normalizeFallbackTarget } from '../../failover.js';
 import { MODE_DEFAULT_TIMEOUT_MIN, MODE_LIMITS, type ModeVerb } from '../../modes.js';
-import type { AgentBinding } from '../../types.js';
+import type { AgentBinding, PermissionMode, SessionConfig } from '../../types.js';
 import type { AcceptanceContract } from '../../verify/contract.js';
 import type {
   AgentNode,
@@ -68,6 +68,17 @@ export interface ModeTemplateInput {
   worktree: boolean;
   /** Every agent only reads, and nothing runs in a worktree. */
   readOnly: boolean;
+  /**
+   * How far a writing agent of the run may go, from the session the mode runs for: its
+   * permission mode and sandbox (the engine's default included), and the tools it allows or
+   * removes. An agent of the template never runs looser than this — no bypassPermissions
+   * unless the session itself bypasses, the same sandbox, the same tool limits — so a mode
+   * cannot widen what the session that called it may do. Absent: the session sets none.
+   */
+  permissionMode?: PermissionMode;
+  sandboxMode?: SessionConfig['sandboxMode'];
+  allowedTools?: string[];
+  disallowedTools?: string[];
   /** The mode's wall-clock budget: no node or turn runs longer. */
   timeoutMinutes: number;
   /** The run's spend cap in USD. */
