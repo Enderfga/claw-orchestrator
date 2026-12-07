@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `autoloop_stop` now reports an accurate diagnostic (`Autoloop run '<id>' is not running in this process; nothing was stopped. If the run is detached (unfinished, and no live process holds it), workflow_cancel ends it as cancelled without running anything.`) instead of `Run not found` when a persisted autoloop run exists in the run store without a live handle in the current process, without mutating durable state.
+
 ## [8.5.0] - 2026-12-07
 
 ### Added

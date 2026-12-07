@@ -159,7 +159,7 @@ import {
   makeAutoloopExecutor,
   type AutoloopHandle,
 } from './kernel/nodes/autoloop.js';
-import { isValidRunId, loadRun, readNodeOutput, runExists, type RunSummary } from './kernel/store.js';
+import { isValidRunId, loadRun, loadSpec, readNodeOutput, runExists, type RunSummary } from './kernel/store.js';
 import {
   LEGACY_NODE,
   joinFindings,
@@ -8194,7 +8194,12 @@ export class SessionManager {
 
   async autoloopStop(runId: string, reason = 'user-stop'): Promise<boolean> {
     const ctx = this.kernel.handle<AutoloopHandle & { runner: AutoloopRunner }>(runId, LEGACY_NODE);
-    if (!ctx) return false;
+    if (!ctx) {
+      if (loadSpec(runId)?.name !== 'autoloop') return false;
+      throw new Error(
+        `Autoloop run '${runId}' is not running in this process; nothing was stopped. If the run is detached (unfinished, and no live process holds it), workflow_cancel ends it as cancelled without running anything.`,
+      );
+    }
     // Soft stop: a terminate envelope, so the three persistent agents shut down
     // and the persisted sessions survive for a later resume. The node's exit
     // watcher sees the status change and lets the run finish on its own.
