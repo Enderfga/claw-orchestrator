@@ -46,7 +46,7 @@ import {
   type AgentPermissions,
   type PermissionLimits,
 } from '../limits.js';
-import type { AcceptanceContract } from '../../verify/contract.js';
+import type { AcceptanceContract, CheckSpec } from '../../verify/contract.js';
 import type {
   AgentNode,
   FanoutAgentSpec,
@@ -238,7 +238,8 @@ function prepare(verb: ModeVerb, input: ModeTemplateInput, opts: { readOnly?: bo
   const minutes = bounded(input.timeoutMinutes, MODE_LIMITS.timeoutMinutes, MODE_DEFAULT_TIMEOUT_MIN[verb]);
   const budget = input.maxBudgetUsd;
   return {
-    task,
+    // A writing run under a contract tells its agents what the runtime checks, and what it may not change.
+    task: input.contract && !readOnly ? task + contractNote(input.contract) : task,
     cwd: input.cwd,
     addDir: (input.addDir ?? []).filter((d) => typeof d === 'string' && !!d.trim()),
     engines,
@@ -252,6 +253,46 @@ function prepare(verb: ModeVerb, input: ModeTemplateInput, opts: { readOnly?: bo
     timeoutMs: minutes * 60_000,
     ...(typeof budget === 'number' && Number.isFinite(budget) && budget > 0 ? { maxBudgetUsd: budget } : {}),
   };
+}
+
+/**
+ * What the agents of a writing run with a contract are told of it: the checks the
+ * runtime runs on their work, and what those checks protect. A test or check
+ * configuration that exists at the start, and every `protectPaths` entry, may not
+ * be changed or deleted: the run is refuted when one is (`protected-tests.ts`), and
+ * an agent that "improves" the tests throws its round away.
+ */
+export function contractNote(contract: AcceptanceContract): string {
+  const checks = (Array.isArray(contract?.checks) ? contract.checks : []).map((c) => {
+    // A normalized check carries its spec; a caller's may be the spec itself.
+    const spec = ((c as { spec?: unknown }).spec ?? c) as Partial<CheckSpec> & Record<string, unknown>;
+    switch (spec.type) {
+      case 'command':
+      case 'metric': {
+        const argv = [spec.cmd, ...(Array.isArray(spec.args) ? spec.args : [])].filter(
+          (a): a is string => typeof a === 'string',
+        );
+        return `- \`${argv.join(' ')}\`${spec.type === 'metric' ? ' (a measured number)' : ''}`;
+      }
+      case 'file':
+        return `- the file ${String(spec.path)} ${spec.exists === false ? 'is absent' : 'exists'}`;
+      case 'http':
+        return `- ${String(spec.url)} answers`;
+      default:
+        return `- a ${String(spec.type)} check`;
+    }
+  });
+  const protects = contract?.protectTests !== false;
+  const extra = (contract?.protectPaths ?? []).filter((p) => typeof p === 'string' && p.trim());
+  return (
+    `\n\nThe runtime checks the work with these acceptance checks:\n${checks.join('\n')}` +
+    (protects
+      ? `\nThe tests and the test and check configuration that exist now are protected${extra.length ? `, and so are ${extra.join(', ')}` : ''}: ` +
+        'a run that changes or deletes one is refuted. Make the code pass them as they are; a new test file of your own is fine.'
+      : extra.length
+        ? `\nThese may not be changed: ${extra.join(', ')}; a run that changes one is refuted.`
+        : '')
+  );
 }
 
 /** The session's limits as the input carries them; undefined when it sets none. */

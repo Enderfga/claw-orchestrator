@@ -712,6 +712,7 @@ export {
   TEAMWORK_MAX_ITEMS,
   bestOfNWorkflow,
   boostWorkflow,
+  contractNote,
   deepResearchWorkflow,
   modeEngineBinding,
   modeEngineEntry,

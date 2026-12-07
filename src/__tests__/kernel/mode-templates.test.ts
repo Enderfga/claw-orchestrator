@@ -18,6 +18,7 @@ import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
 import {
   bestOfNWorkflow,
   boostWorkflow,
+  contractNote,
   deepResearchWorkflow,
   MODE_TEMPLATE_NAMES,
   MODE_TEMPLATES,
@@ -156,6 +157,24 @@ describe('mode templates: the specs', () => {
       }
       expect(spec.contract?.fixOnFailureRounds).toBe(0);
     }
+  });
+
+  it("tells a writing run's agents what the contract checks and that the tests are not theirs to change", () => {
+    const checked: AcceptanceContract = {
+      checks: [{ id: 'tests', spec: { type: 'command', cmd: 'npm', args: ['test'] }, required: true }],
+      protectPaths: ['eval/judge.mjs'],
+    };
+    const prompt = (node<AgentNode>(boostWorkflow(input({ contract: checked })), 'implement') as AgentNode).prompt;
+    expect(prompt).toContain('- `npm test`');
+    expect(prompt).toContain('protected, and so are eval/judge.mjs: a run that changes or deletes one is refuted');
+    // No contract, or a run that only reads: nothing of the kind.
+    expect((node<AgentNode>(boostWorkflow(input()), 'implement') as AgentNode).prompt).not.toContain(
+      'acceptance checks',
+    );
+    const ro = deepResearchWorkflow(input({ readOnly: true, contract: checked }));
+    for (const a of agentsOf(ro)) expect(JSON.stringify(a.obj)).not.toContain('are protected');
+    // A contract that lets the tests change says only what else it protects.
+    expect(contractNote({ ...checked, protectTests: false })).toContain('These may not be changed: eval/judge.mjs');
   });
 
   it('writing: boost, teamwork and best-of-n run in a worktree when asked; deep-research and review only read', () => {
