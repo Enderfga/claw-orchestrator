@@ -83,6 +83,8 @@ export async function executeCouncilNode(node: NodeSpec, ctx: NodeContext): Prom
       // The node's per-agent cap, held to what is left of the run's.
       maxBudgetUsd: minDefined(spec.maxBudgetUsd, ctx.budgetUsd),
       defaultPermissionMode: spec.defaultPermissionMode as never,
+      // No seat goes further than the session the run is for may.
+      ...(ctx.record.permissionLimits ? { permissionLimits: ctx.record.permissionLimits } : {}),
       // A cancelled run, or an attempt the kernel timed out, must not keep opening rounds.
       signal: ctx.signal,
       ...(previousResponses ? { previousResponses } : {}),

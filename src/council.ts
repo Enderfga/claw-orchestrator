@@ -36,6 +36,7 @@ import {
   type CouncilChangedFile,
   type CouncilFileChange,
   type EngineType,
+  type PermissionMode,
   type SessionConfig,
   type SessionInfo,
   type SendOptions,
@@ -64,6 +65,7 @@ import { type Logger, createConsoleLogger } from './logger.js';
 import { mapBounded } from './concurrency.js';
 import { fenceForumText } from './kernel/forum.js';
 import { memberSendOptions, memberTurnTimeoutMs } from './member-run.js';
+import { heldPermissions, toolLimitsProblem } from './kernel/limits.js';
 
 // Forward-declare SessionManager to avoid circular imports at the type level.
 // The actual instance is injected via constructor.
@@ -735,16 +737,29 @@ export class Council extends EventEmitter {
           await sleep(EMPTY_RESPONSE_RETRY_DELAY_MS);
         }
 
-        // Start a session for this agent
+        // Start a session for this agent, no further than the session the council runs for may go.
         const engine: EngineType = agent.engine || defaultEngine();
+        const limits = this.config.permissionLimits;
+        const refused = toolLimitsProblem(engine, limits);
+        if (refused) throw new Error(refused);
+        const held = heldPermissions(
+          {
+            permissionMode: agent.permissionMode ?? this.config.defaultPermissionMode ?? 'bypassPermissions',
+            ...(agent.sandboxMode === undefined ? {} : { sandboxMode: agent.sandboxMode }),
+          },
+          engine,
+          limits,
+        );
         await this.manager.startSession({
           name: sessionName,
           cwd: workDir,
           engine,
           model: agent.model,
           baseUrl: agent.baseUrl,
-          permissionMode: agent.permissionMode ?? this.config.defaultPermissionMode ?? 'bypassPermissions',
-          ...(agent.sandboxMode === undefined ? {} : { sandboxMode: agent.sandboxMode }),
+          permissionMode: held.permissionMode as PermissionMode,
+          ...(held.sandboxMode === undefined ? {} : { sandboxMode: held.sandboxMode }),
+          ...(held.allowedTools ? { allowedTools: held.allowedTools } : {}),
+          ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
           appendSystemPrompt: systemPrompt,
           maxTurns: this.config.maxTurnsPerAgent || DEFAULT_MAX_TURNS_PER_AGENT,
           maxBudgetUsd: this.config.maxBudgetUsd,

@@ -37,6 +37,7 @@ import { loadRun, runDir } from '../store.js';
 import { sanitizeCwd } from '../../validation.js';
 import type { EngineType } from '../../types.js';
 import { finishAgentWorktree, prepareAgentWorktree, type AgentWorktree } from '../candidates.js';
+import { deniedToolsProblem, heldPermissions } from '../limits.js';
 import { loadNodeSchema, settleStructured } from '../structured.js';
 import type { LoadedSchema } from '../../structured-output.js';
 
@@ -379,6 +380,19 @@ async function runGoalAgent(
       const news = !!forum && isTerminalRunState(prev.state) && unreadFor(forum.runId, member).length > 0;
       record = await kernel.resume(existing, { secrets: ctx.secrets, ...(news ? { restart: true } : {}) });
     } else {
+      // A goal is held to what the session the run is for may do: its sandbox, and its denied tools.
+      const limits = ctx.record.permissionLimits;
+      const refused = deniedToolsProblem(engine, a.disallowedTools, limits);
+      if (refused) throw new Error(refused);
+      const held = heldPermissions(
+        {
+          ...(a.sandboxMode ? { sandboxMode: a.sandboxMode } : {}),
+          ...(a.permissionMode ? { permissionMode: a.permissionMode } : {}),
+          ...(a.disallowedTools?.length ? { disallowedTools: a.disallowedTools } : {}),
+        },
+        engine,
+        limits,
+      );
       const goal: GoalNode = {
         id: 'goal',
         kind: 'goal',
@@ -390,7 +404,8 @@ async function runGoalAgent(
         cwd,
         ...(a.model ? { model: a.model } : {}),
         ...(a.effort ? { effort: a.effort } : {}),
-        ...(a.sandboxMode ? { sandboxMode: a.sandboxMode } : {}),
+        ...(held.sandboxMode ? { sandboxMode: held.sandboxMode } : {}),
+        ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
         ...(a.tokenBudget ? { tokenBudget: a.tokenBudget } : {}),
         ...(a.capacityRetry ? { capacityRetry: a.capacityRetry } : {}),
         ...(a.stallMs ? { stallMs: a.stallMs } : {}),
@@ -419,6 +434,8 @@ async function runGoalAgent(
           ...(forum ? { forum: { runId: forum.runId, agent: member } } : {}),
           // The session that started the parent run counts this one in its tree too.
           ...(ctx.parentSession ? { parentSession: ctx.parentSession } : {}),
+          // And its goal is held to what that session may do.
+          ...(ctx.record.permissionLimits ? { permissionLimits: ctx.record.permissionLimits } : {}),
         },
       );
       goalRuns[a.name] = record.runId;
@@ -507,6 +524,8 @@ async function runTurnAgents(
         baseUrl: a.baseUrl,
         permissionMode: a.permissionMode as never,
         sandboxMode: a.sandboxMode,
+        ...(a.allowedTools?.length ? { allowedTools: a.allowedTools } : {}),
+        ...(a.disallowedTools?.length ? { disallowedTools: a.disallowedTools } : {}),
         ...(a.fallbackEngines?.length ? { fallbackEngines: a.fallbackEngines } : {}),
         ...(a.ultracode ? { ultracode: true } : {}),
         ...(a.mode !== undefined ? { mode: a.mode } : {}),
@@ -524,6 +543,8 @@ async function runTurnAgents(
       synthesisA2aAgent: spec.synthesisA2aAgent,
       synthesisPermissionMode: spec.synthesisPermissionMode as never,
       maxTurnsPerAgent: spec.maxTurnsPerAgent,
+      // No agent goes further than the session the run is for may.
+      ...(ctx.record.permissionLimits ? { permissionLimits: ctx.record.permissionLimits } : {}),
       ...(spec.workspaceLock ? { workspaceLock: spec.workspaceLock } : {}),
       // A writing agent waits for the agents ahead of it, goals included, for as long as the node may run.
       ...(ctx.timeoutMs ? { workspaceLockTimeoutMs: ctx.timeoutMs } : {}),

@@ -56,6 +56,7 @@ import { normalizeFallbackEngines, normalizeFallbackTarget } from '../failover.j
 import { normalizeSwarm } from '../swarm.js';
 import { isScalar } from './conditions.js';
 import { agentSpecProblems } from './agent-spec.js';
+import { normalizePermissionLimits, type PermissionLimits } from './limits.js';
 import { sanitizeCwd } from '../validation.js';
 import type { EngineType } from '../types.js';
 import { createConsoleLogger, type Logger } from '../logger.js';
@@ -547,6 +548,11 @@ export interface StartOptions {
    * the run (`RunRecord.parentSession`) and handed to every node.
    */
   parentSession?: string;
+  /**
+   * What that session may do (`RunRecord.permissionLimits`): the run's agents are
+   * held to it, and the runs it starts carry it.
+   */
+  permissionLimits?: PermissionLimits;
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -934,6 +940,15 @@ export function validateSpec(spec: WorkflowSpec): void {
     if (node.kind === 'map') {
       check(node.over.node, `Map '${node.id}' over`);
       if (node.over.node === node.id) throw new Error(`Map '${node.id}' cannot map over its own output`);
+    }
+    if (node.kind === 'agent' && node.mergeBranchesOf !== undefined) {
+      if (!Array.isArray(node.mergeBranchesOf)) throw new Error(`Node '${node.id}': mergeBranchesOf must be a list`);
+      for (const id of node.mergeBranchesOf) {
+        const source = spec.nodes.find((n) => n.id === id);
+        if (!source || (source.kind !== 'map' && source.kind !== 'fanout')) {
+          throw new Error(`Node '${node.id}': mergeBranchesOf names no map or fanout node ('${String(id)}')`);
+        }
+      }
     }
     if (node.kind === 'verifier' && node.candidates !== undefined) {
       const source = spec.nodes.find((n) => n.id === node.candidates);
@@ -1348,6 +1363,7 @@ export class RunKernel extends EventEmitter {
     if (opts.parentSession !== undefined && (typeof opts.parentSession !== 'string' || !opts.parentSession.trim())) {
       throw new Error('StartOptions.parentSession must name a session');
     }
+    const permissionLimits = normalizePermissionLimits(opts.permissionLimits, 'StartOptions.permissionLimits');
     let spec = stampEngines(prepareSpec(normalizeSpecContracts(rawSpec, opts.contract)), configuredEngines());
     validateSpec(spec);
     checkSpecDirs(spec, opts.cwd);
@@ -1414,6 +1430,7 @@ export class RunKernel extends EventEmitter {
         : {}),
       ...(isolation ? { isolation } : {}),
       ...(opts.parentSession ? { parentSession: opts.parentSession } : {}),
+      ...(permissionLimits ? { permissionLimits } : {}),
     };
     // The rules this run is verified under, named once, here.
     const contractHashes = specContractHashes(spec);

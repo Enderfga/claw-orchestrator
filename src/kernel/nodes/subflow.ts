@@ -58,6 +58,8 @@ export function makeSubflowExecutor(kernel: RunKernel, resolve?: WorkflowResolve
       ...(forum ? { forum } : {}),
       // The session that started the parent run counts the child in its tree too.
       ...(ctx.parentSession ? { parentSession: ctx.parentSession } : {}),
+      // And the child's agents are held to what that session may do.
+      ...(ctx.record.permissionLimits ? { permissionLimits: ctx.record.permissionLimits } : {}),
     });
     // Recorded now, not with the result: a parent cancelled while the child is
     // still running has to be able to find it.

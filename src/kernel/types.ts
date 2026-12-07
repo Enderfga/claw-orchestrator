@@ -100,6 +100,24 @@ export interface AgentNode extends NodeBase, AgentBinding {
   appendSystemPrompt?: string;
   /** Tools the session may not use (`--disallowed-tools`). Engines `claude` and `grok`; refused on the others. */
   disallowedTools?: string[];
+  /** Tools the session runs without asking (`--allowed-tools`). Engines `claude` and `grok`; ignored on the others. */
+  allowedTools?: string[];
+  /**
+   * Map or fan-out nodes whose agents worked in worktrees of their own
+   * (`workspace: 'worktree'`), for an agent that merges their branches into its
+   * directory: the branches are listed in its prompt in full, whatever the
+   * excerpt of those nodes' output cuts, and once its turn ends each branch of
+   * an item or agent that succeeded must be merged into its directory's HEAD
+   * (`git merge-base --is-ancestor`). One that is not fails the node, naming it.
+   */
+  mergeBranchesOf?: string[];
+  /**
+   * After a turn that succeeded, commit what the turn changed in the node's
+   * directory on the branch it is on, so a later node's worktrees, which start
+   * from HEAD, have it. Files that were uncommitted before the turn and that it
+   * left as they were are not part of the commit.
+   */
+  commitTurn?: boolean;
   /** The name this node's agent is on the run forum as. Default: the node id. */
   forumName?: string;
   /**
@@ -149,6 +167,9 @@ export interface FanoutAgentSpec extends AgentBinding {
   permissionMode?: string;
   /** Engine-agnostic sandbox; `read-only` holds on every engine that supports it. */
   sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+  /** Fan-out only: tools the agent runs without asking, and tools it may not use. Engines `claude` and `grok`. */
+  allowedTools?: string[];
+  disallowedTools?: string[];
   baseUrl?: string;
   ultracode?: boolean;
   /**
@@ -275,6 +296,9 @@ export interface VerifierNode extends NodeBase {
   fixer?: AgentBinding & {
     permissionMode?: string;
     sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+    /** Tools the fix session runs without asking, and tools it may not use. Engines `claude` and `grok`. */
+    allowedTools?: string[];
+    disallowedTools?: string[];
   };
   /**
    * A fan-out node whose agents worked in worktrees of their own
@@ -496,6 +520,12 @@ export interface MapAgentSpec extends AgentBinding {
   prompt: string;
   permissionMode?: string;
   sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+  /**
+   * Tools each item's session runs without asking, and tools it may not use. Engines `claude` and
+   * `grok`: an item on another engine runs without the allowed ones, and is refused with denied ones.
+   */
+  allowedTools?: string[];
+  disallowedTools?: string[];
   appendSystemPrompt?: string;
   /** The reply of each item is a JSON value that conforms to this schema, as on an agent node. */
   jsonSchema?: NodeJsonSchema;
@@ -755,6 +785,14 @@ export interface RunRecord {
    * tree: its spend, its being busy, its stop, its workspace lineage.
    */
   parentSession?: string;
+  /**
+   * What the session the run is for may do (`StartOptions.permissionLimits`),
+   * carried into the runs it starts like `parentSession`. Every agent the run's
+   * nodes start without permissions of their own (fan-out and council agents,
+   * agent, map and fix sessions) is held to it (`heldPermissions`), so a run
+   * started for a session never runs an agent looser than that session may.
+   */
+  permissionLimits?: import('./limits.js').PermissionLimits;
   /**
    * An agent-written spec (`WorkflowSpec.authoredBy`): which of its contracts
    * were the agent's (`run`, the run-level one unless the caller supplied it;

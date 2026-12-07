@@ -251,6 +251,10 @@ export interface SwarmRosterEntry {
   where: string;
   branch?: string;
   readOnly?: boolean;
+  /** Each of its turns runs as this mode (`mode="boost"`). */
+  mode?: string;
+  /** Each of its turns goes through this engine command (`command="/boost"`). */
+  command?: string;
 }
 
 export function renderSwarmRoster(members: SwarmRosterEntry[]): string {
@@ -258,7 +262,9 @@ export function renderSwarmRoster(members: SwarmRosterEntry[]): string {
     const model = m.model ? ` (${m.model})` : '';
     const branch = m.branch ? `, branch ${m.branch}` : '';
     const ro = m.readOnly ? ', read-only' : '';
-    return `- ${m.name}: ${m.engine}${model}, ${m.state}, in ${m.where}${branch}${ro}`;
+    // A worker whose turns run as a mode or through a command takes longer and costs more: the coordinator sees which.
+    const runs = m.mode ? `, each turn as mode ${m.mode}` : m.command ? `, each turn through ${m.command}` : '';
+    return `- ${m.name}: ${m.engine}${model}, ${m.state}, in ${m.where}${branch}${ro}${runs}`;
   });
   return `<swarm-roster>\n${fenceSwarmText(lines.join('\n'))}\n</swarm-roster>`;
 }

@@ -94,6 +94,8 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
   'agentcustomengines',
   'agentcustomenginerefs',
   'dangerouslyskippermissions',
+  // Tools that run without asking: what an agent may do beyond its permission mode is the session's to say.
+  'allowedtools',
 ]);
 
 /**

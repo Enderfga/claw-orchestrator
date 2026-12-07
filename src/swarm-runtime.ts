@@ -905,6 +905,8 @@ export class SwarmRuntime {
           where: m.workspace.cwd,
           branch: m.workspace.branch,
           readOnly: m.readOnly,
+          ...(m.mode ? { mode: m.mode } : {}),
+          ...(m.command ? { command: m.command } : {}),
         })),
     );
   }

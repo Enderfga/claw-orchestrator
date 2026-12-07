@@ -36,6 +36,7 @@ import {
   type Selection,
 } from '../candidates.js';
 import { judgeTarget, runJudge } from '../judges.js';
+import { deniedToolsProblem, heldPermissions, limitsReadOnly } from '../limits.js';
 import { addWorkerWorktree, branchDiff, landBranch, removeWorktree, repoState } from '../../swarm-git.js';
 import type { FanoutAgentResult } from '../../fanout.js';
 import * as fs from 'node:fs';
@@ -58,8 +59,16 @@ function makeFixer(ctx: NodeContext, spec: VerifierNode, spent: { costUsd: numbe
   const visit = ctx.record.nodes[spec.id]?.visits ?? 1;
   const binding = spec.fixer ?? {};
   const manager = ctx.manager;
-  const readOnly = binding.sandboxMode === 'read-only' || binding.permissionMode === 'plan';
+  // No further than the session the run is for may go: bypassPermissions only where it does.
+  const limits = ctx.record.permissionLimits;
+  const held = heldPermissions(binding, binding.engine, limits);
+  const refused = deniedToolsProblem(binding.engine, binding.disallowedTools, limits);
+  const readOnly = binding.sandboxMode === 'read-only' || binding.permissionMode === 'plan' || limitsReadOnly(limits);
   return async ({ cwd, failures, failingCheck, tail, round }) => {
+    if (refused) {
+      ctx.logger.info(`[verify ${ctx.runId}/${spec.id}] no fix round ${round}: ${refused}`);
+      return false;
+    }
     // The kernel runs a verifier even on a spent budget, so the rounds are held
     // to what is left of it here: none once it is spent, and each fixer session
     // capped at the rest. The cap alone would not stop a fresh session's first turn.
@@ -117,8 +126,10 @@ function makeFixer(ctx: NodeContext, spec: VerifierNode, spent: { costUsd: numbe
             ...(binding.effort ? { effort: binding.effort } : {}),
             ...(binding.acpAgent ? { acpAgent: binding.acpAgent } : {}),
             ...(binding.a2aAgent ? { a2aAgent: binding.a2aAgent } : {}),
-            ...(binding.sandboxMode ? { sandboxMode: binding.sandboxMode } : {}),
-            permissionMode: (binding.permissionMode as never) ?? 'bypassPermissions',
+            ...(held.sandboxMode ? { sandboxMode: held.sandboxMode } : {}),
+            ...(held.allowedTools ? { allowedTools: held.allowedTools } : {}),
+            ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
+            permissionMode: held.permissionMode as never,
             ...(left !== undefined ? { maxBudgetUsd: left } : {}),
             // The run's session: its messages go through the run's forum.
             ownerRunId: ctx.runId,
@@ -308,12 +319,19 @@ async function pickAndLand(
   const visit = ctx.record.nodes[spec.id]?.visits ?? 1;
   const prefix = `${ctx.runId}-${spec.id}-v${visit}a${ctx.attempt}`;
   const manager = ctx.manager;
+  // The judges run at once, so each gets an even share of what is left of the run's budget; with
+  // nothing left none runs (a cap of 0 caps nothing), and the order the fan-out lists decides.
+  const judges = spec.select?.judges ?? [];
+  const limits = ctx.record.permissionLimits;
+  const spent = ctx.budgetUsd !== undefined && ctx.budgetUsd <= 0;
+  const judgeBudget = ctx.budgetUsd !== undefined && judges.length ? ctx.budgetUsd / judges.length : undefined;
 
   const selection: CandidateSelection = await selectCandidate({
     candidates,
     ...(contract ? { contract } : {}),
     ...(spec.select?.metric ? { metric: spec.select.metric } : {}),
-    ...(spec.select?.judges ? { judges: spec.select.judges } : {}),
+    ...(judges.length && !spent ? { judges } : {}),
+    ...(judges.length && spent ? { judgesSkipped: "the run's budget is spent (maxBudgetUsd)" } : {}),
     task: source?.prompt ?? '',
     signal: ctx.signal,
     evaluate: async (c) => {
@@ -355,7 +373,8 @@ async function pickAndLand(
             prompt,
             schema,
             runId: ctx.runId,
-            ...(ctx.budgetUsd !== undefined ? { budgetUsd: ctx.budgetUsd } : {}),
+            ...(judgeBudget !== undefined ? { budgetUsd: judgeBudget } : {}),
+            ...(limits?.disallowedTools?.length ? { disallowedTools: limits.disallowedTools } : {}),
           })
         : { judge: `judge ${i + 1}`, engine: target.engine, error: 'no session manager to run a judge', costUsd: 0 },
   });
