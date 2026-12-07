@@ -39,7 +39,12 @@ after six hours expires, and its sender gets a notice (`CLAWO_MESSAGE_EXPIRE_HOU
 
 Every turn of a clawo session carries the messages waiting for it, in front of the turn's own
 message, and they count as handed over once the turn is dispatched. A turn that could not start (a
-spend cap) leaves them waiting, and the session is not asked again at once.
+spend cap) leaves them waiting, and the session is not asked again at once. On a session whose every
+message goes through a `turnCommand` they go after the user's task, inside the command's turn, so the
+command stays first where the engine reads one. A command turn with a message of its own — a send's
+`command`, or a message that is itself a command (`/boost …`) — does not carry them: in front they
+would push the command off the start, and inside they would become its task. They stay waiting and are
+handed over at the session's next turn, which on a `turnCommand` session runs through the command.
 
 ### What a message looks like
 
@@ -81,9 +86,14 @@ is shown escaped, so it is never acted on.
 - A message may start a turn of an idle recipient.
 - An answer starts a turn only when it answers a message its recipient sent: a session that asked
   and went idle is woken by the answer. An answer to an answer waits for the recipient's next turn.
-- A notice (an expired message) never starts a turn.
+- A notice (an expired message) never starts a turn, except clawo's notice that a job a session
+  delegated has ended while no call waited for it: with `delegation.notify` (on by default) it starts
+  a turn of the idle session, as a message does
+  (`[notice from clawo] delegate reviewer (review) done ok $0.4210 — delegate_wait reviewer`).
+  With `notify: false` it waits for the session's next turn. See
+  [sessions.md](./sessions.md#delegation).
 - Two members that keep waking each other stop at six wakes in a row; their messages then ride each
-  one's next turn.
+  one's next turn. A delegated job's notices count toward this too.
 - A sender posts at most 30 messages a minute.
 
 Every turn a message starts is a turn like any other: capped by the session's spend limit, written to

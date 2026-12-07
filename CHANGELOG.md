@@ -5,6 +5,131 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.6.0] - 2026-12-07
+
+### Added
+
+- **Modes: each engine's multi-agent features, from any engine.** A mode is a verb — `boost`, `teamwork`, `swarm`,
+  `workflow` (alias `ultracode`), `best-of-n`, `deep-research`, `review`, `goal` — asked for on any session:
+  `mode` on `session_send`, `clawo session-send --mode`, `clawo mode <verb> <task>`, `mode` on `session_start` for
+  every message, from inside a session through delegation, and on the members of fan-outs, councils, workflow nodes,
+  swarms and executors. `"verb@route"` (`"boost@agy"`, `"review@clawo"`) or the options (`engines`, `n`, `rounds`,
+  `judges`, `level`, `workflow`, `judge`, `contract`, `worktree`, `timeoutMinutes`) say how it runs.
+  - Three routes: `native` (the session's own engine: agy `/boost` and `/teamwork`, Claude Code's workflows and
+    `/code-review`, Codex's review RPC, grok's `/goal`, …), `source` (a child session on an engine that has the
+    mode, held to the session) and `clawo` (clawo's own version on the workflow kernel, its agents on any engines).
+    `auto` takes the session's engine where its entry is verified, then the defaults file's `modes.<verb>.route`,
+    then a verified source engine the session may use whose quota is not used up, then clawo's route.
+  - Each engine wrapper declares what it runs natively (`nativeModes`), with whether the entry was measured live;
+    `auto` takes only measured entries, an explicit `route: 'native'` the others.
+  - clawo's own versions are five kernel templates, also startable with `workflow_start`
+    (`template: 'mode-boost'`, `mode-teamwork`, `mode-best-of-n`, `mode-deep-research`, `mode-review`, with
+    `modeOptions`): implementer, improvers and an independent check for boost; planner, implementers in worktrees,
+    integrator, tester and an auditor on another engine for teamwork; candidates in worktrees with the winner
+    landed, or structured answers and judges, for best-of-n; sub-questions, a cited report and critics for deep
+    research; lensed reviewers whose findings must survive refuters on other engines for review.
+  - The result carries `mode`: the route taken and why, each agent and its spend, the cost, a `verdict`
+    (`verified`, `refuted`, `self-assessed`, `unconfirmed`, `not-run`), the text (whole in `textPath` past 20,000
+    characters), the structured answer, and the branch and changed files of a `worktree` run.
+  - `engine_capabilities` lists where each mode runs with route `auto` (`modes`), and `clawo capabilities` prints it.
+    The defaults file takes a top-level `modes` key (`route`, `engines` per verb).
+- **Delegation on every engine.** A session's agent delegates by the channels its engine has
+  (`engine_capabilities` `delegationChannels`): its MCP tools, `clawo delegate` from its shell (the new
+  `clawo delegate`, `wait`, `send`, `list` and `stop` commands, which outside a session run a session of their own),
+  or reply blocks clawo runs between turns (`<delegate>`, `<delegate-send>`, `<delegate-wait/>`, `<delegate-stop/>`,
+  answered with `<delegate-report>`, up to five rounds per message).
+  - `delegate` takes `mode`, `command` and `timeoutMinutes`, and needs no engine with a mode; `delegate_send` takes
+    `command`. A mode on clawo's route runs as a workflow run whose parent is the session; `delegate_wait`,
+    `delegate_list` and `delegate_stop` reach runs too.
+  - A call answers with `status` (`running`, `done`, `failed`, `budgetLimited`), `runningSeconds` and `liveCostUsd`
+    while it runs, and `replyPath`, `structured`, `images`, `videos`, `branch`, `changedFiles`, `mode` and `runId`.
+  - `delegation` takes `modes` (the verbs its agent may run), `notify` (a job that ends while no call waits for it
+    sends the session a notice, which starts a turn of the idle session by default) and `contract` (checked against
+    each mode job).
+  - `coding_session_status` lists delegated runs among `delegates`.
+- **Members run as a mode or through an engine command**: `mode` or `command` on fan-out agents, council seats,
+  workflow agent and map nodes, `command` on goal nodes and fan-out goal agents, `<swarm-add model effort mode
+command>` for swarm workers, and `executor.engines` with `<executor-task engine mode command>` for orchestrated
+  sessions (a task on another engine runs on an executor beside it). `clawo fanout -e` and `clawo solve --scouts` /
+  `--reviewers` take `engine+<mode>` and `engine+/<command>` (`codex+review`, `agy+/teamwork`).
+- **A command per send**: `command` on `session_send` (`clawo session-send --command`) sends one message through an
+  engine command, checked against the session's command list first; on Codex and OpenCode it runs as the engine's
+  own call.
+- **Background work**: `awaitBackground` (a session field, and per send) makes a send whose turn launched a Claude
+  workflow, a background sub-agent or a grok `/deep-research` or `/workflow` run (ACP route) return once that work
+  has reported back, with the full text of the reporting turns and their spend. Each reporting turn's text is
+  written to `~/.claw-orchestrator/runs/engine-turns/<session>/`, named on `engineTurns` as `textPath`.
+- **`maxBudgetUsd` stops a turn while it runs.** A turn under a cap, its own session's or that of a session it works
+  for, is measured every 15 seconds from what its engine reports mid-turn (Claude Code, Antigravity, Codex,
+  `codex-app`, ACP agents), and stopped once its session tree passes the cap, together with the background work it
+  launched. The result has `budgetLimited: true`, the ledger row `limited: 'budget'`; `clawo runs --limited <kind>`
+  and `/runs?limited=` filter on it.
+- `session_command list` entries carry `defaultTimeoutMs` (the send timeout a command that starts long work gets
+  when the caller gives none: agy `/boost` 60 minutes, `/teamwork` 240, `/swarm` 120, Cursor `/best-of-n` 60, grok
+  `/deep-research` 45, Claude Code `/code-review` and Codex review 30, at most 8 hours), `completes` and `aliases`.
+- **Workflow kernel**: `map` nodes (one agent per item of an earlier node's structured output, engines in turn,
+  optionally each in a worktree), `swarm` nodes, node structured output (`jsonSchema`) with the `structured_eq`
+  router condition, fan-out agents in worktrees of their own with a verifier that picks and lands a winner
+  (`candidates`, `select`), goal `judge`s on other engines, agent node `mergeBranchesOf`, `commitTurn` and
+  `allowedTools`, verifier `commitFixes` and fixer tool lists, and runs started for a session (`parentSession`,
+  `permissionLimits`), which count in its tree and hold every agent to it.
+- **Workflows an agent writes are held to its session**: a spec marked `authoredBy: 'agent'`, or sent with a
+  session's token to the endpoint's `workflow/start` route, is checked and clamped to the session before it starts
+  (no human gate, launcher, custom engine, secrets, tool allowlist or inline ACP/A2A agent config; permissions,
+  engines, directories, budget and size held to the session), and a contract it carries counts only as
+  self-assessed.
+- The weekly sweep checks each verified native mode's command against the engine's listing.
+
+### Changed
+
+- **Every agent a session's work starts is held to the session's permission mode, sandbox and tool lists**: a mode's
+  child or run, a delegated agent, a goal's agent, a swarm's coordinator, and every agent of a run started for the
+  session. None bypasses permissions unless the session does; under a session that is sandboxed to its workspace,
+  agents accept edits at most and run in `workspace-write` on engines with an OS sandbox; a read-only session's
+  agents only read. A session that denies tools refuses an agent on an engine that cannot be held to that, for
+  modes and delegates alike. A delegated agent used to take the session's `sandboxMode`, and its `permissionMode`
+  only on the same engine.
+- `agents` (subagent definitions) is refused at start on engines that cannot take them (everything but Claude Code,
+  Grok and Cursor), including when it comes from the defaults file's general `defaults`; set it under
+  `engines.<engine>`. It used to be ignored there.
+- `ultracode` on an engine other than Claude Code is refused, pointing to the `workflow` mode; from the defaults
+  file's general `defaults` it is dropped on those engines.
+- Background work a turn launched keeps the session busy, out of idle cleanup, and its workspace held until it has
+  reported back. An engine turn that reports no background work (a `/loop` tick, a scheduled wakeup) no longer
+  counts as activity, so an unattended loop is reaped at `sessionTtlMinutes`.
+- Council seats, fan-out agents and the fan-out's synthesis wait for the background work their turn launches: an
+  `ultracode` seat's reply is the workflow's report, not the launch reply.
+- Delegation is no longer refused at start on engines without MCP servers (agy and grok in print mode, custom
+  engines, A2A agents, read-only Cursor and OpenCode sessions): they delegate by `clawo delegate` or reply blocks.
+  `fallbackEngines` is no longer refused for such engines on a delegating session. Delegated agents now run on the
+  session's `fallbackEngines`, and `maxChildren` counts running runs.
+- A turn that passes `maxBudgetUsd` while it runs is stopped: its send returns the budget error with what the turn
+  had written (or throws it, when the engine failed the stopped turn), instead of finishing the turn.
+- A send or command that runs a long command and gives no timeout gets the command's default instead of 5 minutes,
+  and agy's own `--print-timeout` follows it. `clawo session-send` no longer sends a default timeout of its own.
+- A command turn with a message of its own (a send's `command`, a message that is itself a command) no longer
+  carries the standing forum's waiting messages; they wait for the next turn. On a `turnCommand` session they go
+  after the user's task, inside the command's turn. A swarm's board is no longer put in front of such a turn either.
+- Fan-out, council and agent-node members that run as a mode or through a command get at least that mode's or
+  command's own time, past `agentTimeoutMs`. A run member's or swarm worker's mode is held to the engines its parent
+  session or the swarm allows.
+- agy's `/swarm` is listed by `session_command list` with the system commands and runs through
+  `session_command run swarm`; a plain message written as `/teamwork …` gets `[skip-interview]` as the other routes
+  do. A send's own command missing from a listing has the listing read once more before it is refused.
+- A session's `mode` and `awaitBackground` are kept on a failover.
+- Text handed to an agent shows `<delegate…>` blocks escaped, as it does other reply blocks.
+
+### Fixed
+
+- A Codex thread taken up with `resumeSessionId` or a fork is no longer billed for its whole history on the first
+  turn, and the sub-agents it started before are no longer counted.
+- ACP sessions can be interrupted with `session_interrupt`: the prompt in flight gets `session/cancel`, and the
+  agent process and its conversation are kept for the next send.
+- An ACP `turnCommand` or command given with arguments (`/workflow nightly-audit`) is looked up by its name.
+- A workflow fan-out node passes `ultracode` on to its agents.
+- Parallel fan-out agents and goal agents in a run each get an even share of what is left of the run's budget,
+  rather than each being capped at all of it.
+
 ## [8.5.0] - 2026-12-07
 
 ### Added

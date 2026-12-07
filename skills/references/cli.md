@@ -114,9 +114,16 @@ plans and talks with you, and a session of its own on that engine, `<name>-execu
 ([sessions.md](./sessions.md#orchestrated-sessions)). On `--agy`, `--orchestrator-roles planner=<model>
 --orchestrator-roles executor=<model>` picks the two models of agy's own Orchestrator.
 
-`--delegation` gives the session's agent clawo's delegation tools, so it can hand work to other engines itself;
-`--delegation '{"engines":["codex","agy"],"maxChildren":2}'` limits where and how many
-([sessions.md](./sessions.md#delegation)).
+`--delegation` lets the session's agent hand work to other agents itself — a task on another engine, through an
+engine command, or as a mode — by the channels its engine has: clawo's delegation tools, `clawo delegate` from its
+shell, or reply blocks; `--delegation '{"engines":["codex","agy"],"maxChildren":2,"modes":["review"]}'` limits
+where, how many and which modes ([sessions.md](./sessions.md#delegation)).
+
+`--mode boost` (or `boost@agy`, or JSON with its options) runs every message of the session as a mode, and
+`--await-background` makes each send wait for the background work its turn leaves running — a Claude workflow, a
+grok research run — and return its report ([sessions.md](./sessions.md#modes),
+[Background work](./sessions.md#background-work)). `mode` is never taken from the defaults file;
+`awaitBackground` can be set there like any other field.
 
 `--fallback-engines codex,agy` lists the engines the session goes on on, in order, when a turn hits a usage
 limit: the session moves there under the same name, with the conversation carried, and the message is sent
@@ -141,16 +148,19 @@ clawo session-send <name> <message> [options]
 clawo session-send <name> --message-file <file> [options]
 ```
 
-| Flag                    | Description                                                                                                                                                                                                                                                                                                                                                                                     |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--message-file <file>` | Read the message from a file (long text, or text starting with `-`)                                                                                                                                                                                                                                                                                                                             |
-| `--effort <level>`      | Override effort for this message                                                                                                                                                                                                                                                                                                                                                                |
-| `--plan`                | Ask for a plan only, for this turn: the engine's plan mode on Claude Code, `codex-app`, Antigravity, Grok, Cursor, OpenCode and an ACP agent that offers one; `plan` in clawo's session extension to an A2A agent that declares it; a plan-only instruction in front of the message everywhere else (Codex, custom engines, an ACP agent with no plan mode, an A2A agent without the extension) |
-| `--image <path>`        | Attach an image (PNG, JPEG, GIF, WebP), repeatable; Claude Code, Codex, `codex-app`, Grok, OpenCode, Cursor and an A2A agent whose card takes their type take images, other engines refuse the message                                                                                                                                                                                          |
-| `-m, --model <model>`   | The model for this message only; an engine that cannot take a model per send refuses the message (use `session_switch_model` there)                                                                                                                                                                                                                                                             |
-| `-s, --stream`          | Print the reply as it is written: the text on stdout as it arrives, each tool call and the executor's text on stderr; with `--json`, one JSON line per event. See below                                                                                                                                                                                                                         |
-| `-t, --timeout <ms>`    | Turn timeout (default 300000)                                                                                                                                                                                                                                                                                                                                                                   |
-| `--json`                | Print the whole result as one line, including `ok`, `output`, `sessionId`, `error`, and `permissionDenials` / `images` when the turn had any                                                                                                                                                                                                                                                    |
+| Flag                          | Description                                                                                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--message-file <file>`       | Read the message from a file (long text, or text starting with `-`)                                                                                                                                                                                                                                                                                                                             |
+| `--effort <level>`            | Override effort for this message                                                                                                                                                                                                                                                                                                                                                                |
+| `--plan`                      | Ask for a plan only, for this turn: the engine's plan mode on Claude Code, `codex-app`, Antigravity, Grok, Cursor, OpenCode and an ACP agent that offers one; `plan` in clawo's session extension to an A2A agent that declares it; a plan-only instruction in front of the message everywhere else (Codex, custom engines, an ACP agent with no plan mode, an A2A agent without the extension) |
+| `--image <path>`              | Attach an image (PNG, JPEG, GIF, WebP), repeatable; Claude Code, Codex, `codex-app`, Grok, OpenCode, Cursor and an A2A agent whose card takes their type take images, other engines refuse the message                                                                                                                                                                                          |
+| `-m, --model <model>`         | The model for this message only; an engine that cannot take a model per send refuses the message (use `session_switch_model` there)                                                                                                                                                                                                                                                             |
+| `-s, --stream`                | Print the reply as it is written: the text on stdout as it arrives, each tool call and the executor's text on stderr; with `--json`, one JSON line per event. See below                                                                                                                                                                                                                         |
+| `-t, --timeout <ms>`          | Turn timeout. When none is given the server's default applies: 300000, or a command's own default when the turn runs a command that starts long work (agy `/boost` 60 minutes, …), or a mode's                                                                                                                                                                                                  |
+| `--mode <verb[@route]\|json>` | Run the message as a mode: `boost`, `teamwork`, `swarm`, `workflow`, `best-of-n`, `deep-research`, `review`, `goal`; `verb@route` picks the route (`boost@agy`, `review@clawo`), or JSON with its options. stderr names the route, the agents and the cost                                                                                                                                      |
+| `--command <command>`         | An engine command for this message only, e.g. `/boost` or `/teamwork`; checked against the session's command list first                                                                                                                                                                                                                                                                         |
+| `--await-background`          | Return once the background work the message's turn leaves running has reported back, with its report                                                                                                                                                                                                                                                                                            |
+| `--json`                      | Print the whole result as one line, including `ok`, `output`, `sessionId`, `error`, and `permissionDenials` / `images` when the turn had any                                                                                                                                                                                                                                                    |
 
 On Codex and a persistent custom engine `--plan` does not change the permission mode. For a session that cannot write, start it with `--sandbox read-only`.
 
@@ -280,6 +290,9 @@ enforced, and the context breakdown, with the engine CLI's version. No engine: e
 from the engine wrappers themselves. Tool: `engine_capabilities`.
 
 The `generates` row says what the engine generates itself and returns as files: `images`, `videos`, or `none`.
+The `modes` row says where each mode runs with route `auto`: `boost native`, `boost → agy` (a child on an engine that
+has it), `review clawo`, with `(not verified)` on a native entry not measured live. The `delegates by` row lists the
+delegation channels of a session on the engine: `mcp`, `shell`, `blocks`.
 
 ### session-aside
 
@@ -304,7 +317,7 @@ turns changed too, where the engine can. On `codex-app`: by turns only, the conv
 ## Run Ledger
 
 ```bash
-clawo runs [-s, --since <window>] [-n, --limit <n>] [--session <name>] [--engine <engine>] [--parent <id>] [--verified | --refuted] [--json]
+clawo runs [-s, --since <window>] [-n, --limit <n>] [--session <name>] [--engine <engine>] [--parent <id>] [--verified | --refuted] [--limited <kind>] [--json]
 clawo runs --by <run|model|engine|workflow> [-s, --since <window>] [--workflow <name>] [--json]
 ```
 
@@ -313,7 +326,9 @@ Show the durable per-turn record kept at `~/.claw-orchestrator/runs/`. Unlike
 owned. `--since` takes `30m` / `24h` / `7d` / `2w` or an ISO timestamp (default
 `24h`); `--limit` caps the rows (default 50); `--parent` filters to one council /
 fanout / autoloop / workflow run; `--verified` / `--refuted` keep only turns whose
-acceptance contract passed / failed. Costs marked with a trailing `~` came from
+acceptance contract passed / failed; `--limited` keeps only turns a limit stopped: `usage` or `rate` (the engine
+refused it and the session moved to its next engine) or `budget` (stopped at a `maxBudgetUsd` while it ran). The
+STATUS column says so. Costs marked with a trailing `~` came from
 estimated token counts. The `VERIFIED` column reads `yes`, `NO`, or `—` ("no
 contract was declared, so nothing checked it"). `--json` prints `{ rows, summary }`.
 
@@ -417,7 +432,7 @@ clawo solve "<task>" [--claude | --codex | … | --acp <preset> | -e <engine[:mo
 | `-c, --check`                                                                | —                  | A command check, repeatable. Split on whitespace and run as argv, never through a shell; anything that needs quoting belongs in `--contract`                                                                  |
 | `--contract`                                                                 | —                  | A contract JSON file ([verification.md](./verification.md)); `--check` entries are appended to it                                                                                                             |
 | `--scouts`                                                                   | the implementer    | Comma-separated triage agents, `engine[:model]` each (`acp:<preset>` for an ACP agent, `a2a:<preset                                                                                                           | url>` for an A2A agent)                                                        |
-| `--reviewers`                                                                | —                  | Comma-separated reviewers of the finished change                                                                                                                                                              |
+| `--reviewers`                                                                | —                  | Comma-separated reviewers of the finished change; an agent written `engine+<mode>` runs its turn as a mode (`codex+review`), `engine+/<command>` through an engine command                                    |
 | `--max-repairs`                                                              | `3`                | Attempts the router allows while the checks are red; `0` keeps only the first attempt                                                                                                                         |
 | `--human-gate`                                                               | off                | Park before anything is written until `clawo workflow approve`                                                                                                                                                |
 | `--forum`                                                                    | off                | A forum the run's agents share while they work: they post findings and `ASK @name` and read each other's; a reviewer named like a scout is `<name>-review` on it ([workflow.md](./workflow.md#the-run-forum)) |
@@ -474,7 +489,9 @@ clawo fanout "Review this repo's poker game for correctness and fairness; cite f
 ```
 
 With `--wait` the command returns when every agent has answered, so started as a background command its exit is the
-completion notice; nothing needs polling. A model is the engine's own id, passed as given; an id the engine does not
+completion notice; nothing needs polling. An agent written `engine[:model]+<mode>` runs its turn as a mode
+(`codex+review`, `agy+boost@native`), and `engine[:model]+/<command>` through an engine command (`agy+/teamwork`);
+`clawo solve --scouts` and `--reviewers` take the same. A model is the engine's own id, passed as given; an id the engine does not
 know fails that agent within seconds with the engine's error.
 
 | Option                                       | Default                        | Notes                                                                                                                                                                                                                 |
@@ -614,6 +631,77 @@ why (an assertion message, an error line — the last few lines when nothing sta
 out), the base and head commits, and the files the run changed (created files
 included).
 
+## `clawo mode`
+
+Runs one task as a mode on any engine — `boost`, `teamwork`, `swarm`, `workflow` (`ultracode`), `best-of-n`,
+`deep-research`, `review` or `goal` — natively where the engine has it, on an engine that has it, or as clawo's
+own version ([sessions.md](./sessions.md#modes)). It starts a session, sends the task as the mode, prints the answer
+on stdout and the route, the agents with their spend, the status, the verdict and the branch on stderr, and stops
+the session.
+
+```bash
+clawo mode boost "Port the parser to Rust" --codex                     # agy's /boost, from a Codex session
+clawo mode review "Review the change on this branch" --claude --level max
+clawo mode best-of-n "Speed up the CSV loader" --engines codex,claude:opus,agy --n 3 -c "npm test" --worktree
+clawo mode deep-research "How do other CLIs stream tool calls?" --route clawo --engines claude,codex
+clawo mode teamwork@agy "Add an export page" --max-budget 20
+```
+
+| Flag                    | Description                                                                                              |
+| ----------------------- | -------------------------------------------------------------------------------------------------------- |
+| `<verb>`                | The mode, or `verb@route` (`boost@agy`)                                                                  |
+| engine shorthand, `-e`  | The session's engine (`--codex`, `-e claude:opus`, `-e acp:grok`; default the configured default engine) |
+| `--route <route>`       | `auto` (default), `native`, `clawo`, `<engine>[:<model>]` or `acp:<preset>`                              |
+| `--engines <list>`      | Engines for clawo's route, `engine[:model]` each, comma-separated; the roles take them in turn           |
+| `--n <n>`               | best-of-n candidates, swarm workers, deep-research sub-questions                                         |
+| `--rounds <n>`          | boost improver rounds, teamwork audit rounds (1-5)                                                       |
+| `--judges <n>`          | review refuters, best-of-n judges, deep-research critics (1-5)                                           |
+| `--level <level>`       | review level: `low`, `medium`, `high`, `xhigh`, `max`                                                    |
+| `-c, --check <command>` | An acceptance check clawo runs itself, e.g. `"npm test"` (repeatable); the result's `verdict`            |
+| `--max-budget <usd>`    | Spend cap for the session and everything the mode starts                                                 |
+| `--worktree`            | Land the work on a branch of its own (`clawo/<runId>`), not the working tree                             |
+| `--timeout-minutes <n>` | The mode's wall-clock budget (default per mode: boost 60, teamwork 240, review 30, …)                    |
+| `-d, --cwd <dir>`       | Project directory                                                                                        |
+| `--json`                | Print the whole result as JSON                                                                           |
+
+Ctrl-C or `SIGTERM` stops the session, and with it what the mode started (a child session, a run), before the CLI
+exits with 130 or 143. A mode that failed exits 1.
+
+## `clawo delegate`
+
+Hands a task to another agent and returns its result: on an engine, through one of an engine's commands, or as a
+mode. Run by a clawo session's agent from its shell, where its engine process has the session's endpoint and token
+(`CLAWO_MEMBER_URL`, `CLAWO_MEMBER_TOKEN`), it acts for that session as its delegation tools do: the agent is a child
+of the session, counted in its tree and under its caps ([sessions.md](./sessions.md#delegation)). Run anywhere else,
+it starts a session of its own on the server, sends the task and stops the session (one given `--name` is kept).
+
+```bash
+clawo delegate codex "Review src/auth.ts for injection bugs"           # a child on Codex
+clawo delegate --mode boost "Harden the retry logic in http.ts"        # the mode's route picks the engine
+clawo delegate agy --command /teamwork "Add the settings page" --name team --wait 30
+clawo delegate wait team
+clawo delegate send team "Now add tests for it"
+clawo delegate list
+clawo delegate stop team
+```
+
+| Command / flag                         | Description                                                                                                                   |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `clawo delegate [<engine>] <task>`     | `codex`, `codex:gpt-5.5`, `claude:opus`, `agy`, `acp:<preset>`; with `--mode` the engine may be left out                      |
+| `--mode <verb[@route]\|json>`          | Run the task as a mode; JSON gives its options                                                                                |
+| `--command <command>`                  | One of the engine's own commands the task goes through, e.g. `/boost`                                                         |
+| `--name <name>`                        | A name for the agent, to address it later                                                                                     |
+| `--wait <seconds>`                     | Inside a session: how long to wait before answering `running` (default 45); the CLI waits in calls of at most 55 seconds each |
+| `--timeout-minutes <n>`                | How long the task may run (default: the command's or the mode's own)                                                          |
+| `clawo delegate wait <name>`           | Inside a session: wait for an agent still on its task                                                                         |
+| `clawo delegate send <name> <message>` | The agent's next task, in the same conversation (`--command` too); outside a session, a send to that session                  |
+| `clawo delegate list`                  | The session's agents and runs (outside a session: the sessions on the server)                                                 |
+| `clawo delegate stop <name>`           | Stop an agent and its conversation, or cancel a run (outside a session: stop that session)                                    |
+
+The reply goes to stdout, the agent's state, spend and the file holding the whole reply to stderr; `--json` prints
+the whole result. A task that failed exits 1. A task still running prints `[<agent>] running (<n>s): clawo delegate
+wait <agent>`.
+
 ## `clawo config`
 
 The defaults a session takes when its caller leaves a field out — from this CLI, the MCP tools, HTTP, or a
@@ -636,7 +724,10 @@ comma list, or JSON. Unknown fields, engines and values are refused. The file is
 every session start by the server on this host, so a change applies to the next session without a restart.
 
 A session's fields come from, in order: what the caller set; for a name restarted from the resume registry, what
-it ran with; `engines.<its engine>`; `defaults`; the server's built-in defaults. A general `defaults.model` goes
+it ran with; `engines.<its engine>`; `defaults`; the server's built-in defaults. `mode` and `swarm` are never
+defaults. The file's top-level `modes` key — per verb, the `route` `auto` takes and the `engines` of clawo's route
+([sessions.md](./sessions.md#defaults)) — is written in the file itself; `clawo config set` takes `defaults.*` and
+`engines.*` keys. A general `defaults.model` goes
 only to an engine that runs that model. A workflow fixes each node's engine when the run starts, so a run keeps
 its engines when the default changes (see [workflow.md](./workflow.md)).
 

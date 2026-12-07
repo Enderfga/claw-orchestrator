@@ -156,7 +156,11 @@ returning); direct TypeScript callers need `await`.
 ### Mixed Engines
 
 Agents can use different engines and models. Each agent also accepts `effort`, `sandboxMode` (forwarded
-to the seat's session; how a mode is applied is engine-specific), and, on Claude, `ultracode`. A Codex or
+to the seat's session; how a mode is applied is engine-specific), on Claude `ultracode`, and `mode` or `command`:
+each of the seat's turns runs as a mode (`"boost"`, `"review@clawo"`) or through an engine command (`"/teamwork"` on
+agy), as `session_send` runs them ([sessions.md](./sessions.md#modes)), with at least that mode's or command's own
+time per turn, past `agentTimeoutMs`. A seat waits for the background work its turn launches, so an `ultracode`
+seat's reply is the workflow's report, not the launch reply, and is judged whole. A Codex or
 `codex-app` seat in a workspace-write sandbox (Codex's default) cannot write git's metadata, so the council
 commits the seat's changes to `council/<agent>` for it after each of its turns, leaving out submodules and any
 repository the seat creates inside its worktree. Grok and Cursor seats in their workspace-write sandboxes commit in
@@ -251,7 +255,10 @@ await manager.councilStart('task', {
 });
 ```
 
-Permission priority: agent-level `permissionMode` > `defaultPermissionMode` > `'bypassPermissions'`
+Permission priority: agent-level `permissionMode` > `defaultPermissionMode` > `'bypassPermissions'`. A council a
+workflow run started for a session (a mode, a delegated job) holds every seat to that session's permission mode,
+sandbox and tool lists: a seat bypasses permissions only where the session does
+([workflow.md](./workflow.md#runs-started-for-a-session)).
 
 ## System Prompt
 

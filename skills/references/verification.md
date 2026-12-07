@@ -29,6 +29,16 @@ which no check is recognised is refused at start rather than dropped.
 
 Concretely: there is no shell string anywhere. A `command` check is argv.
 
+**Contracts an agent writes.** A session's agent can hand clawo a contract of its own: in a workflow it writes
+(`authoredBy: 'agent'`, the `workflow/start` route; [workflow.md](./workflow.md#workflows-an-agent-writes)) or in a
+mode it delegates. Such a contract is the agent's assessment, not the caller's: its checks may hold only `file` and
+`diff_policy` checks — `command`, `metric`, `http` and `screenshot` run on the host, and are refused unless the
+session itself runs commands unsandboxed with permissions bypassed — and a pass of it is **self-assessed**. The run
+ends `unverified`, never `verified`, with `outcomeReason` saying why, `RunRecord.selfAssessed.passed`, and
+`verification.selfAssessed: true` on `workflow_status`; a mode's result reads `verdict: 'self-assessed'`. A contract
+the caller supplies alongside (`delegation.contract`, a `contract` sent with the spec by the caller) decides as any
+other.
+
 ## Check types
 
 | Type          | Fields                                                                                                         | What it does                                                                                                                                    | Passes when                                                                                                              |
@@ -183,8 +193,8 @@ When the agent was sandboxed — Codex and `codex-app` by default (`workspace-wr
 no variable named like a secret in its shell), an explicit `sandboxMode` of `read-only` or
 `workspace-write` on any engine, or a `launcher` — a check with the server's environment would be the
 way out for that code: run outside the sandbox with every key the server holds. So in a run where any
-agent, goal, or fan-out or council agent worked in a sandbox, command and `metric` checks run with a
-**minimal environment**:
+agent, goal, fan-out or council agent, map item or swarm coordinator worked in a sandbox, command and `metric`
+checks run with a **minimal environment**:
 
 - kept: `PATH`, `HOME`, `USER`, `SHELL`, `LANG`, `TERM`, `TMPDIR`, `TZ`, `CI`, CA bundle paths, and the
   toolchains' own variables (`LC_*`, `XDG_*`, `NODE_*`, `npm_config_*`, `PYTHON*`, `PIP_*`, `UV_*`,
@@ -382,7 +392,12 @@ is not a failure and it is not a pass. `clawo runs` prints it as `—` and
 words, because collapsing it into either bucket would let an unchecked run read
 as a checked one. A verdict that expired (see below) also reads `unverified`, and
 so does a run that declared a contract and ended without running it — that run
-ends `failed`.
+ends `failed` — and a run whose only passing contract was an agent's own (above).
+
+**Picking a winner.** A verifier with `candidates` checks each of a fan-out's worktree agents against the contract
+in a worktree of its branch, without fix rounds, ranks those that pass by a `metric` check, breaks a tie with
+read-only judges, lands the winner, and then verifies the landed tree as usual
+([workflow.md](./workflow.md#worktree-agents-and-picking-a-winner)). The pick is on the node's `data.selection`.
 
 ## What the guarantee is, precisely
 
