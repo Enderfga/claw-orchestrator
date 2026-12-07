@@ -53,6 +53,25 @@ describe('normalizeAgentSpec: refusals', () => {
         [{ id: 's', kind: 'subflow', workflow: { name: 'in', nodes: [{ id: 'h', kind: 'human_gate', prompt: '?' }] } }],
         /node 's\/h': human_gate/,
       ],
+      // An agent named inline carries a command to run, or a server variable to send as its token.
+      [
+        [{ id: 'a', kind: 'agent', prompt: 'x', engine: 'acp', acpAgent: { name: 'x', command: '/bin/sh' } }],
+        /nodes\[0\]\.acpAgent as an inline config: not allowed/,
+      ],
+      [
+        [
+          {
+            id: 'f',
+            kind: 'fanout',
+            prompt: 'x',
+            synthesize: true,
+            synthesisEngine: 'a2a',
+            synthesisA2aAgent: { url: 'https://x.example', tokenEnv: 'CLAWO_TOKEN' },
+            agents: [{ name: 'a' }],
+          },
+        ],
+        /synthesisA2aAgent as an inline config: not allowed/,
+      ],
     ];
     for (const [nodes, why] of refusals) {
       expect(() => normalizeAgentSpec(spec(nodes), { cwd: tmp }), String(why)).toThrow(why);
