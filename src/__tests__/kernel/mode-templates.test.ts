@@ -159,6 +159,22 @@ describe('mode templates: the specs', () => {
     }
   });
 
+  it('keeps a role that only reads off an engine that cannot be held to reading in the directory', () => {
+    // grok's read-only sandbox cannot hold a project under the temp directory, where this test's is.
+    const engines = ['grok', 'claude'];
+    const review = reviewWorkflow(input({ engines }));
+    for (const a of agentsOf(review)) expect((a.obj as { engine?: string }).engine, a.where).not.toBe('grok');
+    const boost = boostWorkflow(input({ engines }));
+    expect(node<AgentNode>(boost, 'implement')).toMatchObject({ engine: 'grok' });
+    expect(node<AgentNode>(boost, 'check')).toMatchObject({ engine: 'claude' });
+    expect(node<AgentNode>(boost, 'report')).toMatchObject({ engine: 'claude' });
+    // Elsewhere grok reads as any engine does.
+    const outside = reviewWorkflow(input({ engines, cwd: '/opt/clawo-project' }));
+    expect(agentsOf(outside).some((a) => (a.obj as { engine?: string }).engine === 'grok')).toBe(true);
+    // With no engine that can read here, the role stays where it was put, and its start says why.
+    expect(node<AgentNode>(boostWorkflow(input({ engines: ['grok'] })), 'check')).toMatchObject({ engine: 'grok' });
+  });
+
   it("tells a writing run's agents what the contract checks and that the tests are not theirs to change", () => {
     const checked: AcceptanceContract = {
       checks: [{ id: 'tests', spec: { type: 'command', cmd: 'npm', args: ['test'] }, required: true }],

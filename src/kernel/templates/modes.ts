@@ -36,6 +36,7 @@
  */
 
 import { normalizeFallbackTarget } from '../../failover.js';
+import { grokSandboxRefusal } from '../../grok-cli.js';
 import { MODE_DEFAULT_TIMEOUT_MIN, MODE_LIMITS, type ModeVerb } from '../../modes.js';
 import type { AgentBinding, PermissionMode, SessionConfig } from '../../types.js';
 import {
@@ -234,6 +235,11 @@ function prepare(verb: ModeVerb, input: ModeTemplateInput, opts: { readOnly?: bo
     if (problem) throw new Error(`mode ${verb}: ${problem}`);
   }
   const readOnly = opts.readOnly === true || input.readOnly === true || limitsReadOnly(limits);
+  // A run that only reads takes the engines that can be held to reading in its directory, where any can.
+  if (readOnly) {
+    const readers = engines.filter((e) => readsHere(input.cwd, e));
+    if (readers.length) engines.splice(0, engines.length, ...readers);
+  }
   const n = nBounds(verb);
   const minutes = bounded(input.timeoutMinutes, MODE_LIMITS.timeoutMinutes, MODE_DEFAULT_TIMEOUT_MIN[verb]);
   const budget = input.maxBudgetUsd;
@@ -378,10 +384,39 @@ function taskText(p: Prepared, forMap = false): string {
 
 const NO_CHANGES = 'You only read: change no files.';
 
+/** Engines whose read-only runs in grok's OS sandbox, which cannot hold every directory (`grokSandboxRefusal`). */
+const SANDBOXED_READERS: ReadonlySet<string> = new Set(['grok', 'cursor']);
+
+/**
+ * Whether an agent on `entry` can be held to reading in `cwd`. grok's read-only
+ * sandbox (the grok engine, and the Cursor CLI once it runs the unified Grok
+ * CLI) leaves the temp directory writable and runs only on macOS and Linux, so
+ * a read-only agent there is refused when it starts.
+ */
+function readsHere(cwd: string, entry: string): boolean {
+  const engine = modeEngineBinding(entry).engine ?? '';
+  return !SANDBOXED_READERS.has(engine) || !grokSandboxRefusal('read-only', cwd, engine);
+}
+
+/**
+ * The engine a role that only reads runs on: `entry`, or else the next of the
+ * mode's engines that can be held to reading here, so one engine's limits do not
+ * fail the role. `entry` when none can: its start then says why.
+ */
+function readerEngine(p: Prepared, entry: string): string {
+  if (readsHere(p.cwd, entry)) return entry;
+  const at = Math.max(0, p.engines.indexOf(entry));
+  for (let k = 1; k < p.engines.length; k++) {
+    const e = p.engines[(at + k) % p.engines.length];
+    if (readsHere(p.cwd, e)) return e;
+  }
+  return entry;
+}
+
 function agentNode(
   p: Prepared,
   id: string,
-  engine: string,
+  given: string,
   prompt: string,
   o: {
     readOnly: boolean;
@@ -394,6 +429,7 @@ function agentNode(
     commitTurn?: boolean;
   },
 ): AgentNode {
+  const engine = o.readOnly ? readerEngine(p, given) : given;
   return {
     id,
     kind: 'agent',
@@ -877,7 +913,7 @@ export function bestOfNWorkflow(input: ModeTemplateInput): WorkflowSpec {
     agentTimeoutMs: p.timeoutMs,
     timeoutMs: p.timeoutMs,
   };
-  const judgeEngines = Array.from({ length: p.judges }, (_, j) => engineAt(p, p.n + j));
+  const judgeEngines = Array.from({ length: p.judges }, (_, j) => readerEngine(p, engineAt(p, p.n + j)));
 
   if (!ro) {
     const select: VerifierNode = {
