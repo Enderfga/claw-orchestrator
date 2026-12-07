@@ -11,9 +11,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { PersistentAcpSession } from '../persistent-acp-session.js';
-import { grokReportedRun, grokTurnEnd } from '../grok-acp-extension.js';
-import { grokLaunchesWorkflow } from '../grok-commands.js';
+import { PersistentAcpSession, registerAcpExtension } from '../persistent-acp-session.js';
+import { grokAcpExtension, grokReportedRun, grokRunNamed, grokTurnEnd } from '../grok-acp-extension.js';
+import { grokLaunchesWorkflow, grokStartedRuns } from '../grok-commands.js';
 import { cursorAcpExtension } from '../cursor-acp-extension.js';
 import { getModelPricing } from '../models.js';
 import { resolveAcpAgent, _resetEnginePresetCache } from '../engine-presets.js';
@@ -21,6 +21,9 @@ import { SESSION_EVENT } from '../constants.js';
 import type { SessionConfig, TurnResult } from '../types.js';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/grok-acp-agent.mjs', import.meta.url));
+/** How grok 2.0.13 answers a `/deep-research` launch it started. */
+const DEEP_RESEARCH_STARTED =
+  "Deep research 'deep-research' started in the background. It will cross-check candidate claims and return a concise cited report here. Use /workflow runs to follow progress.";
 const live: PersistentAcpSession[] = [];
 
 async function open(extension: string | null = 'grok') {
@@ -76,7 +79,7 @@ describe('grok ACP route', () => {
     const s = await open();
     const engine = nextEngineTurn(s);
     const r = await turn(s, '/deep-research BACKGROUND');
-    expect(r.text).toBe('echo:/deep-research BACKGROUND');
+    expect(r.text).toBe(`echo:/deep-research BACKGROUND\n${DEEP_RESEARCH_STARTED}`);
     const late = await engine;
     expect(late.text).toBe('workflow report');
     expect(late.event).toMatchObject({ type: 'result', is_error: false, stop_reason: 'end_turn' });
@@ -114,6 +117,74 @@ describe('grok ACP route', () => {
     expect(done).toEqual([]);
   });
 
+  it('counts no run for a launch grok does not start: only its own confirmation counts', async () => {
+    const s = await open();
+    // A workflow nothing lists, and a launch refused outside Agent mode, both end the prompt with end_turn.
+    expect((await turn(s, '/workflow nosuchwf')).text).toContain("Workflow 'nosuchwf' unavailable");
+    expect(s.pendingBackground()).toBe(0);
+    expect((await turn(s, '/deep-research why DENY')).text).toContain('does not run in Ask or Plan mode');
+    expect(s.pendingBackground()).toBe(0);
+    // A model's reply that quotes the wording is no launch either: no command started it.
+    expect(
+      (await turn(s, 'say this\nStarted /nightly in the background. Its result appears here when it finishes.')).text,
+    ).toContain('\nStarted /nightly in the background.');
+    expect(s.pendingBackground()).toBe(0);
+    expect((await turn(s, '/workflow nightly-audit')).text).toContain('Started /nightly-audit in the background.');
+    expect(s.pendingBackground()).toBe(1);
+  });
+
+  it('releases only the run a report names: a run the session did not start reports and changes nothing', async () => {
+    const s = await open();
+    const done: unknown[] = [];
+    s.on(SESSION_EVENT.BACKGROUND_DONE, () => done.push(1));
+    // A run the model started (or one resumed): grok names it, the session never launched it.
+    await turn(s, 'NAME:wf_9');
+    // The launch grok confirms, its run named by grok's workflow_updated.
+    await turn(s, '/deep-research q EVENTS');
+    expect(s.pendingBackground()).toBe(1);
+    let engine = nextEngineTurn(s);
+    await turn(s, 'REPORT:wf_9');
+    expect((await engine).text).toBe('report wf_9');
+    expect(s.pendingBackground()).toBe(1);
+    expect(done).toEqual([]);
+    engine = nextEngineTurn(s);
+    await turn(s, 'REPORT:wf_1');
+    expect((await engine).text).toBe('report wf_1');
+    expect(s.pendingBackground()).toBe(0);
+    expect(done).toEqual([1]);
+  });
+
+  it('stops counting a run that never reports back once its command’s timeout is up', async () => {
+    // The grok extension, with every launch timing out after 150 ms instead of the command's own.
+    const base = grokAcpExtension.background!;
+    registerAcpExtension('grok-short', {
+      ...grokAcpExtension,
+      background: {
+        ...base,
+        launched: (prompt: string, reply: string) =>
+          base.launched(prompt, reply).map((l) => ({ ...l, timeoutMs: 150 })),
+      },
+    });
+    const s = await open('grok-short');
+    const done: unknown[] = [];
+    const logs: string[] = [];
+    s.on(SESSION_EVENT.BACKGROUND_DONE, () => done.push(1));
+    s.on(SESSION_EVENT.LOG, (line: string) => logs.push(line));
+    await turn(s, '/workflow nightly-audit EVENTS');
+    expect(s.pendingBackground()).toBe(1);
+    const deadline = Date.now() + 3_000;
+    while (s.pendingBackground() > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    expect(s.pendingBackground()).toBe(0);
+    expect(done).toEqual([1]);
+    expect(logs.join('\n')).toMatch(/nightly-audit \(wf_1\) did not report back/);
+    // Its report, should it come after all, releases nothing the session started since.
+    await turn(s, '/workflow other EVENTS');
+    const engine = nextEngineTurn(s);
+    await turn(s, 'REPORT:wf_1');
+    await engine;
+    expect(s.pendingBackground()).toBe(1);
+  });
+
   it('counts no run without the extension, which cannot tell a report from any turn', async () => {
     const s = await open(null);
     await turn(s, '/deep-research BACKGROUND');
@@ -143,6 +214,58 @@ describe('grok ACP route', () => {
     expect(grokLaunchesWorkflow('/workflow resume wf_1')).toBe(false);
     expect(grokLaunchesWorkflow('please /deep-research this')).toBe(false);
     expect(grokLaunchesWorkflow('/learn-traces', new Set(['learn-traces']))).toBe(true);
+  });
+
+  it("counts a run only where grok's reply says it started one, for its command's timeout", () => {
+    const MIN = 60_000;
+    // grok 2.0.13's own wording for a start, for each kind of launch.
+    expect(grokStartedRuns('/deep-research why', DEEP_RESEARCH_STARTED)).toEqual([
+      { name: 'deep-research', timeoutMs: 45 * MIN },
+    ]);
+    const started = (name: string) => `Started /${name} in the background. Its result appears here when it finishes.`;
+    expect(grokStartedRuns('/workflow nightly-audit', started('nightly-audit'))).toEqual([
+      { name: 'nightly-audit', timeoutMs: 120 * MIN },
+    ]);
+    expect(grokStartedRuns('/learn-traces', started('learn-traces'))).toEqual([
+      { name: 'learn-traces', timeoutMs: 120 * MIN },
+    ]);
+    expect(grokStartedRuns('/workflow deep-research q', started('deep-research'))).toEqual([
+      { name: 'deep-research', timeoutMs: 45 * MIN },
+    ]);
+    // The stock 1.0.x line answers a workflow launch with the run's name.
+    const native = (name: string) =>
+      `Workflow '${name}' started in the background. Watch it in \`/workflow runs\`; the result lands here when it finishes.`;
+    expect(grokStartedRuns('/workflow nightly-audit', native('nightly-audit-2'))).toEqual([
+      { name: 'nightly-audit-2', timeoutMs: 120 * MIN },
+    ]);
+    expect(grokStartedRuns('/workflow deep-research q', native('deep-research-2'))).toEqual([
+      { name: 'deep-research-2', timeoutMs: 45 * MIN },
+    ]);
+    // Refused, failed, repeated, unconfirmed: no run started.
+    for (const reply of [
+      "Workflow 'nosuchwf' unavailable: unknown workflow: nosuchwf",
+      "Could not start workflow 'big': its arguments are over the limit",
+      '/deep-research starts a workflow, which does not run in Ask or Plan mode. Switch to Agent mode to start it.',
+      '/nightly-audit was already started for this prompt.',
+      "Grok's background service did not confirm the start of /nightly-audit in time. Its result appears here if the run started.",
+      `see: ${started('nightly-audit')}`,
+    ]) {
+      expect(grokStartedRuns('/workflow nightly-audit', reply)).toEqual([]);
+    }
+    // No command, no launch, whatever the reply quotes.
+    expect(grokStartedRuns('what does grok say?', started('nightly-audit'))).toEqual([]);
+  });
+
+  it("reads the run a workflow_updated notification names, and no other notification's", () => {
+    const update = (u: Record<string, unknown>) => grokRunNamed({ sessionId: 's', update: u });
+    expect(update({ sessionUpdate: 'workflow_updated', run_id: 'wf_7', objective: 'x' })).toEqual({
+      sessionId: 's',
+      runId: 'wf_7',
+    });
+    expect(update({ sessionUpdate: 'workflow_updated' })).toBeUndefined();
+    expect(update({ sessionUpdate: 'turn_completed', run_id: 'wf_7' })).toBeUndefined();
+    expect(grokRunNamed(undefined)).toBeUndefined();
+    expect(grokAcpExtension.background?.named?.['_x.ai/session_notification']).toBe(grokRunNamed);
   });
 
   it('reports a refused engine turn as failed, with grok’s reason', async () => {

@@ -374,7 +374,10 @@ describe("grok's ACP route", () => {
       awaitBackground: true,
     });
     const r = await mgr.sendMessage('g', '/deep-research BACKGROUND');
-    expect(r.output).toBe('echo:/deep-research BACKGROUND\n\nworkflow report');
+    expect(r.output).toBe(
+      "echo:/deep-research BACKGROUND\nDeep research 'deep-research' started in the background. It will cross-check " +
+        'candidate claims and return a concise cited report here. Use /workflow runs to follow progress.\n\nworkflow report',
+    );
     expect(r.error).toBeUndefined();
     // The launch turn (0.01) and the report (0.05), from grok's own turn reports.
     expect(r.usage?.costUsd).toBeCloseTo(0.06, 6);

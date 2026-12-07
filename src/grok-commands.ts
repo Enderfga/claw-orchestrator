@@ -301,6 +301,42 @@ export function grokLaunchesWorkflow(message: string, workflows: ReadonlySet<str
   );
 }
 
+/** A workflow run grok said it started: its name, and how long it may run before it reports back. */
+export interface GrokStartedRun {
+  name: string;
+  timeoutMs: number;
+}
+
+/**
+ * How grok confirms the start of a run, on a line of its own, read from its
+ * binaries and bundled docs: on 2.0.13 a launch `Started /<name> in the
+ * background. …`; on the stock 1.0.x line `Workflow '<name>' started in the
+ * background. …`; on both a deep research run `Deep research '<name>' started in
+ * the background. …`. A launch it refuses or cannot start answers otherwise
+ * (`Workflow '<name>' unavailable: …`, `Could not start workflow '<name>' …`,
+ * `… does not run in Ask or Plan mode …`), as do a repeat (`… was already started
+ * for this prompt.`) and a start its service did not confirm in time.
+ */
+const RUN_STARTED =
+  /^(?:Started \/(\S+) in the background\.|(Deep research|Workflow) '([^'\n]+)' started in the background\.)/gm;
+
+/**
+ * The runs grok says `prompt` started, read from its reply, each with the
+ * timeout of the command that launched it (`defaultTimeoutMs`): a deep research
+ * run's, else a workflow's. Only a command starts one, so a reply to anything
+ * else starts none, whatever text it quotes.
+ */
+export function grokStartedRuns(prompt: string, reply: string): GrokStartedRun[] {
+  if (!parseGrokCommand(prompt)) return [];
+  return [...reply.matchAll(RUN_STARTED)].map((m) => {
+    const name = m[1] ?? m[3];
+    // A second run of a name is `<name>-2`, `<name>-3`, … (1.0.x names the run).
+    const deepResearch = m[2] === 'Deep research' || /^deep-research(?:-\d+)?$/.test(name);
+    const command = grokShellCommand(deepResearch ? 'deep-research' : 'workflow');
+    return { name, timeoutMs: command?.defaultTimeoutMs ?? 120 * MIN };
+  });
+}
+
 /** Where a background command goes instead of a one-shot session. */
 const ACP_ROUTE = "grok's long-lived ACP route (engine 'acp', acpAgent 'grok')";
 
