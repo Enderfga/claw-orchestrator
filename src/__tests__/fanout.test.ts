@@ -214,6 +214,34 @@ describe('Fanout', () => {
     expect(session.synthesis).toBeUndefined();
     expect(session.synthesisError).toContain('boom:synthesis');
   });
+
+  it('waits for the background work an agent’s turn launches: its output is what that work reported', async () => {
+    // A session manager whose turn leaves an ultracode workflow running: the send returns the launch
+    // reply alone unless the session waits for background work, and stopping the session ends the work.
+    const awaits = new Map<string, boolean>();
+    const manager = {
+      startSession: vi.fn(async (config: { name?: string; awaitBackground?: boolean }) => {
+        awaits.set(config.name!, config.awaitBackground === true);
+        return { name: config.name } as never;
+      }),
+      sendMessage: vi.fn(async (name: string) => {
+        const launch = 'Workflow launched in the background.';
+        return { output: awaits.get(name) ? `${launch}\n\nthe workflow's answer for ${name}` : launch } as never;
+      }),
+      stopSession: vi.fn(async () => {}),
+    };
+    const fan = new Fanout(
+      baseConfig([{ name: 'a', engine: 'claude', ultracode: true }, { name: 'b' }], { synthesize: true }),
+      manager,
+    );
+    const session = await fan.run();
+    const a = session.results.find((r) => r.agent === 'a')!;
+    expect(a.ok).toBe(true);
+    expect(a.output).toContain("the workflow's answer");
+    // The synthesis session is stopped after its send just the same.
+    expect(session.synthesis).toContain("the workflow's answer");
+    expect([...awaits.values()]).toEqual([true, true, true]);
+  });
 });
 
 // ─── Success predicate (6.0.0) ──────────────────────────────────────────────

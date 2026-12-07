@@ -308,6 +308,10 @@ export class Fanout {
         ...(spec.acpAgent === undefined ? {} : { acpAgent: spec.acpAgent }),
         ...(spec.fallbackEngines?.length ? { fallbackEngines: spec.fallbackEngines } : {}),
         ...(spec.ultracode ? { ultracode: true } : {}),
+        // The agent's output is what background work its turn launches reports (an ultracode workflow,
+        // a background sub-agent, a grok run), not the launch reply: its session is stopped after the
+        // send, which would end that work.
+        awaitBackground: true,
         ...(spec.jsonSchema !== undefined ? { jsonSchema: spec.jsonSchema } : {}),
         ...(this.config.workspaceLock ? { workspaceLock: this.config.workspaceLock } : {}),
         // A writable agent waits at most for the turns of the agents ahead of it in its workspace.
@@ -451,6 +455,8 @@ export class Fanout {
         ...(this.config.synthesisA2aAgent === undefined ? {} : { a2aAgent: this.config.synthesisA2aAgent }),
         permissionMode: 'plan',
         ...(engine === 'acp' || engine === 'a2a' ? {} : { sandboxMode: 'read-only' as const }),
+        // Stopped after its send too: background work its turn launches reports before it is.
+        awaitBackground: true,
         maxTurns: this.config.maxTurnsPerAgent ?? DEFAULT_MAX_TURNS,
         maxBudgetUsd: this.config.maxBudgetUsd,
         ...this._owner(),

@@ -97,6 +97,20 @@ export interface AcpPlanReport {
   text?: string;
 }
 
+/** A run in the background that a prompt started, as the agent's reply says. */
+export interface AcpBackgroundLaunch {
+  /** Its name in the reply, for the log. */
+  name: string;
+  /** How long it counts without reporting back: the timeout of the command that launched it. */
+  timeoutMs: number;
+}
+
+/** A run the agent named while it goes on: the agent session it belongs to, and its id. */
+export interface AcpRunNamed {
+  sessionId: string;
+  runId: string;
+}
+
 /** What the client reads from one agent's protocol extensions. */
 export interface AcpExtension {
   /** Extension notifications to listen to, each with a reader that returns the turn end it reports, if any. */
@@ -125,13 +139,16 @@ export interface AcpExtension {
   /**
    * Runs a prompt leaves going in the background, each reporting back later as a
    * turn the agent starts itself (grok's `/deep-research` and `/workflow` runs):
-   * `launches` says whether a prompt that ended well launched one, and `reports`
-   * names the run a turn's end reports, if any. They count as the session's
-   * `pendingBackground` until then.
+   * `launched` reads the runs the agent's reply says the prompt started, `reports`
+   * names the run a turn's end reports, if any, and `named` lists the extension
+   * notifications that name a run by its id while it goes on, each with its
+   * reader. A run the session started counts as its `pendingBackground` until it
+   * reports back, the agent process ends, or its `timeoutMs` is up.
    */
   background?: {
-    launches(prompt: string): boolean;
+    launched(prompt: string, reply: string): AcpBackgroundLaunch[];
     reports(end: AcpTurnEnd): string | undefined;
+    named?: Record<string, (params: unknown) => AcpRunNamed | undefined>;
   };
   /** The modes the agent runs itself (`src/modes.ts`), as the session's `nativeModes`. */
   nativeModes?: NativeModes;
@@ -261,10 +278,20 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private turnRestore?: AcpTurnSettings['restore'];
   /** Text that arrived while no prompt was in flight: a turn the agent started itself. */
   private engineText = '';
-  /** Runs the session's prompts launched in the background that have not reported back (`AcpExtension.background`). */
-  private runsOpen = 0;
-  /** Runs that reported back, by the agent's name for them: a run reports once. */
+  /**
+   * Runs the session's prompts started in the background that have not reported
+   * back (`AcpExtension.background`), oldest first: each with the agent's id for
+   * it once the agent has named it, and the time it stops counting.
+   */
+  private runs: Array<{ name: string; id?: string; until: number }> = [];
+  /** Runs the agent named that are not the session's to count (another's, or one whose time was up). */
+  private runsElsewhere = new Set<string>();
+  /** Runs first named while the prompt in flight ran: the ones its reply may say it started. */
+  private turnRuns: string[] = [];
+  /** Runs that reported back, by the agent's id for them: a run reports once. */
   private runsReported = new Set<string>();
+  /** Fires when the first of `runs` is out of time. */
+  private runsTimer?: NodeJS.Timeout;
   private readonly extension?: AcpExtension;
   /** Removes what the extension made for the process, once it has exited. */
   private disposeEnvironment?: () => void;
@@ -457,11 +484,17 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       .client({ name: 'claw-orchestrator' })
       .onRequest(acp.methods.client.session.requestPermission, (ctx) => this._answerPermission(ctx.params))
       .onNotification(acp.methods.client.session.update, (ctx) => this._onUpdate(ctx.params));
-    for (const [method, read] of Object.entries(this.extension?.turnEnds ?? {})) {
+    // A notification may end a turn, name a background run, or both: one handler per method reads each.
+    const turnEnds = this.extension?.turnEnds ?? {};
+    const runsNamed = this.extension?.background?.named ?? {};
+    for (const method of new Set([...Object.keys(turnEnds), ...Object.keys(runsNamed)])) {
       client.onNotification(
         method,
         (params: unknown) => params,
-        (ctx) => this._onTurnEnd(read(ctx.params)),
+        (ctx) => {
+          this._onRunNamed(runsNamed[method]?.(ctx.params));
+          this._onTurnEnd(turnEnds[method]?.(ctx.params));
+        },
       );
     }
     for (const [method, read] of Object.entries(this.extension?.plans ?? {})) {
@@ -724,8 +757,11 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       // An agent whose extension reports each turn's usage, instead of the standard totals.
       if (!response.usage && this.turnUsage) this._addTurnUsage(this.turnUsage);
       const ok = response.stopReason === 'end_turn';
-      // Counted before the turn is out, so whoever the reply reaches finds the run pending.
-      if (ok && this.extension?.background?.launches(text)) this.runsOpen++;
+      // Counted before the turn is out, so whoever the reply reaches finds the run pending: each run the
+      // agent's reply says the prompt started, with the run the agent named meanwhile, in order.
+      for (const launch of this.extension?.background?.launched(text, this.turnText) ?? []) {
+        this._runStarted(launch, this.turnRuns.shift());
+      }
       this._stats.turns++;
       if (ok) this._stats.turnsSucceeded++;
       this._stats.lastActivity = new Date().toISOString();
@@ -763,6 +799,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     } finally {
       clearTimeout(timer);
       this.promptPending = false;
+      // Runs named during the prompt that its reply did not say it started.
+      for (const id of this.turnRuns.splice(0)) this._placeRun(id);
       this.turnFail = null;
       this.turnLive = undefined;
       this.removeListener(SESSION_EVENT.TEXT, onText);
@@ -1113,25 +1151,111 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     if (run) this._runReported(run);
   }
 
-  /** Background runs the session's prompts launched that have not reported back. */
+  /** Background runs the session's prompts started that have not reported back, while they count. */
   pendingBackground(): number {
-    return this.runsOpen;
+    const now = Date.now();
+    return this.runs.filter((r) => r.until > now).length;
   }
 
-  /** A run reported back. One the session did not see launch (the agent's own) changes nothing. */
-  private _runReported(run: string): void {
-    if (this.runsReported.has(run)) return;
-    this.runsReported.add(run);
-    if (this.runsOpen === 0) return;
-    this.runsOpen--;
-    if (this.runsOpen === 0) this.emit(SESSION_EVENT.BACKGROUND_DONE);
+  /** A prompt started a run, which the agent may have named already (`id`); one that has reported is over. */
+  private _runStarted(launch: AcpBackgroundLaunch, id: string | undefined): void {
+    if (id && this.runsReported.has(id)) return;
+    this.runs.push({ name: launch.name, ...(id ? { id } : {}), until: Date.now() + launch.timeoutMs });
+    this._armRunsTimer();
+  }
+
+  /** The agent named a run of this session. One first named while a prompt runs waits for its reply. */
+  private _onRunNamed(named: AcpRunNamed | undefined): void {
+    if (!named || named.sessionId !== this.acpSessionId) return;
+    const id = named.runId;
+    const known =
+      this.runsReported.has(id) ||
+      this.runsElsewhere.has(id) ||
+      this.turnRuns.includes(id) ||
+      this.runs.some((r) => r.id === id);
+    if (known) return;
+    if (this.promptPending) this.turnRuns.push(id);
+    else this._placeRun(id);
+  }
+
+  /**
+   * A run first named outside the reply of the prompt that started it: the
+   * oldest of the session's runs the agent has not named yet, or else one that is
+   * not the session's to count. An agent names its runs as they start, so a run
+   * of the session's is unnamed only until its first update arrives.
+   */
+  private _placeRun(id: string): void {
+    if (this.runsReported.has(id)) return;
+    const unnamed = this.runs.find((r) => r.id === undefined);
+    if (unnamed) unnamed.id = id;
+    else this.runsElsewhere.add(id);
+  }
+
+  /**
+   * A run reported back. Only a run the session started stops counting: one
+   * the agent named as another's (the model's own, a resumed one) changes
+   * nothing. A run the agent never named reports for the oldest unnamed run of
+   * the session's, as an agent that names no runs leaves them all (grok 1.0.92).
+   */
+  private _runReported(id: string): void {
+    if (this.runsReported.has(id)) return;
+    this.runsReported.add(id);
+    let i = this.runs.findIndex((r) => r.id === id);
+    if (i < 0 && !this.runsElsewhere.has(id) && !this.turnRuns.includes(id)) {
+      i = this.runs.findIndex((r) => r.id === undefined);
+    }
+    if (i < 0) return;
+    this.runs.splice(i, 1);
+    if (this.runs.length) this._armRunsTimer();
+    else this._runsSettled();
+  }
+
+  /**
+   * Runs out of time stop counting, so a run the agent never reports (one
+   * stopped, which ends with no result, or a launch miscounted) does not keep
+   * the session busy and its workspace held for good. A report of one the agent
+   * named, should it come after all, changes nothing.
+   */
+  private _expireRuns(): void {
+    const now = Date.now();
+    const expired = this.runs.filter((r) => r.until <= now);
+    this.runs = this.runs.filter((r) => r.until > now);
+    for (const r of expired) {
+      if (r.id) this.runsElsewhere.add(r.id);
+      this.emit(
+        SESSION_EVENT.LOG,
+        `[acp:${this.agent.name}] background run ${r.name}${r.id ? ` (${r.id})` : ''} did not report back in time; ` +
+          'it no longer keeps the session busy',
+      );
+    }
+    if (this.runs.length) this._armRunsTimer();
+    else if (expired.length) this._runsSettled();
+  }
+
+  /** Wake when the first of the session's runs is out of time. */
+  private _armRunsTimer(): void {
+    clearTimeout(this.runsTimer);
+    this.runsTimer = undefined;
+    if (!this.runs.length) return;
+    const first = Math.min(...this.runs.map((r) => r.until));
+    // setTimeout takes at most 2^31 - 1 ms; a later deadline is checked again then.
+    this.runsTimer = setTimeout(() => this._expireRuns(), Math.min(Math.max(0, first - Date.now()), 2 ** 31 - 1));
+    this.runsTimer.unref?.();
+  }
+
+  /** None of the session's runs counts any more. */
+  private _runsSettled(): void {
+    clearTimeout(this.runsTimer);
+    this.runsTimer = undefined;
+    this.emit(SESSION_EVENT.BACKGROUND_DONE);
   }
 
   /** The agent process ended, and the runs in it with it. */
   private _endRuns(): void {
-    if (this.runsOpen === 0) return;
-    this.runsOpen = 0;
-    this.emit(SESSION_EVENT.BACKGROUND_DONE);
+    this.turnRuns = [];
+    if (this.runs.length === 0) return;
+    this.runs = [];
+    this._runsSettled();
   }
 
   /** One turn's usage, added to the session's: an extension reports turns, not totals. */

@@ -19,12 +19,17 @@
  * Cursor CLI has switched to it, sends the same `turn_completed` with each
  * model's usage (`modelUsage`) and no `costUsdTicks`; the `cursor` preset reads it
  * too.
+ *
+ * A launch's reply says whether grok started a run (`grokStartedRuns`) but not its
+ * id; grok names a run's id (`wf_…`) in the `workflow_updated` session updates it
+ * sends while the run goes on (2.0.13, read from the binary, not measured), and
+ * again in the prompt id of the turn that reports it.
  */
 
 import { grokGeneratedMedia, grokRegistryCost } from './grok-cli.js';
-import { grokLaunchesWorkflow } from './grok-commands.js';
+import { grokStartedRuns } from './grok-commands.js';
 import type { NativeModes } from './modes.js';
-import { registerAcpExtension, type AcpTurnEnd } from './persistent-acp-session.js';
+import { registerAcpExtension, type AcpExtension, type AcpTurnEnd } from './persistent-acp-session.js';
 
 /**
  * The modes grok's ACP route runs itself: `/deep-research <query>` and
@@ -111,15 +116,34 @@ export function grokReportedRun(end: AcpTurnEnd): string | undefined {
   return m ? m[1] : undefined;
 }
 
-// grok 1.0.92 declares `mcpCapabilities.sse`, but connects to an SSE server as it
-// does to a streamable-HTTP one (it POSTs to the URL, never opens the event stream)
-// and leaves it `unavailable` in `_x.ai/mcp/list`: it takes HTTP servers only.
-registerAcpExtension('grok', {
+/**
+ * The run a `workflow_updated` session update is about, by grok's id for it
+ * (`run_id`), and the session it belongs to. Undefined for any other notification.
+ */
+export function grokRunNamed(params: unknown): { sessionId: string; runId: string } | undefined {
+  const p = params as { sessionId?: unknown; update?: { sessionUpdate?: unknown; run_id?: unknown } } | undefined;
+  const runId = p?.update?.run_id;
+  if (p?.update?.sessionUpdate !== 'workflow_updated' || typeof p.sessionId !== 'string') return undefined;
+  return typeof runId === 'string' && runId ? { sessionId: p.sessionId, runId } : undefined;
+}
+
+/** The `grok` preset's extension. */
+export const grokAcpExtension: AcpExtension = {
   turnEnds: { '_x.ai/session_notification': grokTurnEnd },
   // grok's image and video tools report the file they saved (`{ type: 'ImageGen', path }`).
   media: (rawOutput, prompt) => grokGeneratedMedia(rawOutput, prompt),
+  // grok 1.0.92 declares `mcpCapabilities.sse`, but connects to an SSE server as it
+  // does to a streamable-HTTP one (it POSTs to the URL, never opens the event stream)
+  // and leaves it `unavailable` in `_x.ai/mcp/list`: it takes HTTP servers only.
   mcpCapabilities: { http: true },
-  // A `/deep-research` or `/workflow` run goes on after its launch reply, and reports back as a turn grok starts.
-  background: { launches: (prompt) => grokLaunchesWorkflow(prompt), reports: grokReportedRun },
+  // A `/deep-research` or `/workflow` run goes on after the reply that says grok started it, and reports
+  // back as a turn grok starts.
+  background: {
+    launched: grokStartedRuns,
+    reports: grokReportedRun,
+    named: { '_x.ai/session_notification': grokRunNamed },
+  },
   nativeModes: GROK_ACP_NATIVE_MODES,
-});
+};
+
+registerAcpExtension('grok', grokAcpExtension);
