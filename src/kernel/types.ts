@@ -593,6 +593,9 @@ export interface SwarmNode extends NodeBase {
   coordinator: AgentBinding & {
     permissionMode?: string;
     sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+    /** Tools the coordinator runs without asking, and tools it and its workers may not use. Engines `claude` and `grok`. */
+    allowedTools?: string[];
+    disallowedTools?: string[];
     appendSystemPrompt?: string;
   };
   swarm: SwarmSpec;

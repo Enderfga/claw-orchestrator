@@ -59,6 +59,11 @@ export interface AgentSpecParent {
    * give it nothing it could not do itself. Otherwise they are refused.
    */
   runsCommands?: boolean;
+  /**
+   * The modes the session's agent may run (`delegation.modes`); every mode, when
+   * absent. A member's `mode` in the workflow is held to them as a delegate's is.
+   */
+  modes?: readonly string[];
 }
 
 /** The most nodes an agent's workflow has by default, subflows' included. */
