@@ -202,13 +202,22 @@ export function modeVerbOf(name: string): ModeVerb | undefined {
   return MODE_ALIASES[n];
 }
 
-const clamp = (v: number | undefined, b: { min: number; max: number }): number | undefined =>
-  typeof v === 'number' && Number.isFinite(v) ? Math.min(b.max, Math.max(b.min, Math.round(v))) : undefined;
+/**
+ * A numeric option clamped to its bounds: a number, or a string that is one (a mode given as JSON by
+ * an agent). Absent stays absent; anything else is refused rather than carried on unchecked.
+ */
+function clamp(key: string, v: unknown, b: { min: number; max: number }): number | undefined {
+  if (v === undefined || v === null) return undefined;
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v.trim()) : NaN;
+  if (!Number.isFinite(n)) throw new Error(`${key} must be a number, not ${String(JSON.stringify(v)).slice(0, 80)}`);
+  return Math.min(b.max, Math.max(b.min, Math.round(n)));
+}
 
 /**
  * A mode spec in its full form: the verb canonical, `'verb@route'` split, the
- * numbers clamped, a review's level read. Throws on an unknown verb, and on a
- * review level other than `REVIEW_LEVELS` (`ultra` among them).
+ * numbers clamped, a review's level read. Throws on an unknown verb, on a
+ * review level other than `REVIEW_LEVELS` (`ultra` among them), on a number
+ * that is none, and on `engines` that is not a list.
  */
 export function parseModeSpec(spec: ModeSpec): ModeOptions {
   let opts: ModeOptions;
@@ -234,16 +243,25 @@ export function parseModeSpec(spec: ModeSpec): ModeOptions {
     }
     opts = { ...opts, level };
   }
-  const n = clamp(opts.n, MODE_LIMITS.n);
-  const rounds = clamp(opts.rounds, MODE_LIMITS.rounds);
-  const judges = clamp(opts.judges, MODE_LIMITS.judges);
-  const timeoutMinutes = clamp(opts.timeoutMinutes, MODE_LIMITS.timeoutMinutes);
-  return {
-    ...opts,
-    ...(n !== undefined ? { n } : {}),
-    ...(rounds !== undefined ? { rounds } : {}),
-    ...(judges !== undefined ? { judges } : {}),
-    ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
-    ...(opts.engines ? { engines: opts.engines.filter((e) => typeof e === 'string' && e.trim()) } : {}),
-  };
+  const n = clamp('n', opts.n, MODE_LIMITS.n);
+  const rounds = clamp('rounds', opts.rounds, MODE_LIMITS.rounds);
+  const judges = clamp('judges', opts.judges, MODE_LIMITS.judges);
+  const timeoutMinutes = clamp('timeoutMinutes', opts.timeoutMinutes, MODE_LIMITS.timeoutMinutes);
+  const engines: unknown = opts.engines;
+  if (engines !== undefined && engines !== null && !Array.isArray(engines)) {
+    throw new Error("engines must be a list of engines: 'engine[:model]' or 'acp:<preset>'");
+  }
+  const out: ModeOptions = { ...opts };
+  for (const [key, value] of [
+    ['n', n],
+    ['rounds', rounds],
+    ['judges', judges],
+    ['timeoutMinutes', timeoutMinutes],
+  ] as const) {
+    if (value === undefined) delete out[key];
+    else out[key] = value;
+  }
+  if (Array.isArray(engines)) out.engines = engines.filter((e): e is string => typeof e === 'string' && !!e.trim());
+  else delete out.engines;
+  return out;
 }

@@ -16,7 +16,13 @@ import * as os from 'node:os';
 import { modeDefaults } from './clawo-config.js';
 import { quotaEngines } from './engine-quota.js';
 import { mcpTransports } from './mcp-servers.js';
-import { resolveModeRoute, SOURCE_NATIVE_MODES, sourceKey } from './mode-resolver.js';
+import {
+  modeRouteContext,
+  resolveModeRoute,
+  SOURCE_NATIVE_MODES,
+  sourceKey,
+  withUltracodeChild,
+} from './mode-resolver.js';
 import { MODE_VERBS, type ModeVerb, type NativeModes } from './modes.js';
 import { delegateTarget, delegationChannels, type DelegationChannel } from './delegation.js';
 import { PersistentClaudeSession } from './persistent-session.js';
@@ -136,30 +142,35 @@ export interface ModeCapability {
 
 /**
  * The route `auto` takes for each verb on an engine with these native modes:
- * the resolver's decision without a quota reading. A verb the resolver refuses
- * (a route in the defaults file that cannot be taken, or no route at all: a
- * workflow with no engine to run it by name, a swarm in a session that only
- * reads) is left out.
+ * the resolver's decision without a quota reading, as a send takes it. A verb
+ * the resolver refuses (a route in the defaults file that cannot be taken, or no
+ * route at all: a workflow with no engine to run it by name, a swarm in a
+ * session that only reads) is left out. For a live session, `deniesTools` and
+ * `ultracode` are its own: a session that denies tools calls no engine that
+ * cannot hold it to that, and Claude Code's workflows run in a child with
+ * `ultracode` when the session runs without it.
  */
 export function autoModeRoutes(
   target: string,
   nativeModes: NativeModes | undefined,
-  opts: { readOnly?: boolean; allowedEngines?: string[] } = {},
+  opts: { readOnly?: boolean; allowedEngines?: string[]; deniesTools?: boolean; ultracode?: boolean } = {},
 ): Partial<Record<ModeVerb, ModeCapability>> {
   const out: Partial<Record<ModeVerb, ModeCapability>> = {};
-  const defaults = modeDefaults();
+  const ctx = modeRouteContext(
+    {
+      target,
+      nativeModes,
+      readOnly: opts.readOnly === true,
+      ...(opts.allowedEngines ? { allowedEngines: opts.allowedEngines } : {}),
+      ...(opts.deniesTools ? { deniesTools: true } : {}),
+    },
+    modeDefaults(),
+  );
   for (const verb of MODE_VERBS) {
     try {
-      const d = resolveModeRoute(
-        { verb },
-        {
-          engine: target,
-          nativeModes,
-          readOnly: opts.readOnly === true,
-          ...(opts.allowedEngines ? { allowedEngines: opts.allowedEngines } : {}),
-          defaults,
-        },
-      );
+      const resolved = resolveModeRoute({ verb }, ctx);
+      // An engine described without a session has no ultracode setting to go by.
+      const d = opts.ultracode === undefined ? resolved : withUltracodeChild(resolved, opts.ultracode);
       const entry =
         d.kind === 'native'
           ? nativeModes?.[verb]
@@ -186,9 +197,10 @@ export interface DescribeContext {
   variant?: string;
   /**
    * What a live session's modes are resolved for: its engine as a route names it
-   * (`acp:<preset>`), whether it only reads, the engines it may hand work to.
+   * (`acp:<preset>`), whether it only reads, the engines it may hand work to,
+   * whether it denies tools, and whether it runs Claude Code's workflows (`ultracode`).
    */
-  modes?: { target: string; readOnly?: boolean; allowedEngines?: string[] };
+  modes?: { target: string; readOnly?: boolean; allowedEngines?: string[]; deniesTools?: boolean; ultracode?: boolean };
   /** A live session's delegation channels, as the session manager reads them from its config. */
   delegationChannels?: DelegationChannel[];
 }
@@ -246,6 +258,8 @@ export function describeCapabilities(session: ISession, ctx: DescribeContext): E
     modes: autoModeRoutes(ctx.modes?.target ?? engine, session.nativeModes, {
       readOnly: ctx.modes?.readOnly,
       ...(ctx.modes?.allowedEngines ? { allowedEngines: ctx.modes.allowedEngines } : {}),
+      ...(ctx.modes?.deniesTools ? { deniesTools: true } : {}),
+      ...(ctx.modes?.ultracode !== undefined ? { ultracode: ctx.modes.ultracode } : {}),
     }),
     delegationChannels: ctx.delegationChannels ?? delegationChannels(engine, { engine }, false),
   };

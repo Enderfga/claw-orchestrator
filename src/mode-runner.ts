@@ -27,6 +27,7 @@ import * as path from 'node:path';
 import { defaultEngine } from './clawo-config.js';
 import { delegateTarget, engineAllowed } from './delegation.js';
 import type { FallbackTarget } from './failover.js';
+import { normalizeAgentSpec, type AgentSpecParent } from './kernel/agent-spec.js';
 import { exec } from './kernel/exec.js';
 import {
   heldPermissions,
@@ -37,12 +38,21 @@ import {
   WORKSPACE_SANDBOX_ENGINES,
   type PermissionLimits,
 } from './kernel/limits.js';
+import { DEFAULT_GOAL_JUDGE_ENGINES } from './kernel/nodes/goal.js';
 import { goalWorkflow } from './kernel/templates/index.js';
 import { MODE_TEMPLATES, modeTemplateDefaults, type ModeTemplateInput } from './kernel/templates/modes.js';
 import { GOAL_ENGINES, type NodeSpec, type RunRecord, type SwarmNode, type WorkflowSpec } from './kernel/types.js';
-import { clawoRefusal, resolveModeRoute, type ModeDefaults } from './mode-resolver.js';
+import {
+  clawoRefusal,
+  modeRouteContext,
+  resolveModeRoute,
+  withUltracodeChild,
+  type ModeDefaults,
+  type ModeSessionFacts,
+} from './mode-resolver.js';
 import {
   MODE_DEFAULT_TIMEOUT_MIN,
+  MODE_LIMITS,
   modeLandsOnBranch,
   parseModeSpec,
   type ModeMember,
@@ -161,6 +171,23 @@ export interface ModeSessionView {
   budgetLeftUsd?: number;
   /** How far the session's agent may go; the agents a mode starts go no further. */
   limits?: SessionLimits;
+  /** Pieces of background work the session's turns left running, not reported back yet. */
+  pendingBackground?: number;
+  /**
+   * When the session works for a run whose workflow an agent wrote (`authoredBy: 'agent'`), the
+   * session that workflow is held to, as `normalizeAgentSpec` takes it: a mode the session runs is
+   * that agent's too, so its contract counts only as self-assessed and its run is held the same way.
+   */
+  agentParent?: AgentSpecParent;
+}
+
+/** The agent whose work a contract's checks judge: what decides the environment they run with. */
+export interface ModeCheckAgent {
+  /** The session that did the work, named in the evidence. */
+  name: string;
+  engine: string;
+  sandboxMode?: SessionConfig['sandboxMode'];
+  launcher?: string[];
 }
 
 /** What agy's agents of a turn spent (`member_usage` on its result). */
@@ -230,8 +257,18 @@ export interface ModeHost {
   nodeOutput(runId: string, nodeId: string): string | undefined;
   /** The run's agents and their spend, from the run ledger's rows for it since `since`. */
   runMembers(runId: string, since: number): ModeMember[];
-  /** Run a contract's checks on `cwd`. */
-  verify(cwd: string, contract: AcceptanceContract, baseSha: string | undefined): Promise<{ passed: boolean }>;
+  /** How a live session's agent runs (engine, sandbox, launcher); undefined when it is gone. */
+  checkAgent(name: string): ModeCheckAgent | undefined;
+  /**
+   * Run a contract's checks on `cwd`: with a minimal environment when `agent`, which did the work,
+   * ran sandboxed, as a run's checks are (`chooseCheckEnv`); the contract's `checkEnv` wins.
+   */
+  verify(
+    cwd: string,
+    contract: AcceptanceContract,
+    baseSha: string | undefined,
+    agent: ModeCheckAgent | undefined,
+  ): Promise<{ passed: boolean }>;
   /** Hold the session's send chain while a mode runs off it; resolves to its release. */
   hold(name: string): Promise<() => void>;
   /**
@@ -369,6 +406,51 @@ function ownEngine(view: ModeSessionView): string {
     : view.target;
 }
 
+/**
+ * The session's own engine as an agent of a mode takes it outside the session (a child, a goal's
+ * agent): its model, preset, and its effort where it is the session's own engine (a delegate's
+ * view of another engine carries the session's config, whose effort is not that engine's).
+ */
+function ownTarget(view: ModeSessionView, model?: string): FallbackTarget {
+  const target = delegateTarget(ownEngine(view));
+  const effort = view.engine !== 'custom' && (!view.limits || view.limits.engine === view.engine);
+  return {
+    ...target,
+    ...(model && !target.acpAgent && !target.a2aAgent ? { model } : {}),
+    ...(effort && view.config.effort ? { effort: view.config.effort } : {}),
+  };
+}
+
+/**
+ * The engine a custom engine session's mode puts its agents on when none is named: no agent of a
+ * mode runs on a custom engine, so the configured default engine, or the first engine the session
+ * may hand work to where that is not one. Throws when it may hand work to none that can run them.
+ */
+function customStandIn(view: ModeSessionView, verb: ModeVerb): string {
+  const fallback = ownEngine(view);
+  const allowed = view.allowedEngines;
+  if (!allowed || engineAllowed(delegateTarget(fallback), allowed)) return fallback;
+  const first = allowed.find((e) => {
+    try {
+      return delegateTarget(e).engine !== 'custom';
+    } catch {
+      return false;
+    }
+  });
+  if (!first) {
+    throw new Error(
+      `${verb} on ${fallback} is refused: the session delegates only to ${allowed.join(', ')}, and its custom ` +
+        `engine runs no agent of a mode; name engines`,
+    );
+  }
+  return first;
+}
+
+/** A decision that runs on the session's own engine in a child (`source` on `view.target`). */
+function ownChild(decision: ModeRouteDecision, view: ModeSessionView): boolean {
+  return decision.kind === 'source' && decision.engine === view.target;
+}
+
 /** A template's own last judgement of the work, where it has one: the node, its field, the value that passes. */
 const SELF_JUDGES: ReadonlyArray<{ node: string; field: string; pass: string | boolean; role: string }> = [
   { node: 'audit', field: 'verdict', pass: 'victory', role: 'auditor' },
@@ -455,14 +537,7 @@ export async function decideModeRoute(
   view: ModeSessionView,
   opts: ModeOptions,
 ): Promise<ModeRouteDecision> {
-  const ctx = {
-    engine: view.target,
-    nativeModes: view.nativeModes,
-    readOnly: view.readOnly,
-    ...(view.allowedEngines ? { allowedEngines: view.allowedEngines } : {}),
-    ...(view.limits?.disallowedTools?.length ? { deniesTools: true } : {}),
-    defaults: host.defaults(),
-  };
+  const ctx = modeRouteContext(modeSessionFacts(view), host.defaults());
   let decision = resolveModeRoute(opts, ctx);
   // `auto` does not call an engine whose quota is used up: read only the one it would call.
   const auto = !opts.route || opts.route === 'auto';
@@ -480,21 +555,60 @@ export async function decideModeRoute(
   }
   // Claude Code's workflows are a setting of the session: one started without it runs the
   // workflow in a child that has it.
-  if (decision.kind === 'native' && decision.setting === 'ultracode' && !view.config.ultracode) {
-    decision = {
-      ...decision,
-      kind: 'source',
-      reason: `${decision.reason}; the session runs without ultracode, so a child with it runs the workflow`,
-    };
-  }
-  return decision;
+  return withUltracodeChild(decision, view.config.ultracode === true);
 }
 
-/** The mode's own time, else the send's, else the verb's default. */
+/** What of a session seen as `view` its modes' routes depend on, its quota aside. */
+export function modeSessionFacts(view: ModeSessionView): ModeSessionFacts {
+  return {
+    target: view.target,
+    nativeModes: view.nativeModes,
+    readOnly: view.readOnly,
+    ...(view.allowedEngines ? { allowedEngines: view.allowedEngines } : {}),
+    ...(view.limits?.disallowedTools?.length ? { deniesTools: true } : {}),
+  };
+}
+
+/** The mode's own time, else the send's, else the verb's default; never past the longest a mode may run. */
 export function modeTimeoutMs(opts: ModeOptions, options: SendOptions): number {
-  return opts.timeoutMinutes !== undefined
-    ? opts.timeoutMinutes * 60_000
-    : options.timeout || MODE_DEFAULT_TIMEOUT_MIN[opts.verb] * 60_000;
+  const own = opts.timeoutMinutes;
+  const ms =
+    typeof own === 'number' && Number.isFinite(own)
+      ? own * 60_000
+      : options.timeout || MODE_DEFAULT_TIMEOUT_MIN[opts.verb] * 60_000;
+  return Math.min(ms, MODE_LIMITS.timeoutMinutes.max * 60_000);
+}
+
+/**
+ * `opts` held to the agent whose workflow the session works for, when one wrote it
+ * (`view.agentParent`): refused for a verb that agent may not run, its contract held as that
+ * agent's own (checks that run on the host only where its session runs commands unsandboxed) and
+ * counting only as self-assessed. Unchanged for any other session.
+ */
+function heldToAgent(opts: ModeOptions, view: ModeSessionView): ModeOptions {
+  const parent = view.agentParent;
+  if (!parent) return opts;
+  if (parent.modes && !parent.modes.includes(opts.verb)) {
+    throw new Error(
+      `${opts.verb} is refused: the agent's workflow may run only ${parent.modes.join(', ') || 'no mode'}`,
+    );
+  }
+  if (opts.contract === undefined) return opts;
+  const held = normalizeAgentSpec({ name: 'contract', nodes: [], contract: opts.contract }, parent).contract;
+  return { ...opts, ...(held ? { contract: held } : {}), contractBy: 'agent' };
+}
+
+/**
+ * Whether a native `decision` would run in the background on a session that has background work
+ * of its own running: the mode would wait for that work, report it as its own, and stop it with
+ * its own at its end. It runs in a child on the session's engine instead.
+ */
+function backgroundBusy(decision: ModeRouteDecision, view: ModeSessionView, verb: ModeVerb): boolean {
+  return (
+    decision.kind === 'native' &&
+    view.nativeModes?.[verb]?.completes === 'background' &&
+    (view.pendingBackground ?? 0) > 0
+  );
 }
 
 /**
@@ -511,11 +625,27 @@ export async function runMode(
   onDispatch?: () => void,
 ): Promise<SendResult> {
   const startedAt = Date.now();
-  const opts = parseModeSpec(spec);
   const view = host.session(name);
-  const decision = await decideModeRoute(host, view, opts);
+  const opts = heldToAgent(parseModeSpec(spec), view);
+  let decision = await decideModeRoute(host, view, opts);
   // A goal runs as a workflow on every route, as clawo's route does.
   refuseWith(options, opts.verb === 'goal' ? 'clawo' : decision.kind, opts.verb);
+  if (opts.verb !== 'goal' && backgroundBusy(decision, view, opts.verb)) {
+    try {
+      ownTarget(view);
+    } catch (err) {
+      throw new Error(
+        `${opts.verb} runs in the background on ${view.target}, and the session has background work of its own ` +
+          `running, which the mode would wait for and stop with its own; let it report back first ` +
+          `(${(err as Error).message})`,
+      );
+    }
+    decision = {
+      ...decision,
+      kind: 'source',
+      reason: `${decision.reason}; the session has background work of its own running, so a child on its engine runs ${opts.verb}`,
+    };
+  }
   const timeoutMs = modeTimeoutMs(opts, options);
 
   if (opts.verb === 'goal' || decision.kind === 'clawo') {
@@ -556,10 +686,15 @@ async function runOnSession(
   let undoInterrupt: (() => void) | undefined;
   let send: ModeSend | undefined;
   let thrown: Error | undefined;
+  // Whether the session's own turn reached its engine: one refused before that started no work.
+  let dispatched = false;
   try {
     if (decision.kind === 'native') {
       if (options.model) sendOptions.model = options.model;
-      send = await host.sendOwn(name, text, sendOptions, onDispatch);
+      send = await host.sendOwn(name, text, sendOptions, () => {
+        dispatched = true;
+        onDispatch?.();
+      });
     } else {
       release = await host.hold(name);
       const named = host.childName(name, opts.verb);
@@ -572,7 +707,9 @@ async function runOnSession(
       });
       await host.startChild(name, {
         name: named,
-        target: delegateTarget(decision.engine),
+        // On the session's own engine (a workflow it runs without ultracode, a mode beside its own
+        // background work): its model and effort, and a model the send names.
+        target: ownChild(decision, view) ? ownTarget(view, options.model) : delegateTarget(decision.engine),
         ...(decision.setting === 'ultracode' ? { ultracode: true } : {}),
       });
       child = named;
@@ -583,16 +720,21 @@ async function runOnSession(
   } catch (err) {
     thrown = err as Error;
   }
-  // What the child and the agents it started spent, read before it stops.
+  // What the child and the agents it started spent, and how its agent ran, read before it stops.
   const spent = child ? host.spend(child) : undefined;
+  const worker = opts.contract ? checkAgentOf(host, view, name, child, decision) : undefined;
   undoInterrupt?.();
   if (child) await host.stopChild(child).catch(() => undefined);
   release?.();
   // A native turn whose work runs in the background (a Claude workflow, a grok research run) and
   // that ended before the work did (at the mode's time, an interrupt) leaves it running: it is
-  // stopped, as a child or a run would be, rather than running on with nothing to watch it.
+  // stopped, as a child or a run would be, rather than running on with nothing to watch it. A turn
+  // that never reached the engine started none, and the session's other work is not the mode's.
   const background =
-    decision.kind === 'native' && view.nativeModes?.[opts.verb]?.completes === 'background' && host.stopBackground
+    decision.kind === 'native' &&
+    dispatched &&
+    view.nativeModes?.[opts.verb]?.completes === 'background' &&
+    host.stopBackground
       ? await host.stopBackground(name).catch(() => 0)
       : 0;
   // Refused before anything ran (a command the engine lacks, a cap already reached), or failed
@@ -642,7 +784,7 @@ async function runOnSession(
     verdict = 'not-run';
     if (!error) {
       try {
-        const passed = (await host.verify(view.cwd, opts.contract, baseSha)).passed;
+        const passed = (await host.verify(view.cwd, opts.contract, baseSha, worker)).passed;
         // A contract the agent wrote is its own assessment, whoever runs its checks.
         verdict = !passed ? 'refuted' : opts.contractBy === 'agent' ? 'self-assessed' : 'verified';
       } catch {
@@ -677,6 +819,38 @@ async function runOnSession(
   };
 }
 
+/**
+ * The agent that did a native or source route's work, as its contract's checks are given an
+ * environment: the session itself, or its child, read before the child stops. The session counts
+ * as clawo's route would count an agent held to its limits: sandboxed unless it bypasses
+ * permissions unsandboxed. A child that can no longer be read counts as sandboxed, so its checks
+ * get the minimal environment rather than the server's.
+ */
+function checkAgentOf(
+  host: ModeHost,
+  view: ModeSessionView,
+  name: string,
+  child: string | undefined,
+  decision: ModeRouteDecision,
+): ModeCheckAgent {
+  if (!child) {
+    const sandboxMode = heldPermissions({}, view.engine, view.limits).sandboxMode ?? view.config.sandboxMode;
+    return {
+      name,
+      engine: view.engine,
+      ...(sandboxMode ? { sandboxMode } : {}),
+      ...(view.config.launcher?.length ? { launcher: view.config.launcher } : {}),
+    };
+  }
+  return (
+    host.checkAgent(child) ?? {
+      name: child,
+      engine: ownChild(decision, view) ? view.engine : delegateTarget(decision.engine).engine,
+      sandboxMode: 'workspace-write',
+    }
+  );
+}
+
 /** clawo's route, and every goal: a workflow run whose parent is the session. */
 export async function runAsWorkflow(
   host: ModeHost,
@@ -690,18 +864,17 @@ export async function runAsWorkflow(
   startedAt: number,
   onDispatch?: () => void,
 ): Promise<SendResult> {
+  opts = heldToAgent(opts, view);
   const fromDefaults = !opts.engines?.length && !!defaults[opts.verb]?.engines?.length;
   const engines = opts.engines?.length
     ? opts.engines
     : fromDefaults
       ? defaults[opts.verb]!.engines!
-      : [ownEngine(view)];
+      : [view.engine === 'custom' ? customStandIn(view, opts.verb) : ownEngine(view)];
   // The agents run on engines the session may hand work to, whoever asked: those named, the defaults
   // file's, a goal's judges. The session's own engine, taken when none is named, it runs on already.
-  const named = [
-    ...(opts.engines?.length || fromDefaults ? engines : []),
-    ...(opts.verb === 'goal' && Array.isArray(opts.judge) ? opts.judge : []),
-  ];
+  const judges = opts.verb === 'goal' && Array.isArray(opts.judge) ? opts.judge : [];
+  const named = [...(opts.engines?.length || fromDefaults ? engines : []), ...judges];
   for (const e of named) {
     if (view.allowedEngines && !engineAllowed(delegateTarget(e), view.allowedEngines)) {
       throw new Error(
@@ -709,10 +882,23 @@ export async function runAsWorkflow(
       );
     }
   }
+  // A judge is held to the tools the session denies, as the goal's agent is: refused before the goal
+  // runs on an engine that cannot be, rather than after its work.
+  for (const j of judges) {
+    const problem = toolLimitsProblem(delegateTarget(j).engine, view.limits);
+    if (problem) throw new Error(`the goal's judge on ${j} is refused: ${problem}`);
+  }
   // What is left under the spend caps over the session is the run's cap; with nothing left, no run starts.
   const left = view.budgetLeftUsd;
   if (left !== undefined && left <= 0) {
     throw new Error(`Budget exceeded: nothing is left under the spend caps over session '${name}'`);
+  }
+  // An agent's workflow names no tools that run without asking (`normalizeAgentSpec`): the run's
+  // writers get the session's own from the run's limits, which the kernel holds every agent to.
+  if (view.agentParent && view.limits?.allowedTools) {
+    const rest: SessionLimits = { ...view.limits };
+    delete rest.allowedTools;
+    view = { ...view, limits: rest };
   }
   const limits = view.limits;
   const templateDefaults = modeTemplateDefaults(opts.verb);
@@ -748,6 +934,9 @@ export async function runAsWorkflow(
   }
   // The run's cap is the least of its own and what is left over the session.
   if (left !== undefined) spec = { ...spec, maxBudgetUsd: Math.min(spec.maxBudgetUsd ?? left, left) };
+  // A mode of a session working for an agent's workflow is that agent's: its run is held as that
+  // workflow is, to the session it came from (directories, engines, permissions, its contract).
+  if (view.agentParent) spec = normalizeAgentSpec(spec, view.agentParent);
   // The caller's contract decides the run whoever wrote the spec; an agent's own is the spec's.
   const callerContract = opts.contract && opts.contractBy !== 'agent' ? opts.contract : undefined;
   const answer = answerNode(spec, opts.verb);
@@ -870,8 +1059,15 @@ function buildSpec(
   workers: string[] | undefined,
 ): WorkflowSpec {
   if (opts.verb === 'goal') {
-    // The engine's own loop on the native and source routes; clawo's otherwise, on the first engine given.
-    const on: FallbackTarget = delegateTarget(decision.kind === 'clawo' ? engines[0] : decision.engine);
+    // The engine's own loop on the native and source routes; clawo's otherwise, on the first engine
+    // given. On the session's own engine, with its model and effort.
+    const own =
+      decision.kind === 'native' ||
+      ownChild(decision, view) ||
+      (decision.kind === 'clawo' && view.engine !== 'custom' && engines[0] === ownEngine(view));
+    const on: FallbackTarget = own
+      ? ownTarget(view)
+      : delegateTarget(decision.kind === 'clawo' ? engines[0] : decision.engine);
     const engine = GOAL_ENGINES.find((e) => e === on.engine);
     if (!engine) throw new Error(`a goal does not run on ${on.engine}: one of ${GOAL_ENGINES.join(', ')}`);
     // The goal's agent goes no further than the session: read-only, or its sandbox and tool limits.
@@ -886,6 +1082,7 @@ function buildSpec(
       ...(on.acpAgent ? { acpAgent: on.acpAgent } : {}),
       ...(on.a2aAgent ? { a2aAgent: on.a2aAgent } : {}),
       ...(on.model ? { model: on.model } : {}),
+      ...(on.effort ? { effort: on.effort } : {}),
       ...(view.readOnly
         ? { sandboxMode: 'read-only' as const }
         : held.sandboxMode
@@ -895,7 +1092,7 @@ function buildSpec(
       ...(decision.kind === 'clawo' ? {} : { nativeGoal: true }),
       ...(view.config.fallbackEngines?.length ? { fallbackEngines: view.config.fallbackEngines } : {}),
     });
-    const judge = opts.judge === undefined || opts.judge === false ? {} : { judge: opts.judge as true | string[] };
+    const judge = goalJudge(opts.judge, engine, view);
     const tools = held.disallowedTools ? { disallowedTools: held.disallowedTools } : {};
     return {
       ...spec,
@@ -909,6 +1106,54 @@ function buildSpec(
   const build = MODE_TEMPLATES[opts.verb];
   if (!build) throw new Error(clawoRefusal(opts, view.readOnly) ?? `there is no clawo route for ${opts.verb}`);
   return build(input);
+}
+
+/**
+ * A goal's `judge` as the session may have it. Judges named are taken as given (`runAsWorkflow`
+ * checks them). `true` lets the kernel pick one on another engine than the goal's, unless the
+ * session limits the engines it hands work to or denies tools: then the pick is made here, as the
+ * kernel would make it (`DEFAULT_GOAL_JUDGE_ENGINES` first), among the engines it may hand work to
+ * that, when it denies tools, hold a judge to that. Throws when none can judge.
+ */
+function goalJudge(
+  judge: ModeOptions['judge'],
+  goalEngine: string,
+  view: ModeSessionView,
+): { judge?: true | string[] } {
+  if (judge === undefined || judge === false) return {};
+  if (judge !== true) return { judge };
+  const denies = !!view.limits?.disallowedTools?.length;
+  if (!view.allowedEngines && !denies) return { judge: true };
+  const family = (e: string): string => (e === 'codex-app' ? 'codex' : e);
+  const defaults: readonly string[] = DEFAULT_GOAL_JUDGE_ENGINES;
+  const rank = (e: string): number => (defaults.includes(e) ? defaults.indexOf(e) : defaults.length);
+  const fit = (view.allowedEngines ?? defaults)
+    .map((entry) => {
+      try {
+        return { entry, engine: delegateTarget(entry).engine as string };
+      } catch {
+        return undefined;
+      }
+    })
+    .filter(
+      (c): c is { entry: string; engine: string } =>
+        !!c &&
+        c.engine !== 'custom' &&
+        family(c.engine) !== family(goalEngine) &&
+        (!denies || TOOL_LIST_ENGINES.has(c.engine)),
+    )
+    .sort((a, b) => rank(a.engine) - rank(b.engine));
+  if (!fit.length) {
+    throw new Error(
+      `a goal's judge needs an engine other than the goal's (${goalEngine})` +
+        (view.allowedEngines ? ` among those the session delegates to (${view.allowedEngines.join(', ')})` : '') +
+        (denies
+          ? `, and one that holds it to the tools the session denies (${[...TOOL_LIST_ENGINES].join(', ')})`
+          : '') +
+        `; name the judges`,
+    );
+  }
+  return { judge: [fit[0].entry] };
 }
 
 /**
@@ -929,6 +1174,19 @@ function swarmSpec(
   const held = view.limits ? childLimits(view.limits, on.engine) : {};
   const bypasses = held.permissionMode === 'bypassPermissions';
   const timeoutMs = input.timeoutMinutes * 60_000;
+  // A session that denies tools has its workers only on engines that hold them to that: a worker
+  // elsewhere would run with the tools all the same.
+  let workerEngines = workers;
+  if (view.limits?.disallowedTools?.length) {
+    workerEngines = (workers ?? [...TOOL_LIST_ENGINES]).filter((e) => TOOL_LIST_ENGINES.has(e.split(':')[0].trim()));
+    if (!workerEngines.length) {
+      throw new Error(
+        `swarm is refused: the session denies tools (${view.limits.disallowedTools.join(', ')}), and none of ` +
+          `the engines its workers may run on (${(workers ?? []).join(', ')}) can be held to that ` +
+          `(engines ${[...TOOL_LIST_ENGINES].join(', ')})`,
+      );
+    }
+  }
   const node: SwarmNode = {
     id: 'swarm',
     kind: 'swarm',
@@ -949,9 +1207,12 @@ function swarmSpec(
         : held.sandboxMode
           ? { sandboxMode: held.sandboxMode }
           : {}),
+      // The session's tool lists, on the coordinator and carried to its workers.
+      ...(held.allowedTools ? { allowedTools: [...held.allowedTools] } : {}),
+      ...(held.disallowedTools ? { disallowedTools: [...held.disallowedTools] } : {}),
     },
     swarm: {
-      ...(workers?.length ? { engines: [...workers] } : {}),
+      ...(workerEngines?.length ? { engines: [...workerEngines] } : {}),
       maxWorkers: input.n,
       turnTimeoutMs: Math.min(DEFAULT_SWARM_TURN_TIMEOUT_MS, timeoutMs),
       unattended: true,
