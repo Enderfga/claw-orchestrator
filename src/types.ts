@@ -3,6 +3,7 @@
  */
 
 // Re-export model types and functions from centralized registry
+import type { ModeResult, ModeSpec, NativeModes } from './modes.js';
 import type { ModelPricing, ProviderName, ModelDef } from './models.js';
 import type { ExecutorOutcome, ExecutorSpec } from './orchestrator.js';
 import type { FailoverRecord } from './failover.js';
@@ -429,6 +430,19 @@ export interface SessionConfig {
    * session takes no commands (see `ISession.commandStyle`).
    */
   turnCommand?: string;
+  /**
+   * A mode every message of the session runs as (`src/modes.ts`): `boost`,
+   * `teamwork`, `swarm`, `workflow`, `best-of-n`, `deep-research`, `review`,
+   * `goal`, `'verb@route'`, or the options. Never inherited from the defaults file.
+   */
+  mode?: ModeSpec;
+  /**
+   * A turn that left work running in the background (a Claude workflow, a grok
+   * deep-research run) returns when that work reports back, not with the launch
+   * reply. Default false; delegated children, mode runs and orchestration members
+   * set it.
+   */
+  awaitBackground?: boolean;
   /**
    * The executor of an orchestrated session (src/orchestrator.ts): another
    * session, on any engine, that does the work this session's model plans and
@@ -916,6 +930,16 @@ export interface SendOptions {
   /** Kernel node kind this turn belongs to (`agent`, `council`, `verifier`, …). */
   nodeKind?: string;
   /**
+   * An engine command for this send only (`/boost`, `/teamwork`, `/best-of-n`):
+   * the message goes through it as through a `turnCommand`. Checked against the
+   * session's command list; one that needs a person is refused.
+   */
+  command?: string;
+  /** Run this send as a mode (`src/modes.ts`); the result carries `mode`. */
+  mode?: ModeSpec;
+  /** This send waits for background work its turn left running (see `SessionConfig.awaitBackground`). */
+  awaitBackground?: boolean;
+  /**
    * Caller-declared task class, for later grouping in the ledger. Never inferred
    * from the prompt — a guessed label would corrupt the comparison it exists to
    * enable.
@@ -1013,6 +1037,8 @@ export interface SendResult {
   sessionId?: string;
   error?: string;
   events: StreamEvent[];
+  /** A send run as a mode: the route it took, its members and their spend. */
+  mode?: ModeResult;
   /**
    * Tool calls the engine blocked during this turn. Present only when there was
    * at least one.
@@ -1179,6 +1205,13 @@ export interface EngineCommand {
   args?: string;
   /** False: the command answers without an agent turn (an info command). */
   startsTurn: boolean;
+  /**
+   * How long a send through this command may take when the caller gives no
+   * timeout (agy `/boost` runs for many minutes, `/teamwork` for hours).
+   */
+  defaultTimeoutMs?: number;
+  /** `background`: the command's turn returns at once and its work reports back later. */
+  completes?: 'turn' | 'background';
   /**
    * True: the command needs a person (a picker, an interview, a TUI screen) and
    * cannot run headless. `session_command` refuses it.
@@ -1365,6 +1398,14 @@ export interface ISession {
    * (`images`, `videos`), each with how it is had. Absent: none.
    */
   readonly mediaGeneration?: { readonly images?: string; readonly videos?: string };
+  /** The modes the engine runs natively (`src/modes.ts`); read by the mode resolver and `engine_capabilities`. */
+  readonly nativeModes?: NativeModes;
+  /**
+   * What the turn in flight has spent so far, its sub-agents included, where the
+   * engine lets it be read mid-turn (USD); the budget gate polls it to stop a
+   * runaway turn. Undefined: not readable now.
+   */
+  liveSpend?(): number | undefined;
   /** The MCP server transports this live session's engine takes, where they are its own (an ACP agent's). */
   readonly mcpTransports?: ReadonlyArray<McpTransport>;
   /** The executable the session runs, as the wrapper resolved it (its `--version` is the ledger's `engineVersion`). */
