@@ -159,6 +159,23 @@ const PLAN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
  */
 const BACKGROUND_REPORT_GRACE_MS = 15_000;
 
+/**
+ * How long background work whose task ended may wait for the turn the CLI starts
+ * to report it. A task stopped with no report (one killed, or stopped at the
+ * CLI's own spend cap) starts none, and leaves the count once this has passed
+ * with no turn started.
+ */
+const BACKGROUND_UNREPORTED_GRACE_MS = 60_000;
+
+/**
+ * The CLI's word on stderr that its own spend cap (`--max-budget-usd`, which
+ * counts a workflow's agents) stopped its background agents, with its running
+ * total, the spend of the agents included (2.1.337):
+ * `Budget limit reached ($2.15 of $2); stopping background agents.` No turn
+ * reports the stopped work.
+ */
+const BACKGROUND_BUDGET_STOP_RE = /Budget limit reached \(\$(\d+(?:\.\d+)?) of \$\d+(?:\.\d+)?\)/i;
+
 /** Task ids from `task_started` kept for calls whose result has not come yet. */
 const STARTED_TASKS_KEPT = 32;
 
@@ -385,6 +402,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _startedTasks = new Map<string, string>();
   /** Settles work that reported back during a turn and started no turn of its own (`BACKGROUND_REPORT_GRACE_MS`). */
   private _reportGrace: ReturnType<typeof setTimeout> | undefined;
+  /** Wakes when an ended task may have gone unreported (`BACKGROUND_UNREPORTED_GRACE_MS`). */
+  private _unreportedGrace: ReturnType<typeof setTimeout> | undefined;
   /** `user` events since the last result; taken back out of `turns` when the result was not a turn. */
   private _userEventsSinceResult = 0;
   /**
@@ -971,7 +990,9 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     });
 
     this.proc.stderr?.on('data', (data: Buffer) => {
-      this.emit(SESSION_EVENT.LOG, `[stderr] ${sanitizeSecrets(data.toString())}`);
+      const text = data.toString();
+      this.emit(SESSION_EVENT.LOG, `[stderr] ${sanitizeSecrets(text)}`);
+      this._noteBudgetStop(text);
     });
     // Writing to a CLI that has just died raises 'error' on stdin as well as in
     // the write callback; unheard, it would throw out of the event loop.
@@ -2079,9 +2100,39 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     }
   }
 
-  /** A task ended: it counts until the turn that reports it has ended. */
+  /**
+   * A task ended: it counts until the turn that reports it has ended, or, when the
+   * CLI starts no turn for it in `BACKGROUND_UNREPORTED_GRACE_MS`, until then.
+   */
   private _taskEnded(task: BackgroundTask): void {
     task.reported ??= { turnStarts: this._engineTurnStarts, resultSince: false };
+    if (this._unreportedGrace) clearTimeout(this._unreportedGrace);
+    this._unreportedGrace = setTimeout(() => {
+      this._unreportedGrace = undefined;
+      if (this._engineTurnOpen) return;
+      const before = this._background.size;
+      for (const [id, t] of this._background) {
+        if (t.reported && this._engineTurnStarts === t.reported.turnStarts) this._background.delete(id);
+      }
+      this._backgroundSettled(before);
+    }, BACKGROUND_UNREPORTED_GRACE_MS);
+    this._unreportedGrace.unref?.();
+  }
+
+  /**
+   * The CLI stopped its background agents at its own spend cap: none of them
+   * reports back, and its running total, theirs included, is the session's
+   * spend so far (`BACKGROUND_BUDGET_STOP_RE`).
+   */
+  private _noteBudgetStop(text: string): void {
+    const m = BACKGROUND_BUDGET_STOP_RE.exec(text);
+    if (!m) return;
+    this._applyReportedCost(Number(m[1]));
+    if (this._reportGrace) clearTimeout(this._reportGrace);
+    this._reportGrace = undefined;
+    const before = this._background.size;
+    this._background.clear();
+    this._backgroundSettled(before);
   }
 
   /**
@@ -2122,6 +2173,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _endBackground(): void {
     if (this._reportGrace) clearTimeout(this._reportGrace);
     this._reportGrace = undefined;
+    if (this._unreportedGrace) clearTimeout(this._unreportedGrace);
+    this._unreportedGrace = undefined;
     this._startedTasks.clear();
     const before = this._background.size;
     this._background.clear();

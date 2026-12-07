@@ -253,6 +253,31 @@ describe('background work of a Claude Code session', () => {
     expect(seen).toEqual(['done']);
   });
 
+  it('leaves the count when a task stopped with no report: no turn starts for it within a minute', async () => {
+    const session = await started();
+    const seen = record(session);
+    await turn(session, () => call('tu_wf', 'Workflow', workflowLaunch('w1')));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    proc.emitLine({ type: 'system', subtype: 'task_notification', task_id: 'w1', status: 'stopped' });
+    vi.advanceTimersByTime(59_000);
+    expect(session.pendingBackground()).toBe(1);
+    vi.advanceTimersByTime(1_000);
+    expect(session.pendingBackground()).toBe(0);
+    expect(seen).toEqual(['done']);
+  });
+
+  it("ends the count at once when the CLI's own spend cap stops its background agents, its total taken", async () => {
+    const session = await started();
+    const seen = record(session);
+    await turn(session, () => call('tu_wf', 'Workflow', workflowLaunch('w1')));
+    expect(session.pendingBackground()).toBe(1);
+    proc.stderr.emit('data', Buffer.from('Budget limit reached ($2.15 of $2); stopping background agents.\n'));
+    expect(session.pendingBackground()).toBe(0);
+    expect(seen).toEqual(['done']);
+    // The workflow's agents are in the CLI's running total, which no result reported.
+    expect(session.getStats().costUsd).toBeCloseTo(2.15, 9);
+  });
+
   it('waits for the turn a notification queued behind the running turn starts', async () => {
     const session = await started();
     const seen = record(session);

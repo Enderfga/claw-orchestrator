@@ -319,7 +319,7 @@ describe('background work a native mode left running past its end', () => {
   const internals = () => mgr as any;
 
   it('is stopped by starting the engine again on the same conversation, which keeps the session', async () => {
-    await start('c', 'claude', {}, { background: 2 });
+    await start('c', 'claude', { noSessionPersistence: false }, { background: 2 });
     const first = fake('c');
     const stopped = await internals()._stopModeBackground('c', internals().sessions.get('c'));
     expect(stopped).toBe(2);
@@ -337,6 +337,14 @@ describe('background work a native mode left running past its end', () => {
     expect(await internals()._stopModeBackground('d', internals().sessions.get('d'))).toBe(1);
     expect(only.stopped).toBe(true);
     expect(fake('d')).toBe(only);
+  });
+
+  it('is stopped with the engine process when the session keeps no transcript to resume', async () => {
+    await start('n', 'claude', {}, { background: 1 });
+    const only = fake('n');
+    expect(await internals()._stopModeBackground('n', internals().sessions.get('n'))).toBe(1);
+    expect(only.stopped).toBe(true);
+    expect(fake('n')).toBe(only);
   });
 
   it('is left alone when there is none', async () => {

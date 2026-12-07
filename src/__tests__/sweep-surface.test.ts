@@ -357,14 +357,15 @@ describe('scripts/sweep-reviewed.json', () => {
 });
 
 describe('reviewNativeModes', () => {
-  // What agy lists for a new session (its ACP server's system commands) and its
-  // shipped skills (/skills): /swarm is in neither.
+  // What agy 1.5.25 lists for a new session (its ACP server's system commands)
+  // and its shipped skills (/skills).
   const AGY_LISTED = [
     'goal',
     'compact',
     'plan',
     'boost',
     'teamwork',
+    'swarm',
     'schedule',
     'browser',
     'learn',
@@ -375,13 +376,9 @@ describe('reviewNativeModes', () => {
 
   it('passes the verified modes whose commands are listed, and lists the unverified ones', () => {
     const r = reviewNativeModes(agy(), AGY_LISTED, { rpcMethods: false });
-    expect(r.present).toEqual(['boost (/boost)', 'teamwork (/teamwork)']);
+    expect(r.present).toEqual(['boost (/boost)', 'teamwork (/teamwork)', 'swarm (/swarm)', 'workflow (/run-workflow)']);
     expect(r.missing).toEqual([]);
-    expect(r.unverified).toEqual([
-      'swarm (/swarm, not listed)',
-      'workflow (/run-workflow, listed)',
-      'goal (/goal, listed)',
-    ]);
+    expect(r.unverified).toEqual(['goal (/goal, listed)']);
     expect(nativeModeRegressions('agy', r)).toEqual([]);
   });
 
@@ -404,12 +401,8 @@ describe('reviewNativeModes', () => {
   });
 
   it('never fires for an unverified entry, listed or not', () => {
-    const r = reviewNativeModes(agy(), ['boost', 'teamwork'], { rpcMethods: false });
-    expect(r.unverified).toEqual([
-      'swarm (/swarm, not listed)',
-      'workflow (/run-workflow, not listed)',
-      'goal (/goal, not listed)',
-    ]);
+    const r = reviewNativeModes(agy(), ['boost', 'teamwork', 'swarm', 'run-workflow'], { rpcMethods: false });
+    expect(r.unverified).toEqual(['goal (/goal, not listed)']);
     expect(nativeModeRegressions('agy', r)).toEqual([]);
   });
 

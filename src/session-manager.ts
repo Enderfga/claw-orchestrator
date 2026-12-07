@@ -3136,6 +3136,13 @@ export class SessionManager {
       watch?.stop();
       waiter.budgetWatch = undefined;
     }
+    // Work the engine stopped at its own spend cap (Claude Code's `--max-budget-usd`) ends with no
+    // report; its spend is the session's by now, and the wait ended at the cap, not with the work done.
+    let capped: BudgetExceededError | undefined;
+    if ((outcome === 'done' || outcome === 'expired') && !watch?.tripped) {
+      capped = this._budgetOver(name, managed, false, 'background');
+      if (capped) outcome = 'budget';
+    }
     const turns = waiter.turns;
     const sum = (key: 'tokensIn' | 'tokensOut' | 'costUsd'): number =>
       (launched.usage?.[key] ?? 0) + turns.reduce((n, t) => n + t[key], 0);
@@ -3144,7 +3151,7 @@ export class SessionManager {
     if (failed) notes.push(`${failed} of the engine turns that reported background work failed`);
     if (outcome === 'budget') {
       // The cap's own words: which session's cap, what was spent, and that the work was stopped.
-      notes.push((watch?.tripped as BudgetExceededError).message);
+      notes.push((capped ?? (watch?.tripped as BudgetExceededError)).message);
     } else if (outcome === 'expired') {
       notes.push(
         `background work did not report back in time (${expired()} piece${expired() === 1 ? '' : 's'}) and may ` +
@@ -4577,7 +4584,8 @@ export class SessionManager {
     // work that has stopped counting by now is earlier work, which the mode leaves alone.
     const pending = managed.session.pendingBackground?.() ?? 0;
     if (pending === 0) return 0;
-    const resumeId = this._managedResumeId(managed);
+    // A session that keeps no transcript (noSessionPersistence) cannot be resumed: its engine is stopped.
+    const resumeId = managed.config.noSessionPersistence ? undefined : this._managedResumeId(managed);
     if (!resumeId) return this._stopBackgroundWork(name, managed);
     this.logger.warn(
       `[SessionManager] ${name}: ${pending} piece(s) of background work ran past the mode; its engine is restarted on the same conversation`,

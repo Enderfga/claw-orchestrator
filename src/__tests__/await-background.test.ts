@@ -387,6 +387,19 @@ describe('a send with awaitBackground', () => {
     expect(r.error).toMatch(/background work did not report back in time \(1 piece\) and may still be running/);
   });
 
+  it('ends at the cap when the engine stopped the work at its own spend cap, with no report', async () => {
+    await start('s', { awaitBackground: true, maxBudgetUsd: 2 });
+    const sent = mgr.sendMessage('s', 'LAUNCH', { timeout: 10_000 });
+    await until(() => live('s').pending === 1);
+    // The engine's running total, its agents' spend in it, and the work it stopped.
+    live('s').costUsd = 2.15;
+    live('s').pending = 0;
+    live('s').emit(SESSION_EVENT.BACKGROUND_DONE);
+    const r = await sent;
+    expect(r.budgetLimited).toBe(true);
+    expect(r.error).toMatch(/Budget exceeded for session "s"/);
+  });
+
   it('says so when a report turn failed', async () => {
     await start('s', { awaitBackground: true });
     const sent = mgr.sendMessage('s', 'LAUNCH');
