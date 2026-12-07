@@ -19,6 +19,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { OUTPUT_PREVIEW_CHARS, type NodeContext, type NodeResult } from '../engine.js';
 import { runAgentStep } from '../agent-step.js';
+import { hasBudgetCap } from '../../budget.js';
 import { mapBounded } from '../../concurrency.js';
 import { normalizeFallbackTarget, type FallbackTarget } from '../../failover.js';
 import { DEFAULT_AGENT_TIMEOUT_MS } from '../../fanout.js';
@@ -31,7 +32,10 @@ import type { LoadedSchema } from '../../structured-output.js';
 import type { EngineType } from '../../types.js';
 import { sanitizeCwd } from '../../validation.js';
 
-/** One item's result, in the node's data. */
+/**
+ * One item's result, in the node's data. Its structured value is the node's
+ * `structured[index - 1]`, kept there only: the record holds each value once.
+ */
 export interface MapItemResult {
   /** 1-based, the item's place in the array. */
   index: number;
@@ -42,7 +46,6 @@ export interface MapItemResult {
   output: string;
   outputFile?: string;
   error?: string;
-  structured?: unknown;
   costUsd?: number;
   durationMs: number;
   /** With `agent.workspace: 'worktree'`: the item's branch, and the commit its work was saved as. */
@@ -126,6 +129,68 @@ function minDefined(a: number | undefined, b: number | undefined): number | unde
   return a === undefined ? b : b === undefined ? a : Math.min(a, b);
 }
 
+/**
+ * What is left of the run's budget, held across the items in flight. Each item
+ * reserves its cap as it starts — a share of what is left among the items that
+ * may start alongside it, held to the node's own per-item cap — and gives back
+ * what it did not spend as it ends, so the items running at once never hold more
+ * between them than the run has left. Each one capped at the whole of what was
+ * left let a node of N items at once spend N times it before the kernel's check
+ * between nodes saw any of it.
+ */
+class ItemBudget {
+  /** What the items that ended spent. */
+  spent = 0;
+  private reserved = 0;
+  private running = 0;
+  private waiters: Array<() => void> = [];
+
+  constructor(
+    /** What was left of the run's budget as the node started; undefined: no run budget. */
+    private readonly left: number | undefined,
+    /** The node's own per-item cap. */
+    private readonly perItem: number | undefined,
+    /** The most items that run at once. */
+    private readonly width: number,
+  ) {}
+
+  /**
+   * The cap of an item about to start, `remaining` items (itself included) not
+   * started yet; `cap` undefined when nothing caps it. While the items in flight
+   * hold all that is left it waits for one of them to end. Undefined when the
+   * run's budget is spent, or once `stop()` says to start nothing more.
+   */
+  async take(remaining: number, stop: () => boolean): Promise<{ cap: number | undefined } | undefined> {
+    for (;;) {
+      if (stop()) return undefined;
+      if (this.left === undefined) {
+        this.running += 1;
+        return { cap: this.perItem };
+      }
+      const available = this.left - this.spent - this.reserved;
+      if (available > 0) {
+        const share = available / Math.max(1, Math.min(this.width - this.running, remaining));
+        const cap = minDefined(this.perItem, share)!;
+        this.reserved += cap;
+        this.running += 1;
+        return { cap };
+      }
+      if (this.running === 0) return undefined;
+      await new Promise<void>((resolve) => this.waiters.push(resolve));
+    }
+  }
+
+  /** An item that `take` let start has ended, having spent `costUsd`. */
+  settle(taken: { cap: number | undefined }, costUsd: number): void {
+    this.spent += costUsd;
+    if (this.left !== undefined && taken.cap !== undefined) this.reserved -= taken.cap;
+    this.running -= 1;
+    const waiting = this.waiters;
+    this.waiters = [];
+    for (const wake of waiting) wake();
+  }
+}
+
 /** One item's reply in the run directory (`outputs/<node>-<n>.md`); undefined when it cannot be written. */
 function writeItemOutput(ctx: NodeContext, nodeId: string, index: number, text: string): string | undefined {
   try {
@@ -201,7 +266,14 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
 
   const slots = manager.freeSessionSlots?.() ?? items.length;
   const width = Math.max(1, Math.min(slots, spec.concurrency ?? items.length));
-  let spent = 0;
+  // A per-item cap of 0 caps nothing (`hasBudgetCap`); the run's budget still does.
+  const budget = new ItemBudget(
+    ctx.budgetUsd,
+    hasBudgetCap(spec.maxBudgetUsd) ? spec.maxBudgetUsd : undefined,
+    Math.min(width, Math.max(1, items.length)),
+  );
+  // Each item's validated value, by its place: the node's structured output, and kept nowhere else.
+  const values: unknown[] = [];
   let saved = new Map<number, { branch: string; commit?: string }>();
   const results = await mapBounded(items, width, async (item, i): Promise<MapItemResult> => {
     const index = i + 1;
@@ -222,14 +294,19 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
     const refusal = refused.get(index);
     if (refusal) return { ...base, error: refusal };
     const worktree = worktrees.get(index);
-    const left = ctx.budgetUsd === undefined ? undefined : ctx.budgetUsd - spent;
-    if (left !== undefined && left <= 0) return { ...base, error: "the run's budget is spent (maxBudgetUsd)" };
+    const taken = await budget.take(items.length - i, () => ctx.signal.aborted);
+    if (!taken) {
+      return {
+        ...base,
+        error: ctx.signal.aborted ? 'cancelled before it started' : "the run's budget is spent (maxBudgetUsd)",
+      };
+    }
+    const { cap } = taken;
     const sessionName = `${prefix}-${index}`;
     live.add(sessionName);
     const effort = target?.effort ?? (same ? spec.agent.effort : undefined);
     const acpAgent = target?.acpAgent ?? (same ? spec.agent.acpAgent : undefined);
     const a2aAgent = target?.a2aAgent ?? (same ? spec.agent.a2aAgent : undefined);
-    const cap = minDefined(spec.maxBudgetUsd, left);
     const r = await runAgentStep({
       manager,
       sessionName,
@@ -257,13 +334,13 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
       },
     });
     live.delete(sessionName);
-    spent += r.costUsd ?? 0;
+    budget.settle(taken, r.costUsd ?? 0);
     let ok = r.ok;
     let error = r.error;
-    let structured: unknown;
     if (schema && ok) {
-      const settled = settleStructured(schema, r);
-      if (settled.ok) structured = settled.value;
+      // Held to its share, so the node's values together stay within what a node keeps.
+      const settled = settleStructured(schema, r, { values: items.length });
+      if (settled.ok) values[i] = settled.value;
       else {
         ok = false;
         error = `no structured output: ${settled.error}`;
@@ -280,7 +357,6 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
           : r.output,
       ...(outputFile ? { outputFile } : {}),
       ...(error ? { error } : {}),
-      ...(structured !== undefined ? { structured } : {}),
       ...(typeof r.costUsd === 'number' ? { costUsd: r.costUsd } : {}),
       durationMs: r.durationMs,
     };
@@ -293,7 +369,7 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
     r.branch = s.branch;
     if (s.commit) r.commit = s.commit;
   }
-  if (ctx.signal.aborted) return { ok: false, error: 'cancelled', costUsd: spent };
+  if (ctx.signal.aborted) return { ok: false, error: 'cancelled', costUsd: budget.spent };
 
   const failures = results.filter((r) => !r.ok);
   const note = truncated > 0 ? `\n\n[${truncated} more item(s) past maxItems ${max} were not run]` : '';
@@ -317,9 +393,9 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
     ok: results.length === 0 || failures.length < results.length,
     output: body + note,
     ...(failures.length ? { error: `${failures.length}/${results.length} item(s) failed` } : {}),
-    costUsd: spent,
+    costUsd: budget.spent,
     data,
     // Each item's answer, in order: its value with a schema, its reply otherwise, null where it failed.
-    structured: results.map((r) => (!r.ok ? null : schema ? (r.structured ?? null) : r.output)),
+    structured: results.map((r, i) => (!r.ok ? null : schema ? (values[i] ?? null) : r.output)),
   };
 }

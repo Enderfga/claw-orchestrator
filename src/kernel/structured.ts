@@ -15,6 +15,19 @@ import type { NodeJsonSchema, RunRecord } from './types.js';
 /** The most a node keeps on its record as its structured value, serialised. */
 export const MAX_STRUCTURED_CHARS = 256_000;
 
+/**
+ * The most each value may take when a node keeps `values` of them as one array
+ * of `entries` (a map's items, a fan-out's agents), so the array, with its
+ * brackets and commas and a `null` for each entry with no value, stays within
+ * `MAX_STRUCTURED_CHARS`: each value checked alone, up to the whole of it, let a
+ * node of 32 items keep 32 times that.
+ */
+export function structuredShare(values: number, entries = values): number {
+  const n = Math.max(1, values);
+  const overhead = Math.max(n, entries) + 1 + 4 * Math.max(0, entries - n);
+  return Math.floor((MAX_STRUCTURED_CHARS - overhead) / n);
+}
+
 /** A node's `jsonSchema`, compiled: the object, its JSON text, or a file relative to `cwd`. */
 export function loadNodeSchema(schema: NodeJsonSchema, cwd: string): LoadedSchema {
   if (typeof schema === 'string') return loadJsonSchema(schema, cwd);
@@ -34,11 +47,13 @@ export interface StructuredReply {
 /**
  * The value a reply carries, checked: the session's own value checked again,
  * else the reply's JSON. An error when there is none, it does not conform, or
- * it is too large to keep on the run's record.
+ * it is too large to keep on the run's record: larger than the node keeps, or,
+ * as one of a node's `share.values`, larger than its share (`structuredShare`).
  */
 export function settleStructured(
   schema: LoadedSchema,
   reply: StructuredReply,
+  share?: { values: number; entries?: number },
 ): { ok: true; value: unknown } | { ok: false; error: string } {
   if (reply.structuredOutputError) return { ok: false, error: reply.structuredOutputError };
   let value: unknown;
@@ -52,10 +67,13 @@ export function settleStructured(
     value = read.value;
   }
   const size = JSON.stringify(value)?.length ?? 0;
-  if (size > MAX_STRUCTURED_CHARS) {
+  const max = share ? structuredShare(share.values, share.entries) : MAX_STRUCTURED_CHARS;
+  if (size > max) {
     return {
       ok: false,
-      error: `the structured output is ${size} characters, more than the ${MAX_STRUCTURED_CHARS} a node keeps; ask for a smaller value`,
+      error: share
+        ? `the structured output is ${size} characters, more than the ${max} each of the node's ${share.values} values may take (${MAX_STRUCTURED_CHARS} together); ask for a smaller value`
+        : `the structured output is ${size} characters, more than the ${MAX_STRUCTURED_CHARS} a node keeps; ask for a smaller value`,
     };
   }
   return { ok: true, value };

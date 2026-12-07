@@ -13,7 +13,7 @@ import path from 'node:path';
 import { RunKernel, validateSpec } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
 import { evaluateCondition } from '../../kernel/conditions.js';
-import { valueAtPath } from '../../kernel/structured.js';
+import { MAX_STRUCTURED_CHARS, valueAtPath } from '../../kernel/structured.js';
 import type { RunRecord, WorkflowSpec } from '../../kernel/types.js';
 
 let tmp: string;
@@ -133,6 +133,39 @@ describe('agent node jsonSchema', () => {
         nodes: [{ id: 'a', kind: 'agent', prompt: 'x', jsonSchema: 42 as never }],
       }),
     ).toThrow(/jsonSchema must be/);
+  });
+});
+
+describe('fan-out node jsonSchema', () => {
+  it("holds the agents' values together to what a node keeps, each to its share, and keeps them once", async () => {
+    // Each value is well within what one node keeps; the three together are not.
+    const value = (n: number) => ({ verdict: 'ship', items: ['x'.repeat(n)] });
+    const m = manager((session) => {
+      const v = value(session.endsWith('-b') ? 120_000 : 80_000);
+      return { output: JSON.stringify(v), structuredOutput: v };
+    });
+    const kernel = kernelWith(m);
+    const run = await kernel.start({
+      name: 's',
+      cwd: tmp,
+      nodes: [
+        {
+          id: 'f',
+          kind: 'fanout',
+          prompt: 'judge',
+          synthesize: false,
+          agents: ['a', 'b', 'c'].map((name) => ({ name, engine: 'claude', jsonSchema: schema })),
+        } as never,
+      ],
+    });
+    const done = (await kernel.wait(run.runId))!;
+    const results = (done.nodes.f.data as { results: Array<Record<string, unknown>> }).results;
+    expect(results.map((r) => r.ok)).toEqual([true, false, true]);
+    expect(String(results[1].error)).toMatch(/no structured output: .*more than the \d+ .*3 values/);
+    expect(JSON.stringify(done.nodes.f.structured).length).toBeLessThanOrEqual(MAX_STRUCTURED_CHARS);
+    expect(done.nodes.f.structured).toEqual([value(80_000), null, value(80_000)]);
+    // On the node once: not again on each agent's result.
+    for (const r of results) expect(r).not.toHaveProperty('structured');
   });
 });
 
