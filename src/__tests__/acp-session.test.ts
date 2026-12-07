@@ -188,6 +188,34 @@ describe('acp engine', () => {
     await expect(turn(slow, 'SLOW', 300)).rejects.toThrow(/Timeout/);
   });
 
+  it('interrupts the prompt in flight with session/cancel: it ends cancelled, and the session carries on', async () => {
+    const s = await open({ permissionMode: 'bypassPermissions' });
+    expect(s.interruptRun()).toBe(false);
+    const pid = s.pid;
+    let held = false;
+    s.on('text', (t: string) => {
+      if (t === 'held') held = true;
+    });
+    const running = turn(s, 'HOLD ASK_AFTER_CANCEL');
+    await expect.poll(() => held, { timeout: 5_000, interval: 10 }).toBe(true);
+    expect(s.interruptRun()).toBe(true);
+    await expect(running).rejects.toThrow(/stopped the turn: cancelled/);
+    const result = s
+      .getHistory()
+      .filter((h) => h.type === 'result')
+      .at(-1)?.event as Record<string, unknown>;
+    expect(result).toMatchObject({ stop_reason: 'cancelled', is_error: true });
+    // A permission the agent asks for after the cancel is answered `cancelled`, as ACP requires,
+    // where the session's permission mode would have allowed it.
+    expect(result.result).toBe('held permission=cancelled');
+    expect(s.getStats()).toMatchObject({ turns: 1, turnsSucceeded: 0 });
+    // The agent process and its session stay: the next send carries on the conversation.
+    expect(s.interruptRun()).toBe(false);
+    expect(s.isReady).toBe(true);
+    expect(s.pid).toBe(pid);
+    expect((await turn(s, 'again')).text).toMatch(/^echo:again turn=2 session=/);
+  });
+
   it('runs the agent under the launcher', async () => {
     const marker = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-acp-l-')), 'launched');
     const launcher = ['/bin/sh', '-c', `touch ${marker}; exec "$@"`, 'launcher'];

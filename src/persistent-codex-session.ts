@@ -20,7 +20,8 @@
  * `codex app-server` that loads the same thread (`codex-app-client.ts`); the
  * next `codex exec resume` reads what it left in the rollout. Sub-agents are
  * threads of their own whose usage `--json` leaves out; it is read from their
- * rollouts after each turn.
+ * rollouts after each turn. A thread the session takes up (`resumeSessionId`,
+ * a fork's source) is billed from what its rollouts held when it started.
  */
 
 import { killEngineTree, spawnEngine } from './engine-spawn.js';
@@ -259,6 +260,14 @@ export class PersistentCodexSession extends BaseOneShotSession {
   private _extraTotals: CodexTokenTotals = { ...ZERO };
   /** What has been priced so far, per bucket (`main`, a sub-agent's thread id). */
   private _priced = new Map<string, CodexTokenTotals>();
+  /**
+   * What each bucket had already used when this session took the thread up (a
+   * resumed thread, or the source a fork carries on from, and the sub-agents it
+   * had started): not this session's spend or tokens (`_seedPriorUsage`).
+   */
+  private _priorTotals = new Map<string, CodexTokenTotals>();
+  /** Set once `_seedPriorUsage` has run. */
+  private _priorSeeded = false;
   /** Spend so far, each report priced at the model it ran on. */
   private _costParts = { input: 0, cached: 0, output: 0 };
   /** The model of the turn in flight when it was given per send. */
@@ -307,7 +316,49 @@ export class PersistentCodexSession extends BaseOneShotSession {
       launcher: this.options.launcher,
       codexProfile: this.options.codexProfile,
     });
+    this._seedPriorUsage();
     return super.start();
+  }
+
+  /**
+   * The usage the thread this session takes up had before it: a resumed
+   * thread's, or the source a fork carries on from, and that of every sub-agent
+   * it had started, read from their rollouts. `turn.completed` reports the
+   * thread's cumulative usage, its history included, and a sub-agent's rollout
+   * holds its whole total, so each is the baseline its first reading is priced
+   * from: the session bills its own turns only. Runs once, before any turn;
+   * best effort, so an unreadable rollout leaves the first report counted whole.
+   */
+  private _seedPriorUsage(): void {
+    if (this._priorSeeded) return;
+    this._priorSeeded = true;
+    const threadId = this.codexThreadId ?? this._forkSourceId;
+    if (!threadId) return;
+    try {
+      const file = findCodexRollout(threadId);
+      if (!file) return;
+      const { text } = readFileSlice(file, {});
+      const main = lastTotals(text);
+      if (main) {
+        this._priorTotals.set('main', main);
+        this._priced.set('main', { ...main });
+        this._mainTotals = { ...main };
+      }
+      for (const u of subAgentUsage(subAgentThreadIds(text), codexSessionsRoot())) {
+        this._priorTotals.set(u.threadId, u.totals);
+        this._priced.set(u.threadId, { ...u.totals });
+        // Kept, so a sub-agent this session's turns take up again bills what it adds.
+        this._subAgents.set(u.threadId, { totals: u.totals, model: u.model });
+      }
+      // A resumed thread goes on in the same rollout: what is in it now names no sub-agent of this session's.
+      // A fork goes on in a rollout of its own, read from its start.
+      if (this.codexThreadId) {
+        const cut = text.lastIndexOf('\n');
+        if (cut >= 0) this._rolloutScanOffset = Buffer.byteLength(text.slice(0, cut + 1));
+      }
+    } catch {
+      // Best effort: the first report is then counted whole.
+    }
   }
 
   /**
@@ -885,21 +936,24 @@ export class PersistentCodexSession extends BaseOneShotSession {
 
   /**
    * The session's totals: the main thread's, its sub-agents', and what no
-   * stream reports (side questions, reviewers). What was added since the last
-   * call is priced now, each part at the model it ran on, so a per-send model
-   * or a sub-agent's own model bills as itself.
+   * stream reports (side questions, reviewers), less what the thread had used
+   * before the session took it up (`_priorTotals`). What was added since the
+   * last call is priced now, each part at the model it ran on, so a per-send
+   * model or a sub-agent's own model bills as itself.
    */
   protected override _updateCost(): void {
     const turnModel = this._turnModel ?? this._billedModel();
     this._price('main', this._mainTotals, turnModel);
     for (const [id, sub] of this._subAgents) this._price(id, sub.totals, sub.model ?? turnModel);
-    let input = this._mainTotals.input + this._extraTotals.input;
-    let cached = this._mainTotals.cached + this._extraTotals.cached;
-    let output = this._mainTotals.output + this._extraTotals.output;
-    for (const sub of this._subAgents.values()) {
-      input += sub.totals.input;
-      cached += sub.totals.cached;
-      output += sub.totals.output;
+    const main = codexTotalsSince(this._mainTotals, this._priorTotals.get('main'));
+    let input = main.input + this._extraTotals.input;
+    let cached = main.cached + this._extraTotals.cached;
+    let output = main.output + this._extraTotals.output;
+    for (const [id, sub] of this._subAgents) {
+      const own = codexTotalsSince(sub.totals, this._priorTotals.get(id));
+      input += own.input;
+      cached += own.cached;
+      output += own.output;
     }
     this._stats.tokensIn = input;
     this._stats.cachedTokens = cached;

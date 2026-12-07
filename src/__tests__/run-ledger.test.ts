@@ -161,6 +161,16 @@ describe('readRunLedger', () => {
     expect(readRunLedger({ parent: 'nope' })).toHaveLength(0);
   });
 
+  it('filters by what limited a turn', () => {
+    appendRunRow(row({ turn: 1 }));
+    appendRunRow(row({ turn: 2, ok: false, limited: 'usage' }));
+    appendRunRow(row({ turn: 3, ok: false, limited: 'budget' }));
+    expect(readRunLedger({ limited: 'budget' }).map((r) => r.turn)).toEqual([3]);
+    expect(readRunLedger({ limited: 'usage' }).map((r) => r.turn)).toEqual([2]);
+    expect(readRunLedger({ limited: 'rate' })).toEqual([]);
+    expect(readRunLedger()).toHaveLength(3);
+  });
+
   it('filters by since', () => {
     appendRunRow(row({ turn: 1, ts: new Date(Date.now() - 3 * 86_400_000).toISOString() }));
     appendRunRow(row({ turn: 2, ts: new Date().toISOString() }));
@@ -225,6 +235,16 @@ describe('formatRunTable', () => {
     const out = formatRunTable([row({ ok: false })]);
     expect(out).toContain('not counted as succeeded');
     expect(out).not.toMatch(/error:\s*$/m);
+  });
+
+  it('says a turn was stopped at a spend cap, or refused on a limit and moved on', () => {
+    const out = formatRunTable([
+      row({ ok: false, limited: 'budget', error: 'Budget exceeded for session "alpha" (claude): spent $1.2' }),
+      row({ ok: false, limited: 'rate', error: 'rate limited' }),
+    ]);
+    expect(out).toContain('stopped at spend cap');
+    expect(out).toContain('rate limit, moved to the next engine');
+    expect(out).not.toContain('error: Budget exceeded');
   });
 });
 

@@ -16,6 +16,9 @@
  *   - `session/request_permission` is answered at once from the session's
  *     permission mode. Nothing here can put a question to a person, and an
  *     unanswered request would hold the turn until it times out.
+ *   - An interrupt (`interruptRun`: `session_interrupt`, a spend cap) is
+ *     `session/cancel` for the prompt in flight; the agent ends the prompt with
+ *     stop reason `cancelled`, and its process and session stay for the next send.
  *   - What the agent advertises is what the session can do (acp-capabilities.ts):
  *     the commands of `available_commands_update` run as the prompt `/name args`
  *     (`commandStyle: 'text'`); its session modes are set with `session/set_mode`
@@ -239,6 +242,10 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private turnMedia: GrokMedia[] = [];
   private toolPrompts = new Map<string, string>();
   private turnFail: ((e: Error) => void) | null = null;
+  /** The turn's prompt has been sent and not answered yet: what `session/cancel` reaches. */
+  private promptPending = false;
+  /** `interruptRun` was asked to stop the turn in flight. */
+  private cancelAsked = false;
   /** The turn in flight's usage, as the agent's extension reported it before the prompt answered. */
   private turnUsage?: AcpTurnEnd['usage'];
   /**
@@ -576,6 +583,25 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     this.emit(SESSION_EVENT.RESUMED, { sessionId: this.sessionId });
   }
 
+  /**
+   * Stop the turn in flight the ACP way: `session/cancel` for its prompt, which
+   * the agent ends with stop reason `cancelled`; the send then fails with that.
+   * The agent process and its session stay, so the next send carries on the
+   * conversation. A turn still applying its model, effort or mode is stopped
+   * before its prompt is sent. False when no turn is running; a turn the agent
+   * started itself has no prompt of this client's to cancel.
+   */
+  interruptRun(): boolean {
+    const conn = this.conn;
+    const sessionId = this.acpSessionId;
+    if (!this._isBusy || !conn || !sessionId) return false;
+    this.cancelAsked = true;
+    if (this.promptPending) {
+      conn.agent.notify(acp.methods.agent.session.cancel, { sessionId }).catch(() => undefined);
+    }
+    return true;
+  }
+
   // ── send() ─────────────────────────────────────────────────────────────
 
   async send(
@@ -620,6 +646,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   /** One turn, under the settings it asked for, which are put back after it whatever its outcome. */
   private async _turn(text: string, options: SessionSendOptions, settings?: AcpTurnSettings): Promise<TurnResult> {
     this._isBusy = true;
+    this.cancelAsked = false;
     this.turnRestore = settings?.restore.length ? [...settings.restore] : undefined;
     try {
       for (const setting of settings?.apply ?? []) await this._applySetting(setting);
@@ -630,10 +657,15 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       throw err;
     }
     try {
+      // Interrupted while its settings were applied: not a turn either.
+      if (this.cancelAsked) {
+        throw new Error(`ACP agent ${this.agent.name}: the turn was interrupted before its prompt was sent`);
+      }
       return await this._prompt(text, options);
     } finally {
       await this._restoreSettings();
       this._isBusy = false;
+      this.cancelAsked = false;
     }
   }
 
@@ -668,6 +700,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
           reject(new Error(`Timeout waiting for ACP agent ${this.agent.name} to finish the turn`));
         }, options.timeout || DEFAULT_TURN_TIMEOUT_MS);
       });
+      this.promptPending = true;
       const response = await Promise.race([
         conn.agent.request(acp.methods.agent.session.prompt, { sessionId, prompt: [{ type: 'text', text }] }),
         aborted,
@@ -722,6 +755,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       throw err;
     } finally {
       clearTimeout(timer);
+      this.promptPending = false;
       this.turnFail = null;
       this.turnLive = undefined;
       this.removeListener(SESSION_EVENT.TEXT, onText);
@@ -918,7 +952,9 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private _answerPermission(params: acp.RequestPermissionRequest): acp.RequestPermissionResponse {
     const allow = ALLOWING_MODES.has(this.options.permissionMode ?? '');
     const kinds = allow ? ['allow_once', 'allow_always'] : ['reject_once', 'reject_always'];
-    const option = kinds.map((k) => params.options.find((o) => o.kind === k)).find(Boolean);
+    // A prompt this client cancelled has every permission request of its answered `cancelled`, as ACP requires.
+    const cancelled = this.cancelAsked && this.promptPending && params.sessionId === this.acpSessionId;
+    const option = cancelled ? undefined : kinds.map((k) => params.options.find((o) => o.kind === k)).find(Boolean);
     this._addHistory({
       time: new Date().toISOString(),
       type: 'permission',

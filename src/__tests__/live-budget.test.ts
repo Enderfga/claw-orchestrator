@@ -103,7 +103,7 @@ describe('LiveBudgetWatch', () => {
           throw new Error('transcript torn');
         })
         .mockImplementation(() => over()),
-      interrupt: vi.fn(() => Promise.reject(new Error("An acp session can't be interrupted"))),
+      interrupt: vi.fn(() => Promise.reject(new Error("A custom session can't be interrupted"))),
     });
     const watch = new LiveBudgetWatch(h);
     vi.advanceTimersByTime(LIVE_BUDGET_POLL_MS);

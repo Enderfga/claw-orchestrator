@@ -1,11 +1,17 @@
 // Stopping a session's running turn, whatever runs it: the Claude CLI (its `interrupt` control request),
 // codex app-server (turn/interrupt), a one-shot engine such as agy (its process for the turn ended; the
-// conversation id is kept, so the next send carries on).
+// conversation id is kept, so the next send carries on), an ACP agent (`session/cancel` for its prompt).
 import { describe, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { interruptRunning } from '../session-manager.js';
 import { BaseOneShotSession } from '../base-oneshot-session.js';
-import type { TurnResult } from '../types.js';
+import { PersistentAcpSession } from '../persistent-acp-session.js';
+import { BudgetExceededError, LiveBudgetWatch } from '../budget.js';
+import type { SessionConfig, TurnResult } from '../types.js';
 
 describe('interruptRunning', () => {
   it('a Claude CLI session: its interrupt control request', async () => {
@@ -76,6 +82,72 @@ describe('BaseOneShotSession.interruptRun', () => {
     expect(p.interruptRun()).toBe(true);
     await gone;
     expect(proc.killed || proc.exitCode !== null || proc.signalCode !== null).toBe(true);
+  });
+});
+
+describe('an ACP agent', () => {
+  const FIXTURE = fileURLToPath(new URL('./fixtures/acp-agent.mjs', import.meta.url));
+
+  /** A session of the scripted agent holding a prompt open until it is cancelled. */
+  async function holding() {
+    const cwd = mkdtempSync(join(tmpdir(), 'clawo-acp-interrupt-'));
+    const s = new PersistentAcpSession({
+      name: 'acp-held',
+      cwd,
+      permissionMode: 'bypassPermissions',
+      acpAgent: { name: 'fixture', command: process.execPath, args: [FIXTURE] },
+    } as SessionConfig);
+    await s.start();
+    let held = false;
+    s.on('text', (t: string) => {
+      if (t === 'held') held = true;
+    });
+    const running = s.send('HOLD', { waitForComplete: true }) as Promise<TurnResult>;
+    await expect.poll(() => held, { timeout: 5_000, interval: 10 }).toBe(true);
+    const done = () => {
+      s.stop();
+      rmSync(cwd, { recursive: true, force: true });
+    };
+    return { s, running, done };
+  }
+
+  it('session_interrupt: session/cancel for the prompt in flight, which ends cancelled', async () => {
+    const { s, running, done } = await holding();
+    try {
+      expect(await interruptRunning(s, 'acp')).toEqual({ interrupted: true });
+      await expect(running).rejects.toThrow(/stopped the turn: cancelled/);
+      expect(await interruptRunning(s, 'acp')).toEqual({ interrupted: false });
+      expect(s.isReady).toBe(true);
+    } finally {
+      done();
+    }
+  });
+
+  it('a spend cap stops its turn by the interrupt, before any kill', async () => {
+    const { s, running, done } = await holding();
+    const kill = vi.fn();
+    const watch = new LiveBudgetWatch(
+      {
+        check: () =>
+          new BudgetExceededError({ session: 'acp-held', engine: 'acp' }, 2, 1, { stoppedTurnOf: 'acp-held' }),
+        interrupt: () => interruptRunning(s, 'acp'),
+        kill,
+      },
+      10,
+      5_000,
+    );
+    try {
+      await expect(running).rejects.toThrow(/stopped the turn: cancelled/);
+      watch.stop();
+      expect(watch.tripped).toBeDefined();
+      expect(kill).not.toHaveBeenCalled();
+      // The agent process is the session's and stays.
+      expect(s.isReady).toBe(true);
+      expect(s.pid).toBeDefined();
+    } finally {
+      watch.stop();
+      done();
+    }
   });
 });
 

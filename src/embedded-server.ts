@@ -34,7 +34,7 @@ import { boundedErrorReason } from './sanitize.js';
 import type { EffortLevel, EngineType } from './types.js';
 import { handleChatCompletion } from './openai-compat.js';
 import { getModelList } from './models.js';
-import { groupRunOutcomes, readRunOutcomes, type RunOutcomeGrouping } from './run-ledger.js';
+import { RUN_LIMITS, groupRunOutcomes, readRunOutcomes, type RunLimit, type RunOutcomeGrouping } from './run-ledger.js';
 import { MAX_UPLOAD_BODY_BYTES } from './ultraapp/files.js';
 import { streamSend, wantsEventStream } from './turn-stream.js';
 import { A2A_MAX_BODY_BYTES, A2aServer, serveAgentCard, writeRpcError } from './a2a/server.js';
@@ -1015,12 +1015,18 @@ export class EmbeddedServer {
       // covers sessions this server never owned.
       if (path === '/runs') {
         const limitRaw = pick('limit');
+        const limited = pick('limited');
+        if (limited !== undefined && !(RUN_LIMITS as readonly string[]).includes(limited)) {
+          json(400, { ok: false, error: `\`limited\` is one of ${RUN_LIMITS.join(', ')}` });
+          return;
+        }
         const { rows, summary } = this.manager.getRunLedger({
           since: pick('since'),
           session: pick('session'),
           engine: pick('engine'),
           parent: pick('parent'),
           verified: pick('verified') === undefined ? undefined : pick('verified') === 'true',
+          ...(limited !== undefined ? { limited: limited as RunLimit } : {}),
           limit: limitRaw ? Number(limitRaw) : undefined,
         });
         json(200, { ok: true, rows, summary });
