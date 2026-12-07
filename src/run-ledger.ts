@@ -442,6 +442,8 @@ export interface RunOutcomeRow {
   evidenceId?: string;
   /** The local branch the run's work was saved to, when it ran in a worktree of its own. */
   branch?: string;
+  /** The session the run was started for (a mode, a delegate call), whose tree its spend counts in. */
+  parentSession?: string;
   /** The claw-orchestrator version that recorded the row; absent on rows written before it was. */
   clawoVersion?: string;
 }

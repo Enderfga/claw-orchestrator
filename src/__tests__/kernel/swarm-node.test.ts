@@ -4,7 +4,7 @@
  * The session manager is a fake that speaks the node's side of a swarm: a
  * coordinator session started with `swarm`, its first turn, and the swarm's
  * status as `swarmStatus` reports it. What these pin: the coordinator starts
- * unattended, off the standing forum and not as the run's session; the node
+ * unattended, off the standing forum and carrying its run; the node
  * succeeds only on a swarm that ended `done`, with the coordinator's summary;
  * the spend is the coordinator's and its workers'; and the coordinator is
  * stopped however the node ends.
@@ -129,8 +129,8 @@ describe('swarm node', () => {
       messaging: false,
       permissionMode: 'bypassPermissions',
     });
-    // A swarm does not run on a run's session; the coordinator is not one.
-    expect(start.ownerRunId).toBeUndefined();
+    // The coordinator carries the run: its spend counts in the tree of the session the run was started for.
+    expect(start.ownerRunId).toBe(done.runId);
     expect(m.stopped).toEqual([String(start.name)]);
   });
 

@@ -209,15 +209,15 @@ export class BlockRelay {
 /**
  * The bracket of a tag that opens or closes an envelope agents are handed text
  * in, or a block they act with, inside text someone else wrote: `forum-post`,
- * `new-forum-post`, `cross-session-message`, `swarm-board`/`swarm-…` and
- * `clawo-…`. Padding that shows as nothing on screen counts
+ * `new-forum-post`, `cross-session-message`, `swarm-board`/`swarm-…`,
+ * `delegate`/`delegate-…` and `clawo-…`. Padding that shows as nothing on screen counts
  * (`</\u200Bforum-post>` is indistinguishable from the real thing to a reader,
  * and a model reads like a reader). Only the bracket is escaped, and only where
  * such a tag starts: these texts routinely carry code, and escaping every `<`
  * would mangle `if (a < b)`.
  */
 const AGENT_TAG =
-  /<(?=[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Default_Ignorable_Code_Point}]*\/?[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Default_Ignorable_Code_Point}]*(?:new-forum-post|forum-post|cross-session-message|swarm-|clawo-))/giu;
+  /<(?=[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Default_Ignorable_Code_Point}]*\/?[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Default_Ignorable_Code_Point}]*(?:new-forum-post|forum-post|cross-session-message|swarm-|delegate(?=[\s/>-])|clawo-))/giu;
 
 export function fenceAgentText(s: string): string {
   return s.replace(AGENT_TAG, '&lt;');

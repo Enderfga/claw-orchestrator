@@ -13,7 +13,9 @@
  *    stopped when the send returns.
  *  - `clawo`: clawo's template for the verb (`kernel/templates/modes.ts`), or
  *    the goal workflow for `goal`, started as a workflow run whose parent is the
- *    session, and waited for within the mode's time.
+ *    session, and waited for within the mode's time. The run counts in the
+ *    session's tree while it runs and after (`RunRecord.parentSession`): its
+ *    spend, and its being busy.
  *
  * The session manager is the host: everything here that touches a session or a
  * run goes through `ModeHost`, so the runner is tested with fakes.
@@ -129,8 +131,6 @@ export interface ModeHost {
   nodeOutput(runId: string, nodeId: string): string | undefined;
   /** The run's agents and their spend, from the run ledger's rows for it since `since`. */
   runMembers(runId: string, since: number): ModeMember[];
-  /** Charge spend that ran outside the session's tree (a finished run) to the session. */
-  charge(name: string, usd: number): void;
   /** Run a contract's checks on `cwd`. */
   verify(cwd: string, contract: AcceptanceContract, baseSha: string | undefined): Promise<{ passed: boolean }>;
   /** Hold the session's send chain while a mode runs off it; resolves to its release. */
@@ -198,7 +198,7 @@ function cutText(text: string, session: string, verb: ModeVerb): { text: string;
 }
 
 /** How a failed send ended: at a spend cap, at its deadline, or otherwise. */
-function failedStatus(error: string): ModeResult['status'] {
+export function failedStatus(error: string): ModeResult['status'] {
   if (/^Budget exceeded|spend cap|maxBudgetUsd/i.test(error)) return 'budgetLimited';
   if (/timed? ?out|timeout|deadline/i.test(error)) return 'timedOut';
   return 'failed';
@@ -235,28 +235,21 @@ function ownEngine(view: ModeSessionView): string {
 }
 
 /**
- * Run `message` on session `name` as `spec`. `onDispatch` fires once the route
- * has started its work. Throws before anything runs for a mode that cannot run
- * as asked; a mode that ran and failed returns with `error` and its `mode`.
+ * The route `opts` takes for a session seen as `view`: the resolver's decision,
+ * with `auto` kept off a source engine whose quota is used up, and Claude Code's
+ * workflows moved to a child that has them when the session runs without.
  */
-export async function runMode(
+export async function decideModeRoute(
   host: ModeHost,
-  name: string,
-  message: string,
-  options: SendOptions,
-  spec: ModeSpec,
-  onDispatch?: () => void,
-): Promise<SendResult> {
-  const startedAt = Date.now();
-  const opts = parseModeSpec(spec);
-  const view = host.session(name);
-  const defaults = host.defaults();
+  view: ModeSessionView,
+  opts: ModeOptions,
+): Promise<ModeRouteDecision> {
   const ctx = {
     engine: view.target,
     nativeModes: view.nativeModes,
     readOnly: view.readOnly,
     ...(view.allowedEngines ? { allowedEngines: view.allowedEngines } : {}),
-    defaults,
+    defaults: host.defaults(),
   };
   let decision = resolveModeRoute(opts, ctx);
   // `auto` does not call an engine whose quota is used up: read only the one it would call.
@@ -282,16 +275,39 @@ export async function runMode(
       reason: `${decision.reason}; the session runs without ultracode, so a child with it runs the workflow`,
     };
   }
+  return decision;
+}
+
+/** The mode's own time, else the send's, else the verb's default. */
+export function modeTimeoutMs(opts: ModeOptions, options: SendOptions): number {
+  return opts.timeoutMinutes !== undefined
+    ? opts.timeoutMinutes * 60_000
+    : options.timeout || MODE_DEFAULT_TIMEOUT_MIN[opts.verb] * 60_000;
+}
+
+/**
+ * Run `message` on session `name` as `spec`. `onDispatch` fires once the route
+ * has started its work. Throws before anything runs for a mode that cannot run
+ * as asked; a mode that ran and failed returns with `error` and its `mode`.
+ */
+export async function runMode(
+  host: ModeHost,
+  name: string,
+  message: string,
+  options: SendOptions,
+  spec: ModeSpec,
+  onDispatch?: () => void,
+): Promise<SendResult> {
+  const startedAt = Date.now();
+  const opts = parseModeSpec(spec);
+  const view = host.session(name);
+  const decision = await decideModeRoute(host, view, opts);
   // A goal runs as a workflow on every route, as clawo's route does.
   refuseWith(options, opts.verb === 'goal' ? 'clawo' : decision.kind, opts.verb);
-  // The mode's own time, else the send's, else the verb's default.
-  const timeoutMs =
-    opts.timeoutMinutes !== undefined
-      ? opts.timeoutMinutes * 60_000
-      : options.timeout || MODE_DEFAULT_TIMEOUT_MIN[opts.verb] * 60_000;
+  const timeoutMs = modeTimeoutMs(opts, options);
 
   if (opts.verb === 'goal' || decision.kind === 'clawo') {
-    return runAsWorkflow(host, name, view, message, opts, decision, defaults, timeoutMs, startedAt, onDispatch);
+    return runAsWorkflow(host, name, view, message, opts, decision, host.defaults(), timeoutMs, startedAt, onDispatch);
   }
   return runOnSession(host, name, view, message, options, opts, decision, timeoutMs, startedAt, onDispatch);
 }
@@ -425,7 +441,7 @@ async function runOnSession(
 }
 
 /** clawo's route, and every goal: a workflow run whose parent is the session. */
-async function runAsWorkflow(
+export async function runAsWorkflow(
   host: ModeHost,
   name: string,
   view: ModeSessionView,
@@ -502,9 +518,8 @@ async function runAsWorkflow(
 
   const runId = record.runId;
   const members = host.runMembers(runId, startedAt);
+  // Counted in the session's tree through the run's link to it (`parentSession`), not charged here.
   const costUsd = record.costUsd ?? members.reduce((n, m) => n + m.costUsd, 0);
-  // The run's sessions worked for the run, not under the session: its spend is charged here.
-  if (costUsd > 0) host.charge(name, costUsd);
   const raw = (answer ? host.nodeOutput(runId, answer) : undefined) ?? '';
   const structured = answer ? record.nodes?.[answer]?.structured : undefined;
   const contract = spec.contract !== undefined;

@@ -147,9 +147,6 @@ class FakeHost implements Host {
       { name: 'run-1-answer', engine: 'claude', tokensIn: 5, tokensOut: 1, costUsd: 0.25 },
     ];
   }
-  charge(name: string, usd: number) {
-    this.note('charge', name, usd);
-  }
   async verify(cwd: string, contract: unknown, baseSha: string | undefined) {
     this.note('verify', cwd, contract, baseSha);
     return { passed: true };
@@ -407,7 +404,8 @@ describe("clawo's route", () => {
     expect(opts).toEqual({ cwd: ROOT, parentSession: 'a' });
     expect(dispatched).toBe(1);
     expect(host.released).toBe(1);
-    expect(host.call('charge')).toEqual(['a', 0.75]);
+    // The run's spend is the session's through the run's link to it (parentSession): nothing is charged.
+    expect(host.ops()).not.toContain('charge');
     expect(out.output).toBe('what the run found');
     expect(out.mode).toMatchObject({
       route: { kind: 'clawo', engine: 'claude', template: 'boost', runId: 'run-1' },

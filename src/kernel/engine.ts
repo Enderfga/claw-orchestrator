@@ -1747,6 +1747,15 @@ export class RunKernel extends EventEmitter {
   }
 
   /**
+   * The records of the runs this process runs now, as they stand in memory: what
+   * the session manager reads a session's runs (`RunRecord.parentSession`) from
+   * while they run — their spend so far, their being busy — without a disk read.
+   */
+  liveRecords(): RunRecord[] {
+    return [...this.live.values()].map((h) => h.txn.record);
+  }
+
+  /**
    * The live engine object a running node published, if the run is still going
    * in this process. Undefined once the node finishes or the process restarts —
    * which is the honest answer, not a gap.
@@ -2014,6 +2023,7 @@ export class RunKernel extends EventEmitter {
           ...(record.spec.contract?.id ? { contractId: record.spec.contract.id } : {}),
           ...(record.evidenceId ? { evidenceId: record.evidenceId } : {}),
           ...(record.isolation ? { branch: record.isolation.branch } : {}),
+          ...(record.parentSession ? { parentSession: record.parentSession } : {}),
         },
         this.logger,
       );

@@ -6,14 +6,16 @@
  * - A `reply` starts one only when it answers a message its recipient sent: a
  *   question asked and gone idle is woken by its answer. An answer to an answer
  *   waits for the recipient's next turn.
- * - A `notice` never starts a turn.
+ * - A `notice` never starts a turn, except clawo's notice that a job a session
+ *   delegated has ended, when the session asked to be woken for it
+ *   (`delegation.notify`, on by default).
  * - Two members that keep waking each other are stopped at `pairLimit` wakes in
  *   a row (within `pairWindowMs`); after that their messages ride each one's next turn.
  * - A sender posts at most `perMinute` messages a minute.
  */
 
 import type { ForumPost } from '../kernel/forum/types.js';
-import { kindOf } from './standing.js';
+import { isDelegateWake, kindOf } from './standing.js';
 
 export interface WakePolicyOptions {
   pairLimit?: number;
@@ -55,7 +57,7 @@ export class WakePolicy {
   wakers(recipient: string, posts: ForumPost[], lookup: (id: string) => ForumPost | undefined, now = Date.now()) {
     return posts.filter((p) => {
       const kind = kindOf(p);
-      if (kind === 'notice') return false;
+      if (kind === 'notice' && !isDelegateWake(p)) return false;
       if (kind === 'reply') {
         const asked = p.re.some((id) => {
           const q = lookup(id);

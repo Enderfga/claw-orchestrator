@@ -320,33 +320,12 @@ function failoverStartConfig(config: SessionConfig, target: FallbackTarget): Par
 }
 
 /**
- * How that start runs it, for a check made before any move: the defaults file's
- * fields for the engine under what it keeps, and a planner that names no way of
- * working held to reading as a start holds it.
+ * The channels the agent of a session so configured delegates by
+ * (`delegationChannels`): its own MCP server, `clawo delegate` from its shell,
+ * reply blocks — read-only as delegation holds the session.
  */
-function failoverRunConfig(config: SessionConfig, target: FallbackTarget): Partial<SessionConfig> {
-  const run: Partial<SessionConfig> = {
-    ...sessionDefaults(target.engine).fields,
-    ...failoverStartConfig(config, target),
-  };
-  if (config.executor && run.sandboxMode === undefined && run.permissionMode === undefined) {
-    Object.assign(run, plannerReadOnly(target.engine, target.customEngine));
-  }
-  return run;
-}
-
-/**
- * Why `delegation` cannot work on a session so configured: an engine that takes
- * no MCP servers per session, or a read-only Cursor or OpenCode session, whose
- * read-only mode runs no MCP tool at all. Undefined when it can.
- */
-function delegationUnsupported(engine: EngineType, config: Partial<SessionConfig>): string | undefined {
-  const unsupported = mcpServersUnsupported(engine, { [DELEGATE_SERVER]: { command: 'node' } });
-  if (unsupported) return `delegation needs MCP servers: ${unsupported}`;
-  if ((engine === 'cursor' || engine === 'opencode') && !turnWritesWorkspace({ ...config, engine })) {
-    return `delegation is not supported on a read-only ${engine} session: its read-only mode runs no MCP tools`;
-  }
-  return undefined;
+function channelsOf(engine: EngineType, config: Partial<SessionConfig>): DelegationChannel[] {
+  return delegationChannels(engine, config, readsOnly({ ...config, engine }));
 }
 
 /**
@@ -447,15 +426,45 @@ import {
   listedCommand,
   tableCommandTiming,
 } from './command-timeouts.js';
-import { parseModeSpec, type ModeMember, type ModeVerb } from './modes.js';
-import type { ModeDefaults } from './mode-resolver.js';
-import { runMode, type ModeHost, type ModeMemberUsage, type ModeSend } from './mode-runner.js';
+import {
+  MODE_LIMITS,
+  parseModeSpec,
+  type ModeMember,
+  type ModeOptions,
+  type ModeResult,
+  type ModeRouteDecision,
+  type ModeVerb,
+} from './modes.js';
+import { SOURCE_NATIVE_MODES, sourceKey, type ModeDefaults } from './mode-resolver.js';
+import {
+  decideModeRoute,
+  failedStatus,
+  modeTimeoutMs,
+  runAsWorkflow,
+  runMode,
+  type ModeHost,
+  type ModeMemberUsage,
+  type ModeSend,
+  type ModeSessionView,
+} from './mode-runner.js';
+import {
+  DELEGATE_BLOCK_ROUNDS,
+  delegateBlocks,
+  delegateReportMessage,
+  withoutDelegateBlocks,
+  type DelegateAction,
+  type DelegateBlock,
+  type DelegateReport,
+} from './delegate-blocks.js';
+import { normalizeAgentSpec } from './kernel/agent-spec.js';
+import { captureBaseline, changedFilesSince } from './verify/baseline.js';
 import {
   type SessionConfig,
   type SessionInfo,
   type SendOptions,
   type PermissionDenial,
   type GeneratedImage,
+  type GeneratedVideo,
   type SendResult,
   type PluginConfig,
   type EffortLevel,
@@ -562,12 +571,17 @@ import {
   DELEGATE_TOOLS,
   MEMBER_SERVER,
   delegateMcpLaunch,
+  delegateNotice,
   delegateTarget,
+  delegationBrief,
+  delegationChannels,
   DelegationEndpoint,
   engineAllowed,
+  modeAllowed,
   normalizeDelegation,
   waitSecondsOf,
   type DelegateToolName,
+  type DelegationChannel,
   type DelegationSpec,
 } from './delegation.js';
 import {
@@ -594,12 +608,110 @@ import {
 
 // ─── Internal Types ──────────────────────────────────────────────────────────
 
-/** A task a delegating session's agent handed to one of its children, and how it ended. */
+/** A task a delegating session's agent handed to one of its agents (a child session or a run), and how it ended. */
 interface DelegateTask {
   startedAt: number;
   /** Settles when the task does, never rejects. */
   promise: Promise<void>;
-  done?: { ok: boolean; output: string; error?: string; durationMs: number };
+  /** What runs it, as a notice names it: the mode's verb, or the engine. */
+  label: string;
+  /** Calls waiting for its end now (a tool call, a round of reply blocks): a task that ends while none does sends a notice. */
+  waiting: number;
+  /** Stopped or interrupted from the session's side: its end sends no notice. */
+  quiet?: boolean;
+  done?: DelegateDone;
+}
+
+/** How a delegated task ended, as a tool call, a report and a notice give it. */
+interface DelegateDone {
+  ok: boolean;
+  status: 'done' | 'failed' | 'budgetLimited';
+  output: string;
+  error?: string;
+  durationMs: number;
+  /** What the task spent. */
+  costUsd: number;
+  /** The whole reply, on disk. */
+  replyPath?: string;
+  structured?: unknown;
+  images?: GeneratedImage[];
+  videos?: GeneratedVideo[];
+  branch?: string;
+  changedFiles?: string[];
+  mode?: ModeResult;
+}
+
+/** A job a delegating session's agent runs as a workflow run (a mode on clawo's route, a goal). */
+interface DelegateRun {
+  verb: ModeVerb;
+  /** Set once the run has started. */
+  runId?: string;
+  task: DelegateTask;
+  /** Cancels the run as an interrupt does: its result says it was interrupted. */
+  cancel?: () => Promise<void>;
+}
+
+/** An agent of a delegating session: a child session, or a run. */
+type DelegateRef =
+  | { kind: 'session'; agent: string; session: string }
+  | { kind: 'run'; agent: string; run: DelegateRun };
+
+/** An agent as a delegate call lists it. */
+interface DelegateInfo {
+  agent: string;
+  session?: string;
+  runId?: string;
+  engine?: EngineType;
+  model?: string;
+  mode?: ModeVerb;
+  status: string;
+  costUsd: number;
+}
+
+/** A command a delegate call names, as a send takes it; undefined for none. */
+function commandArg(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string' || !raw.trim()) throw new Error('command must name an engine command, e.g. "/boost"');
+  return raw.trim();
+}
+
+/** The minutes a delegate call gives a task, held to what a mode may take; undefined for none. */
+function minutesArg(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    throw new Error('timeoutMinutes must be a number of minutes');
+  }
+  return Math.min(MODE_LIMITS.timeoutMinutes.max, Math.max(MODE_LIMITS.timeoutMinutes.min, Math.round(raw)));
+}
+
+/** A delegated task that failed before it had a result. */
+function failedTask(err: Error, startedAt: number): DelegateDone {
+  return {
+    ok: false,
+    status: failedStatus(err.message) === 'budgetLimited' ? 'budgetLimited' : 'failed',
+    output: '',
+    error: err.message,
+    durationMs: Date.now() - startedAt,
+    costUsd: 0,
+  };
+}
+
+/** The working tree's changes from its HEAD, file by file, when `cwd` is a repository. */
+async function workingChanges(cwd: string): Promise<{ base: string; files: Map<string, string> } | undefined> {
+  const base = await captureBaseline(cwd).catch(() => undefined);
+  if (!base) return undefined;
+  const files = await changedFilesSince(cwd, base).catch(() => []);
+  return { base, files: new Map(files.map((f) => [f.path, `${f.status}:${f.insertions}:${f.deletions}`])) };
+}
+
+/** The files a task changed: those whose change from the base is not what it was when the task started. */
+async function changesSince(cwd: string, before: { base: string; files: Map<string, string> }): Promise<string[]> {
+  const after = await changedFilesSince(cwd, before.base).catch(() => []);
+  const now = new Map(after.map((f) => [f.path, `${f.status}:${f.insertions}:${f.deletions}`]));
+  const changed = [...now].filter(([file, sig]) => before.files.get(file) !== sig).map(([file]) => file);
+  // A change the task undid is one it made too.
+  const undone = [...before.files.keys()].filter((file) => !now.has(file));
+  return [...changed, ...undone];
 }
 
 /** The longest reply a delegate tool call hands back; the rest stays in the child's conversation. */
@@ -671,6 +783,13 @@ interface ManagedSession {
   retiredWorkersUsd?: number;
   /** On a delegating session: delegate calls starting a child now, held against `maxChildren`. */
   delegatesStarting?: number;
+  /** On a delegating session: the jobs its agent delegated that run as workflow runs, by agent name. */
+  delegateRuns?: Map<string, DelegateRun>;
+  /**
+   * The workflow runs started for the session (`RunRecord.parentSession`: a mode, a delegated job),
+   * by run id, with what each had spent when last read and when it ended: they count in its tree.
+   */
+  runs?: Map<string, { lastUsd?: number; endedUsd?: number }>;
   /** A mode running off the session (a child, a run): what an interrupt of the session stops (`mode-runner.ts`). */
   modeInterrupt?: () => Promise<void>;
   /** How many children its modes have started, for their names. */
@@ -1930,13 +2049,11 @@ export class SessionManager {
       const readOnly = saidHow ? undefined : plannerReadOnly(engine, fullConfig.customEngine);
       if (readOnly) Object.assign(fullConfig, readOnly);
     }
-    // Delegation: the session's agent gets clawo's delegation tools as an MCP server,
-    // so an engine that takes no MCP servers per session cannot delegate.
+    // Delegation: the session's agent reaches clawo by the channels its engine has
+    // (`delegationChannels`): its own MCP server, `clawo delegate` from its shell, reply blocks.
     const delegation = normalizeDelegation(fullConfig.delegation);
     if (!delegation) delete fullConfig.delegation;
     else {
-      const unsupported = delegationUnsupported(engine, fullConfig);
-      if (unsupported) throw new CapabilityUnsupportedError(unsupported);
       // The agents it starts work in the session's directory, not in a worktree its engine makes for itself.
       if (fullConfig.worktree) {
         throw new Error(
@@ -1950,9 +2067,11 @@ export class SessionManager {
       }
       fullConfig.delegation = delegation;
     }
-    // A swarm: the session coordinates it. A session that works for another, or for a run, never does.
+    // A swarm: the session coordinates it. A session that works for another never does, nor does a
+    // run's session, but for the coordinator a workflow's swarm node starts, which carries its run.
+    const swarmNode = !!fullConfig.ownerRunId && config.swarm !== undefined && config.swarm !== false;
     const swarm =
-      worksFor || fullConfig.swarmOf || fullConfig.ownerRunId
+      worksFor || fullConfig.swarmOf || (fullConfig.ownerRunId && !swarmNode)
         ? undefined
         : normalizeSwarm(fullConfig.swarm ?? persisted?.swarm);
     if (!swarm) delete fullConfig.swarm;
@@ -1992,10 +2111,6 @@ export class SessionManager {
           throw new CapabilityUnsupportedError(
             `fallbackEngines: ${label} cannot take the session's mcpServers: ${mcp}`,
           );
-        const delegating =
-          fullConfig.delegation &&
-          delegationUnsupported(target.engine, failoverRunConfig(fullConfig as SessionConfig, target));
-        if (delegating) throw new CapabilityUnsupportedError(`fallbackEngines: ${label}: ${delegating}`);
       }
       // The worktree is one its engine made: another engine would work outside it.
       if (fullConfig.worktree && normalizeFallbackEngines(fullConfig.fallbackEngines).length) {
@@ -2051,9 +2166,21 @@ export class SessionManager {
       fullConfig.messaging?.tools === true &&
       !fullConfig.ownerRunId &&
       !fullConfig.swarmOf;
+    // A delegating agent with no delegation tools is told how it delegates instead (shell, blocks).
+    const channels = delegation ? channelsOf(engine, fullConfig) : [];
+    const delegates = channels.includes('mcp');
+    const briefed =
+      delegation && !delegates
+        ? {
+            ...forEngine,
+            appendSystemPrompt: [forEngine.appendSystemPrompt, delegationBrief(channels, delegation)]
+              .filter(Boolean)
+              .join('\n\n'),
+          }
+        : forEngine;
     const session = this._createSession(
       engine,
-      fullConfig.delegation || memberTools ? await this._withSessionServer(name, forEngine, memberTools) : forEngine,
+      delegates || memberTools ? await this._withSessionServer(name, briefed, memberTools, delegates) : briefed,
     );
     const versionCommand = versionCommandOf(session, engine, fullConfig);
     void noteEngineVersion(versionCommand, engine);
@@ -2081,6 +2208,8 @@ export class SessionManager {
         this.logger.warn(`[SessionManager] ${name}: not on the standing forum: ${(err as Error).message}`);
       }
     }
+    // `clawo delegate` in its shell acts for the session with its endpoint and token, on the forum or not.
+    if (!memberEnv && channels.includes('shell')) memberEnv = await this._delegateEnv(name);
     try {
       await runInLineage(this._lineage(name, fullConfig), () => runWithSessionEnv(memberEnv, () => session.start()));
     } catch (err) {
@@ -2174,13 +2303,37 @@ export class SessionManager {
           new Error(`a mode cannot run on session '${name}', whose ${clash} decides how its messages run`),
         );
       }
-      return runMode(this._modeHost, name, message, options, mode, onDispatch);
+      return runMode(this._modeHost, name, message, options, mode, onDispatch).then((r) => {
+        this._recordModeTurn(name, message, r);
+        return r;
+      });
     }
     if (options.command !== undefined) {
       return this._sendWithCommand(name, managed, message, options, onDispatch, replyTo);
     }
-    if (managed.config.executor && !options.plan) return this._orchestrate(name, message, options, onDispatch, replyTo);
+    if ((managed.config.executor || this._delegatesByBlocks(managed)) && !options.plan) {
+      return this._orchestrate(name, message, options, onDispatch, replyTo);
+    }
     return this._sendTurn(name, message, options, onDispatch, replyTo);
+  }
+
+  /**
+   * A mode's answer from a route that ran off the session — a child on another engine, a workflow
+   * run — goes into the session's conversation record as a turn of its own would (`handoff`); a
+   * native route's turn is recorded as it runs.
+   */
+  private _recordModeTurn(name: string, message: string, r: SendResult): void {
+    const route = r.mode?.route;
+    const managed = this.sessions.get(name);
+    if (!managed || !route || (route.session === undefined && route.runId === undefined)) return;
+    managed.transcript ??= newTranscript();
+    recordExchange(managed.transcript, 'user', message);
+    if (!r.error) recordExchange(managed.transcript, 'assistant', r.output);
+  }
+
+  /** Whether the session's agent delegates by reply blocks (`delegate-blocks.ts`), run between its turns. */
+  private _delegatesByBlocks(managed: ManagedSession): boolean {
+    return !!managed.config.delegation && channelsOf(this._engineOf(managed), managed.config).includes('blocks');
   }
 
   /**
@@ -2973,12 +3126,16 @@ export class SessionManager {
    * reaches the session endpoint with this session's token. The token and the server stay off the
    * session's own config, so neither is persisted nor handed to an executor or a child.
    */
-  private async _withSessionServer(name: string, config: SessionConfig, memberTools: boolean): Promise<SessionConfig> {
+  private async _withSessionServer(
+    name: string,
+    config: SessionConfig,
+    memberTools: boolean,
+    delegates: boolean,
+  ): Promise<SessionConfig> {
     const endpoint = this._endpoint();
     const url = await endpoint.url();
     const launch = delegateMcpLaunch();
     const readOnly = readsOnly(config);
-    const delegates = !!config.delegation;
     return {
       ...config,
       mcpServers: {
@@ -3013,6 +3170,12 @@ export class SessionManager {
       (route) => MEMBER_ROUTES.has(route) || DELEGATE_TOOLS.some((t) => t.name === route),
     );
     return this._delegation;
+  }
+
+  /** What a delegating session's engine processes off the standing forum are told: where `clawo delegate` calls back. */
+  private async _delegateEnv(name: string): Promise<Record<string, string>> {
+    const endpoint = this._endpoint();
+    return { CLAWO_MEMBER_URL: await endpoint.url(), CLAWO_MEMBER_TOKEN: endpoint.token(name) };
   }
 
   /** What a plain session's engine processes are told: who they act for, and where to call back. */
@@ -3106,23 +3269,38 @@ export class SessionManager {
       case 'delegate_wait':
         return this._delegateOutcome(parent, this._findDelegate(parent, args.name), wait);
       case 'delegate_send': {
-        const child = this._findDelegate(parent, args.name);
+        const agent = this._findDelegate(parent, args.name);
         if (typeof args.message !== 'string' || !args.message.trim()) throw new Error('message must say the next task');
-        return this._delegateSend(parent, child, args.message, wait);
+        if (agent.kind === 'run') {
+          throw new Error(`'${agent.agent}' is a run: it takes no further task; delegate a new one`);
+        }
+        return this._delegateSend(parent, agent.session, args.message, wait, { command: commandArg(args.command) });
       }
       case 'delegate_list':
-        return { ok: true, agents: this._delegatesOf(parent).map((child) => this._delegateInfo(parent, child)) };
+        return { ok: true, agents: this._delegateAgents(parent).map((a) => this._delegateInfo(parent, a)) };
       case 'delegate_stop': {
-        const child = this._findDelegate(parent, args.name);
-        const info = this._delegateInfo(parent, child);
-        await this.stopSession(child);
-        return { ok: true, agent: info.agent, session: child, stopped: true, costUsd: info.costUsd };
+        const agent = this._findDelegate(parent, args.name);
+        const info = this._delegateInfo(parent, agent);
+        await this._stopDelegate(parent, agent);
+        return {
+          ok: true,
+          agent: info.agent,
+          ...(agent.kind === 'session' ? { session: agent.session } : { runId: agent.run.runId }),
+          stopped: true,
+          costUsd: info.costUsd,
+        };
       }
     }
     throw new Error(`no tool ${String(tool)}`);
   }
 
-  /** `delegate`: a child started on the engine the agent named, or one it named before, given the task. */
+  /**
+   * `delegate`: a child started on the engine the agent named, or one it named before, given the
+   * task — through a command when it names one. With a mode, the mode's route is decided for the
+   * engine named, else for the session's own: a native or source route runs on a child on the
+   * engine that has the mode; clawo's route, and every goal, as a workflow run whose parent is
+   * the session.
+   */
   private async _delegate(
     parent: string,
     managed: ManagedSession,
@@ -3132,21 +3310,42 @@ export class SessionManager {
   ): Promise<Record<string, unknown>> {
     if (typeof args.task !== 'string' || !args.task.trim()) throw new Error('task must say what the agent should do');
     const given = typeof args.name === 'string' && args.name.trim() ? args.name : undefined;
+    const command = commandArg(args.command);
+    const minutes = minutesArg(args.timeoutMinutes);
+    const opts =
+      args.mode !== undefined ? this._delegateModeOptions(parent, managed, spec, args.mode, minutes) : undefined;
+    if (opts && command !== undefined) {
+      throw new Error('command and mode cannot be combined: a mode runs its own command where it has one');
+    }
     // An agent it already has, by that name: the task goes to it.
     const existing = given
       ? this._delegatesOf(parent).find((c) => c === childSessionName(parent, 0, given))
       : undefined;
-    if (existing) return this._delegateSend(parent, existing, args.task, wait);
+    if (existing) {
+      if (opts) {
+        throw new Error(
+          `'${given}' is an agent of this session already; a mode starts a new one: give it another name`,
+        );
+      }
+      return this._delegateSend(parent, existing, args.task, wait, {
+        command,
+        ...(minutes ? { timeoutMs: minutes * 60_000 } : {}),
+      });
+    }
 
-    const target = delegateTarget(args.engine);
-    if (!engineAllowed(target, spec.engines)) {
+    const target =
+      args.engine === undefined || args.engine === null || args.engine === '' ? undefined : delegateTarget(args.engine);
+    if (!target && !opts)
+      throw new Error('engine must name an engine, e.g. "codex" or "codex:gpt-5.5", or give a mode');
+    if (target && !engineAllowed(target, spec.engines)) {
       throw new Error(`session '${parent}' delegates only to ${spec.engines!.join(', ')}`);
     }
-    // Counted with the children still starting: delegate calls run concurrently.
-    const live = this._delegatesOf(parent).length + (managed.delegatesStarting ?? 0);
+    // Counted with the children still starting (delegate calls run concurrently) and the runs still running.
+    const live = this._delegateAgents(parent).filter((a) => a.kind === 'session' || !a.run.task.done).length;
+    const busy = live + (managed.delegatesStarting ?? 0);
     const maxChildren = spec.maxChildren ?? DEFAULT_DELEGATION_CHILDREN;
-    if (live >= maxChildren) {
-      throw new Error(`'${parent}' has ${live} agents, as many as it may have at a time; stop one with delegate_stop`);
+    if (busy >= maxChildren) {
+      throw new Error(`'${parent}' has ${busy} agents, as many as it may have at a time; stop one with delegate_stop`);
     }
     const depth = this._delegationDepth(parent) + 1;
     const maxDepth = spec.maxDepth ?? DEFAULT_DELEGATION_DEPTH;
@@ -3154,38 +3353,56 @@ export class SessionManager {
     // Refused before anything starts, like a send: the children's spend counts against this session's cap.
     this._checkBudgets(parent, managed);
 
+    let childTarget = target;
+    let mode: { opts: ModeOptions; decision: ModeRouteDecision } | undefined;
+    if (opts) {
+      const view = this._delegateModeView(parent, target);
+      const decision = await decideModeRoute(this._modeHost, view, opts);
+      if (opts.verb === 'goal' || decision.kind === 'clawo') {
+        return this._delegateRun(parent, managed, view, args.task, opts, decision, given, wait);
+      }
+      // The engine that runs it natively: the one named, the session's own, or the source.
+      childTarget = decision.kind === 'native' ? (target ?? this._ownTarget(managed)) : delegateTarget(decision.engine);
+      mode = { opts, decision };
+    }
+    const engineTarget = childTarget!;
+
     managed.delegateCount = (managed.delegateCount ?? 0) + 1;
     const child = childSessionName(parent, managed.delegateCount, given);
     if (this.sessions.has(child)) throw new Error(`a session named '${child}' exists; give the agent another name`);
     const cfg = managed.config;
-    // The child works as the session does: in its directory, and read-only when it is.
+    // The child works as the session does: in its directory, read-only when it is, on its fallback
+    // engines, and its turns return once the background work they leave has reported back.
     const readOnly = readsOnly(cfg);
     const childConfig: Partial<SessionConfig> & { name: string } = {
       name: child,
-      engine: target.engine,
-      ...(target.model ? { model: target.model } : {}),
-      ...(target.effort ? { effort: target.effort } : {}),
-      ...(target.acpAgent ? { acpAgent: target.acpAgent } : {}),
-      ...(target.customEngine ? { customEngine: target.customEngine } : {}),
-      ...(target.a2aAgent ? { a2aAgent: target.a2aAgent } : {}),
+      engine: engineTarget.engine,
+      ...(engineTarget.model ? { model: engineTarget.model } : {}),
+      ...(engineTarget.effort ? { effort: engineTarget.effort } : {}),
+      ...(engineTarget.acpAgent ? { acpAgent: engineTarget.acpAgent } : {}),
+      ...(engineTarget.customEngine ? { customEngine: engineTarget.customEngine } : {}),
+      ...(engineTarget.a2aAgent ? { a2aAgent: engineTarget.a2aAgent } : {}),
       cwd: managed.cwd,
       ...(cfg.addDir?.length ? { addDir: cfg.addDir } : {}),
       ...(!readOnly && cfg.sandboxMode ? { sandboxMode: cfg.sandboxMode } : {}),
       // A permission mode is an engine's own word; it carries to a child on the same engine.
-      ...(cfg.permissionMode && target.engine === this._engineOf(managed)
+      ...(cfg.permissionMode && engineTarget.engine === this._engineOf(managed)
         ? { permissionMode: cfg.permissionMode }
         : {}),
-      ...(readOnly ? readOnlyOn(target.engine) : {}),
+      ...(readOnly ? readOnlyOn(engineTarget.engine) : {}),
+      ...(cfg.fallbackEngines?.length ? { fallbackEngines: cfg.fallbackEngines } : {}),
+      // Claude Code's workflows are a setting of the session that runs them.
+      ...(mode?.decision.setting === 'ultracode' ? { ultracode: true } : {}),
       ...(cfg.ownerRunId ? { ownerRunId: cfg.ownerRunId } : {}),
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
       ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),
+      awaitBackground: true,
       noSessionPersistence: true,
       delegatedBy: parent,
     };
-    // The root's limits hold for the whole tree. The last level gets no tools, nor does
-    // a child whose engine could not run them (no MCP servers, a read-only Cursor or
-    // OpenCode session): it works on its own.
-    if (depth < maxDepth && !delegationUnsupported(target.engine, childConfig)) childConfig.delegation = spec;
+    // The root's limits hold for the whole tree. The last level gets no delegation: it works on
+    // its own. Every other level delegates by the channels its engine has.
+    if (depth < maxDepth) childConfig.delegation = spec;
 
     // A tool call is answered within what its engine waits for it: the child's start comes off the wait.
     const startedAt = Date.now();
@@ -3203,64 +3420,415 @@ export class SessionManager {
       throw new Error(`'${parent}' was ${stopped ? 'stopped' : 'interrupted'} while the agent started`);
     }
     const left = Math.max(0, wait - (Date.now() - startedAt) / 1000);
-    return this._delegateSend(parent, child, args.task, left);
+    return this._delegateSend(parent, child, args.task, left, {
+      command,
+      ...(minutes && !mode ? { timeoutMs: minutes * 60_000 } : {}),
+      ...(mode ? { mode } : {}),
+    });
   }
 
-  /** A task given to the child `child`, answered with its reply, or `running` after `wait` seconds. */
+  /**
+   * The mode a delegate call asks for, held to the session: a verb `delegation.modes` lets it run,
+   * engines `delegation.engines` lets it use, the caller's contract (`delegation.contract`) and
+   * never one the agent wrote, and a workflow the agent wrote held to the session as such a
+   * workflow is (`normalizeAgentSpec`).
+   */
+  private _delegateModeOptions(
+    parent: string,
+    managed: ManagedSession,
+    spec: DelegationSpec,
+    raw: unknown,
+    minutes: number | undefined,
+  ): ModeOptions {
+    let given: unknown = raw;
+    if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+      try {
+        given = JSON.parse(raw) as unknown;
+      } catch (err) {
+        throw new Error(`mode takes a verb, verb@route or the options as JSON: ${(err as Error).message}`);
+      }
+    }
+    if (typeof given !== 'string' && (!given || typeof given !== 'object' || Array.isArray(given))) {
+      throw new Error('mode takes a verb, verb@route or the options as JSON');
+    }
+    const parsed = parseModeSpec(given as string | ModeOptions);
+    if (!modeAllowed(spec, parsed.verb)) {
+      throw new Error(`session '${parent}' may not run ${parsed.verb} (delegation.modes)`);
+    }
+    for (const e of parsed.engines ?? []) {
+      if (!engineAllowed(delegateTarget(e), spec.engines)) {
+        throw new Error(
+          `${parsed.verb} on ${e} is refused: session '${parent}' delegates only to ${spec.engines!.join(', ')}`,
+        );
+      }
+    }
+    const opts: ModeOptions = { ...parsed };
+    delete opts.contract;
+    if (spec.contract) opts.contract = spec.contract;
+    if (minutes !== undefined) opts.timeoutMinutes = minutes;
+    if (opts.workflow && typeof opts.workflow === 'object') {
+      const cfg = managed.config;
+      const engine = this._engineOf(managed);
+      const readOnly = readsOnly(cfg);
+      const sandboxMode =
+        cfg.sandboxMode ?? (engine === 'codex' || engine === 'codex-app' ? 'workspace-write' : undefined);
+      const left = this._modeHost.session(parent).budgetLeftUsd;
+      opts.workflow = normalizeAgentSpec(opts.workflow, {
+        cwd: managed.cwd,
+        readOnly,
+        ...(cfg.permissionMode ? { permissionMode: cfg.permissionMode } : {}),
+        ...(sandboxMode ? { sandboxMode } : {}),
+        ...(spec.engines ? { engines: spec.engines } : {}),
+        ...(left !== undefined ? { maxBudgetUsd: left } : {}),
+        runsCommands:
+          !readOnly &&
+          !sandboxMode &&
+          (cfg.permissionMode === 'bypassPermissions' || cfg.dangerouslySkipPermissions === true),
+      }) as unknown as Record<string, unknown>;
+    }
+    return opts;
+  }
+
+  /**
+   * How a mode a delegate call asks for is decided: for the engine named, as a session on it would
+   * be (its native modes, its model), under the delegating session's reading and engines; for the
+   * session's own engine when it names none.
+   */
+  private _delegateModeView(parent: string, target: FallbackTarget | undefined): ModeSessionView {
+    const own = this._modeHost.session(parent);
+    if (!target) return own;
+    const key = sourceKey(target);
+    const native = SOURCE_NATIVE_MODES[key];
+    return {
+      ...own,
+      engine: target.engine,
+      target: key,
+      config: { ...own.config, engine: target.engine, model: target.model, ultracode: undefined },
+      ...(native ? { nativeModes: native } : { nativeModes: undefined }),
+    };
+  }
+
+  /** The session's own engine as a child takes it: engine, model, preset. */
+  private _ownTarget(managed: ManagedSession): FallbackTarget {
+    const cfg = managed.config;
+    const engine = this._engineOf(managed);
+    const preset =
+      engine === 'acp'
+        ? cfg.acpAgent
+        : engine === 'custom'
+          ? cfg.customEngine
+          : engine === 'a2a'
+            ? cfg.a2aAgent
+            : undefined;
+    if (preset !== undefined && typeof preset !== 'string') {
+      throw new Error(`the session runs an ${engine} agent given inline: name the engine the mode runs on`);
+    }
+    return {
+      engine,
+      ...(!preset && cfg.model ? { model: cfg.model } : {}),
+      ...(engine === 'acp' && preset ? { acpAgent: preset } : {}),
+      ...(engine === 'custom' && preset ? { customEngine: preset } : {}),
+      ...(engine === 'a2a' && preset ? { a2aAgent: preset } : {}),
+    };
+  }
+
+  /**
+   * A mode delegated on clawo's route, or a goal: a workflow run whose parent is the session, kept
+   * as one of its agents (`delegateRuns`) by the name the agent gave it or `d<n>`. The session's turn
+   * goes on while it runs: the run holds none of its sends.
+   */
+  private async _delegateRun(
+    parent: string,
+    managed: ManagedSession,
+    view: ModeSessionView,
+    task: string,
+    opts: ModeOptions,
+    decision: ModeRouteDecision,
+    given: string | undefined,
+    wait: number,
+  ): Promise<Record<string, unknown>> {
+    managed.delegateCount = (managed.delegateCount ?? 0) + 1;
+    const agent = this._agentName(parent, childSessionName(parent, managed.delegateCount, given));
+    const runs = (managed.delegateRuns ??= new Map());
+    const before = runs.get(agent);
+    if (before && !before.task.done) throw new Error(`'${agent}' is still on its task; delegate_wait for it`);
+    const startedAt = Date.now();
+    const job: DelegateRun = {
+      verb: opts.verb,
+      task: { startedAt, promise: Promise.resolve(), label: opts.verb, waiting: 0 },
+    };
+    let started!: (runId: string) => void;
+    let notStarted!: (err: Error) => void;
+    const runStarted = new Promise<string>((resolve, reject) => {
+      started = resolve;
+      notStarted = reject;
+    });
+    const base = this._modeHost;
+    const host: ModeHost = {
+      ...base,
+      hold: async () => () => undefined,
+      onInterrupt: (_name, cancel) => {
+        job.cancel = cancel;
+        return () => {
+          if (job.cancel === cancel) job.cancel = undefined;
+        };
+      },
+      startRun: async (spec, o) => {
+        const record = await base.startRun(spec, o);
+        job.runId = record.runId;
+        started(record.runId);
+        return record;
+      },
+    };
+    runs.set(agent, job);
+    job.task.promise = runAsWorkflow(
+      host,
+      parent,
+      view,
+      task,
+      opts,
+      decision,
+      base.defaults(),
+      modeTimeoutMs(opts, {}),
+      startedAt,
+    ).then(
+      (r) => {
+        // A run that never started is the call's refusal, not a job that ended: no notice.
+        if (!job.runId) {
+          job.task.quiet = true;
+          notStarted(new Error(r.error ?? `${opts.verb}'s run did not start`));
+        }
+        this._delegateEnded(
+          parent,
+          agent,
+          job.task,
+          this._delegateDone(parent, agent, r, startedAt, r.mode?.costUsd ?? 0),
+        );
+      },
+      (err: Error) => {
+        if (!job.runId) job.task.quiet = true;
+        notStarted(err);
+        this._delegateEnded(parent, agent, job.task, failedTask(err, startedAt));
+      },
+    );
+    try {
+      await runStarted;
+    } catch (err) {
+      if (runs.get(agent) === job) runs.delete(agent);
+      throw err;
+    }
+    const left = Math.max(0, wait - (Date.now() - startedAt) / 1000);
+    return this._delegateOutcome(parent, { kind: 'run', agent, run: job }, left);
+  }
+
+  /**
+   * A task given to the child `child` — through `command`, or as `mode` — answered with its result,
+   * or `running` after `wait` seconds.
+   */
   private async _delegateSend(
     parent: string,
     child: string,
     message: string,
     wait: number,
+    how: {
+      command?: string;
+      timeoutMs?: number;
+      mode?: { opts: ModeOptions; decision: ModeRouteDecision };
+    } = {},
   ): Promise<Record<string, unknown>> {
     const managed = this._getSession(child);
-    if (managed.delegateTask && !managed.delegateTask.done) {
-      throw new Error(`'${this._delegateInfo(parent, child).agent}' is still on its task; delegate_wait for it`);
-    }
+    const agent = this._agentName(parent, child);
+    const busy = (): void => {
+      if (managed.delegateTask && !managed.delegateTask.done) {
+        throw new Error(`'${agent}' is still on its task; delegate_wait for it`);
+      }
+    };
+    busy();
     const startedAt = Date.now();
-    const task: DelegateTask = { startedAt, promise: Promise.resolve() };
-    task.promise = this.sendMessage(child, message).then(
-      (r) => {
-        task.done = {
-          ok: !r.error,
-          output: r.output ?? '',
-          ...(r.error ? { error: r.error } : {}),
-          durationMs: Date.now() - startedAt,
-        };
-      },
-      (err: Error) => {
-        task.done = { ok: false, output: '', error: err.message, durationMs: Date.now() - startedAt };
-      },
+    // What the working tree had changed before the task, so the files the task changes are told apart.
+    const changes = readsOnly(managed.config) ? undefined : await workingChanges(managed.cwd);
+    busy();
+    if (this.sessions.get(child) !== managed) throw new Error(`'${agent}' was stopped`);
+    const label = how.mode ? how.mode.opts.verb : (managed.delegateTask?.label ?? this._engineLabel(managed));
+    const task: DelegateTask = { startedAt, promise: Promise.resolve(), label, waiting: 0 };
+    const run = async (): Promise<DelegateDone> => {
+      const spentBefore = this._treeSpentUsd(child, managed);
+      let result: SendResult;
+      if (how.mode) {
+        // Decided already: the child is on the engine that runs it natively.
+        result = await runMode(this._modeHost, child, message, {}, { ...how.mode.opts, route: 'native' });
+        if (result.mode) result.mode = { ...result.mode, route: { ...how.mode.decision, session: child } };
+      } else {
+        result = await this.sendMessage(child, message, {
+          ...(how.command !== undefined ? { command: how.command } : {}),
+          ...(how.timeoutMs ? { timeout: how.timeoutMs } : {}),
+        });
+      }
+      const live = this.sessions.get(child);
+      const spent = live ? Math.max(0, this._treeSpentUsd(child, live) - spentBefore) : 0;
+      const done = this._delegateDone(parent, agent, result, startedAt, spent);
+      const changedFiles = changes ? await changesSince(managed.cwd, changes) : undefined;
+      return changedFiles?.length ? { ...done, changedFiles } : done;
+    };
+    task.promise = run().then(
+      (done) => this._delegateEnded(parent, agent, task, done),
+      (err: Error) => this._delegateEnded(parent, agent, task, failedTask(err, startedAt)),
     );
     managed.delegateTask = task;
-    return this._delegateOutcome(parent, child, wait);
+    return this._delegateOutcome(parent, { kind: 'session', agent, session: child }, wait);
   }
 
-  /** The child's task as a tool call answers it, after waiting up to `wait` seconds for it to end. */
-  private async _delegateOutcome(parent: string, child: string, wait: number): Promise<Record<string, unknown>> {
-    const task = this.sessions.get(child)?.delegateTask;
+  /** How a delegated task's send ended, its reply on disk. */
+  private _delegateDone(
+    parent: string,
+    agent: string,
+    r: SendResult,
+    startedAt: number,
+    costUsd: number,
+  ): DelegateDone {
+    const m = r.mode;
+    const status: DelegateDone['status'] = !r.error
+      ? 'done'
+      : r.budgetLimited || m?.status === 'budgetLimited' || failedStatus(r.error) === 'budgetLimited'
+        ? 'budgetLimited'
+        : 'failed';
+    const replyPath = m?.textPath ?? this._saveDelegateReply(parent, agent, r.output ?? '');
+    const structured = m?.structured ?? r.structuredOutput;
+    const images = m?.images ?? r.images;
+    const videos = m?.videos ?? r.videos;
+    return {
+      ok: !r.error,
+      status,
+      output: r.output ?? '',
+      ...(r.error ? { error: r.error } : {}),
+      durationMs: Date.now() - startedAt,
+      costUsd: Math.round(costUsd * 10000) / 10000,
+      ...(replyPath ? { replyPath } : {}),
+      ...(structured !== undefined ? { structured } : {}),
+      ...(images?.length ? { images } : {}),
+      ...(videos?.length ? { videos } : {}),
+      ...(m?.branch ? { branch: m.branch } : {}),
+      ...(m?.changedFiles ? { changedFiles: m.changedFiles } : {}),
+      ...(m ? { mode: m } : {}),
+    };
+  }
+
+  /** A delegated reply's whole text, under the run ledger's directory; undefined when it cannot be written. */
+  private _saveDelegateReply(parent: string, agent: string, text: string): string | undefined {
+    const safe = (s: string): string => s.replace(/[^A-Za-z0-9_.-]+/g, '-');
+    const dir = path.join(runsDir(), 'delegates', safe(parent));
+    const file = path.join(dir, `${safe(agent)}-${new Date().toISOString().replace(/[:.]/g, '-')}.md`);
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(file, text, { mode: 0o600 });
+      return file;
+    } catch (err) {
+      this.logger.warn(`[SessionManager] ${parent}: ${agent}'s reply was not written: ${(err as Error).message}`);
+      return undefined;
+    }
+  }
+
+  /** A delegated task has ended: kept for the next call that asks, and told to the session if no call waits for it. */
+  private _delegateEnded(parent: string, agent: string, task: DelegateTask, done: DelegateDone): void {
+    task.done = done;
+    if (task.waiting > 0 || task.quiet) return;
+    const managed = this.sessions.get(parent);
+    const member = this._messaging.memberName(parent);
+    if (!managed || !member) return;
+    const spec = managed.config.delegation as DelegationSpec | undefined;
+    this._messaging
+      .sendAndDeliver(
+        {
+          from: 'orchestrator',
+          to: [member],
+          kind: 'notice',
+          text: delegateNotice(agent, task.label, done.status, done.costUsd),
+          summary: `delegate ${agent} ended`,
+          delegate: agent,
+          ...(spec?.notify !== false ? { wake: true } : {}),
+        },
+        { admit: false },
+      )
+      .catch((err: Error) =>
+        this.logger.warn(`[SessionManager] ${parent}: no notice that ${agent} ended: ${err.message}`),
+      );
+  }
+
+  /** The delegated task's result as a call answers it, after waiting up to `wait` seconds for it to end. */
+  private async _delegateOutcome(parent: string, ref: DelegateRef, wait: number): Promise<Record<string, unknown>> {
+    const task = this._taskOf(ref);
     if (task && !task.done && wait > 0) {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([task.promise, new Promise<void>((resolve) => (timer = setTimeout(resolve, wait * 1000)))]);
-      clearTimeout(timer);
+      task.waiting++;
+      try {
+        await Promise.race([task.promise, new Promise<void>((resolve) => (timer = setTimeout(resolve, wait * 1000)))]);
+      } finally {
+        clearTimeout(timer);
+        task.waiting--;
+      }
     }
-    const info = this._delegateInfo(parent, child);
+    const info = this._delegateInfo(parent, ref);
     if (!task?.done) {
       return task
-        ? { ok: true, ...info, runningSeconds: Math.round((Date.now() - task.startedAt) / 1000) }
+        ? {
+            ok: true,
+            ...info,
+            runningSeconds: Math.round((Date.now() - task.startedAt) / 1000),
+            liveCostUsd: this._delegateSpentUsd(parent, ref, true),
+          }
         : { ok: true, ...info };
     }
+    const d = task.done;
     const reply =
-      task.done.output.length > DELEGATE_REPLY_CHARS
-        ? `${task.done.output.slice(0, DELEGATE_REPLY_CHARS)}\n[… cut; the rest is in the agent's conversation]`
-        : task.done.output;
+      d.output.length > DELEGATE_REPLY_CHARS
+        ? `${d.output.slice(0, DELEGATE_REPLY_CHARS)}\n[… cut; the whole reply is in ${d.replyPath ?? "the agent's conversation"}]`
+        : d.output;
     return {
-      ok: task.done.ok,
+      ok: d.ok,
       ...info,
       reply,
-      ...(task.done.error ? { error: task.done.error } : {}),
-      durationMs: task.done.durationMs,
+      ...(d.replyPath ? { replyPath: d.replyPath } : {}),
+      ...(d.structured !== undefined ? { structured: d.structured } : {}),
+      ...(d.images ? { images: d.images } : {}),
+      ...(d.videos ? { videos: d.videos } : {}),
+      ...(d.branch ? { branch: d.branch } : {}),
+      ...(d.changedFiles ? { changedFiles: d.changedFiles } : {}),
+      ...(d.mode ? { mode: d.mode } : {}),
+      ...(d.error ? { error: d.error } : {}),
+      durationMs: d.durationMs,
     };
+  }
+
+  /** The task an agent of a session is on or ended last. */
+  private _taskOf(ref: DelegateRef): DelegateTask | undefined {
+    return ref.kind === 'run' ? ref.run.task : this.sessions.get(ref.session)?.delegateTask;
+  }
+
+  /** Wait for a delegated task to end, as a call that waits for it does: no notice for it then. */
+  private async _awaitTask(task: DelegateTask): Promise<void> {
+    if (task.done) return;
+    task.waiting++;
+    try {
+      await task.promise;
+    } finally {
+      task.waiting--;
+    }
+  }
+
+  /** Stop an agent of a session: its session, or its run, cancelled. No notice comes of it. */
+  private async _stopDelegate(parent: string, ref: DelegateRef): Promise<void> {
+    const task = this._taskOf(ref);
+    if (task) task.quiet = true;
+    if (ref.kind === 'session') {
+      await this.stopSession(ref.session);
+      return;
+    }
+    if (!ref.run.task.done) {
+      if (ref.run.cancel) await ref.run.cancel().catch(() => undefined);
+      else if (ref.run.runId) this.kernel.cancel(ref.run.runId);
+    }
+    const runs = this.sessions.get(parent)?.delegateRuns;
+    if (runs?.get(ref.agent) === ref.run) runs.delete(ref.agent);
   }
 
   /** The live sessions `parent`'s agent delegated to. */
@@ -3268,35 +3836,215 @@ export class SessionManager {
     return [...this.sessions].filter(([, m]) => m.config.delegatedBy === parent).map(([name]) => name);
   }
 
-  /** A child of `parent`, as the agent names it: the name `delegate` gave back, or its session. */
-  private _findDelegate(parent: string, raw: unknown): string {
+  /** The agents `parent`'s agent delegated to: its live child sessions, then its runs. */
+  private _delegateAgents(parent: string): DelegateRef[] {
+    const sessions: DelegateRef[] = this._delegatesOf(parent).map((session) => ({
+      kind: 'session',
+      agent: this._agentName(parent, session),
+      session,
+    }));
+    const runs: DelegateRef[] = [...(this.sessions.get(parent)?.delegateRuns ?? [])].map(([agent, run]) => ({
+      kind: 'run',
+      agent,
+      run,
+    }));
+    return [...sessions, ...runs];
+  }
+
+  /** An agent of `parent`, as the agent names it: the name `delegate` gave back, or its session. */
+  private _findDelegate(parent: string, raw: unknown): DelegateRef {
     if (typeof raw !== 'string' || !raw.trim()) throw new Error('name must name an agent this session delegated to');
-    const children = this._delegatesOf(parent);
-    const found = children.find((c) => c === raw.trim() || c === childSessionName(parent, 0, raw));
+    const agents = this._delegateAgents(parent);
+    const found = agents.find((a) =>
+      a.kind === 'session'
+        ? a.session === raw.trim() || a.session === childSessionName(parent, 0, raw)
+        : a.agent === raw.trim() || a.agent === this._agentName(parent, childSessionName(parent, 0, raw)),
+    );
     if (!found) {
       throw new Error(
-        `'${raw}' is not an agent of this session${children.length ? `; its agents: ${children.map((c) => this._delegateInfo(parent, c).agent).join(', ')}` : ''}`,
+        `'${raw}' is not an agent of this session${agents.length ? `; its agents: ${agents.map((a) => a.agent).join(', ')}` : ''}`,
       );
     }
     return found;
   }
 
-  /** How a tool call describes a child: its name to the agent, session, engine, model, state and spend. */
-  private _delegateInfo(
-    parent: string,
-    child: string,
-  ): { agent: string; session: string; engine: EngineType; model?: string; status: string; costUsd: number } {
-    const m = this._getSession(child);
-    const task = m.delegateTask;
+  /** A child's name to the agent that delegated to it: the session name without its parent's. */
+  private _agentName(parent: string, child: string): string {
+    return child.startsWith(`${parent}-`) ? child.slice(parent.length + 1) : child;
+  }
+
+  /** The engine a child runs on, as a notice names it: `codex`, `codex:gpt-5.5`, `acp:kimi-code`. */
+  private _engineLabel(managed: ManagedSession): string {
+    const engine = this._engineOf(managed);
+    const cfg = managed.config;
+    const preset =
+      engine === 'acp'
+        ? cfg.acpAgent
+        : engine === 'custom'
+          ? cfg.customEngine
+          : engine === 'a2a'
+            ? cfg.a2aAgent
+            : undefined;
+    if (typeof preset === 'string') return `${engine}:${preset}`;
+    return cfg.model ? `${engine}:${cfg.model}` : engine;
+  }
+
+  /** What an agent has spent: a child's tree, or a run so far. `live`: a turn in flight counted as far as its engine says. */
+  private _delegateSpentUsd(parent: string, ref: DelegateRef, live = false): number {
+    let usd = 0;
+    if (ref.kind === 'session') {
+      const m = this.sessions.get(ref.session);
+      usd = m ? this._treeSpentUsd(ref.session, m, 0, live) : 0;
+    } else {
+      const m = this.sessions.get(parent);
+      usd = ref.run.task.done
+        ? ref.run.task.done.costUsd
+        : m && ref.run.runId
+          ? this._runSpentUsd(m, ref.run.runId, 0, live)
+          : 0;
+    }
+    return Math.round(usd * 10000) / 10000;
+  }
+
+  /** How a call describes an agent: its name to the agent, session or run, engine or mode, state and spend. */
+  private _delegateInfo(parent: string, ref: DelegateRef): DelegateInfo {
+    const task = this._taskOf(ref);
+    const status = !task ? 'idle' : !task.done ? 'running' : task.done.status;
+    if (ref.kind === 'run') {
+      return {
+        agent: ref.agent,
+        ...(ref.run.runId ? { runId: ref.run.runId } : {}),
+        mode: ref.run.verb,
+        status,
+        costUsd: this._delegateSpentUsd(parent, ref),
+      };
+    }
+    const m = this._getSession(ref.session);
     const model = m.config.resolvedModel || m.config.model || this._reportedModel(m);
     return {
-      agent: child.startsWith(`${parent}-`) ? child.slice(parent.length + 1) : child,
-      session: child,
+      agent: ref.agent,
+      session: ref.session,
       engine: this._engineOf(m),
       ...(model ? { model } : {}),
-      status: !task ? 'idle' : !task.done ? 'running' : task.done.ok ? 'done' : 'failed',
-      costUsd: Math.round(this._treeSpentUsd(child, m) * 10000) / 10000,
+      status,
+      costUsd: this._delegateSpentUsd(parent, ref),
     };
+  }
+
+  /**
+   * Run the delegate blocks a turn of the session wrote (`delegate-blocks.ts`), in order: start
+   * each `<delegate>`, give each `<delegate-send>` its task once the agent's last one has ended,
+   * stop each `<delegate-stop>`; then wait for every task they started or reached
+   * (`<delegate-wait>`), and report each. An interrupt of the session (`aborted`) stops the round.
+   */
+  private async _runDelegateBlocks(
+    name: string,
+    managed: ManagedSession,
+    blocks: DelegateBlock[],
+    state: { aborted: boolean },
+  ): Promise<DelegateReport[]> {
+    const spec = managed.config.delegation as DelegationSpec;
+    const reports: Array<DelegateReport | { agent: string; task?: DelegateTask; ref: DelegateRef }> = [];
+    // A task the round reaches is waited for from then on: its end, however soon, sends no notice.
+    const held: DelegateTask[] = [];
+    const reach = (agent: string, ref: DelegateRef): void => {
+      const task = this._taskOf(ref);
+      if (task && !task.done) {
+        task.waiting++;
+        held.push(task);
+      }
+      reports.push({ agent, task, ref });
+    };
+    try {
+      return await this._runBlocks(name, managed, spec, blocks, state, reports, reach);
+    } finally {
+      for (const task of held) task.waiting--;
+    }
+  }
+
+  /** `_runDelegateBlocks`' round: each block run, then each task it reached waited for and reported. */
+  private async _runBlocks(
+    name: string,
+    managed: ManagedSession,
+    spec: DelegationSpec,
+    blocks: DelegateBlock[],
+    state: { aborted: boolean },
+    reports: Array<DelegateReport | { agent: string; task?: DelegateTask; ref: DelegateRef }>,
+    reach: (agent: string, ref: DelegateRef) => void,
+  ): Promise<DelegateReport[]> {
+    for (const b of blocks) {
+      if (state.aborted) break;
+      if ('error' in b) {
+        reports.push({ name: b.block.attrs.name ?? '?', status: 'refused', text: b.error });
+        continue;
+      }
+      const a: DelegateAction = b.action;
+      try {
+        if (a.kind === 'delegate') {
+          const r = await this._delegate(
+            name,
+            managed,
+            spec,
+            {
+              task: a.task,
+              ...(a.name ? { name: a.name } : {}),
+              ...(a.engine ? { engine: a.engine } : {}),
+              ...(a.mode ? { mode: a.mode } : {}),
+              ...(a.command ? { command: a.command } : {}),
+              ...(a.timeoutMinutes ? { timeoutMinutes: a.timeoutMinutes } : {}),
+            },
+            0,
+          );
+          const ref = this._findDelegate(name, r.agent);
+          reach(ref.agent, ref);
+        } else if (a.kind === 'send') {
+          const ref = this._findDelegate(name, a.name);
+          if (ref.kind === 'run')
+            throw new Error(`'${ref.agent}' is a run: it takes no further task; delegate a new one`);
+          const prior = this._taskOf(ref);
+          if (prior) await this._awaitTask(prior);
+          if (state.aborted) break;
+          await this._delegateSend(name, ref.session, a.message, 0, { command: commandArg(a.command) });
+          reach(ref.agent, ref);
+        } else if (a.kind === 'wait') {
+          const ref = this._findDelegate(name, a.name);
+          reach(ref.agent, ref);
+        } else {
+          const ref = this._findDelegate(name, a.name);
+          const costUsd = this._delegateSpentUsd(name, ref);
+          await this._stopDelegate(name, ref);
+          reports.push({ name: ref.agent, status: 'stopped', costUsd, text: 'stopped' });
+        }
+      } catch (err) {
+        reports.push({ name: a.name ?? '?', status: 'refused', text: (err as Error).message });
+      }
+    }
+    const out: DelegateReport[] = [];
+    for (const r of reports) {
+      if (!('ref' in r)) {
+        out.push(r);
+        continue;
+      }
+      if (r.task && !r.task.done && !state.aborted) await r.task.promise;
+      const d = r.task?.done;
+      if (!d) {
+        out.push({
+          name: r.agent,
+          status: r.task ? 'running' : 'idle',
+          costUsd: this._delegateSpentUsd(name, r.ref),
+          text: r.task ? 'still running: wait for it with a delegate-wait block' : 'no task',
+        });
+        continue;
+      }
+      out.push({
+        name: r.agent,
+        status: d.status,
+        costUsd: d.costUsd,
+        ...(d.replyPath ? { replyPath: d.replyPath } : {}),
+        text: d.error ? `${d.output}${d.output ? '\n' : ''}Error: ${d.error}` : d.output,
+      });
+    }
+    return out;
   }
 
   /** How many delegations down the session is: 0 for a session no one delegated to. */
@@ -3308,6 +4056,99 @@ export class SessionManager {
       at = this.sessions.get(at)?.config.delegatedBy;
     }
     return depth;
+  }
+
+  // ─── Runs started for a session ───────────────────────────────────────────
+
+  /**
+   * A run started for the session (`RunRecord.parentSession`: a mode, a delegated job) joins its
+   * tree: its spend counts there while it runs and after (`_runsSpentUsd`), it keeps the session
+   * busy while it runs, and it is cancelled when the session is stopped or interrupted.
+   */
+  private _linkRun(name: string, runId: string): void {
+    const managed = this.sessions.get(name);
+    if (!managed) return;
+    const entry: { lastUsd?: number; endedUsd?: number } = {};
+    (managed.runs ??= new Map()).set(runId, entry);
+    void this.kernel.wait(runId).then(
+      (record) => {
+        entry.endedUsd = record?.costUsd ?? entry.lastUsd ?? 0;
+      },
+      () => {
+        entry.endedUsd = entry.lastUsd ?? 0;
+      },
+    );
+  }
+
+  /** The runs this process runs now that carry the session as their parent: its own, and the runs they started. */
+  private _liveRunsOf(name: string): RunRecord[] {
+    return this._kernel?.liveRecords().filter((r) => r.parentSession === name) ?? [];
+  }
+
+  /** The session a run this process runs now was started for. */
+  private _runParentOf(runId: string | undefined): string | undefined {
+    if (!runId || !this._kernel) return undefined;
+    return this._kernel.liveRecords().find((r) => r.runId === runId)?.parentSession;
+  }
+
+  /** The runs started for the session that run now. */
+  private _runningRuns(name: string, managed: ManagedSession): string[] {
+    if (!managed.runs?.size) return [];
+    const live = new Set(this._liveRunsOf(name).map((r) => r.runId));
+    return [...managed.runs].filter(([id, e]) => e.endedUsd === undefined && live.has(id)).map(([id]) => id);
+  }
+
+  /**
+   * What the runs started for the session have spent: an ended run its total; a running one so
+   * far — what its ended nodes reported, and the trees of the sessions it runs now — and the runs
+   * it started (a subflow, a fan-out's goal agents), which carry the same parent and reach its
+   * total only as they end. One way of counting: nothing of a run is charged to the session.
+   */
+  private _runsSpentUsd(name: string, managed: ManagedSession, depth: number, live: boolean): number {
+    const running = this._liveRunsOf(name);
+    if (!managed.runs?.size && !running.length) return 0;
+    const liveIds = new Set(running.map((r) => r.runId));
+    let total = 0;
+    for (const [runId, entry] of managed.runs ?? []) {
+      if (entry.endedUsd !== undefined) total += entry.endedUsd;
+      // Ended a moment ago, its end not read yet: what it had spent when last read.
+      else if (!liveIds.has(runId)) total += entry.lastUsd ?? 0;
+    }
+    for (const record of running) {
+      const usd = record.costUsd ?? 0;
+      const entry = managed.runs?.get(record.runId);
+      if (entry) entry.lastUsd = usd;
+      total += usd;
+    }
+    return total + this._runSessionsSpentUsd(liveIds, depth, live);
+  }
+
+  /** One run started for the session, as `_runsSpentUsd` counts it, with the subflows it runs now. */
+  private _runSpentUsd(managed: ManagedSession, runId: string, depth: number, live: boolean): number {
+    const entry = managed.runs?.get(runId);
+    if (entry?.endedUsd !== undefined) return entry.endedUsd;
+    const records = this._kernel?.liveRecords() ?? [];
+    const record = records.find((r) => r.runId === runId);
+    if (!record) return entry?.lastUsd ?? 0;
+    const ids = new Set<string>([runId]);
+    for (const node of Object.values(record.nodes)) {
+      if (node.state === 'running' && node.childRunId) ids.add(node.childRunId);
+    }
+    let total = 0;
+    for (const r of records) if (ids.has(r.runId)) total += r.costUsd ?? 0;
+    return total + this._runSessionsSpentUsd(ids, depth, live);
+  }
+
+  /** What the sessions of the runs `runIds` have spent, each with its tree; a session working for another is in that one's. */
+  private _runSessionsSpentUsd(runIds: Set<string>, depth: number, live: boolean): number {
+    if (!runIds.size) return 0;
+    let total = 0;
+    for (const [s, m] of this.sessions) {
+      const cfg = m.config;
+      if (!cfg.ownerRunId || !runIds.has(cfg.ownerRunId) || cfg.executorOf || cfg.delegatedBy || cfg.swarmOf) continue;
+      total += this._treeSpentUsd(s, m, depth + 1, live);
+    }
+    return total;
   }
 
   // ─── Modes ────────────────────────────────────────────────────────────────
@@ -3408,10 +4249,6 @@ export class SessionManager {
           bySession.set(row.session, m);
         }
         return [...bySession.values()].map((m) => ({ ...m, costUsd: Math.round(m.costUsd * 10000) / 10000 }));
-      },
-      charge: (name, usd) => {
-        const managed = this.sessions.get(name);
-        if (managed) managed.retiredWorkersUsd = (managed.retiredWorkersUsd ?? 0) + usd;
       },
       verify: async (cwd, contract, baseSha) => ({ passed: (await this.verifyRun({ cwd, contract, baseSha })).passed }),
       hold: (name) => this._acquireSendChain(name, this._getSession(name)),
@@ -3546,7 +4383,8 @@ export class SessionManager {
     let m: ManagedSession | undefined = managed;
     for (let hops = 0; at !== undefined && m && hops < 16; hops++) {
       if (m.config.maxBudgetUsd !== undefined) capped.push({ name: at, managed: m, cap: m.config.maxBudgetUsd });
-      at = m.config.executorOf ?? m.config.delegatedBy ?? m.config.swarmOf;
+      // A run's session works for the session the run was started for.
+      at = m.config.executorOf ?? m.config.delegatedBy ?? m.config.swarmOf ?? this._runParentOf(m.config.ownerRunId);
       m = at === undefined ? undefined : this.sessions.get(at);
     }
     return capped;
@@ -3554,12 +4392,15 @@ export class SessionManager {
 
   /**
    * What a session and the sessions working for it have spent: its executor,
-   * the children its agent delegated to, theirs, and the children it stopped.
+   * the children its agent delegated to, theirs, the children it stopped, and
+   * the workflow runs started for it (`_runsSpentUsd`).
    * `live`: with each turn in flight counted as far as its engine can say (`_liveSpentUsd`).
    */
   private _treeSpentUsd(name: string, managed: ManagedSession, depth = 0, live = false): number {
     let total = (live ? this._liveSpentUsd(managed) : this._spentUsd(managed)) + (managed.retiredWorkersUsd ?? 0);
     if (depth >= 16) return total;
+    // The runs started for it (a mode, a delegated job), as far as they have spent.
+    total += this._runsSpentUsd(name, managed, depth, live);
     for (const [child, m] of this.sessions) {
       if (m.config.executorOf === name || m.config.delegatedBy === name || m.config.swarmOf === name) {
         total += this._treeSpentUsd(child, m, depth + 1, live);
@@ -3738,12 +4579,14 @@ export class SessionManager {
   /**
    * Whether the session, or a session working for it, is doing something: a
    * send in flight or queued, an orchestrated send between its steps, a
-   * delegated task running, a delegate call starting a child, background work
-   * a turn left running that has not reported back.
+   * delegated task running, a delegate call starting a child, a run started
+   * for it running, background work a turn left running that has not reported back.
    */
   private _busy(name: string, managed: ManagedSession, depth = 0): boolean {
     if (managed.sendChain || managed.orchestration || managed.delegatesStarting) return true;
     if (managed.delegateTask && !managed.delegateTask.done) return true;
+    if ([...(managed.delegateRuns?.values() ?? [])].some((job) => !job.task.done)) return true;
+    if (this._runningRuns(name, managed).length) return true;
     if ((managed.session.pendingBackground?.() ?? 0) > 0) return true;
     if (depth >= 16) return false;
     for (const [child, m] of this.sessions) {
@@ -3930,12 +4773,14 @@ export class SessionManager {
   }
 
   /**
-   * An orchestrated send (`executor`). The planner answers, or hands out tasks
-   * in `<executor-task>` blocks; each runs on the executor session, one after
-   * another, and their reports go back to the planner, which checks the work —
-   * for up to `maxRounds` rounds of tasks. The conversation record keeps the
-   * user's message and the final answer; every turn has its own ledger row, on
-   * the session that ran it.
+   * A send whose turns hand out work between them: an orchestrated session's
+   * (`executor`), and a session whose agent delegates by reply blocks
+   * (`delegate-blocks.ts`). The session answers, or hands out work — tasks in
+   * `<executor-task>` blocks, each run on the executor session, one after
+   * another; `<delegate…>` blocks, run as delegate calls are — and the reports
+   * go back to it in its next turn, which checks the work, for up to
+   * `maxRounds` rounds. The conversation record keeps the user's message and the
+   * final answer; every turn has its own ledger row, on the session that ran it.
    */
   private async _orchestrate(
     name: string,
@@ -3957,8 +4802,9 @@ export class SessionManager {
     managed.orchestrateChain = chained;
     await prior.catch(() => undefined);
 
-    const spec = managed.config.executor as ExecutorSpec;
-    const maxRounds = spec.maxRounds ?? DEFAULT_EXECUTOR_ROUNDS;
+    const spec = managed.config.executor as ExecutorSpec | undefined;
+    const blocks = this._delegatesByBlocks(managed);
+    const maxRounds = spec ? (spec.maxRounds ?? DEFAULT_EXECUTOR_ROUNDS) : DELEGATE_BLOCK_ROUNDS;
     const executorName = executorSessionName(name);
     const state: { stage: 'planner' | 'executor'; aborted: boolean } = { stage: 'planner', aborted: false };
     managed.orchestration = state;
@@ -3996,22 +4842,31 @@ export class SessionManager {
     let workspaceHold: WorkspaceHold | undefined;
     try {
       // One turn of the workspace for the whole send: the executor's tasks and the
-      // planner's checks of them, with no other writer between them.
-      workspaceHold = await this._holdWorkspace(
+      // planner's checks of them, with no other writer between them. Delegated agents
+      // take turns of their own, under the session's lineage.
+      workspaceHold = spec
+        ? await this._holdWorkspace(
+            name,
+            managed,
+            'orchestration',
+            this._orchestrationWrites(managed, spec, executorName),
+          )
+        : undefined;
+      let reply = await this._sendTurn(
         name,
-        managed,
-        'orchestration',
-        this._orchestrationWrites(managed, spec, executorName),
+        spec ? plannerMessage(message, spec, managed.cwd) : message,
+        options,
+        onDispatch,
+        replyTo,
+        { record: false },
       );
-      let reply = await this._sendTurn(name, plannerMessage(message, spec, managed.cwd), options, onDispatch, replyTo, {
-        record: false,
-      });
       add(reply);
       recordExchange(live, 'user', message);
       recordExchange(live, 'assistant', reply.output);
       while (!reply.error && !state.aborted) {
-        const pending = executorTasks(reply.output);
-        if (!pending.length) break;
+        const pending = spec ? executorTasks(reply.output) : [];
+        const asked = blocks ? delegateBlocks(reply.output) : [];
+        if (!pending.length && !asked.length) break;
         if (rounds >= maxRounds) {
           stopped = true;
           break;
@@ -4036,9 +4891,15 @@ export class SessionManager {
           }
         }
         tasks.push(...outcomes);
-        if (state.aborted || !outcomes.length) break;
+        const delegated =
+          asked.length && !state.aborted ? await this._runDelegateBlocks(name, managed, asked, state) : [];
+        if (state.aborted || (!outcomes.length && !delegated.length)) break;
         this._checkOrchestrationBudget(name, managed);
-        const report = reportMessage(outcomes, { lastRound: rounds >= maxRounds, executor: executorName });
+        const lastRound = rounds >= maxRounds;
+        const report = [
+          ...(outcomes.length ? [reportMessage(outcomes, { lastRound, executor: executorName })] : []),
+          ...(delegated.length ? [delegateReportMessage(delegated, { lastRound })] : []),
+        ].join('\n\n');
         reply = await this._sendTurn(name, report, followUp, undefined, undefined, {
           record: false,
           continues: reply.output,
@@ -4048,7 +4909,7 @@ export class SessionManager {
         recordExchange(live, 'user', report);
         recordExchange(live, 'assistant', reply.output);
       }
-      const answer = withoutTasks(reply.output);
+      const answer = withoutDelegateBlocks(withoutTasks(reply.output));
       if (!reply.error && !reply.localCommand) {
         managed.transcript ??= newTranscript();
         recordExchange(managed.transcript, 'user', message);
@@ -4063,7 +4924,16 @@ export class SessionManager {
           costUsd: Math.round(total.costUsd * 1e6) / 1e6,
         },
         ...(state.aborted && !reply.error ? { error: 'interrupted' } : {}),
-        orchestration: { executor: executorName, rounds, tasks, ...(stopped ? { stoppedAtMaxRounds: true } : {}) },
+        ...(spec
+          ? {
+              orchestration: {
+                executor: executorName,
+                rounds,
+                tasks,
+                ...(stopped ? { stoppedAtMaxRounds: true } : {}),
+              },
+            }
+          : {}),
         ...(workspaceHold?.waitedMs ? { workspaceWaitMs: workspaceHold.waitedMs } : {}),
       };
     } finally {
@@ -4130,7 +5000,8 @@ export class SessionManager {
 
   /**
    * The session's lineage, itself first: the session it works for (an
-   * executor's orchestrated session, or the session that delegated to it), that
+   * executor's orchestrated session, the session that delegated to it, or the
+   * session a run it belongs to was started for), that
    * one's, and then the ancestry this process was started under. `config` is the session's own, before it is in
    * the session map.
    */
@@ -4141,7 +5012,7 @@ export class SessionManager {
     let cfg: SessionConfig | undefined = config ?? this.sessions.get(name)?.config;
     while (at !== undefined && chain.length < 16 && !chain.includes(locks.sessionId(at))) {
       chain.push(locks.sessionId(at));
-      at = cfg?.executorOf ?? cfg?.delegatedBy;
+      at = cfg?.executorOf ?? cfg?.delegatedBy ?? this._runParentOf(cfg?.ownerRunId);
       cfg = at === undefined ? undefined : this.sessions.get(at)?.config;
     }
     return [...chain, ...locks.inherited];
@@ -4731,7 +5602,10 @@ export class SessionManager {
     opts: { runId?: string; cwd?: string; contract?: unknown; parentSession?: string } = {},
   ): Promise<RunRecord> {
     refuseInternalNodes(spec);
-    return this.kernel.start(spec, opts);
+    const record = await this.kernel.start(spec, opts);
+    // Started for a session (a mode, a delegated job): the run is in that session's tree.
+    if (opts.parentSession) this._linkRun(opts.parentSession, record.runId);
+    return record;
   }
 
   workflowStatus(runId: string): RunRecord {
@@ -4963,8 +5837,13 @@ export class SessionManager {
     }
     // A mode running off it stops with it: a workflow run is cancelled (a mode's child is one of its delegates).
     await managed.modeInterrupt?.().catch(() => undefined);
+    // So do the runs started for it (a mode, a delegated job); their ends tell it nothing now.
+    for (const job of managed.delegateRuns?.values() ?? []) job.task.quiet = true;
+    for (const runId of this._runningRuns(name, managed)) this.kernel.cancel(runId);
     // The sessions its agent delegated to stop with it, their own children first.
     for (const child of this._delegatesOf(name)) {
+      const task = this.sessions.get(child)?.delegateTask;
+      if (task) task.quiet = true;
       await this.stopSession(child).catch((err: Error) =>
         this.logger.warn(`[SessionManager] ${name}: its delegate ${child} did not stop cleanly: ${err.message}`),
       );
@@ -5075,8 +5954,18 @@ export class SessionManager {
     // A task a delegate is running for this session stops too: the agent that asked for it is stopped.
     for (const child of this._delegatesOf(name)) {
       const task = this.sessions.get(child)?.delegateTask;
-      if (task && !task.done) await this.interruptSession(child).catch(() => undefined);
+      if (task && !task.done) {
+        task.quiet = true;
+        await this.interruptSession(child).catch(() => undefined);
+      }
     }
+    // So does a run its agent delegated, and any other run started for it.
+    for (const job of managed.delegateRuns?.values() ?? []) {
+      if (job.task.done) continue;
+      job.task.quiet = true;
+      await job.cancel?.().catch(() => undefined);
+    }
+    for (const runId of this._runningRuns(name, managed)) this.kernel.cancel(runId);
     // A mode running off the session (a child on another engine, a workflow run) stops with it.
     if (managed.modeInterrupt) {
       await managed.modeInterrupt().catch(() => undefined);
@@ -5547,6 +6436,7 @@ export class SessionManager {
             readOnly: view.readOnly,
             ...(view.allowedEngines ? { allowedEngines: view.allowedEngines } : {}),
           },
+          delegationChannels: channelsOf(engine, managed.config),
         }),
       ];
     }
@@ -7646,12 +8536,14 @@ export class SessionManager {
       const swarm = this.swarmStatus(name);
       if (swarm) info.swarm = swarm;
     }
-    const delegates = this._delegatesOf(name).map((child) => this._delegateInfo(name, child));
+    const delegates = this._delegatesOf(name).map((child) =>
+      this._delegateInfo(name, { kind: 'session', agent: this._agentName(name, child), session: child }),
+    );
     if (delegates.length) {
       info.delegates = delegates.map((d) => ({
         agent: d.agent,
-        session: d.session,
-        engine: d.engine,
+        session: d.session!,
+        engine: d.engine!,
         ...(d.model ? { model: d.model } : {}),
         running: d.status === 'running',
         costUsd: d.costUsd,
