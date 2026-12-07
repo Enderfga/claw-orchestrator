@@ -12,12 +12,13 @@
 // Words in the prompt:
 //   BACKGROUND       after answering, run a turn of its own (a background run reporting back:
 //                    the run the prompt started, else wf_1), after a subagent's session reports
-//                    a turn of its own
+//                    a turn of its own; with FIXTURE_RELEASE set, once the file it names exists
 //   BACKGROUND_FAIL  the same, but that turn is refused at the usage limit
 //   DENY             a launch is refused, as in Ask or Plan mode
 //   EVENTS           a run the prompt starts is named in a `workflow_updated` notification first
 //   NAME:<run>       name run <run> during the prompt: a run the prompt did not launch (the model's own)
 //   REPORT:<run>     after answering, run <run> reports back
+import fs from 'node:fs';
 import process from 'node:process';
 import { Readable, Writable } from 'node:stream';
 import { setTimeout } from 'node:timers';
@@ -86,6 +87,11 @@ const app = acp
       const run = started ?? 'wf_1';
       setTimeout(async () => {
         await turnCompleted('child-session', 'c1', { stop_reason: 'end_turn', usage: usage(9999, 99, 9_000_000_000) });
+        // With FIXTURE_RELEASE set, the run reports back once the file it names exists.
+        const release = process.env.FIXTURE_RELEASE;
+        for (let i = 0; i < 500 && release && !fs.existsSync(release); i++) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
         if (!fail) {
           await say('workflow report');
           await turnCompleted(id, `workflow-completed-${run}-11`, {
