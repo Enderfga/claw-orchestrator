@@ -29,7 +29,8 @@ import type {
 } from '../types.js';
 import { SESSION_EVENT } from '../constants.js';
 import { WorkspaceBusyError } from '../workspace-lock.js';
-import { PersistentAcpSession } from '../persistent-acp-session.js';
+import { PersistentAcpSession, registerAcpExtension } from '../persistent-acp-session.js';
+import { grokAcpExtension } from '../grok-acp-extension.js';
 import { Council } from '../council.js';
 
 const FAKE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-bg-home-'));
@@ -428,6 +429,32 @@ describe("grok's ACP route", () => {
     expect(r.error).toBeUndefined();
     // The launch turn (0.01) and the report (0.05), from grok's own turn reports.
     expect(r.usage?.costUsd).toBeCloseTo(0.06, 6);
+  });
+
+  it("times out at the send's timeout when the run's command times out sooner, and says the run still runs", async () => {
+    // Every launch timing out after 150 ms instead of the command's own; the run never reports back.
+    const base = grokAcpExtension.background!;
+    registerAcpExtension('grok-short', {
+      ...grokAcpExtension,
+      background: {
+        ...base,
+        launched: (prompt: string, reply: string) =>
+          base.launched(prompt, reply).map((l) => ({ ...l, timeoutMs: 150 })),
+      },
+    });
+    await mgr.startSession({
+      name: 'g',
+      cwd: tmpDir,
+      engine: 'acp',
+      acpAgent: { name: 'grok-fixture', command: process.execPath, args: [GROK_FIXTURE], extension: 'grok-short' },
+      noSessionPersistence: true,
+      awaitBackground: true,
+    });
+    const startedAt = Date.now();
+    const r = await mgr.sendMessage('g', '/workflow nightly-audit', { timeout: 1_000 });
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(900);
+    expect(r.output).toContain('Started /nightly-audit in the background.');
+    expect(r.error).toMatch(/background work was still running after \d+s of waiting, at the send's timeout \(1 not/);
   });
 });
 

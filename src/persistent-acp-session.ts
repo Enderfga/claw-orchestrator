@@ -76,6 +76,13 @@ const DEFAULT_TURN_TIMEOUT_MS = 600_000;
 const SETTING_TIMEOUT_MS = 30_000;
 /** How long `listCommands` waits for the agent's first command list. */
 const COMMANDS_WAIT_MS = 5_000;
+/**
+ * How long past the timeout of the send that launched it a background run still
+ * counts, at least: whoever waits for the run until that timeout (a send's
+ * `awaitBackground`, a mode's time) finds it pending then, and its wait timed
+ * out, rather than a run that stopped counting read as one that reported back.
+ */
+const RUN_PAST_SEND_TIMEOUT_MS = 60_000;
 
 /** A turn's end as an agent extension reports it. */
 export interface AcpTurnEnd {
@@ -268,12 +275,15 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private cancelAsked = false;
   /** The turn in flight's usage, as the agent's extension reported it before the prompt answered. */
   private turnUsage?: AcpTurnEnd['usage'];
+  /** While a prompt is in flight, for `liveSpend`: the session's cost when it was sent. */
+  private turnLive?: { costBase: number };
   /**
-   * While a prompt is in flight, for `liveSpend`: the session's cost when it was
-   * sent, and what the turns of the agent's other sessions (its subagents') have
-   * reported spending since, through the extension.
+   * What the turns of the agent's other sessions (its subagents, the workers of
+   * a background run) have reported spending, through the extension, since the
+   * prompt in flight was sent, or, between prompts, since the last one ended:
+   * what `liveSpend` adds. Not in the session's totals (`_onOtherSessionTurn`).
    */
-  private turnLive?: { costBase: number; subagentsUsd: number };
+  private otherSessionsUsd = 0;
   /** What the turn in flight puts back when it ends (a model, effort or mode for that turn only). */
   private turnRestore?: AcpTurnSettings['restore'];
   /** Text that arrived while no prompt was in flight: a turn the agent started itself. */
@@ -714,7 +724,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     const sessionId = this.acpSessionId!;
     this.turnText = '';
     this.turnUsage = undefined;
-    this.turnLive = { costBase: this._stats.costUsd, subagentsUsd: 0 };
+    this.turnLive = { costBase: this._stats.costUsd };
+    this.otherSessionsUsd = 0;
     this.turnMedia = [];
     this.toolPrompts.clear();
     const planVersion = this.state.planVersion;
@@ -760,7 +771,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       // Counted before the turn is out, so whoever the reply reaches finds the run pending: each run the
       // agent's reply says the prompt started, with the run the agent named meanwhile, in order.
       for (const launch of this.extension?.background?.launched(text, this.turnText) ?? []) {
-        this._runStarted(launch, this.turnRuns.shift());
+        this._runStarted(launch, this.turnRuns.shift(), options.timeout);
       }
       this._stats.turns++;
       if (ok) this._stats.turnsSucceeded++;
@@ -803,6 +814,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       for (const id of this.turnRuns.splice(0)) this._placeRun(id);
       this.turnFail = null;
       this.turnLive = undefined;
+      // The wait for the runs it started, if any, begins here: their workers' spend is read from now.
+      this.otherSessionsUsd = 0;
       this.removeListener(SESSION_EVENT.TEXT, onText);
       this.removeListener(SESSION_EVENT.TOOL_USE, onToolUse);
       this.removeListener(SESSION_EVENT.TOOL_RESULT, onToolResult);
@@ -1117,9 +1130,9 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
 
   private _onTurnEnd(end: AcpTurnEnd | undefined): void {
     if (!end) return;
-    // Subagents' own sessions report their turns too: spend of the prompt in flight, for `liveSpend`.
+    // Subagents' and workers' own sessions report their turns too.
     if (end.sessionId !== this.acpSessionId) {
-      if (this.turnLive && end.usage) this.turnLive.subagentsUsd += this._usageUsd(end.usage) ?? 0;
+      this._onOtherSessionTurn(end);
       return;
     }
     const run = this.extension?.background?.reports(end);
@@ -1152,6 +1165,18 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   }
 
   /**
+   * A turn of another of the agent's sessions ended: a subagent's, or a worker's
+   * of a background run. Its spend is what `liveSpend` adds, while a prompt is in
+   * flight and between prompts while runs go on, so a spend cap can stop a run
+   * mid-way. It is kept out of the session's totals: whether the agent's own turn
+   * reports (the prompt's, and the turn a run reports back with) already include
+   * it is not measured. This is the one place that decides it.
+   */
+  private _onOtherSessionTurn(end: AcpTurnEnd): void {
+    if (end.usage) this.otherSessionsUsd += this._usageUsd(end.usage) ?? 0;
+  }
+
+  /**
    * Background runs the session's prompts started that have not reported back, while they count.
    * A run out of time is expired here too, not only by the timer: the count and BACKGROUND_DONE then
    * agree even when the timer fires late on a busy event loop.
@@ -1162,10 +1187,15 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     return this.runs.length;
   }
 
-  /** A prompt started a run, which the agent may have named already (`id`); one that has reported is over. */
-  private _runStarted(launch: AcpBackgroundLaunch, id: string | undefined): void {
+  /**
+   * A prompt started a run, which the agent may have named already (`id`); one
+   * that has reported is over. It counts for its command's timeout, and at least
+   * past the timeout of the send that launched it (`sendTimeoutMs`).
+   */
+  private _runStarted(launch: AcpBackgroundLaunch, id: string | undefined, sendTimeoutMs?: number): void {
     if (id && this.runsReported.has(id)) return;
-    this.runs.push({ name: launch.name, ...(id ? { id } : {}), until: Date.now() + launch.timeoutMs });
+    const counts = Math.max(launch.timeoutMs, sendTimeoutMs ? sendTimeoutMs + RUN_PAST_SEND_TIMEOUT_MS : 0);
+    this.runs.push({ name: launch.name, ...(id ? { id } : {}), until: Date.now() + counts });
     this._armRunsTimer();
   }
 
@@ -1294,15 +1324,20 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
    * What the prompt in flight has spent so far: the session's cost as
    * `usage_update` has moved it since the prompt was sent, or the turn's own
    * usage where the extension has already reported it, whichever is more, and
-   * the turns of the agent's other sessions (its subagents) since. Undefined
-   * when no prompt is in flight.
+   * the turns of the agent's other sessions (its subagents) since. Between
+   * prompts, while background runs the session started go on, what the turns of
+   * the agent's other sessions (the runs' workers) have spent since the last
+   * prompt ended; the turns that report a run back are the session's, and in its
+   * totals. Undefined when no prompt is in flight and no run is counted.
    */
   liveSpend(): number | undefined {
     const live = this.turnLive;
-    if (!live) return undefined;
-    const reported = Math.max(0, this._stats.costUsd - live.costBase);
-    const own = this.turnUsage ? (this._usageUsd(this.turnUsage) ?? 0) : 0;
-    return Math.max(reported, own) + live.subagentsUsd;
+    if (live) {
+      const reported = Math.max(0, this._stats.costUsd - live.costBase);
+      const own = this.turnUsage ? (this._usageUsd(this.turnUsage) ?? 0) : 0;
+      return Math.max(reported, own) + this.otherSessionsUsd;
+    }
+    return this.runs.length ? this.otherSessionsUsd : undefined;
   }
 
   /** `PromptResponse.usage` holds session totals, so it replaces, never adds. */

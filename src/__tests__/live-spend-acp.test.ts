@@ -14,9 +14,11 @@ import { fileURLToPath } from 'node:url';
 
 import { PersistentAcpSession } from '../persistent-acp-session.js';
 import '../grok-acp-extension.js';
+import { SESSION_EVENT } from '../constants.js';
 import type { SessionConfig, TurnResult } from '../types.js';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/acp-live-spend-agent.mjs', import.meta.url));
+const GROK_FIXTURE = fileURLToPath(new URL('./fixtures/grok-acp-agent.mjs', import.meta.url));
 const live: PersistentAcpSession[] = [];
 const dirs: string[] = [];
 
@@ -57,5 +59,40 @@ describe('PersistentAcpSession.liveSpend', () => {
     const r = await sent;
     expect(r.text).toBe('done');
     expect(s.liveSpend()).toBeUndefined();
+  });
+
+  it("between prompts, while a run goes on, is what its workers' sessions have spent since the prompt ended", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-acp-live-'));
+    dirs.push(dir);
+    const release = path.join(dir, 'release');
+    const s = new PersistentAcpSession({
+      name: 'acp-live-bg',
+      cwd: dir,
+      permissionMode: 'bypassPermissions',
+      acpAgent: {
+        name: 'grok-fixture',
+        command: process.execPath,
+        args: [GROK_FIXTURE],
+        env: { FIXTURE_RELEASE: release },
+        extension: 'grok',
+      },
+    } as SessionConfig);
+    live.push(s);
+    await s.start();
+    const reported = new Promise((resolve) => s.once(SESSION_EVENT.UNSOLICITED_RESULT, resolve));
+    await s.send('/deep-research BACKGROUND', { waitForComplete: true });
+    expect(s.pendingBackground()).toBe(1);
+    expect(s.liveSpend()).not.toBeUndefined();
+    // A worker's session ends a $0.9 turn while the run goes on.
+    await expect.poll(() => s.liveSpend(), { timeout: 5_000, interval: 20 }).toBeCloseTo(0.9, 6);
+    // Read live, kept out of the totals: the launch turn's $0.01 only.
+    expect(s.getStats().costUsd).toBeCloseTo(0.01, 6);
+
+    fs.writeFileSync(release, '');
+    await reported;
+    expect(s.pendingBackground()).toBe(0);
+    expect(s.liveSpend()).toBeUndefined();
+    // The report's own turn lands in the totals.
+    expect(s.getStats().costUsd).toBeCloseTo(0.06, 6);
   });
 });

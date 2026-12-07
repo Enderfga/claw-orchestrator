@@ -185,6 +185,27 @@ describe('grok ACP route', () => {
     expect(s.pendingBackground()).toBe(1);
   });
 
+  it('counts a run past the timeout of the send that launched it, when that is the later', async () => {
+    // Every launch timing out after 150 ms, as above; the send waits up to a second.
+    const base = grokAcpExtension.background!;
+    registerAcpExtension('grok-short', {
+      ...grokAcpExtension,
+      background: {
+        ...base,
+        launched: (prompt: string, reply: string) =>
+          base.launched(prompt, reply).map((l) => ({ ...l, timeoutMs: 150 })),
+      },
+    });
+    const s = await open('grok-short');
+    const done: unknown[] = [];
+    s.on(SESSION_EVENT.BACKGROUND_DONE, () => done.push(1));
+    await s.send('/workflow nightly-audit', { waitForComplete: true, timeout: 1_000 });
+    await new Promise((r) => setTimeout(r, 400));
+    // Whoever waits for it until the send's timeout finds it still running then.
+    expect(s.pendingBackground()).toBe(1);
+    expect(done).toEqual([]);
+  });
+
   it('counts no run without the extension, which cannot tell a report from any turn', async () => {
     const s = await open(null);
     await turn(s, '/deep-research BACKGROUND');
