@@ -13,6 +13,7 @@ import { HANDOVER_EXCERPT_CHARS, nodeOutputPath, openAsksNote, outputExcerpt } f
 import { loadNodeSchema, settleStructured } from '../structured.js';
 import type { LoadedSchema } from '../../structured-output.js';
 import { heldPermissions, limitsReadOnly, toolLimitsProblem } from '../limits.js';
+import { fallbackEnginesToolsProblem } from '../../failover.js';
 import {
   commitTreeChanges,
   snapshotTree,
@@ -366,7 +367,11 @@ async function runAgentNode(
 ): Promise<NodeResult> {
   // No further than the session the run is for may go; refused where its denied tools cannot hold.
   const limits = ctx.record.permissionLimits;
-  const refused = toolLimitsProblem(spec.engine, limits);
+  const refused =
+    toolLimitsProblem(spec.engine, limits) ??
+    fallbackEnginesToolsProblem(spec.fallbackEngines, [
+      ...new Set([...(spec.disallowedTools ?? []), ...(limits?.disallowedTools ?? [])]),
+    ]);
   if (refused) return { ok: false, error: `agent node '${spec.id}': ${refused}` };
   const held = heldPermissions(spec, spec.engine, limits);
   const cwd = spec.cwd || ctx.cwd;
@@ -419,6 +424,7 @@ async function runAgentNode(
     keepConversation: !!spec.sessionName || !!spec.continueConversation,
     prompt,
     parentRunId: ctx.runId,
+    signal: ctx.signal,
     // Its turn runs as its mode, or through its command, as a send with them does.
     ...(spec.mode !== undefined ? { mode: spec.mode } : {}),
     ...(spec.command !== undefined ? { command: spec.command } : {}),

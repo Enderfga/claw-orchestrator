@@ -398,4 +398,24 @@ describe('a swarm', () => {
     expect(live('c').sends[2]).toContain('[landed] author');
     expect(live('c-author').config.cwd).not.toBe(tmpDir);
   }, 20_000);
+
+  it("holds every worker to the coordinator's tool lists, and refuses a worker on an engine that cannot hold them", async () => {
+    script.set('c', [
+      `${ADD('a')}\n${ADD('b', ' engine="codex"')}\n<swarm-add name="r" workspace="inherit" read-only="true">\nRead.\n</swarm-add>`,
+      'noted',
+      'noted',
+    ]);
+    script.set('c-a', ['[done] a']);
+    script.set('c-r', ['[done] r']);
+    await startCoordinator({ permissionMode: 'acceptEdits', disallowedTools: ['Bash'], allowedTools: ['Read'] });
+    await mgr.sendMessage('c', 'go');
+    await until(() => byName.has('c-a') && byName.has('c-r') && live('c').sends.length >= 2);
+    expect(live('c-a').config).toMatchObject({ disallowedTools: ['Bash'], allowedTools: ['Read'] });
+    // A reader is denied them too, and gets none of the tools a writer may use without asking.
+    expect(live('c-r').config.disallowedTools).toEqual(['Bash']);
+    expect(live('c-r').config.allowedTools).toBeUndefined();
+    // Codex takes no tool list: it would run with Bash, so it never starts, and the coordinator hears why.
+    expect(byName.has('c-b')).toBe(false);
+    expect(live('c').sends.join('\n')).toMatch(/b could not start: .*denies tools \(Bash\).*engine 'codex'/);
+  });
 });

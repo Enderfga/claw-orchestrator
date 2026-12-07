@@ -476,6 +476,20 @@ describe('a session with fallbackEngines', () => {
     expect(on('s', 'a2a').config).toMatchObject({ engine: 'a2a', a2aAgent: 'https://agent.example.com' });
   });
 
+  it('refuses at start a fallback engine that cannot hold the tools the session denies', async () => {
+    await expect(start({ engine: 'claude', model: 'opus', disallowedTools: ['Bash'] })).rejects.toThrow(
+      /fallbackEngines: codex, agy cannot be held to the denied tools \(Bash\)/,
+    );
+    await expect(
+      start({ engine: 'claude', model: 'opus', disallowedTools: ['Bash'], fallbackEngines: ['claude:sonnet', 'grok'] }),
+    ).resolves.toBeTruthy();
+    // On the same engine the tool names are the same: a move keeps them.
+    let calls = 0;
+    behaviour.claude = () => (calls++ === 0 ? { refuse: "You've hit your weekly limit" } : 'sonnet answers');
+    expect((await mgr.sendMessage('s', 'q')).output).toBe('sonnet answers');
+    expect(sessionsOf('s').at(-1)!.config).toMatchObject({ model: 'sonnet', disallowedTools: ['Bash'] });
+  });
+
   it('refuses at start an engine of its list that could never take the session', async () => {
     await expect(
       start({ engine: 'claude', model: 'opus', mcpServers: { docs: { command: 'docs-mcp' } } }),

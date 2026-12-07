@@ -21,7 +21,7 @@ import { mapItemTimeoutMs, OUTPUT_PREVIEW_CHARS, type NodeContext, type NodeResu
 import { runAgentStep } from '../agent-step.js';
 import { hasBudgetCap } from '../../budget.js';
 import { mapBounded } from '../../concurrency.js';
-import { normalizeFallbackTarget, type FallbackTarget } from '../../failover.js';
+import { fallbackEnginesToolsProblem, normalizeFallbackTarget, type FallbackTarget } from '../../failover.js';
 import { finishAgentWorktree, prepareAgentWorktree, type AgentWorktree } from '../candidates.js';
 import { deniedToolsProblem, heldPermissions } from '../limits.js';
 import { fenceAgentText } from '../forum/grammar.js';
@@ -93,9 +93,12 @@ export function mapPrompt(template: string, item: unknown, index: number): strin
  * The name an item's worktree and branch carry (`agentWorktreePlace`):
  * `item-<n>`, and `v<visit>-item-<n>` on a revisit, so a node visited again
  * starts its items from the HEAD as it is then rather than on branches an
- * earlier visit left, which may already be merged.
+ * earlier visit left, which may already be merged. A retry's carry its attempt
+ * (`v<visit>a<attempt>-item-<n>`): the attempt the kernel abandoned may still be
+ * working in its own.
  */
-export function mapItemWorktreeName(visit: number, index: number): string {
+export function mapItemWorktreeName(visit: number, index: number, attempt = 1): string {
+  if (attempt > 1) return `v${visit}a${attempt}-item-${index}`;
   return visit > 1 ? `v${visit}-item-${index}` : `item-${index}`;
 }
 
@@ -257,7 +260,10 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
   if (spec.agent.workspace === 'worktree') {
     for (let index = 1; index <= items.length && !ctx.signal.aborted; index++) {
       try {
-        worktrees.set(index, await prepareAgentWorktree(cwd, ctx.runId, spec.id, mapItemWorktreeName(visit, index)));
+        worktrees.set(
+          index,
+          await prepareAgentWorktree(cwd, ctx.runId, spec.id, mapItemWorktreeName(visit, index, ctx.attempt)),
+        );
       } catch (err) {
         refused.set(index, (err as Error).message);
       }
@@ -292,8 +298,15 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
     };
     if (ctx.signal.aborted) return { ...base, error: 'cancelled before it started' };
     // Tools its agent or the session the run is for denies, which this item's engine would run with all the same.
+    const limits = ctx.record.permissionLimits;
     const refusal =
-      refused.get(index) ?? deniedToolsProblem(engine, spec.agent.disallowedTools, ctx.record.permissionLimits);
+      refused.get(index) ??
+      deniedToolsProblem(engine, spec.agent.disallowedTools, limits) ??
+      (same
+        ? fallbackEnginesToolsProblem(spec.agent.fallbackEngines, [
+            ...new Set([...(spec.agent.disallowedTools ?? []), ...(limits?.disallowedTools ?? [])]),
+          ])
+        : undefined);
     if (refusal) return { ...base, error: refusal };
     const worktree = worktrees.get(index);
     const taken = await budget.take(items.length - i, () => ctx.signal.aborted);
@@ -316,6 +329,7 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
       sessionName,
       prompt: mapPrompt(spec.agent.prompt, item, index),
       parentRunId: ctx.runId,
+      signal: ctx.signal,
       timeoutMs: mapItemTimeoutMs(spec.agent),
       // The agent's mode on every item; its command, one engine's, on the items on its engine.
       ...(spec.agent.mode !== undefined ? { mode: spec.agent.mode } : {}),
