@@ -220,18 +220,24 @@ given as JSON) is read as one, and anything else is refused, as is `engines` tha
    it runs read-only: a child on that engine.
 5. Otherwise clawo's route, where clawo has a version of the verb.
 
+In steps 2 and 4, a session with a spend cap over it (its own `maxBudgetUsd`, or that of a session it works for)
+takes no entry whose agents' spend is seen only when it reports back (`spendAtEnd`: grok's ACP `/deep-research` and
+`/workflow`), since the cap could not stop it mid-way; it takes clawo's version, which the cap holds as it spends. A
+route the caller or the defaults file names still takes such an entry.
+
 `auto` reads the quota of the one source engine it would call, waiting at most 10 seconds for it; a window scoped
 to a model family (agy's `Claude and GPT models`) counts only when the child's model is of that family. A source the
-defaults file names is taken whatever its quota. grok's `/deep-research` is not verified, so `auto` runs
-deep-research on clawo's route; `route: 'acp:grok'` calls grok's. A `goal` runs clawo's goal loop unless the route
+defaults file names is taken whatever its quota. grok's `/deep-research` on `acp:grok` is verified, so `auto` calls
+it for deep research from a session that may write, whose engine has no verified deep research of its own, and that
+has no spend cap over it; elsewhere it runs on clawo's route. A `goal` runs clawo's goal loop unless the route
 is `native`, which runs the engine's own (`nativeGoal`). A verb no route can take is refused: a workflow in a
 session that only reads (Claude Code's workflows write), unless it is a declarative spec; a swarm in a session that
 only reads. An explicit `native` takes an entry that is not verified (the reason says `not verified live`), and is
 refused where the engine has none, or where its entry writes outside clawo's sandbox in a session that only reads;
 a route naming the session's own engine without a model is its native route. `engine_capabilities` lists the
-route `auto` takes for each verb on an engine or a live session, quota aside; for a live session as its sends take
-it, its denied tools and its `ultracode` setting counted (a Claude Code session without `ultracode` lists `workflow`
-as a `source` route on `claude`, the child that has it).
+route `auto` takes for each verb on an engine or a live session, quota and spend caps aside; for a live session as
+its sends take it, its denied tools and its `ultracode` setting counted (a Claude Code session without `ultracode`
+lists `workflow` as a `source` route on `claude`, the child that has it).
 
 **What each engine runs natively.** Each wrapper declares its own (`ISession.nativeModes`); an entry not measured
 end to end is `verified: false`, and only an explicit route takes it:
@@ -250,20 +256,24 @@ end to end is `verified: false`, and only an explicit route takes it:
 | `agy`                       | `workflow`      | `/run-workflow <name>`                                       | yes, on 1.5.25  | no        |
 | `agy`                       | `goal`          | `/goal`                                                      | no              | no        |
 | `grok`                      | `goal`          | `/goal`                                                      | yes, on 2.0.13  | no        |
-| `acp:grok`                  | `deep-research` | `/deep-research <query>`, in the background                  | no              | no        |
+| `acp:grok`                  | `deep-research` | `/deep-research <query>`, in the background                  | yes, on 2.0.13  | no        |
 | `acp:grok`                  | `workflow`      | `/workflow <name>`, in the background                        | no              | no        |
 | `cursor` (Cursor CLI build) | `best-of-n`     | `/best-of-n`, in worktrees under `~/.cursor`                 | no              | no        |
 | `cursor` (Cursor CLI build) | `review`        | `/multi-model-review`                                        | no              | yes       |
 | `cursor` (Cursor CLI build) | `goal`          | `/goal`                                                      | no              | no        |
-| `opencode` (OpenCode 2)     | `review`        | `/review`                                                    | yes, on 2.4.5   | no        |
+| `opencode` (OpenCode 2)     | `review`        | `/review`                                                    | yes, on 2.4.5   | yes       |
 | `opencode` (OpenCode 2)     | `goal`          | `/goal`                                                      | no              | no        |
 
 Cursor's entries hold only while `cursor-agent` runs the Cursor CLI's own build; on the unified Grok CLI it has
 none. On agy 1.5.25 print mode returns once every `/swarm` worker has finished, and once the workflow `/run-workflow`
-starts in the background has ended. OpenCode 2's `/review` was measured in a session that may write, so a session
-that only reads does not take it. An ephemeral Codex session or `codex-app` thread (`noSessionPersistence`) has no
-native review (nor `codex-app` its goal): the reviewer writes no rollout to bill. OpenCode 1, custom engines, A2A
-agents and other ACP agents have none. How each engine runs them is in
+starts in the background has ended. OpenCode 2's `/review` was measured in a session that may write and in one that
+only reads, where it runs under clawo's read-only agent (no shell: it reads the files). grok's ACP `/deep-research`
+was measured end to end on 2.0.13 — the launch, the report, the file the report is in and grok's record of its spend;
+it and `/workflow` are marked `spendAtEnd`, their workers' spend seen only when the run reports back, so `auto` takes
+neither for a session with a spend cap over it. Claude Code's `/deep-research` stays unverified: its launch, and a stop
+at the CLI's own spend cap, were measured on 2.1.337, a full run was not. An ephemeral Codex session or `codex-app`
+thread (`noSessionPersistence`) has no native review (nor `codex-app` its goal): the reviewer writes no rollout to
+bill. OpenCode 1, custom engines, A2A agents and other ACP agents have none. How each engine runs them is in
 [multi-engine.md](./multi-engine.md#modes-on-each-engine).
 
 **How each route runs.**
@@ -298,7 +308,13 @@ agents and other ACP agents have none. How each engine runs them is in
   denied tools, and in a session that denies tools its workers run only on Claude Code or Grok, the swarm refused when
   none of the engines it may use is one. A declarative spec's own `cwd` (a subdirectory) is kept. An interrupt or a stop
   of the session cancels the run, also one that comes while it starts. The run counts in the session's tree while it
-  runs and after: its spend, and its being busy.
+  runs and after: its spend, and its being busy. A template's role that only reads (a planner, checker, judge, critic,
+  auditor, refuter or reporter, and every agent of a mode that only reads) runs on an engine that can be held to
+  reading in the session's directory. grok and Cursor hold a read-only agent in grok's OS sandbox (Cursor once
+  `cursor-agent` runs the unified Grok CLI), which cannot hold a project under the temp directory and runs only on
+  macOS and Linux; there such a role moves to the next of the mode's engines that can read in that directory, and a
+  mode that only reads takes only those engines, where any can. With none, the role stays on its engine, whose start
+  is refused with the reason.
 
 A send as a mode is refused with `plan` and with `command` (a mode runs its own command where it has one), and on
 a session with `executor`, `swarm` or `jsonSchema`. A per-send `model` reaches the native route and a child on the
@@ -338,12 +354,23 @@ the session (`RunRecord.permissionLimits`, [workflow.md](./workflow.md#runs-star
 
 **Budget.** A clawo run's cap is the least of the spec's own and what is left under the spend caps over the
 session; with nothing left, the mode is refused before a run starts. `maxBudgetUsd: 0` is no cap. A child's and a
-run's spend count in the session's tree as they spend ([observability.md](./observability.md#spend-caps)).
+run's spend count in the session's tree as they spend ([observability.md](./observability.md#spend-caps)). A
+source route's child starts with what is left under the caps over the session as its own `maxBudgetUsd`, so an
+engine that enforces a cap of its own stops there too, on spend clawo cannot read while it runs: Claude Code counts a
+workflow's agents against `--max-budget-usd`. A session under a cap does not take, by `auto`, a native mode whose
+agents' spend is seen only at its end (above).
 
 **Contracts.** A mode's `contract` is checked by clawo after the work, on every route. On the native and source
 routes its checks get the environment clawo's route would give them: minimal when the agent that did the work (the
 session, or its child) ran sandboxed or does not bypass permissions, unless the contract's `checkEnv` says otherwise
-([verification.md](./verification.md#the-checks-environment)).
+([verification.md](./verification.md#the-checks-environment)). They also run the protected-tests check, as a run's
+do: the tests are recorded before the mode's send and compared when the contract is checked, so work that changed or
+deleted the tests or test configuration its contract runs, or a `protectPaths` entry, is refuted
+([verification.md](./verification.md#protected-tests)). A mode that writes, in a session that may write, tells its
+agents what the contract checks, each check listed, and, unless the contract sets `protectTests: false`, that the
+tests and test and check configuration that exist when it starts, and the contract's `protectPaths`, may not be
+changed or deleted (a new test file of their own is fine). On clawo's route every agent's task carries it; on the
+native and source routes the message sent to the engine does.
 
 **In a workflow an agent wrote.** A session working for a run whose workflow an agent wrote (`authoredBy: 'agent'`) runs
 its modes as that agent's: the verb is held to the `delegation.modes` of the session the workflow came from, the engines
@@ -367,7 +394,11 @@ on a failover, and never taken from the defaults file, so the children a mode st
 
 - `output` is the mode's text, at most 20,000 characters; past that the whole text is written to
   `~/.claw-orchestrator/runs/modes/`, readable by its owner only, and named in `textPath`. A goal's text is its
-  agent's last message.
+  agent's last message. A mode on clawo's route that stopped before its final answer (at its cap, at its time, on an
+  interrupt) returns the work it has: the output of the newest of the template's steps that holds it — deep
+  research's `draft`, boost's last improver or its `implement`, teamwork's `integrate`, review's `review`, best-of-n's
+  `candidates` — its text starting
+  `[partial: the run stopped before its final answer; this is the output of its '<step>' step]`.
 - `status` is `done`, `failed`, `budgetLimited` or `timedOut`. A mode that ran and failed returns with `error` and
   `mode`; one refused before anything ran (a command the engine lacks, a cap already reached) fails the send.
 - `verdict`: `verified`, a contract the caller declared passed; `refuted`, its checks failed, best-of-n found no
@@ -378,8 +409,9 @@ on a failover, and never taken from the defaults file, so the children a mode st
   its checks did not run. `verdictReason` says why where that needs saying.
 - `members` lists each agent with its spend: the session or child that ran a native or source route (on agy, the
   agents its turn started as a member of their own), each agent of a clawo run from the run ledger. `costUsd` is
-  the mode's total; on a native route it is the turn's `usage`, or, for a turn stopped at a spend cap or failed
-  with no usage to read, what the session spent since the mode began.
+  the mode's total; on a native route it is the larger of what its turns reported and what the session spent while
+  the mode ran — the second holds the background work the turn left and spend the engine reported with no turn
+  (Claude Code's running total when its own cap stopped a workflow) — and the send's `usage` is the same.
 - A mode answered off the session — by a child or a run — goes into the session's conversation record as a turn
   of its own, so a handoff carries it.
 
@@ -402,12 +434,18 @@ While work is pending:
 On `acp:grok` a run is matched by grok's run id, so another run's report releases nothing, and counts for the
 timeout of the command that launched it (`/deep-research` 45 minutes, `/workflow` 120), and at least until a minute
 past the timeout of the send that launched it: one that never reports, such as a run stopped with `/workflow stop`,
-then stops counting, with a log line. On Claude Code a task that ended counts until the turn that reports it has
-ended, or for a minute when the CLI starts no turn for it (a task that was killed); when the CLI stops a workflow's
-agents at its own spend cap (`--max-budget-usd`, the session's `maxBudgetUsd`, which counts them), it says so with
-its running total, which the session takes as its spend, and the stopped work stops counting at once. An engine turn
-that reports no background work, such as a `/loop` tick or a scheduled wakeup, does not count as activity: an
-unattended loop is reaped at `sessionTtlMinutes`.
+then stops counting, with a log line. The turn that reports a run has the run's whole report as its text: on 2.0.13
+grok opens that turn with a notice of the finished run naming the file the report is in, and the report is read from
+that file (else from the notice) rather than taken from the agent's reply, which only points at it. When a run
+reports back, the session reads grok's own record of the session (`grok usage <session id>`, for at most 20 seconds,
+before the reporting turn is delivered) and adds to its spend what that record counts beyond what grok's stream
+reported: on 2.0.13 a run's workers report nothing on the stream, so their spend reaches the session, and a spend
+cap, only then. On Claude Code a task that ended counts until the turn that reports it has ended, or for a minute
+when the CLI starts no turn for it (a task that was killed); when the CLI stops a workflow's agents at its own spend
+cap (`--max-budget-usd`, the session's `maxBudgetUsd`, which counts them), it says so with its running total, which
+the session takes as its spend, and the stopped work stops counting at once. An engine turn that reports no
+background work, such as a `/loop` tick or a scheduled wakeup, does not count as activity: an unattended loop is
+reaped at `sessionTtlMinutes`.
 
 `awaitBackground` (a session field, and per send; default false) makes a send wait for that work. It returns the launch
 reply followed by the full text of the turns that report the work, with their spend in `usage`. The wait counts toward
@@ -535,7 +573,7 @@ Unlike an orchestrated session, where clawo runs the protocol between a planner 
 - It keeps its conversation between tasks, does not see the session's, and stops with the session — when the session is stopped, and when it is idled out (a session is not idled out while one of its agents works). It is kept out of clawo's registry, while its engine keeps the conversation (a Claude Code transcript, a Codex rollout or thread) that its live spend, sub-agents and reviewers are read from; it takes its settings from the session only (`executor` and `delegation` in the defaults file and the registry do not apply to it), and waits for the background work its turns leave running ([Background work](#background-work)). One on the session's own engine keeps the session's model and effort.
 - An agent can delegate too, by the channels its engine has, under the root session's limits, up to `maxDepth` levels (default 2, at most 5); the last level works on its own.
 - Agents still starting, runs still running, a mode call whose route is still being decided, and a workflow the agent started through the endpoint (below) count against `maxChildren`, as `delegate` calls can run at once. An agent whose session was stopped or interrupted while it started is stopped and gets no task. The time an agent takes to start comes off the call's `waitSeconds`, so the call is answered within what its engine waits for a tool.
-- The session's `maxBudgetUsd` covers what it and every agent and run under it spend, as they spend it, the stopped ones included; a turn anywhere in the tree that would start over the cap is refused. A task refused or stopped at the cap ends `budgetLimited`; a `delegate` call that would start a new agent there is refused.
+- The session's `maxBudgetUsd` covers what it and every agent and run under it spend, as they spend it, the stopped ones included; a turn anywhere in the tree that would start over the cap is refused. A task refused or stopped at the cap ends `budgetLimited`; a `delegate` call that would start a new agent there is refused. An agent starts with what is left under the caps over the session as its own `maxBudgetUsd`, so an engine that enforces a cap of its own stops there too, on spend clawo cannot read while it runs (Claude Code counts a workflow's agents against `--max-budget-usd`); the tree's caps hold it as well, from what clawo reads.
 - Its turns have their own run-ledger rows, with `delegatedBy` set to the session that delegated them. `coding_session_status` lists the session's `delegates` and shows `delegatedBy` on each agent.
 - `session_interrupt` on the session interrupts the tasks its agents are running and cancels its runs; `session_stop` stops them.
 - What a stopped or idled-out agent spent stays on the session, for its cap.
