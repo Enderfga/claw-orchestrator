@@ -102,6 +102,12 @@ export interface NativeModeEntry {
   readOnlyOk: boolean;
   /** Measured live; `auto` takes only verified entries. */
   verified: boolean;
+  /**
+   * The spend of the agents it starts is seen only when it reports back, not
+   * while it runs (grok's ACP runs): `auto` does not take it for a session with a
+   * spend cap, which could not stop it mid-way.
+   */
+  spendAtEnd?: boolean;
   /** Why an entry is as it is, shown in `engine_capabilities`. */
   note?: string;
 }

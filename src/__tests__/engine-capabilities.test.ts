@@ -104,7 +104,7 @@ describe('engine_capabilities', () => {
         swarm: { route: 'clawo', engine: 'claude' },
         workflow: { route: 'native', engine: 'claude', verified: true },
         'best-of-n': { route: 'clawo', engine: 'claude' },
-        'deep-research': { route: 'clawo', engine: 'claude' },
+        'deep-research': { route: 'source', engine: 'acp:grok', verified: true },
         review: { route: 'native', engine: 'claude', verified: true },
         goal: { route: 'clawo', engine: 'claude' },
       },
@@ -143,7 +143,7 @@ describe('engine_capabilities', () => {
     expect(routes('codex')).toMatchObject({ boost: 'source agy', review: 'native codex', workflow: 'source claude' });
     // The Cursor CLI's own build declares its modes, none of them measured.
     expect(routes('cursor')).toMatchObject({ 'best-of-n': 'clawo cursor', review: 'clawo cursor' });
-    expect(routes('acp')).toMatchObject({ boost: 'source agy', 'deep-research': 'clawo acp' });
+    expect(routes('acp')).toMatchObject({ boost: 'source agy', 'deep-research': 'source acp:grok' });
   });
 
   it('leaves out a mode no route runs, rather than listing a clawo route that would refuse it', async () => {

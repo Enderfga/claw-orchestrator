@@ -598,6 +598,7 @@ export function modeSessionFacts(view: ModeSessionView): ModeSessionFacts {
     readOnly: view.readOnly,
     ...(view.allowedEngines ? { allowedEngines: view.allowedEngines } : {}),
     ...(view.limits?.disallowedTools?.length ? { deniesTools: true } : {}),
+    ...(view.budgetLeftUsd !== undefined ? { capped: true } : {}),
   };
 }
 

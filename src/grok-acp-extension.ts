@@ -53,14 +53,16 @@ export const GROK_ACP_NATIVE_MODES: NativeModes = {
     command: 'deep-research',
     completes: 'background',
     readOnlyOk: false,
-    verified: false,
-    note: 'not measured end to end',
+    verified: true,
+    spendAtEnd: true,
+    note: 'measured end to end on 2.0.13; its workers spend is seen when it reports back',
   },
   workflow: {
     command: 'workflow',
     completes: 'background',
     readOnlyOk: false,
     verified: false,
+    spendAtEnd: true,
     note: 'a saved workflow by name; not measured end to end',
   },
 };

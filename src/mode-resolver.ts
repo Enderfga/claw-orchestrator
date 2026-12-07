@@ -95,6 +95,8 @@ export interface ModeRouteContext {
    * cannot be held to it (`TOOL_LIST_ENGINES`), where its agent would be refused.
    */
   deniesTools?: boolean;
+  /** The session has a spend cap: `auto` takes no entry whose spend is seen only at its end (`spendAtEnd`). */
+  capped?: boolean;
   /** What the engines a mode can be sent to run natively; `SOURCE_NATIVE_MODES` when absent. */
   sources?: Readonly<Record<string, NativeModes>>;
 }
@@ -165,6 +167,8 @@ export interface ModeSessionFacts {
   allowedEngines?: string[];
   /** The session denies tools on an engine that holds it to that (`SessionLimits.disallowedTools`). */
   deniesTools?: boolean;
+  /** The session, or one it works for, has a spend cap. */
+  capped?: boolean;
 }
 
 /** The resolver's context for a session: its facts and the defaults file's `modes`. */
@@ -175,6 +179,7 @@ export function modeRouteContext(facts: ModeSessionFacts, defaults: ModeDefaults
     readOnly: facts.readOnly,
     ...(facts.allowedEngines ? { allowedEngines: facts.allowedEngines } : {}),
     ...(facts.deniesTools ? { deniesTools: true } : {}),
+    ...(facts.capped ? { capped: true } : {}),
     defaults,
   };
 }
@@ -215,7 +220,7 @@ function autoRoute(opts: ModeOptions, ctx: ModeRouteContext): ModeRouteDecision 
   // A goal is clawo's loop unless the caller or the defaults file asks for the engine's own.
   if (verb !== 'goal') {
     const own = ctx.nativeModes?.[verb];
-    if (own?.verified && (!ctx.readOnly || own.readOnlyOk)) {
+    if (own?.verified && (!ctx.readOnly || own.readOnlyOk) && !(ctx.capped && own.spendAtEnd)) {
       return {
         kind: 'native',
         engine: ctx.engine,
@@ -237,6 +242,7 @@ function autoRoute(opts: ModeOptions, ctx: ModeRouteContext): ModeRouteDecision 
       (!ctx.readOnly || entry.readOnlyOk) &&
       engineAllowed(target, ctx.allowedEngines) &&
       (!ctx.deniesTools || TOOL_LIST_ENGINES.has(target.engine)) &&
+      !(ctx.capped && entry?.spendAtEnd) &&
       !ctx.quotaExhausted?.(source);
     if (entry && usable) {
       return {

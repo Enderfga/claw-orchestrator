@@ -80,8 +80,8 @@ describe('auto, on each engine (design table 3.1, verified entries only)', () =>
       custom: 'source claude',
     },
     'best-of-n': { claude: 'clawo claude', cursor: 'clawo cursor', agy: 'clawo agy' },
-    // grok's ACP /deep-research is not verified: clawo's own until a live check flips it.
-    'deep-research': { claude: 'clawo claude', 'acp:grok': 'clawo acp:grok', codex: 'clawo codex' },
+    // grok's ACP /deep-research (verified live): its own on acp:grok, called from the others.
+    'deep-research': { claude: 'source acp:grok', 'acp:grok': 'native acp:grok', codex: 'source acp:grok' },
     review: {
       claude: 'native claude',
       codex: 'native codex',
@@ -181,13 +181,13 @@ describe('auto, against the session’s delegation engines and the source’s qu
     expect(route('claude', { verb: 'boost' }, { deniesTools: true })).toBe('clawo claude');
     expect(route('claude', { verb: 'boost' })).toBe('source agy');
   });
-  it('calls a source once a live check verified it', () => {
-    const sources = {
-      ...SOURCE_NATIVE_MODES,
-      'acp:grok': { 'deep-research': { ...GROK_ACP_NATIVE_MODES['deep-research']!, verified: true } },
-    };
-    expect(route('claude', { verb: 'deep-research' }, { sources })).toBe('source acp:grok');
-    expect(route('acp:grok', { verb: 'deep-research' }, { sources })).toBe('clawo acp:grok');
+  it('calls no source, and runs no native entry, whose spend is seen only at its end, for a capped session', () => {
+    expect(GROK_ACP_NATIVE_MODES['deep-research']).toMatchObject({ verified: true, spendAtEnd: true });
+    expect(route('claude', { verb: 'deep-research' }, { capped: true })).toBe('clawo claude');
+    expect(route('acp:grok', { verb: 'deep-research' }, { capped: true })).toBe('clawo acp:grok');
+    // Without a cap, or on an explicit route, it is taken.
+    expect(route('claude', { verb: 'deep-research' })).toBe('source acp:grok');
+    expect(route('claude', { verb: 'deep-research', route: 'acp:grok' }, { capped: true })).toBe('source acp:grok');
   });
 });
 
@@ -266,7 +266,7 @@ describe('a mode that lands on a branch of its own (worktree)', () => {
   it('means nothing to a mode that only reads, or in a session that only reads: the route is as without it', () => {
     // Codex's own review sees the working tree; a worktree of HEAD would show it none of the change.
     expect(route('codex', { verb: 'review', worktree: true })).toBe('native codex');
-    expect(route('claude', { verb: 'deep-research', worktree: true })).toBe('clawo claude');
+    expect(route('claude', { verb: 'deep-research', worktree: true })).toBe('source acp:grok');
     expect(route('agy', { verb: 'boost', worktree: true }, { readOnly: true })).toBe('native agy');
     expect(route('codex', { verb: 'review', route: 'native', worktree: true })).toBe('native codex');
   });
