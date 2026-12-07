@@ -65,8 +65,8 @@ describe('auto, on each engine (design table 3.1, verified entries only)', () =>
       opencode: 'source agy',
       custom: 'source agy',
     },
-    // agy's /swarm is declared, not verified: clawo's own everywhere.
-    swarm: { claude: 'clawo claude', agy: 'clawo agy', codex: 'clawo codex', custom: 'clawo custom' },
+    // agy's own /swarm on agy (verified live); clawo's own everywhere else, with no source called.
+    swarm: { claude: 'clawo claude', agy: 'native agy', codex: 'clawo codex', custom: 'clawo custom' },
     workflow: {
       claude: 'native claude',
       codex: 'source claude',
@@ -208,9 +208,9 @@ describe("auto, with the defaults file's route", () => {
 
 describe('an explicit route', () => {
   it("native takes the engine's entry, verified or not, and refuses where there is none", () => {
-    expect(resolveModeRoute({ verb: 'swarm', route: 'native' }, ctx('agy'))).toMatchObject({
+    expect(resolveModeRoute({ verb: 'workflow', route: 'native' }, ctx('agy'))).toMatchObject({
       kind: 'native',
-      command: 'swarm',
+      command: 'run-workflow',
       reason: expect.stringContaining('not verified'),
     });
     expect(route('acp:grok', { verb: 'deep-research', route: 'native' })).toBe('native acp:grok');

@@ -137,7 +137,7 @@ describe('engine_capabilities', () => {
     expect(routes('agy')).toMatchObject({
       boost: 'native agy',
       teamwork: 'native agy',
-      swarm: 'clawo agy',
+      swarm: 'native agy',
       workflow: 'source claude',
     });
     expect(routes('codex')).toMatchObject({ boost: 'source agy', review: 'native codex', workflow: 'source claude' });

@@ -110,7 +110,14 @@ describe('clawo mode', () => {
     expect(r.code).toBe(0);
     expect(requests.map((q) => q.path)).toEqual(['/session/start', '/session/send', '/session/stop']);
     const [start, send, stop] = requests;
-    expect(start.body).toMatchObject({ engine: 'codex', cwd: '/tmp', maxBudgetUsd: 2, noSessionPersistence: true });
+    expect(start.body).toMatchObject({
+      engine: 'codex',
+      cwd: '/tmp',
+      maxBudgetUsd: 2,
+      noSessionPersistence: true,
+      // Unattended, as solve, fanout, swarm and goal are.
+      permissionMode: 'bypassPermissions',
+    });
     expect(String(start.body.name)).toMatch(/^mode-boost-/);
     expect(send.body).toEqual({
       name: start.body.name,
@@ -135,6 +142,15 @@ describe('clawo mode', () => {
     expect(requests[0].body).toMatchObject({ engine: 'claude', model: 'opus' });
     expect(requests[1].body.mode).toEqual({ verb: 'review', route: 'clawo', engines: ['codex', 'agy'] });
     expect(JSON.parse(r.stdout)).toMatchObject({ ok: true, output: 'the answer' });
+  }, 30_000);
+
+  it("takes the session's permissions from the agent flags, and then no unattended default", async () => {
+    await run(['mode', 'boost', 'x', '--agy', '--permission-mode', 'acceptEdits', '--effort', 'high']);
+    expect(requests[0].body).toMatchObject({ engine: 'agy', permissionMode: 'acceptEdits', effort: 'high' });
+    requests.length = 0;
+    await run(['mode', 'boost', 'x', '--codex', '--sandbox', 'read-only']);
+    expect(requests[0].body).toMatchObject({ engine: 'codex', sandboxMode: 'read-only' });
+    expect(requests[0].body.permissionMode).toBeUndefined();
   }, 30_000);
 
   it('exits non-zero when the mode failed, and still stops the session', async () => {

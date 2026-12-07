@@ -342,40 +342,43 @@ function modeFlag(raw: string): unknown {
   }
 }
 
-addEngineFlags(
-  program
-    .command('mode')
-    .description(
-      "Run a task as a mode on any engine — boost, teamwork, swarm, workflow, best-of-n, deep-research, review or goal: natively where the engine has it, on an engine that has it, or as clawo's own version. Starts a session, runs the task, prints the answer on stdout and the route, agents and cost on stderr, and stops the session",
-    )
-    .argument('<verb>', `The mode: ${MODE_VERBS.join(', ')}; verb@route picks the route (boost@agy)`)
-    .argument('<task>', 'What to do')
-    .option(
-      '-e, --engine <engine[:model]>',
-      'The session engine, optionally with a model; acp:<preset> for an ACP agent (default: the configured default engine)',
-    )
-    .option(
-      '--route <route>',
-      'auto (default), native, clawo, <engine>[:<model>] (another engine that has the mode natively) or acp:<preset>',
-    )
-    .option(
-      '--engines <list>',
-      "Engines for clawo's route, engine[:model] each, comma-separated; roles take them in turn",
-    )
-    .option('--n <n>', 'best-of-n candidates, swarm workers, deep-research breadth (2-8)')
-    .option('--rounds <n>', 'boost improver rounds, teamwork audit rounds (1-5)')
-    .option('--judges <n>', 'review refuters, best-of-n judges (1-5)')
-    .option('--level <level>', 'review level (low, medium, high, xhigh, max)')
-    .option('-c, --check <command>', 'Acceptance check clawo runs itself, e.g. "npm test" (repeatable)', collect, [])
-    .option('--max-budget <usd>', 'Spend cap for the session and everything the mode starts, in USD')
-    .option(
-      '--worktree',
-      "Land the work on a branch of its own (clawo/<runId>) instead of the working tree (clawo's route)",
-    )
-    .option('--timeout-minutes <n>', 'Wall-clock budget (default per mode: boost 60, teamwork 240, review 30, …)')
-    .option('-d, --cwd <dir>', 'Project directory', process.cwd())
-    .option('--json', 'Print the whole result as JSON'),
-  'Start the session on',
+addAgentFlags(
+  addEngineFlags(
+    program
+      .command('mode')
+      .description(
+        "Run a task as a mode on any engine — boost, teamwork, swarm, workflow, best-of-n, deep-research, review or goal: natively where the engine has it, on an engine that has it, or as clawo's own version. Starts a session, runs the task, prints the answer on stdout and the route, agents and cost on stderr, and stops the session",
+      )
+      .argument('<verb>', `The mode: ${MODE_VERBS.join(', ')}; verb@route picks the route (boost@agy)`)
+      .argument('<task>', 'What to do')
+      .option(
+        '-e, --engine <engine[:model]>',
+        'The session engine, optionally with a model; acp:<preset> for an ACP agent (default: the configured default engine)',
+      )
+      .option(
+        '--route <route>',
+        'auto (default), native, clawo, <engine>[:<model>] (another engine that has the mode natively) or acp:<preset>',
+      )
+      .option(
+        '--engines <list>',
+        "Engines for clawo's route, engine[:model] each, comma-separated; roles take them in turn",
+      )
+      .option('--n <n>', 'best-of-n candidates, swarm workers, deep-research breadth (2-8)')
+      .option('--rounds <n>', 'boost improver rounds, teamwork audit rounds (1-5)')
+      .option('--judges <n>', 'review refuters, best-of-n judges (1-5)')
+      .option('--level <level>', 'review level (low, medium, high, xhigh, max)')
+      .option('-c, --check <command>', 'Acceptance check clawo runs itself, e.g. "npm test" (repeatable)', collect, [])
+      .option('--max-budget <usd>', 'Spend cap for the session and everything the mode starts, in USD')
+      .option(
+        '--worktree',
+        "Land the work on a branch of its own (clawo/<runId>) instead of the working tree (clawo's route)",
+      )
+      .option('--timeout-minutes <n>', 'Wall-clock budget (default per mode: boost 60, teamwork 240, review 30, …)')
+      .option('-d, --cwd <dir>', 'Project directory', process.cwd())
+      .option('--json', 'Print the whole result as JSON'),
+    'Start the session on',
+  ),
+  { model: false },
 ).action(async (verbArg: string, task: string, opts) => {
   const [verbName, routeInVerb] = verbArg.split('@', 2);
   const verb = modeVerbOf(verbName ?? '');
@@ -409,10 +412,15 @@ addEngineFlags(
     ...(opts.timeoutMinutes !== undefined ? { timeoutMinutes: num(opts.timeoutMinutes) } : {}),
   };
   const name = `mode-${verb}-${Date.now().toString(36)}`;
+  // Unattended, as solve, fanout, swarm and goal are: the mode's agents run commands (tests, builds)
+  // with nobody there to approve them, unless told otherwise. They go no further than the session.
+  const fields = agentFields(opts);
   const started = await api('/session/start', 'POST', {
     name,
     cwd: path.resolve(opts.cwd),
     ...picked,
+    ...fields,
+    ...(fields.permissionMode || fields.sandboxMode ? {} : { permissionMode: 'bypassPermissions' }),
     ...(fromE?.model ? { model: fromE.model } : {}),
     ...(fromE?.acpAgent && !picked.acpAgent ? { acpAgent: fromE.acpAgent } : {}),
     ...(fromE?.a2aAgent && !picked.a2aAgent ? { a2aAgent: fromE.a2aAgent } : {}),

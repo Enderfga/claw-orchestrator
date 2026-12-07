@@ -464,8 +464,8 @@ export const AGY_NATIVE_MODES: NativeModes = {
     command: 'swarm',
     completes: 'turn',
     readOnlyOk: false,
-    verified: false,
-    note: 'not measured: whether print mode waits for every worker is not known',
+    verified: true,
+    note: 'measured on agy 1.5.25: print mode returns once every worker has finished',
   },
   workflow: { command: 'run-workflow', completes: 'turn', readOnlyOk: false, verified: false, note: 'not measured' },
   goal: {
