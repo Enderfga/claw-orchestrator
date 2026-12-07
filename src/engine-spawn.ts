@@ -161,6 +161,43 @@ export function signalEngineGroup(child: ChildProcess, signal: NodeJS.Signals): 
 /** Engine processes told to stop, whether through `killEngineTree` or a direct `kill`. */
 const terminationRequested = new WeakSet<ChildProcess>();
 
+/**
+ * Engine processes `spawnEngine` started, by pid, until each closes: what
+ * `killEngineTreeOf` finds a session's process by, from the pid the session reports.
+ */
+const openEngines = new Map<number, ChildProcess>();
+
+function trackOpen(child: ChildProcess): ChildProcess {
+  const pid = child.pid;
+  if (pid === undefined) return child;
+  openEngines.set(pid, child);
+  child.once('close', () => {
+    if (openEngines.get(pid) === child) openEngines.delete(pid);
+  });
+  return child;
+}
+
+/**
+ * End the process tree of the engine process `pid`, one `spawnEngine` started
+ * and that has not closed: a turn asked to stop that is still running. A
+ * process already told to stop gets SIGKILL, as `EngineProcessSet.settle`
+ * gives it; any other, `killEngineTree`. False when no such process is open.
+ */
+export function killEngineTreeOf(pid: number): boolean {
+  const child = openEngines.get(pid);
+  if (!child) return false;
+  if (child.killed || terminationRequested.has(child)) {
+    try {
+      signalEngineGroup(child, 'SIGKILL');
+    } catch {
+      // Already exited.
+    }
+  } else {
+    killEngineTree(child);
+  }
+  return true;
+}
+
 function hasExited(child: ChildProcess): boolean {
   return child.exitCode !== null || child.signalCode !== null;
 }
@@ -310,9 +347,9 @@ export function spawnEngine(
     // The launcher is what gets spawned, so it decides whether this argv goes
     // through cmd.exe.
     const [head, ...rest] = launcher;
-    return crossSpawn(head, prepareArgs(head, [...rest, bin, ...args], env, cwd), { ...spawnOptions, env });
+    return trackOpen(crossSpawn(head, prepareArgs(head, [...rest, bin, ...args], env, cwd), { ...spawnOptions, env }));
   }
-  return crossSpawn(bin, prepareArgs(bin, args, env, cwd), { ...spawnOptions, env });
+  return trackOpen(crossSpawn(bin, prepareArgs(bin, args, env, cwd), { ...spawnOptions, env }));
 }
 
 export interface ExecEngineOptions {

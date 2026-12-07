@@ -18,11 +18,39 @@ import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from 
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+import { getModelPricing } from './models.js';
+
 /** Token totals as a rollout's `total_token_usage` holds them; `output` includes reasoning. */
 export interface CodexTokenTotals {
   input: number;
   cached: number;
   output: number;
+}
+
+/**
+ * What some Codex usage costs at `model`'s rates, in parts. Codex counts the
+ * cached reads inside `input`, so they are taken out before the rest bills at
+ * the full rate.
+ */
+export function codexCostParts(
+  model: string | undefined,
+  d: CodexTokenTotals,
+): { input: number; cached: number; output: number } {
+  const pricing = getModelPricing(model, 'gpt-5.5');
+  return {
+    input: (Math.max(0, d.input - d.cached) / 1_000_000) * pricing.input,
+    cached: (d.cached / 1_000_000) * (pricing.cached ?? 0),
+    output: (d.output / 1_000_000) * pricing.output,
+  };
+}
+
+/** The usage `now` holds beyond `before`, each count at least zero. */
+export function codexTotalsSince(now: CodexTokenTotals, before: CodexTokenTotals | undefined): CodexTokenTotals {
+  return {
+    input: Math.max(0, now.input - (before?.input ?? 0)),
+    cached: Math.max(0, now.cached - (before?.cached ?? 0)),
+    output: Math.max(0, now.output - (before?.output ?? 0)),
+  };
 }
 
 export function codexSessionsRoot(): string {

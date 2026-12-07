@@ -14,6 +14,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   execEngine,
   killEngineTree,
+  killEngineTreeOf,
   runWithSessionEnv,
   spawnEngine,
   STOPPED_ENGINE_GRACE_MS,
@@ -219,7 +220,13 @@ import {
   type RunLedgerRow,
   type RunLedgerSummary,
 } from './run-ledger.js';
-import { checkBudget, isBudgetExceeded } from './budget.js';
+import {
+  BudgetExceededError,
+  hasBudgetCap,
+  isBudgetExceeded,
+  LIVE_BUDGET_KILL_GRACE_MS,
+  LiveBudgetWatch,
+} from './budget.js';
 import { withFileLock } from './kernel/file-lock.js';
 import { Messaging, type SessionHost as MessagingHost, type TurnInbox } from './messaging/index.js';
 import { compileSafeRegex, sanitizeCwd, validateImagePaths, validateName } from './validation.js';
@@ -651,6 +658,12 @@ interface ManagedSession {
    * session's spend, turns and tokens, kept as the failover's are.
    */
   restarted?: RetiredTotals;
+  /**
+   * While a turn of the session runs under a spend cap (`_watchTurnBudget`):
+   * what the session had spent when it started, to which the turn's own
+   * spend so far (`ISession.liveSpend`) is added.
+   */
+  liveSpendBase?: number;
 }
 
 /** The counters a ledger row is the difference of. */
@@ -2207,6 +2220,7 @@ export class SessionManager {
       let startedAt = Date.now();
       let turnError: string | undefined;
       let localCommand = false;
+      let budgetWatch: LiveBudgetWatch | undefined;
       const dims = {
         nodeKind: options.nodeKind,
         taskKind: options.taskKind,
@@ -2247,6 +2261,8 @@ export class SessionManager {
         if (msgInbox) this._messaging.handed(name, msgInbox.ids, turnId);
         msgDispatched = true;
         const lineage = this._lineage(name);
+        // Under a spend cap the turn is measured while it runs, and stopped once its tree passes the cap.
+        budgetWatch = this._watchTurnBudget(name, managed);
         let result!: Awaited<ReturnType<ISession['send']>>;
         // A turn refused on a usage limit goes on on the session's next engine and is
         // sent again there, at most once per engine (`fallbackEngines`, `_failOver`).
@@ -2260,7 +2276,7 @@ export class SessionManager {
             );
             // An account that refused the turn: continue the conversation under the next
             // account in the rotation and send the turn again, at most once per account.
-            for (let tries = this._rotationSize(); tries > 0; tries--) {
+            for (let tries = this._rotationSize(); tries > 0 && !budgetWatch?.tripped; tries--) {
               if (!(await this._rotateAfterTurn(name, managed))) break;
               result = await runInLineage(lineage, () =>
                 runWithSessionEnv(managed.memberEnv, () => managed.session.send(outgoing, sendOpts)),
@@ -2268,12 +2284,15 @@ export class SessionManager {
             }
             limit = this._turnLimit(managed, { result }, startedAt);
           } catch (err) {
+            // A turn stopped at its spend cap moves to no other engine.
+            if (budgetWatch?.tripped) throw err;
             limit = this._turnLimit(managed, { error: err }, startedAt);
             if (!limit) throw err;
             refusal = { error: err };
           }
           const moved =
             !!limit &&
+            !budgetWatch?.tripped &&
             (await this._failOver(name, managed, limit, {
               startedAt,
               parent: options.parentRunId,
@@ -2297,7 +2316,7 @@ export class SessionManager {
         }
         // A reply that does not carry a conforming value is sent back once, in this send.
         let structured: StructuredOutcome | undefined;
-        if (schema && 'text' in result && !result.localCommand) {
+        if (schema && 'text' in result && !result.localCommand && !budgetWatch?.tripped) {
           structured = await settleStructuredOutput(
             result,
             schema,
@@ -2362,6 +2381,8 @@ export class SessionManager {
               `the ${managed.config.engine || 'claude'} process exited` +
               `${typeof code === 'number' ? ` with code ${code}` : ''} before the turn finished`;
           }
+          // Stopped at a spend cap: the partial reply stays in `output`, the cap is the error.
+          if (budgetWatch?.tripped) turnError = budgetWatch.tripped.message;
           // The whole reply too: an engine that streams nothing has written its blocks here.
           if (relay) relay.take(result.text);
           // Surfaced here because this is the one place every caller funnels
@@ -2424,11 +2445,14 @@ export class SessionManager {
           ...waited,
         };
       } catch (err) {
-        turnError = (err as Error).message;
+        // A turn stopped at a spend cap ends with that, whatever the engine made of the stop.
+        const thrown = budgetWatch?.tripped ?? err;
+        turnError = (thrown as Error).message;
         if (msgDispatched) this._messaging.turnEnded(name, { turn: turnId, error: turnError, inbox: msgInbox });
         swarm?.turnEnded(name, { text: '', error: turnError });
-        throw err;
+        throw thrown;
       } finally {
+        budgetWatch?.stop();
         // Started with the session; a row waits for it only on a first turn quicker than `--version`.
         const versionRead = pendingEngineVersion(managed.versionCommand);
         if (versionRead) await versionRead;
@@ -2852,33 +2876,118 @@ export class SessionManager {
    * session and everything working for it have spent.
    */
   private _checkBudgets(name: string, managed: ManagedSession): void {
+    const over = this._budgetOver(name, managed);
+    if (over) throw over;
+  }
+
+  /**
+   * The first of the spend caps a turn of the session is held to (see
+   * `_checkBudgets`) that is reached, or undefined. `live`: the turns in flight
+   * in each tree count with what they have spent so far (`_liveSpentUsd`).
+   */
+  private _budgetOver(name: string, managed: ManagedSession, live = false): BudgetExceededError | undefined {
+    for (const capped of this._cappedChain(name, managed)) {
+      const spent = this._treeSpentUsd(capped.name, capped.managed, 0, live);
+      if (isBudgetExceeded(spent, capped.cap)) {
+        return new BudgetExceededError(
+          { session: capped.name, engine: capped.managed.config.engine || 'claude' },
+          spent,
+          capped.cap,
+          live ? { stoppedTurnOf: name } : {},
+        );
+      }
+    }
+    return undefined;
+  }
+
+  /** The session and the sessions it works for, those of them with a `maxBudgetUsd`, nearest first. */
+  private _cappedChain(
+    name: string,
+    managed: ManagedSession,
+  ): Array<{ name: string; managed: ManagedSession; cap: number }> {
+    const capped: Array<{ name: string; managed: ManagedSession; cap: number }> = [];
     let at: string | undefined = name;
     let m: ManagedSession | undefined = managed;
     for (let hops = 0; at !== undefined && m && hops < 16; hops++) {
-      if (m.config.maxBudgetUsd !== undefined) {
-        checkBudget(this._treeSpentUsd(at, m), m.config.maxBudgetUsd, {
-          session: at,
-          engine: m.config.engine || 'claude',
-        });
-      }
+      if (m.config.maxBudgetUsd !== undefined) capped.push({ name: at, managed: m, cap: m.config.maxBudgetUsd });
       at = m.config.executorOf ?? m.config.delegatedBy ?? m.config.swarmOf;
       m = at === undefined ? undefined : this.sessions.get(at);
     }
+    return capped;
   }
 
   /**
    * What a session and the sessions working for it have spent: its executor,
    * the children its agent delegated to, theirs, and the children it stopped.
+   * `live`: with each turn in flight counted as far as its engine can say (`_liveSpentUsd`).
    */
-  private _treeSpentUsd(name: string, managed: ManagedSession, depth = 0): number {
-    let total = this._spentUsd(managed) + (managed.retiredWorkersUsd ?? 0);
+  private _treeSpentUsd(name: string, managed: ManagedSession, depth = 0, live = false): number {
+    let total = (live ? this._liveSpentUsd(managed) : this._spentUsd(managed)) + (managed.retiredWorkersUsd ?? 0);
     if (depth >= 16) return total;
     for (const [child, m] of this.sessions) {
       if (m.config.executorOf === name || m.config.delegatedBy === name || m.config.swarmOf === name) {
-        total += this._treeSpentUsd(child, m, depth + 1);
+        total += this._treeSpentUsd(child, m, depth + 1, live);
       }
     }
     return total;
+  }
+
+  /**
+   * What a session has spent, its turn in flight under a spend cap included as
+   * far as the engine can say mid-turn (`ISession.liveSpend`): what it had spent
+   * when the turn started plus the turn's spend so far, or its totals now where
+   * those are more, as on an engine that counts part of the turn as it goes.
+   */
+  private _liveSpentUsd(managed: ManagedSession): number {
+    const spent = this._spentUsd(managed);
+    if (managed.liveSpendBase === undefined) return spent;
+    let live: number | undefined;
+    try {
+      live = managed.session.liveSpend?.();
+    } catch {
+      live = undefined;
+    }
+    if (live === undefined || !Number.isFinite(live) || live <= 0) return spent;
+    return Math.max(spent, managed.liveSpendBase + live);
+  }
+
+  /**
+   * Hold the turn now starting to the spend caps over it while it runs: its
+   * session's `maxBudgetUsd` and those of the sessions it works for. Every
+   * `LIVE_BUDGET_POLL_MS` each capped tree is measured with its turns in flight
+   * (`_budgetOver` live); past a cap the turn is interrupted, and its engine's
+   * process tree is killed if the turn has not ended `LIVE_BUDGET_KILL_GRACE_MS`
+   * later. Undefined, and nothing polled, when no cap applies.
+   */
+  private _watchTurnBudget(name: string, managed: ManagedSession): LiveBudgetWatch | undefined {
+    if (!this._cappedChain(name, managed).some((c) => hasBudgetCap(c.cap))) return undefined;
+    managed.liveSpendBase = this._spentUsd(managed);
+    // The turn's engine process as it was when the cap was passed: the interrupt may
+    // end it, and a one-shot engine no longer reports its pid after that.
+    let pid: number | undefined;
+    return new LiveBudgetWatch({
+      // `budgetExhausted` is left to the spend the turn ends with, as after any turn: a
+      // reading mid-turn is an estimate on some engines.
+      check: () => {
+        const over = this._budgetOver(name, managed, true);
+        if (over) this.logger.warn(`[SessionManager] ${name}: stopping its turn — ${over.message}`);
+        return over;
+      },
+      interrupt: () => {
+        pid = managed.session.pid;
+        return interruptRunning(managed.session, this._engineOf(managed));
+      },
+      kill: () => {
+        if (pid === undefined || !killEngineTreeOf(pid)) return;
+        this.logger.warn(
+          `[SessionManager] ${name}: the turn was still running ${LIVE_BUDGET_KILL_GRACE_MS / 1000} s after ` +
+            "the interrupt; its engine's process tree was killed",
+        );
+      },
+      stopped: () => {
+        managed.liveSpendBase = undefined;
+      },
+    });
   }
 
   /**
@@ -4440,17 +4549,24 @@ export class SessionManager {
     // does: under the spend cap, holding the workspace when the session writes.
     const run = async (held: boolean): Promise<CommandOutcome> => {
       let hold: WorkspaceHold | undefined;
+      let watch: LiveBudgetWatch | undefined;
       if (held) {
         this._checkBudgets(name, managed);
         hold = await this._holdWorkspace(name, managed, 'turn', turnWritesWorkspace(managed.config));
+        // Measured while it runs, and stopped past a cap, as a send's turn is.
+        watch = this._watchTurnBudget(name, managed);
       }
       try {
-        return await runHeld(held);
+        return await runHeld(held, watch);
+      } catch (err) {
+        // Stopped at a spend cap: the command ends with that, whatever the engine made of the stop.
+        throw watch?.tripped ?? err;
       } finally {
+        watch?.stop();
         if (hold) this._releaseWhenIdle(managed, hold);
       }
     };
-    const runHeld = async (held: boolean): Promise<CommandOutcome> => {
+    const runHeld = async (held: boolean, watch?: LiveBudgetWatch): Promise<CommandOutcome> => {
       const before = this._statsSnapshot(managed);
       if (held) managed.ledgerMark = before;
       const startedAt = Date.now();
@@ -4459,6 +4575,8 @@ export class SessionManager {
           runCommand(cmd, argText, { timeout: opts.timeout || TURN_TIMEOUT_MS }),
         ),
       );
+      // Stopped at a spend cap: the partial reply stays, the cap is the error, on the ledger row too.
+      if (watch?.tripped) Object.assign(outcome, { ok: false, error: watch.tripped.message });
       if (outcome.startedTurn) {
         this._recordRunTurn(
           name,
