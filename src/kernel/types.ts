@@ -458,6 +458,14 @@ export interface GoalNode extends NodeBase {
    */
   nativeGoal?: boolean;
   /**
+   * An engine command each of clawo's goal turns goes through (agy `/boost`), on
+   * the goal's own engine; a fallback engine runs its turns without it. Only
+   * where clawo runs the turns: refused on Claude Code and Codex, and with
+   * `nativeGoal`, whose engines run their goal loops themselves. A goal takes no
+   * `mode`: it is a mode of its own.
+   */
+  command?: string;
+  /**
    * Judges on other engines decide when the goal is met. Once the agent says it
    * is, each judge, a read-only session in the goal's directory, reviews the
    * work against the objective; the goal is complete only when every judge

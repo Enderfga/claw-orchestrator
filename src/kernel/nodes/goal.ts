@@ -38,6 +38,7 @@ import { randomUUID } from 'node:crypto';
 import { SESSION_EVENT } from '../../constants.js';
 import {
   READ_ONLY_CLAUDE_GOAL,
+  goalCommandProblem,
   goalFallbackEngines,
   goalSessionEngine,
   type NodeContext,
@@ -339,6 +340,9 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     codex = engineName === 'codex-app';
     turns = !claude && !codex;
   };
+  // Refused at start too (`validateSpec`) where the engine is known then; the defaults file decides it otherwise.
+  const commandProblem = goalCommandProblem(spec, ring[0].engine);
+  if (commandProblem) return { ok: false, error: `goal node '${spec.id}': ${commandProblem}` };
   if (!spec.objective?.trim()) return { ok: false, error: `goal node '${spec.id}' has no objective` };
   if (chars(spec.objective) > GOAL_OBJECTIVE_MAX_CHARS) {
     return {
@@ -784,6 +788,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
           ? { a2aAgent: current.a2aAgent ?? spec.a2aAgent }
           : {}),
         launcher: spec.launcher,
+        // Each of clawo's turns through the goal's command, on its own engine only: a command is one engine's.
+        ...(spec.command !== undefined && at === 0 && turns ? { turnCommand: spec.command } : {}),
         ...(spec.workspaceLock ? { workspaceLock: spec.workspaceLock } : {}),
         ...(spec.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: spec.workspaceLockTimeoutMs } : {}),
         permissionMode: 'bypassPermissions',

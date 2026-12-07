@@ -143,9 +143,11 @@ import {
   MAP_MAX_ITEMS,
   type FanoutAgentSpec,
   type GoalEngine,
+  type GoalNode,
   type MapNode,
 } from './types.js';
 import { DEFAULT_AGENT_TIMEOUT_MS as FANOUT_AGENT_TIMEOUT_MS } from '../fanout.js';
+import { memberRunProblem, memberTurnTimeoutMs, type MemberRun } from '../member-run.js';
 import { SESSION_READY_TIMEOUT_MS } from '../constants.js';
 
 export const DEFAULT_NODE_TIMEOUT_MS = 30 * 60_000;
@@ -177,9 +179,14 @@ export function fanoutAgentsBudget(
   synthesize: boolean | undefined,
   agentTimeoutMs = FANOUT_AGENT_TIMEOUT_MS,
 ): number {
-  const turns = agents.filter((a) => !a.objective?.trim()).length;
+  const turns = agents.filter((a) => !a.objective?.trim());
   const goals = agents.filter((a) => !!a.objective?.trim());
-  const turnBudget = turns > 0 ? fanoutNodeBudget(turns, synthesize, agentTimeoutMs) : 0;
+  // An agent that runs as a mode or through a command is held to at least that run's time (`Fanout`).
+  const turnBudget =
+    turns.length > 0
+      ? fanoutNodeBudget(turns.length, synthesize, agentTimeoutMs) +
+        turns.reduce((sum, a) => sum + memberTurnTimeoutMs(a, agentTimeoutMs) - agentTimeoutMs, 0)
+      : 0;
   const goalBudget = goals.reduce(
     (sum, a) => sum + (a.timeoutMs || DEFAULT_NODE_TIMEOUT_MS) + SESSION_READY_TIMEOUT_MS,
     0,
@@ -194,8 +201,13 @@ export function fanoutAgentsBudget(
  */
 export function mapNodeBudget(spec: Pick<MapNode, 'maxItems' | 'agent'>): number {
   const items = Math.min(MAP_MAX_ITEMS, Math.max(1, spec.maxItems ?? MAP_MAX_ITEMS));
-  const perItem = spec.agent?.timeoutMs ?? FANOUT_AGENT_TIMEOUT_MS;
+  const perItem = mapItemTimeoutMs(spec.agent);
   return (perItem + SESSION_READY_TIMEOUT_MS) * items;
+}
+
+/** One map item's turn: the agent's `timeoutMs`, else a fan-out agent's, or longer for a mode or command that runs longer. */
+export function mapItemTimeoutMs(agent: MapNode['agent'] | undefined): number {
+  return agent?.timeoutMs ?? memberTurnTimeoutMs(agent ?? {}, FANOUT_AGENT_TIMEOUT_MS);
 }
 
 /**
@@ -766,6 +778,27 @@ export function goalSessionEngine(engine: unknown): EngineType {
 }
 
 /**
+ * Why a goal node's `command` (or a `mode` it was given) cannot run, if it cannot: a goal is a mode
+ * of its own, and a command goes through clawo's goal turns, so not on an engine that runs its goal
+ * loop itself (Claude Code, Codex, `nativeGoal`). `engine` is the session engine the goal starts on.
+ */
+export function goalCommandProblem(
+  spec: Pick<GoalNode, 'command' | 'nativeGoal'> & { mode?: unknown },
+  engine: EngineType | undefined,
+): string | undefined {
+  if (spec.mode !== undefined) return 'a goal takes no mode: a goal is a mode of its own';
+  if (spec.command === undefined) return undefined;
+  if (typeof spec.command !== 'string' || !spec.command.trim().replace(/^\//, '').trim()) {
+    return 'command must name an engine command, e.g. /boost';
+  }
+  if (spec.nativeGoal) return "command goes through clawo's goal turns, and nativeGoal runs the engine's own loop";
+  if (engine === 'claude' || engine === 'codex' || engine === 'codex-app') {
+    return `command goes through clawo's goal turns, and ${engine === 'claude' ? 'Claude Code' : 'Codex'} runs its goal loop itself`;
+  }
+  return undefined;
+}
+
+/**
  * The `fallbackEngines` a goal runs with: its own, else the defaults file's for
  * its engine. `executeGoalNode` builds its engines from this list, so it is the
  * list `validateSpec` checks. `source` names the defaults file when the list is its.
@@ -952,9 +985,20 @@ const positiveInt = (v: unknown, max = Number.MAX_SAFE_INTEGER): boolean =>
 function primitiveProblem(node: NodeSpec): string | undefined {
   switch (node.kind) {
     case 'agent':
-      return schemaProblem(node.jsonSchema, '');
+      return memberProblem(node, '') ?? schemaProblem(node.jsonSchema, '');
+    case 'council':
+      for (const a of node.agents ?? []) {
+        const m = memberProblem(a, `agent '${a.name}': `);
+        if (m) return m;
+      }
+      return undefined;
     case 'fanout':
       for (const a of node.agents ?? []) {
+        const m =
+          a.objective !== undefined
+            ? goalCommandProblem(a, goalSessionEngine(a.engine))
+            : memberProblem(a, `agent '${a.name}': `);
+        if (m) return a.objective !== undefined ? `agent '${a.name}' runs a goal, and ${m}` : m;
         const s = schemaProblem(a.jsonSchema, `agent '${a.name}': `);
         if (s) return s;
         if (a.workspace !== undefined && a.workspace !== 'worktree') {
@@ -974,6 +1018,8 @@ function primitiveProblem(node: NodeSpec): string | undefined {
         return 'agent.prompt must be a non-empty prompt template';
       }
       if (node.agent.engine === 'custom') return 'a map agent cannot run on a custom engine';
+      const member = memberProblem(node.agent, 'agent.');
+      if (member) return member;
       if (node.agent.workspace !== undefined && node.agent.workspace !== 'worktree') {
         return "agent.workspace is 'worktree' or absent";
       }
@@ -1001,6 +1047,9 @@ function primitiveProblem(node: NodeSpec): string | undefined {
         return 'coordinator must be an object (engine, model, permissions)';
       }
       if (node.coordinator?.engine === 'custom') return 'a swarm coordinator cannot run on a custom engine';
+      if (node.coordinator?.mode !== undefined || node.coordinator?.command !== undefined) {
+        return 'a swarm coordinator runs its own turns; give a worker a mode or command (<swarm-add mode command>)';
+      }
       try {
         normalizeSwarm(node.swarm ?? {});
       } catch (err) {
@@ -1020,12 +1069,18 @@ function primitiveProblem(node: NodeSpec): string | undefined {
           return 'select.judges must be engine bindings ({ engine, model }), not custom engines';
         }
       }
+      const bound = [...(node.fixer ? [node.fixer] : []), ...(Array.isArray(judges) ? judges : [])];
+      if (bound.some((b) => b.mode !== undefined || b.command !== undefined)) {
+        return 'a fixer and a judge take no mode or command: each is a session of its own turns';
+      }
       if (node.select?.metric !== undefined && typeof node.select.metric !== 'string') {
         return 'select.metric must name a metric check of the contract';
       }
       return undefined;
     }
     case 'goal': {
+      const command = goalCommandProblem(node, goalSessionEngine(node.engine));
+      if (command) return command;
       const judge = node.judge;
       if (judge === undefined || typeof judge === 'boolean') return undefined;
       const spec = Array.isArray(judge) ? { engines: judge } : judge;
@@ -1043,6 +1098,20 @@ function primitiveProblem(node: NodeSpec): string | undefined {
     default:
       return undefined;
   }
+}
+
+/**
+ * What is wrong with a member's `mode` or `command` (`member-run.ts`), if anything: refused at
+ * start rather than at the member's turn. A mode does not go with a reply schema, which decides
+ * how the turn's reply is read (`modeClash` refuses the send).
+ */
+function memberProblem(member: MemberRun & { jsonSchema?: unknown }, where: string): string | undefined {
+  const problem = memberRunProblem(member);
+  if (problem) return `${where}${problem}`;
+  if (member.mode !== undefined && member.jsonSchema !== undefined) {
+    return `${where}mode and jsonSchema cannot be combined: a mode returns its own result`;
+  }
+  return undefined;
 }
 
 /** What is wrong with a router condition the primitives added, nested ones included. */
@@ -2318,7 +2387,10 @@ export class RunKernel extends EventEmitter {
             ? mapNodeBudget(spec)
             : spec.kind === 'swarm'
               ? SWARM_NODE_TIMEOUT_MS
-              : this.nodeTimeoutMs);
+              : spec.kind === 'agent'
+                ? // An agent that runs as a mode or through a command gets at least that run's time.
+                  memberTurnTimeoutMs(spec, this.nodeTimeoutMs)
+                : this.nodeTimeoutMs);
     let last: NodeResult = { ok: false, error: 'not attempted' };
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {

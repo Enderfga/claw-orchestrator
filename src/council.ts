@@ -63,6 +63,7 @@ import {
 import { type Logger, createConsoleLogger } from './logger.js';
 import { mapBounded } from './concurrency.js';
 import { fenceForumText } from './kernel/forum.js';
+import { memberSendOptions, memberTurnTimeoutMs } from './member-run.js';
 
 // Forward-declare SessionManager to avoid circular imports at the type level.
 // The actual instance is injected via constructor.
@@ -768,11 +769,13 @@ export class Council extends EventEmitter {
           message = preface ? `${preface}\n\n---\n\n${prompt}` : prompt;
         }
 
-        // Send the prompt and wait for completion
+        // Send the prompt and wait for completion: as the seat's mode, or through its command, when it
+        // has one, for at least that run's own time.
         let streamed = '';
         const result = await this.manager.sendMessage(sessionName, message, {
-          timeout: this.agentTimeoutMs,
+          timeout: memberTurnTimeoutMs({ ...agent, engine }, this.agentTimeoutMs),
           parentRunId: sessionId,
+          ...memberSendOptions(agent),
           onChunk: (chunk: string) => {
             this.emitEvent({ type: 'agent-chunk', sessionId, round, agent: agent.name, content: chunk });
             streamed += chunk;

@@ -406,7 +406,7 @@ import { CODEX_EXEC_NO_APPROVALS, PersistentCodexSession } from './persistent-co
 import { PersistentCodexAppServerSession, type ThreadGoal } from './persistent-codex-app-session.js';
 import type { GoalSession } from './kernel/nodes/goal.js';
 import { ClaudeGoalSession, type ClaudeGoalOpen } from './claude-goal-session.js';
-import { TURN_GOAL_ENGINES, TurnGoalSession } from './turn-goal-session.js';
+import { TURN_GOAL_ENGINES, TurnGoalSession, type TurnGoalHost } from './turn-goal-session.js';
 import {
   DEFAULT_WORKSPACE_WAIT_MS,
   normalizeWorkspaceLock,
@@ -431,7 +431,9 @@ import { resolveCustomEngine } from './engine-presets.js';
 import {
   DEFAULT_EXECUTOR_ROUNDS,
   executorSessionName,
-  executorTasks,
+  executorPlacement,
+  executorTaskBlocks,
+  executorTaskProblem,
   normalizeExecutorSpec,
   plannerMessage,
   reportMessage,
@@ -447,6 +449,7 @@ import {
   listedCommand,
   tableCommandTiming,
 } from './command-timeouts.js';
+import { memberSendOptions, memberTurnTimeoutMs } from './member-run.js';
 import { parseModeSpec, type ModeMember, type ModeVerb } from './modes.js';
 import type { ModeDefaults } from './mode-resolver.js';
 import { runMode, type ModeHost, type ModeMemberUsage, type ModeSend } from './mode-runner.js';
@@ -661,8 +664,8 @@ interface ManagedSession {
   background?: BackgroundWaiter;
   /** Set once the engine said it cannot compact: `autoCompactPercent` stops trying. */
   cannotCompact?: boolean;
-  /** An orchestrated send in progress: which side runs now, and whether it was interrupted. */
-  orchestration?: { stage: 'planner' | 'executor'; aborted: boolean };
+  /** An orchestrated send in progress: which side runs now (the executor session that does), and whether it was interrupted. */
+  orchestration?: { stage: 'planner' | 'executor'; aborted: boolean; executor?: string };
   /** On a session another session's agent delegated to: its last task, running or done. */
   delegateTask?: DelegateTask;
   /** On a delegating session: how many children it has started, for their names. */
@@ -673,6 +676,11 @@ interface ManagedSession {
   delegatesStarting?: number;
   /** A mode running off the session (a child, a run): what an interrupt of the session stops (`mode-runner.ts`). */
   modeInterrupt?: () => Promise<void>;
+  /**
+   * A swarm worker's turn runs as its mode or through its command (`_startSwarmRunTurn`), which
+   * hands the worker its posts and reads its reply itself: the sends it makes do not.
+   */
+  swarmRunTurn?: boolean;
   /** How many children its modes have started, for their names. */
   modeCount?: number;
   /** Counts interrupts, so a delegate call that started a child before one does not hand it the task. */
@@ -1608,6 +1616,8 @@ export class SessionManager {
   private sessions = new Map<string, ManagedSession>();
   /** Goal adapters over `claude` sessions, by session name; dropped when the session stops. */
   private _claudeGoals = new Map<string, ClaudeGoalSession | TurnGoalSession>();
+  /** By session: what clawo's goal loop sends to on a session whose turns go through a command (`_turnGoalHost`). */
+  private _commandGoalHosts = new WeakMap<ISession, TurnGoalHost>();
   /** Engines' own goal adapters (`nativeGoal`), by session name, with the session each was made over. */
   private _nativeGoals = new Map<string, { host: ISession; adapter: GoalSession & { detach?(): void } }>();
   /** Writing sessions in one workspace take turns (src/workspace-lock.ts). */
@@ -2341,11 +2351,9 @@ export class SessionManager {
         if (!open || open.ended) this._attachSwarm(name, managed);
         else open.userSent();
       }
-      const swarm = this._swarmFor(name, managed);
-      const swarmInbox = swarm?.inboxFor(name, !!message.trim());
-      let sent = swarmInbox ? (message.trim() ? `${swarmInbox.text}\n\n${message}` : swarmInbox.text) : message;
-      // A command of the send's own runs whether or not it has a message (`/compact`).
-      const forMessages = !message.trim() && !swarmInbox && !internal.command;
+      // A worker's turn run as its mode or through its command hands over the posts itself.
+      const member = this._swarmFor(name, managed);
+      const swarm = managed.swarmRunTurn ? undefined : member;
       // The command the turn runs as: this send's own, else the session's turnCommand, which a message
       // that is itself a command (`/compact`) goes without. Read for the engine the turn goes to:
       // neither carries to another engine a usage limit moves the session to.
@@ -2360,6 +2368,13 @@ export class SessionManager {
             : turnCommandOf(managed.config);
       const turnCommand = commandOf();
       const messageCommand = turnCommand ? undefined : this._messageCommand(managed, message);
+      // A swarm member's posts go in front of its message, or inside the command every message of it
+      // runs through. A turn of the send's own command, or of a message that is itself a command, leaves
+      // them for the turn the swarm starts next: in front they would push the command off the start.
+      const swarmInbox = internal.command || messageCommand ? undefined : swarm?.inboxFor(name, !!message.trim());
+      let sent = swarmInbox ? (message.trim() ? `${swarmInbox.text}\n\n${message}` : swarmInbox.text) : message;
+      // A command of the send's own runs whether or not it has a message (`/compact`).
+      const forMessages = !message.trim() && !swarmInbox && !internal.command;
       // The messages waiting for the session go in front of its turns, held for this turn until it is
       // dispatched. A turn with no message of its own was started for them. On a session whose every
       // message runs through its turnCommand they go after the user's task, inside the command's turn,
@@ -2368,7 +2383,7 @@ export class SessionManager {
       // push the command off the start, and in a command run for one send they would become its task.
       const sessionCommandTurn = !forMessages && !!turnCommand && !internal.command;
       const ownCommandTurn = !forMessages && !sessionCommandTurn && (!!turnCommand || !!messageCommand);
-      msgInbox = swarm || ownCommandTurn ? undefined : this._messaging.turnInbox(name);
+      msgInbox = member || ownCommandTurn ? undefined : this._messaging.turnInbox(name);
       if (msgInbox) {
         sent = !sent.trim()
           ? msgInbox.text
@@ -2927,32 +2942,41 @@ export class SessionManager {
 
   /**
    * The executor session of an orchestrated session, started — or started
-   * again, after a stop or an idle timeout — when it is not running.
+   * again, after a stop or an idle timeout — when it is not running. `entry`:
+   * the engine a task runs on (`<executor-task engine>`, or `executor.engines`
+   * in turn); one other than the executor's own runs on an executor beside it
+   * (`executorPlacement`), which works as the executor does. Its name.
    */
-  private async _executorSession(name: string, managed: ManagedSession): Promise<ManagedSession> {
+  private async _executorSession(name: string, managed: ManagedSession, entry?: string): Promise<string> {
     const spec = managed.config.executor as ExecutorSpec;
-    const child = executorSessionName(name);
+    const { key, target } = executorPlacement(spec, entry);
+    const child = executorSessionName(name, key);
     const running = this.sessions.get(child);
     if (running) {
       if (running.config.executorOf !== name) {
         throw new Error(`a session named '${child}' exists and is not the executor of '${name}'`);
       }
-      return running;
+      return child;
     }
+    // The executor's engine, or the task's: its model, effort and agent are the target's, and the
+    // executor's command, one engine's, goes only to an executor on that engine.
+    const on = target ?? spec;
+    const sameEngine = on.engine === spec.engine;
+    const effort = target ? (target.effort ?? (sameEngine ? spec.effort : undefined)) : spec.effort;
     await this.startSession({
       name: child,
-      engine: spec.engine,
+      engine: on.engine,
       cwd: managed.cwd,
       ...(managed.config.addDir?.length ? { addDir: managed.config.addDir } : {}),
       ...(managed.config.mcpServers ? { mcpServers: managed.config.mcpServers } : {}),
-      ...(spec.model ? { model: spec.model } : {}),
-      ...(spec.effort ? { effort: spec.effort } : {}),
+      ...(on.model ? { model: on.model } : {}),
+      ...(effort ? { effort } : {}),
       ...(spec.permissionMode ? { permissionMode: spec.permissionMode } : {}),
       ...(spec.sandboxMode ? { sandboxMode: spec.sandboxMode } : {}),
-      ...(spec.turnCommand ? { turnCommand: spec.turnCommand } : {}),
-      ...(spec.acpAgent ? { acpAgent: spec.acpAgent } : {}),
-      ...(spec.a2aAgent ? { a2aAgent: spec.a2aAgent } : {}),
-      ...(spec.customEngine ? { customEngine: spec.customEngine } : {}),
+      ...(spec.turnCommand && sameEngine ? { turnCommand: spec.turnCommand } : {}),
+      ...(on.acpAgent ? { acpAgent: on.acpAgent } : {}),
+      ...(on.a2aAgent ? { a2aAgent: on.a2aAgent } : {}),
+      ...(on.customEngine ? { customEngine: on.customEngine } : {}),
       ...(spec.fallbackEngines?.length ? { fallbackEngines: spec.fallbackEngines } : {}),
       ...(managed.skipPersistence ? { noSessionPersistence: true } : {}),
       ...(managed.config.ownerRunId ? { ownerRunId: managed.config.ownerRunId } : {}),
@@ -2962,7 +2986,7 @@ export class SessionManager {
         : {}),
       executorOf: name,
     });
-    return this._getSession(child);
+    return child;
   }
 
   // ─── Delegation ────────────────────────────────────────────────────────────
@@ -3329,6 +3353,23 @@ export class SessionManager {
                 : undefined;
         // What is left under each cap over the session, the least of them.
         const left = this._cappedChain(name, managed).map((c) => c.cap - this._treeSpentUsd(c.name, c.managed));
+        // A swarm's worker hands its mode only to the engines the swarm's workers may run on, an executor
+        // only to its own and `executor.engines` when the spec lists them, and a run's member (a fan-out
+        // agent, a seat, a node) only to those the session that started the run may delegate to.
+        const ownerParent = cfg.ownerRunId ? this.kernel.get(cfg.ownerRunId)?.parentSession : undefined;
+        const parentDelegation = ownerParent ? this.sessions.get(ownerParent)?.config.delegation : undefined;
+        const executorSpec = cfg.executorOf
+          ? (this.sessions.get(cfg.executorOf)?.config.executor as ExecutorSpec | undefined)
+          : undefined;
+        const heldTo = cfg.swarmOf
+          ? (this.sessions.get(cfg.swarmOf)?.config.swarm as SwarmSpec | undefined)?.engines
+          : executorSpec
+            ? executorSpec.engines?.length
+              ? [executorSpec.engine, ...executorSpec.engines]
+              : undefined
+            : typeof parentDelegation === 'object'
+              ? parentDelegation.engines
+              : undefined;
         return {
           engine,
           target: typeof preset === 'string' ? `${engine}:${preset}` : engine,
@@ -3338,7 +3379,9 @@ export class SessionManager {
           ...(managed.session.nativeModes ? { nativeModes: managed.session.nativeModes } : {}),
           ...(typeof cfg.delegation === 'object' && cfg.delegation.engines
             ? { allowedEngines: cfg.delegation.engines }
-            : {}),
+            : heldTo
+              ? { allowedEngines: heldTo }
+              : {}),
           ...(left.length ? { budgetLeftUsd: Math.max(0, Math.min(...left)) } : {}),
         };
       },
@@ -3786,7 +3829,15 @@ export class SessionManager {
       name: member.session,
       engine,
       ...(member.model ? { model: member.model } : {}),
-      ...(target?.effort ? { effort: target.effort } : sameEngine && cfg.effort ? { effort: cfg.effort } : {}),
+      ...(member.effort
+        ? { effort: member.effort }
+        : target?.effort
+          ? { effort: target.effort }
+          : sameEngine && cfg.effort
+            ? { effort: cfg.effort }
+            : {}),
+      // Every message of the worker runs as its mode (`<swarm-add mode>`), read now so one that cannot be read fails the add.
+      ...(member.mode ? { mode: member.mode } : {}),
       ...(target?.acpAgent ? { acpAgent: target.acpAgent } : {}),
       ...(target?.customEngine ? { customEngine: target.customEngine } : {}),
       ...(target?.a2aAgent ? { a2aAgent: target.a2aAgent } : {}),
@@ -3811,6 +3862,16 @@ export class SessionManager {
       swarmOf: state.coordinator,
     };
     await this.startSession(config);
+    // A command the worker's engine does not have, or cannot run headless, fails the add rather than its turns.
+    const started = member.command ? this.sessions.get(member.session) : undefined;
+    if (started) {
+      try {
+        await this._checkSendCommand(member.session, started, { command: member.command });
+      } catch (err) {
+        await this.stopSession(member.session).catch(() => undefined);
+        throw err;
+      }
+    }
   }
 
   /** What a swarm needs of this manager. */
@@ -3864,6 +3925,12 @@ export class SessionManager {
    * past the swarm's turn timeout is interrupted, so its engine does not go on in the background.
    */
   private _startSwarmTurn(name: string, timeoutMs: number): Promise<void> {
+    const managed = this.sessions.get(name);
+    const rt = managed ? this._swarmFor(name, managed) : undefined;
+    const member = rt?.memberOf(name);
+    if (managed && rt && member && (member.mode || member.command)) {
+      return this._startSwarmRunTurn(name, managed, rt, member, timeoutMs);
+    }
     return new Promise((resolve, reject) => {
       let dispatched = false;
       this._sendOrOrchestrate(name, '', { timeout: timeoutMs, nodeKind: 'swarm' }, () => {
@@ -3874,6 +3941,70 @@ export class SessionManager {
         (err: Error) => {
           if (!dispatched) return reject(err);
           this.logger.warn(`[SessionManager] swarm turn on '${name}' failed: ${err.message}`);
+          if (/timeout/i.test(err.message) && this.sessions.has(name)) {
+            void this.interruptSession(name).catch(() => undefined);
+          }
+        },
+      );
+    });
+  }
+
+  /**
+   * A turn of a swarm worker that runs as its mode or through its command (`<swarm-add mode|command>`):
+   * its posts are the turn's task, handed whole to the mode or the command, which stays first. A mode's
+   * route may run off the worker's own session (a child on another engine, a workflow run), so the
+   * posts are handed and the reply read here, not by the sends it makes. Unless the swarm sets a turn
+   * timeout of its own, the turn gets at least the mode's or the command's own time.
+   */
+  private _startSwarmRunTurn(
+    name: string,
+    managed: ManagedSession,
+    rt: SwarmRuntime,
+    member: SwarmMember,
+    timeoutMs: number,
+  ): Promise<void> {
+    const inbox = rt.inboxFor(name, false);
+    if (!inbox) return Promise.reject(new Error(`${member.name} has nothing on the board to work on`));
+    const run = member.mode ? { mode: member.mode } : { command: member.command };
+    const acpAgent = typeof managed.config.acpAgent === 'string' ? managed.config.acpAgent : undefined;
+    const timeout =
+      rt.state.spec.turnTimeoutMs !== undefined
+        ? timeoutMs
+        : memberTurnTimeoutMs({ ...run, engine: this._engineOf(managed), acpAgent }, timeoutMs);
+    const turnId = Messaging.turnId();
+    let streamed = '';
+    managed.swarmRunTurn = true;
+    return new Promise((resolve, reject) => {
+      let dispatched = false;
+      this._sendOrOrchestrate(
+        name,
+        inbox.text,
+        {
+          timeout,
+          nodeKind: 'swarm',
+          ...run,
+          // Its posts go up as they are written, as any member's do.
+          onChunk: (text: string) => {
+            streamed += text;
+            if (/<\/swarm-post/i.test(streamed.slice(-(text.length + 17)))) rt.streamed(name, streamed);
+          },
+        },
+        () => {
+          dispatched = true;
+          rt.handed(name, inbox.ids, turnId);
+          resolve();
+        },
+      ).then(
+        (result) => {
+          managed.swarmRunTurn = false;
+          rt.turnEnded(name, { text: result.output, ...(result.error ? { error: result.error } : {}) });
+          resolve();
+        },
+        (err: Error) => {
+          managed.swarmRunTurn = false;
+          if (!dispatched) return reject(err);
+          this.logger.warn(`[SessionManager] swarm turn on '${name}' failed: ${err.message}`);
+          rt.turnEnded(name, { text: '', error: err.message });
           if (/timeout/i.test(err.message) && this.sessions.has(name)) {
             void this.interruptSession(name).catch(() => undefined);
           }
@@ -3960,7 +4091,12 @@ export class SessionManager {
     const spec = managed.config.executor as ExecutorSpec;
     const maxRounds = spec.maxRounds ?? DEFAULT_EXECUTOR_ROUNDS;
     const executorName = executorSessionName(name);
-    const state: { stage: 'planner' | 'executor'; aborted: boolean } = { stage: 'planner', aborted: false };
+    const state: { stage: 'planner' | 'executor'; aborted: boolean; executor?: string } = {
+      stage: 'planner',
+      aborted: false,
+    };
+    // The engines tasks that name none take in turn, across this send's rounds.
+    let nextEngine = 0;
     managed.orchestration = state;
     const total = { tokensIn: 0, tokensOut: 0, costUsd: 0 };
     const add = (r: SendResult): void => {
@@ -4010,7 +4146,7 @@ export class SessionManager {
       recordExchange(live, 'user', message);
       recordExchange(live, 'assistant', reply.output);
       while (!reply.error && !state.aborted) {
-        const pending = executorTasks(reply.output);
+        const pending = executorTaskBlocks(reply.output);
         if (!pending.length) break;
         if (rounds >= maxRounds) {
           stopped = true;
@@ -4018,21 +4154,51 @@ export class SessionManager {
         }
         rounds++;
         const outcomes: ExecutorOutcome[] = [];
-        for (const task of pending) {
+        for (const block of pending) {
           if (state.aborted) break;
           this._checkOrchestrationBudget(name, managed);
-          await this._executorSession(name, managed);
+          const { task } = block;
+          // The engine it names, else the next of `engines`; the mode it runs as, or the command it goes through.
+          const engine =
+            block.engine ?? (spec.engines?.length ? spec.engines[nextEngine++ % spec.engines.length] : undefined);
+          const how = {
+            ...(engine !== undefined ? { engine } : {}),
+            ...(block.mode ? { mode: block.mode } : {}),
+            ...(block.command ? { command: block.command } : {}),
+          };
+          // A task that cannot run as it says, or names an engine the executor may not run on, is said back to
+          // the planner, which can hand it out again in a way that can run.
+          try {
+            const problem = executorTaskProblem(block);
+            if (problem) throw new Error(problem);
+            executorPlacement(spec, engine);
+          } catch (err) {
+            outcomes.push({ task, ok: false, output: '', error: (err as Error).message, ...how });
+            continue;
+          }
+          const runOn = await this._executorSession(name, managed, engine);
           // An interrupt that came while the executor (re)started stops the send here, before the task.
           if (state.aborted) break;
           state.stage = 'executor';
+          state.executor = runOn;
           try {
-            const done = await this._sendTurn(executorName, task, executorOptions);
+            const done =
+              block.mode || block.command
+                ? await this._sendOrOrchestrate(runOn, task, { ...executorOptions, ...memberSendOptions(block) })
+                : await this._sendTurn(runOn, task, executorOptions);
             add(done);
-            outcomes.push({ task, ok: !done.error, output: done.output, ...(done.error ? { error: done.error } : {}) });
+            outcomes.push({
+              task,
+              ok: !done.error,
+              output: done.output,
+              ...(done.error ? { error: done.error } : {}),
+              ...how,
+            });
           } catch (err) {
-            outcomes.push({ task, ok: false, output: '', error: (err as Error).message });
+            outcomes.push({ task, ok: false, output: '', error: (err as Error).message, ...how });
           } finally {
             state.stage = 'planner';
+            state.executor = undefined;
           }
         }
         tasks.push(...outcomes);
@@ -4971,11 +5137,11 @@ export class SessionManager {
     }
     this._retireWorker(name, managed);
     this._delegation?.revoke(name);
-    // An orchestrated session's executor stops with it.
-    const executor = managed.config.executor ? this.sessions.get(executorSessionName(name)) : undefined;
-    if (executor?.config.executorOf === name) {
-      await this.stopSession(executorSessionName(name), opts).catch((err: Error) =>
-        this.logger.warn(`[SessionManager] ${name}: its executor did not stop cleanly: ${err.message}`),
+    // An orchestrated session's executors stop with it: its executor, and those beside it on other engines.
+    const executors = [...this.sessions].filter(([, m]) => m.config.executorOf === name).map(([child]) => child);
+    for (const executor of managed.config.executor ? executors : []) {
+      await this.stopSession(executor, opts).catch((err: Error) =>
+        this.logger.warn(`[SessionManager] ${name}: its executor ${executor} did not stop cleanly: ${err.message}`),
       );
     }
     managed.session.stop();
@@ -5095,7 +5261,7 @@ export class SessionManager {
     const running = managed.orchestration;
     if (running) {
       running.aborted = true;
-      const executor = this.sessions.get(executorSessionName(name));
+      const executor = this.sessions.get(running.executor ?? executorSessionName(name));
       if (running.stage === 'executor' && executor) {
         return interruptRunning(executor.session, executor.config.engine ?? 'claude');
       }
@@ -6452,23 +6618,49 @@ export class SessionManager {
     const claude = session instanceof PersistentClaudeSession;
     if (opts.native && !claude) return this._nativeGoalSession(name, managed, open);
     if (!claude && !TURN_GOAL_ENGINES.has(engine)) return undefined;
+    const host = claude ? session : this._turnGoalHost(session, managed.config);
     let adapter = this._claudeGoals.get(name);
     // A session replaced under the same name (model switch, tool update) gets a new adapter.
-    if (adapter && adapter.host !== session) {
+    if (adapter && adapter.host !== host) {
       adapter.detach();
       adapter = undefined;
     }
     if (!adapter) {
       adapter = claude
         ? new ClaudeGoalSession(session, open)
-        : new TurnGoalSession(
-            session,
-            () => this._storedResumeId(engine, this._sessionResumeId(engine, session)),
-            open,
-          );
+        : new TurnGoalSession(host, () => this._storedResumeId(engine, this._sessionResumeId(engine, session)), open);
       this._claudeGoals.set(name, adapter);
     }
     return adapter;
+  }
+
+  /**
+   * The session as clawo's goal loop sends to it: each turn through the session's `turnCommand` (a
+   * goal node's `command`), as a send's turn goes through one, else the session itself. One per
+   * session, so the goal keeps its adapter while the session is the same.
+   */
+  private _turnGoalHost(session: ISession, config: SessionConfig): TurnGoalHost {
+    const command = turnCommandOf(config);
+    if (!command) return session;
+    let host = this._commandGoalHosts.get(session);
+    if (!host) {
+      const deliver = session.deliverMidTurn?.bind(session);
+      host = {
+        send: (message, options) =>
+          session.send(
+            session.applyTurnCommand
+              ? session.applyTurnCommand(command, message)
+              : `/${command}${message ? ` ${message}` : ''}`,
+            options,
+          ),
+        ...(deliver ? { deliverMidTurn: deliver } : {}),
+        getStats: () => session.getStats(),
+        on: (event, listener) => session.on(event, listener),
+        removeListener: (event, listener) => session.removeListener(event, listener),
+      };
+      this._commandGoalHosts.set(session, host);
+    }
+    return host;
   }
 
   private _nativeGoalSession(name: string, managed: ManagedSession, open?: ClaudeGoalOpen): GoalSession {

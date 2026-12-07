@@ -396,6 +396,8 @@ async function runGoalAgent(
         ...(a.stallMs ? { stallMs: a.stallMs } : {}),
         ...(a.timeoutMs ? { timeoutMs: a.timeoutMs } : {}),
         ...(a.fallbackEngines?.length ? { fallbackEngines: a.fallbackEngines } : {}),
+        // Each of the goal's turns through the agent's command (a goal is a mode of its own: no `mode`).
+        ...(a.command !== undefined ? { command: a.command } : {}),
         ...(spec.workspaceLock ? { workspaceLock: spec.workspaceLock } : {}),
         // A writing goal waits for the agents ahead of it in its workspace for as long as the fan-out may run.
         ...(ctx.timeoutMs ? { workspaceLockTimeoutMs: ctx.timeoutMs } : {}),
@@ -507,6 +509,8 @@ async function runTurnAgents(
         sandboxMode: a.sandboxMode,
         ...(a.fallbackEngines?.length ? { fallbackEngines: a.fallbackEngines } : {}),
         ...(a.ultracode ? { ultracode: true } : {}),
+        ...(a.mode !== undefined ? { mode: a.mode } : {}),
+        ...(a.command !== undefined ? { command: a.command } : {}),
         // Read already (`prepareAgents`): the schema's JSON text.
         ...(typeof a.jsonSchema === 'string' ? { jsonSchema: a.jsonSchema } : {}),
         // Credentials never travel in the spec; they arrive through the

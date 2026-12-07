@@ -17,12 +17,11 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { OUTPUT_PREVIEW_CHARS, type NodeContext, type NodeResult } from '../engine.js';
+import { mapItemTimeoutMs, OUTPUT_PREVIEW_CHARS, type NodeContext, type NodeResult } from '../engine.js';
 import { runAgentStep } from '../agent-step.js';
 import { hasBudgetCap } from '../../budget.js';
 import { mapBounded } from '../../concurrency.js';
 import { normalizeFallbackTarget, type FallbackTarget } from '../../failover.js';
-import { DEFAULT_AGENT_TIMEOUT_MS } from '../../fanout.js';
 import { finishAgentWorktree, prepareAgentWorktree, type AgentWorktree } from '../candidates.js';
 import { fenceAgentText } from '../forum/grammar.js';
 import { runDir } from '../store.js';
@@ -312,7 +311,10 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
       sessionName,
       prompt: mapPrompt(spec.agent.prompt, item, index),
       parentRunId: ctx.runId,
-      timeoutMs: spec.agent.timeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS,
+      timeoutMs: mapItemTimeoutMs(spec.agent),
+      // The agent's mode on every item; its command, one engine's, on the items on its engine.
+      ...(spec.agent.mode !== undefined ? { mode: spec.agent.mode } : {}),
+      ...(same && spec.agent.command !== undefined ? { command: spec.agent.command } : {}),
       logger: ctx.logger,
       config: {
         cwd: worktree?.cwd ?? cwd,
