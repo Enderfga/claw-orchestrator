@@ -9,7 +9,8 @@ import type { ForumDeliveryVia, ForumPost } from '../kernel/forum/types.js';
  * What a post is. `message`: written to someone, may start a turn of theirs.
  * `reply`: an answer, which starts a turn only when it answers a message its
  * recipient sent. `notice`: from clawo itself (expired, could not be handed
- * over); never starts a turn.
+ * over, a delegated job ended); never starts a turn, but for a delegated job's
+ * end where the session asked to be woken (`delegation.notify`).
  */
 export type MessageKind = 'message' | 'reply' | 'notice';
 

@@ -108,6 +108,26 @@ describe('engine_capabilities', () => {
         review: { route: 'native', engine: 'claude', verified: true },
         goal: { route: 'clawo', engine: 'claude' },
       },
+      delegationChannels: ['mcp', 'shell'],
+    });
+  });
+
+  it('says how an agent on each engine delegates: its MCP tools, its shell, or reply blocks', () => {
+    const channels = Object.fromEntries(
+      all.map((c) => [c.variant ? `${c.engine}:${c.variant}` : c.engine, c.delegationChannels.join(' ')]),
+    );
+    expect(channels).toMatchObject({
+      claude: 'mcp shell',
+      // Codex's own sandbox keeps its shell off the loopback.
+      codex: 'mcp',
+      'codex-app': 'mcp',
+      agy: 'shell blocks',
+      grok: 'shell blocks',
+      cursor: 'mcp shell',
+      opencode: 'mcp shell',
+      acp: 'mcp shell',
+      a2a: 'blocks',
+      'custom:one-shot': 'shell blocks',
     });
   });
 

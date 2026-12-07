@@ -58,6 +58,12 @@ export interface MessageInput {
    * label it gave. It reaches its recipients like any message and takes no answer.
    */
   script?: boolean;
+  /**
+   * A notice from clawo about a job a session delegated (`delegation`): the job's agent. With `wake`,
+   * it may start a turn of the idle session it is for (policy.ts), as a message does.
+   */
+  delegate?: string;
+  wake?: boolean;
 }
 
 /** Post a message on the forum for the runtime; the post, vouched, in the store before this returns. */
@@ -86,6 +92,8 @@ export function postMessage(forumId: string, input: MessageInput): ForumPost {
       ...(input.summary !== undefined ? { summary: input.summary } : {}),
       ...(kept ? { text } : {}),
       ...(input.script ? { script: true } : {}),
+      ...(input.delegate ? { delegate: input.delegate } : {}),
+      ...(input.wake ? { wake: true } : {}),
     },
   }).post;
   // What an engine hook looks at before it asks: a message may wait for these members now.
@@ -96,6 +104,13 @@ export function postMessage(forumId: string, input: MessageInput): ForumPost {
     if (pane) touchPending(forumId, paneKey(pane));
   }
   return post;
+}
+
+/** Whether the post is clawo's notice that a delegated job ended, one that may start a turn (`MessageInput.wake`). */
+export function isDelegateWake(p: ForumPost): boolean {
+  return (
+    p.from === 'orchestrator' && kindOf(p) === 'notice' && typeof p.data?.delegate === 'string' && p.data?.wake === true
+  );
 }
 
 /** Whether a script sent the post (`MessageInput.script`): it takes no answer. */

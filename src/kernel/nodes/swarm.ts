@@ -10,10 +10,13 @@
  * `stalled`. The node waits for the swarm to end and succeeds only when it
  * ends `done`, with the coordinator's summary as its output.
  *
- * The coordinator is not a session of the run (`ownerRunId`): the session
- * manager does not run a swarm on one, since a run's session talks through the
- * run's forum and a swarm's members through its own board. It is kept off the
- * standing forum, so nobody else's message lands in it. Cancelling the node
+ * The coordinator carries the run (`ownerRunId`), as every session a node
+ * starts does: its turns are on the run's ledger, and its spend, its workers'
+ * with it, counts live in the tree of the session the run was started for
+ * (`RunRecord.parentSession`). It is the one session of a run the session
+ * manager runs a swarm on, which it is told by the `swarm` this node gives it;
+ * its members talk on the swarm's board, not the run's forum. It is kept off
+ * the standing forum, so nobody else's message lands in it. Cancelling the node
  * stops the coordinator, which ends the swarm `stopped` and its workers with it.
  */
 
@@ -85,6 +88,7 @@ export async function executeSwarmNode(node: NodeSpec, ctx: NodeContext): Promis
       // As `clawo swarm`: its members run commands with nobody there to approve them, unless told otherwise.
       permissionMode: (c.permissionMode as PermissionMode | undefined) ?? 'bypassPermissions',
       swarm,
+      ownerRunId: ctx.runId,
       // The whole swarm's cap: the coordinator's tree holds its workers.
       ...(ctx.budgetUsd !== undefined ? { maxBudgetUsd: ctx.budgetUsd } : {}),
       messaging: false,

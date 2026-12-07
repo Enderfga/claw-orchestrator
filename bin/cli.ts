@@ -461,6 +461,274 @@ addEngineFlags(
   }
 });
 
+// ─── delegate ────────────────────────────────────────────────────────────────
+
+/**
+ * The session a `clawo delegate` acts for: the one whose engine runs it, by the endpoint and token
+ * its engine process has. Undefined outside a clawo session: the command goes through the server.
+ */
+function delegateCaller(): { url: string; token: string } | undefined {
+  const url = process.env.CLAWO_MEMBER_URL;
+  const token = process.env.CLAWO_MEMBER_TOKEN;
+  return url && token ? { url, token } : undefined;
+}
+
+/** The longest one call to the session's endpoint waits, as its delegate tools do. */
+const DELEGATE_CALL_WAIT_SECONDS = 55;
+
+/** One delegate call of the session this command acts for. */
+async function delegateCall(
+  caller: { url: string; token: string },
+  tool: string,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  let resp: { status: number; text: string };
+  try {
+    resp = await request(
+      `${caller.url}/${tool}`,
+      'POST',
+      { 'Content-Type': 'application/json', Authorization: `Bearer ${caller.token}` },
+      JSON.stringify(args),
+    );
+  } catch (err) {
+    return { ok: false, error: `the session's endpoint did not answer: ${(err as Error).message}` };
+  }
+  try {
+    return JSON.parse(resp.text) as Record<string, unknown>;
+  } catch {
+    return { ok: false, error: `the session's endpoint answered HTTP ${resp.status} with no JSON` };
+  }
+}
+
+/**
+ * A delegate call that waits up to `wait` seconds in all: the first call, then `delegate_wait`
+ * calls of at most what one call waits, until the task ends or the time is up.
+ */
+async function delegateAndWait(
+  caller: { url: string; token: string },
+  tool: string,
+  args: Record<string, unknown>,
+  wait: number,
+): Promise<Record<string, unknown>> {
+  const until = Date.now() + wait * 1000;
+  const slice = (): number => Math.max(0, Math.min(DELEGATE_CALL_WAIT_SECONDS, Math.ceil((until - Date.now()) / 1000)));
+  let r = await delegateCall(caller, tool, { ...args, waitSeconds: slice() });
+  while (r.ok !== false && r.status === 'running' && typeof r.agent === 'string' && Date.now() < until) {
+    r = await delegateCall(caller, 'delegate_wait', { name: r.agent, waitSeconds: slice() });
+  }
+  return r;
+}
+
+/** A delegate call's result: the reply on stdout, the agent's state on stderr; exit 1 when it failed. */
+function printDelegateResult(r: Record<string, unknown>, json: boolean): void {
+  if (json) console.log(JSON.stringify(r));
+  else if (r.ok === false && r.status === undefined) {
+    console.error(`Failed: ${String(r.error)}`);
+  } else {
+    const reply = typeof r.reply === 'string' ? r.reply : '';
+    if (reply) process.stdout.write(reply.endsWith('\n') ? reply : `${reply}\n`);
+    const what = r.mode ? String(typeof r.mode === 'object' ? (r.mode as { verb?: string }).verb : r.mode) : r.engine;
+    const cost = typeof r.costUsd === 'number' ? ` $${r.costUsd.toFixed(4)}` : '';
+    if (r.status === 'running') {
+      console.error(
+        `[${String(r.agent)}] running (${String(r.runningSeconds ?? 0)}s)${what ? ` — ${String(what)}` : ''}: clawo delegate wait ${String(r.agent)}`,
+      );
+    } else {
+      console.error(
+        `[${String(r.agent)}] ${String(r.status)}${what ? ` — ${String(what)}` : ''}${cost}` +
+          `${r.replyPath ? `, the whole reply: ${String(r.replyPath)}` : ''}`,
+      );
+      if (r.error) console.error(`Failed: ${String(r.error)}`);
+    }
+  }
+  if (r.ok === false) process.exitCode = 1;
+}
+
+/** `engine[:model]`, `acp:<preset>`, `a2a:<preset|url>`, `custom:<preset>`, as `session_start` takes it. */
+function engineBody(spec: string): Record<string, unknown> {
+  const i = spec.indexOf(':');
+  const engine = i < 0 ? spec : spec.slice(0, i);
+  const rest = i < 0 ? undefined : spec.slice(i + 1) || undefined;
+  if (!rest) return { engine };
+  if (engine === 'acp') return { engine, acpAgent: rest };
+  if (engine === 'a2a') return { engine, a2aAgent: rest };
+  if (engine === 'custom') return { engine, customEngine: rest };
+  return { engine, model: rest };
+}
+
+const delegateCmd = program
+  .command('delegate')
+  .description(
+    "Hand a task to another agent and get its result: on an engine, through one of an engine's commands, or as a mode. Run inside a clawo session (its engine's shell), it acts for that session — a child of its own, counted in its tree; elsewhere it runs a session of its own on the server",
+  );
+
+delegateCmd
+  .command('run', { isDefault: true })
+  .description('Delegate a task: clawo delegate [<engine>] "task" [--mode <verb>] [--command /name]')
+  .argument(
+    '[engine]',
+    'The engine: codex, codex:gpt-5.5, claude:opus, agy, acp:<preset>; with --mode it may be left out',
+  )
+  .argument('[task]', 'What the agent should do, complete in itself')
+  .option('--mode <verb[@route]|json>', `Run the task as a mode: ${MODE_VERBS.join(', ')}; verb@route picks the route`)
+  .option('--command <command>', "One of the engine's own commands the task goes through, e.g. /boost")
+  .option('--name <name>', 'A name for the agent, to address it later')
+  .option('--wait <seconds>', 'Inside a session: how long to wait before answering "running" (default 45)')
+  .option('--timeout-minutes <n>', "How long the task may run (default: the command's or the mode's own)")
+  .option('-d, --cwd <dir>', 'Outside a session: the project directory', process.cwd())
+  .option('--json', 'Print the whole result as JSON')
+  .action(async (engineArg: string | undefined, taskArg: string | undefined, opts) => {
+    const task = taskArg ?? engineArg;
+    const engine = taskArg !== undefined ? engineArg : undefined;
+    if (!task) return usage('give the task: clawo delegate [<engine>] "task"');
+    let mode: unknown;
+    try {
+      mode = opts.mode === undefined ? undefined : modeFlag(opts.mode as string);
+    } catch (err) {
+      return usage((err as Error).message);
+    }
+    if (!engine && mode === undefined) return usage('name the engine, or give --mode');
+    const minutes = opts.timeoutMinutes === undefined ? undefined : Number(opts.timeoutMinutes);
+    const caller = delegateCaller();
+    if (caller) {
+      const wait = opts.wait === undefined ? 45 : Math.max(0, Number(opts.wait));
+      const r = await delegateAndWait(
+        caller,
+        'delegate',
+        {
+          task,
+          ...(engine ? { engine } : {}),
+          ...(mode !== undefined ? { mode: typeof mode === 'string' ? mode : JSON.stringify(mode) } : {}),
+          ...(opts.command ? { command: opts.command } : {}),
+          ...(opts.name ? { name: opts.name } : {}),
+          ...(minutes !== undefined ? { timeoutMinutes: minutes } : {}),
+        },
+        wait,
+      );
+      return printDelegateResult(r, !!opts.json);
+    }
+    // Outside a session: a session of its own on the server, kept when it was named.
+    const name = (opts.name as string | undefined) || `delegate-${Date.now().toString(36)}`;
+    const started = await api('/session/start', 'POST', {
+      name,
+      cwd: path.resolve(opts.cwd),
+      ...(engine ? engineBody(engine) : {}),
+      noSessionPersistence: true,
+    });
+    if (started.ok === false) return fail(started.error);
+    try {
+      const r = await api('/session/send', 'POST', {
+        name,
+        message: task,
+        ...(mode !== undefined ? { mode } : {}),
+        ...(opts.command ? { command: opts.command } : {}),
+        ...(minutes !== undefined ? { timeout: Math.round(minutes * 60_000) } : {}),
+        awaitBackground: true,
+      });
+      if (opts.json) console.log(JSON.stringify(r));
+      else {
+        const out = typeof r.output === 'string' ? r.output : '';
+        if (out) process.stdout.write(out.endsWith('\n') ? out : `${out}\n`);
+        if (r.ok === false || r.error) console.error(`Failed: ${String(r.error ?? 'the task did not finish')}`);
+        else if (opts.name) console.error(`[${name}] done: clawo delegate send ${name} "next task"`);
+      }
+      if (r.ok === false || r.error) process.exitCode = 1;
+    } finally {
+      if (!opts.name) await api('/session/stop', 'POST', { name });
+    }
+  });
+
+delegateCmd
+  .command('wait')
+  .description('Wait for an agent still on its task (inside a session)')
+  .argument('<name>', 'The agent, as delegate named it')
+  .option('--wait <seconds>', 'How long to wait before answering "running" again (default 45)')
+  .option('--json', 'Print the whole result as JSON')
+  .action(async (name: string, opts) => {
+    const caller = delegateCaller();
+    if (!caller) {
+      return usage(
+        'nothing to wait for: outside a session, clawo delegate waits for its task itself (clawo session-status shows a session)',
+      );
+    }
+    const wait = opts.wait === undefined ? 45 : Math.max(0, Number(opts.wait));
+    printDelegateResult(await delegateAndWait(caller, 'delegate_wait', { name }, wait), !!opts.json);
+  });
+
+delegateCmd
+  .command('send')
+  .description('Give an agent its next task, in the same conversation')
+  .argument('<name>', 'The agent, as delegate named it (outside a session: its session)')
+  .argument('<message>', 'The next task')
+  .option('--command <command>', "One of the engine's own commands the task goes through")
+  .option('--wait <seconds>', 'Inside a session: how long to wait before answering "running" (default 45)')
+  .option('--json', 'Print the whole result as JSON')
+  .action(async (name: string, message: string, opts) => {
+    const caller = delegateCaller();
+    if (caller) {
+      const wait = opts.wait === undefined ? 45 : Math.max(0, Number(opts.wait));
+      const r = await delegateAndWait(
+        caller,
+        'delegate_send',
+        { name, message, ...(opts.command ? { command: opts.command } : {}) },
+        wait,
+      );
+      return printDelegateResult(r, !!opts.json);
+    }
+    const r = await api('/session/send', 'POST', {
+      name,
+      message,
+      ...(opts.command ? { command: opts.command } : {}),
+      awaitBackground: true,
+    });
+    if (opts.json) console.log(JSON.stringify(r));
+    else {
+      const out = typeof r.output === 'string' ? r.output : '';
+      if (out) process.stdout.write(out.endsWith('\n') ? out : `${out}\n`);
+      if (r.ok === false || r.error) console.error(`Failed: ${String(r.error ?? 'the task did not finish')}`);
+    }
+    if (r.ok === false || r.error) process.exitCode = 1;
+  });
+
+delegateCmd
+  .command('list')
+  .description('The agents this session delegated to (outside a session: the sessions on the server)')
+  .option('--json', 'Print the whole result as JSON')
+  .action(async (opts) => {
+    const caller = delegateCaller();
+    const r = caller ? await delegateCall(caller, 'delegate_list', {}) : await api('/session/list');
+    if (r.ok === false) return fail(r.error);
+    if (opts.json) return console.log(JSON.stringify(r));
+    if (caller) {
+      const agents = (r.agents ?? []) as Array<Record<string, unknown>>;
+      if (!agents.length) console.log('No agents.');
+      for (const a of agents) {
+        const what = a.mode ? String(a.mode) : `${String(a.engine)}${a.model ? `:${String(a.model)}` : ''}`;
+        const where = a.runId ? `run ${String(a.runId)}` : `session ${String(a.session)}`;
+        console.log(
+          `  ${String(a.agent)} — ${what}, ${String(a.status)}, $${Number(a.costUsd ?? 0).toFixed(4)} (${where})`,
+        );
+      }
+      return;
+    }
+    const sessions = (r.sessions ?? []) as Array<{ name: string; model?: string; cwd: string }>;
+    if (!sessions.length) console.log('No active sessions.');
+    for (const s of sessions) console.log(`  ${s.name} — ${s.model || 'default'} (${s.cwd})`);
+  });
+
+delegateCmd
+  .command('stop')
+  .description('Stop an agent and its conversation, or cancel a run (outside a session: stop the session)')
+  .argument('<name>', 'The agent, as delegate named it (outside a session: its session)')
+  .action(async (name: string) => {
+    const caller = delegateCaller();
+    const r = caller
+      ? await delegateCall(caller, 'delegate_stop', { name })
+      : await api('/session/stop', 'POST', { name });
+    if (r.ok === false) return fail(r.error);
+    console.log(`'${name}' stopped.`);
+  });
+
 program
   .command('session-stop <name>')
   .description('Stop a session')
@@ -861,6 +1129,7 @@ program
         ['context breakdown', yes(c.contextBreakdown)],
         ['MCP servers', mcpLine(c)],
         ['modes', modesLine(c)],
+        ['delegates by', ((c.delegationChannels as string[] | undefined) ?? []).join(', ') || 'none'],
       ];
       console.log(title);
       for (const [k, v] of rows) console.log(`  ${k.padEnd(18)} ${v}`);

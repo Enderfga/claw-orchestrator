@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -30,7 +31,9 @@ import {
   normalizeDelegation,
   waitSecondsOf,
 } from '../delegation.js';
-import { readRunLedger } from '../run-ledger.js';
+import { readRunLedger, readRunOutcomes } from '../run-ledger.js';
+import type { NativeModes } from '../modes.js';
+import { AGY_NATIVE_MODES } from '../persistent-agy-session.js';
 
 const FAKE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-deleg-home-'));
 process.env.HOME = FAKE_HOME;
@@ -167,6 +170,9 @@ describe('the delegation endpoint', () => {
 
 /** A session that answers from a script: each reply is a string, or a function of the message. */
 class ScriptedSession extends EventEmitter implements ISession {
+  /** Set on agy's: its native modes, run as commands in its messages. */
+  nativeModes?: NativeModes;
+  commandStyle?: 'text';
   sends: string[] = [];
   replies: Array<string | ((message: string) => string | Promise<string>)> = [];
   turns = 0;
@@ -263,6 +269,8 @@ let mgr: SessionManager;
 let byName: Map<string, ScriptedSession[]>;
 /** Replies a session gets when the manager makes it, by session name: a child's, before it exists. */
 let script: Map<string, ScriptedSession['replies']>;
+/** Replies by a pattern of the session's name, for sessions whose names are made as they start (a run's). */
+let scriptBy: Array<[RegExp, ScriptedSession['replies']]>;
 const savedRuns = process.env.CLAWO_RUNS_DIR;
 
 function newManager(): SessionManager {
@@ -276,7 +284,11 @@ function newManager(): SessionManager {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (m as any)._createSession = (engine: string, config: SessionConfig): ISession => {
     const s = new ScriptedSession(engine, config);
-    s.replies.push(...(script.get(config.name!) ?? []));
+    if (engine === 'agy') {
+      s.nativeModes = AGY_NATIVE_MODES;
+      s.commandStyle = 'text';
+    }
+    s.replies.push(...(script.get(config.name!) ?? scriptBy.find(([re]) => re.test(config.name!))?.[1] ?? []));
     byName.set(config.name!, [...(byName.get(config.name!) ?? []), s]);
     return s;
   };
@@ -311,6 +323,7 @@ beforeEach(() => {
   process.env.CLAWO_RUNS_DIR = path.join(tmpDir, 'runs');
   byName = new Map();
   script = new Map();
+  scriptBy = [];
   startHolds.clear();
   mgr = newManager();
 });
@@ -346,10 +359,25 @@ describe('a delegating session', () => {
     expect(managedConfig('p').delegation).toEqual({});
   });
 
-  it('is refused on an engine that takes no MCP servers, and when a server of its own takes the name', async () => {
-    await expect(start({ engine: 'agy' })).rejects.toThrow(
-      /delegation needs MCP servers: mcpServers is not supported on agy/,
-    );
+  it('delegates by its shell and reply blocks on an engine that takes no MCP servers, and is told how', async () => {
+    await start({ engine: 'agy', appendSystemPrompt: 'Be brief.' });
+    // No delegation tools: the engine takes no MCP servers.
+    expect(delegateServer('p')).toBeUndefined();
+    // The agent is told how it delegates, after what the caller asked it.
+    const brief = live('p').config.appendSystemPrompt!;
+    expect(brief.startsWith('Be brief.\n\n')).toBe(true);
+    expect(brief).toMatch(/clawo delegate <engine> "task"/);
+    expect(brief).toMatch(/<delegate name="reviewer"/);
+    // Not kept in the session's own config: a failover to an engine with the tools drops it.
+    expect(managedConfig('p').appendSystemPrompt).toBe('Be brief.');
+    // `clawo delegate` in its shell acts for it: the endpoint and its token are in the engine's environment.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const env = (mgr as any).sessions.get('p').memberEnv as Record<string, string>;
+    expect(env.CLAWO_MEMBER_URL).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(env.CLAWO_MEMBER_TOKEN).toMatch(/^[0-9a-f]{64}$/);
+    expect(await mgr.engineCapabilities({ name: 'p' })).toMatchObject([{ delegationChannels: ['shell', 'blocks'] }]);
+    await mgr.stopSession('p');
+
     await expect(start({ mcpServers: { [DELEGATE_SERVER]: { command: 'x' } } })).rejects.toThrow(
       /is the name of the delegation tools' server/,
     );
@@ -491,8 +519,9 @@ describe('a delegating session', () => {
     await start();
     await call('p', 'delegate', { engine: 'codex', task: 'a' });
     await call('p', 'delegate', { engine: 'agy', task: 'b', name: 'scout' });
-    // On an engine that takes no MCP servers, a child works on its own, with no tools to delegate further.
-    expect(managedConfig('p-scout').delegation).toBeUndefined();
+    // On an engine that takes no MCP servers, a child delegates further by its shell and reply blocks.
+    expect(managedConfig('p-scout').delegation).toEqual({});
+    expect(delegateServer('p-scout')).toBeUndefined();
     expect(await call('p', 'delegate_stop', { name: 'scout' })).toMatchObject({
       ok: true,
       agent: 'scout',
@@ -523,7 +552,7 @@ describe('a delegating session', () => {
     await call('p', 'delegate_send', { name: 'd1', message: 'b' }); // runs: 0.50 < 0.6 before it
     expect(await call('p', 'delegate_send', { name: 'd1', message: 'c' })).toMatchObject({
       ok: false,
-      status: 'failed',
+      status: 'budgetLimited',
       error: expect.stringMatching(/budget/i),
     });
     await expect(mgr.sendMessage('p', 'more')).rejects.toThrow(/budget/i);
@@ -612,13 +641,14 @@ describe('a delegating session', () => {
     expect(Date.now() - t0).toBeLessThan(1_500);
   });
 
-  it('refuses delegation where its tools cannot run, and gives a child none there', async () => {
-    await expect(start({ engine: 'cursor', sandboxMode: 'read-only' })).rejects.toThrow(
-      /not supported on a read-only cursor session/,
-    );
-    await expect(start({ engine: 'opencode', sandboxMode: 'read-only' })).rejects.toThrow(
-      /not supported on a read-only opencode session/,
-    );
+  it('delegates by reply blocks where its tools cannot run, and a child there does too', async () => {
+    for (const engine of ['cursor', 'opencode'] as const) {
+      await start({ engine, sandboxMode: 'read-only' });
+      expect(delegateServer('p')).toBeUndefined();
+      expect(live('p').config.appendSystemPrompt).toMatch(/In your reply/);
+      expect(live('p').config.appendSystemPrompt).not.toMatch(/clawo delegate </);
+      await mgr.stopSession('p');
+    }
     await expect(start({ worktree: true })).rejects.toThrow(/delegation and worktree cannot be combined/);
     await start({ sandboxMode: 'read-only' });
     await call('p', 'delegate', { engine: 'acp:kimi-code', task: 'look', name: 'acp' });
@@ -628,11 +658,13 @@ describe('a delegating session', () => {
     expect(managedConfig('p-remote')).toMatchObject({ engine: 'a2a', a2aAgent: 'https://agent.example.com' });
     await call('p', 'delegate', { engine: 'cursor', task: 'look', name: 'cursor' });
     expect(managedConfig('p-cursor').sandboxMode).toBe('read-only');
-    expect(managedConfig('p-cursor').delegation).toBeUndefined();
+    expect(managedConfig('p-cursor').delegation).toEqual({});
+    expect(delegateServer('p-cursor')).toBeUndefined();
   });
 
   it('is not idle while a child works, and when it goes idle its children go, their spend kept until then', async () => {
-    await start({ engine: 'codex', delegation: { maxDepth: 1 } });
+    // Not woken by its child's end (notify: false): its own spend stays nothing.
+    await start({ engine: 'codex', delegation: { maxDepth: 1, notify: false } });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const m = mgr as any;
     let finish!: (s: string) => void;
@@ -657,5 +689,306 @@ describe('a delegating session', () => {
     expect(mgr.hasSession('p')).toBe(false);
     await new Promise((r) => setTimeout(r, 10));
     expect(mgr.hasSession('p-second')).toBe(false);
+  });
+});
+
+// ─── Modes, commands and runs ────────────────────────────────────────────────
+
+/** Wait until `ok()` holds, or fail after `ms`. */
+async function until(ok: () => boolean, ms = 5_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > end) throw new Error('timed out waiting');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+/** The session a run started for its node, by the run's id prefix. */
+const runSession = (): string | undefined => [...byName.keys()].find((n) => n.startsWith('wf-'));
+
+/** A one-node workflow an agent writes, as the delegate tool's `mode` takes it. */
+const oneAgent = (prompt = 'do it') =>
+  JSON.stringify({
+    verb: 'workflow',
+    route: 'clawo',
+    workflow: { name: 'w', nodes: [{ id: 'a', kind: 'agent', engine: 'codex', prompt }] },
+  });
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const internals = () => mgr as any;
+
+describe('a delegating session: commands, modes and runs', () => {
+  it('sends a task through an engine command, and a mode to a child on the engine that has it natively', async () => {
+    await start({ fallbackEngines: ['codex'] });
+    script.set('p-d1', ['boosted']);
+    const boosted = await call('p', 'delegate', { engine: 'agy', mode: 'boost', task: 'speed up the parser' });
+    expect(boosted).toMatchObject({
+      ok: true,
+      agent: 'd1',
+      session: 'p-d1',
+      engine: 'agy',
+      status: 'done',
+      reply: 'boosted',
+      mode: {
+        verb: 'boost',
+        route: { kind: 'native', engine: 'agy', command: 'boost', session: 'p-d1' },
+        status: 'done',
+      },
+    });
+    // The mode's command took the task; the child waits for background work and goes on the session's fallbacks.
+    expect(live('p-d1').sends).toEqual(['/boost speed up the parser']);
+    expect(managedConfig('p-d1')).toMatchObject({
+      awaitBackground: true,
+      fallbackEngines: ['codex'],
+      delegatedBy: 'p',
+    });
+    // The whole reply is on disk.
+    expect(fs.readFileSync(boosted.replyPath as string, 'utf8')).toBe('boosted');
+
+    // A command for a task, on the same child.
+    live('p-d1').replies.push('reviewed');
+    expect(await call('p', 'delegate_send', { name: 'd1', message: 'look again', command: '/review' })).toMatchObject({
+      status: 'done',
+      reply: 'reviewed',
+    });
+    expect(live('p-d1').sends.at(-1)).toBe('/review look again');
+    expect(await call('p', 'delegate', { engine: 'agy', task: 'x', mode: 'boost', command: '/boost' })).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/command and mode cannot be combined/),
+    });
+  });
+
+  it('calls another engine that has the mode when the one named has not, and holds the modes to delegation.modes', async () => {
+    await start({ delegation: { modes: ['boost'] } });
+    // codex has no boost: agy, which has it, runs it (named explicitly, so no quota is read).
+    const r = await call('p', 'delegate', { engine: 'codex', mode: 'boost@agy', task: 'faster' });
+    expect(r).toMatchObject({ engine: 'agy', mode: { route: { kind: 'source', engine: 'agy' } } });
+    expect(await call('p', 'delegate', { engine: 'codex', mode: 'review', task: 'x' })).toMatchObject({
+      ok: false,
+      error: "session 'p' may not run review (delegation.modes)",
+    });
+    expect(await call('p', 'delegate', { task: 'x' })).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/engine must name an engine/),
+    });
+  });
+
+  it("runs a mode on clawo's route as a run whose parent is the session, counted once in its tree", async () => {
+    await start({ engine: 'claude', delegation: { engines: ['codex', 'claude'] } });
+    scriptBy.push([/^wf-/, ['the run found it']]);
+    const r = await call('p', 'delegate', { mode: oneAgent(), task: 'find it', name: 'finder', waitSeconds: 30 });
+    expect(r).toMatchObject({
+      ok: true,
+      agent: 'finder',
+      mode: { verb: 'workflow', route: { kind: 'clawo' }, status: 'done' },
+      status: 'done',
+      reply: 'the run found it',
+    });
+    const runId = r.runId as string;
+    expect(runId).toMatch(/^wf-/);
+    expect(internals().kernel.get(runId)).toMatchObject({ parentSession: 'p', state: 'completed', costUsd: 0.25 });
+    // The agent's workflow was held to the session as an agent's is.
+    expect(internals().kernel.get(runId).spec.authoredBy).toBe('agent');
+    // Counted through the run's link to the session, and nowhere else: nothing charged on top.
+    const p = internals().sessions.get('p');
+    expect(p.retiredWorkersUsd).toBeUndefined();
+    expect(internals()._treeSpentUsd('p', p)).toBeCloseTo(0.25);
+    // The run's row in the ledger names the session it was started for.
+    expect(readRunOutcomes().find((o) => o.runId === runId)).toMatchObject({ parentSession: 'p' });
+    // Listed with the session's agents; a run takes no further task.
+    expect((await call('p', 'delegate_list')).agents).toEqual([
+      { agent: 'finder', runId, mode: 'workflow', status: 'done', costUsd: 0.25 },
+    ]);
+    expect(await call('p', 'delegate_send', { name: 'finder', message: 'more' })).toMatchObject({
+      ok: false,
+      error: "'finder' is a run: it takes no further task; delegate a new one",
+    });
+    // Engines a mode names are held to delegation.engines.
+    expect(
+      await call('p', 'delegate', { mode: JSON.stringify({ verb: 'best-of-n', engines: ['agy'] }), task: 'x' }),
+    ).toMatchObject({ ok: false, error: expect.stringMatching(/best-of-n on agy is refused/) });
+  });
+
+  it('counts a run in its tree live, holds the tree to its cap, keeps it busy, and cancels it on a stop', async () => {
+    await start({ maxBudgetUsd: 0.5 });
+    let finish!: (s: string) => void;
+    scriptBy.push([/^wf-/, [() => new Promise<string>((r) => (finish = r))]]);
+    const r = await call('p', 'delegate', { mode: oneAgent(), task: 'slow', waitSeconds: 0 });
+    expect(r).toMatchObject({ ok: true, status: 'running', mode: 'workflow' });
+    await until(() => !!runSession() && !!finish);
+    const node = runSession()!;
+    const p = internals().sessions.get('p');
+    // The run's session, mid-turn, has spent 0.4: the session's tree has, as it goes.
+    live(node).costUsd = 0.4;
+    expect(internals()._treeSpentUsd('p', p)).toBeCloseTo(0.4);
+    expect(await call('p', 'delegate_wait', { name: r.agent, waitSeconds: 0 })).toMatchObject({
+      status: 'running',
+      liveCostUsd: 0.4,
+    });
+    // The run's session works for the session: its turns are held to the session's cap, in its lineage.
+    const chain = internals()._cappedChain(node, internals().sessions.get(node)) as Array<{ name: string }>;
+    expect(chain.map((c) => c.name).at(-1)).toBe('p');
+    expect((internals()._lineage(node) as string[]).slice(0, 2)).toEqual([
+      internals()._workspaceLocks.sessionId(node),
+      internals()._workspaceLocks.sessionId('p'),
+    ]);
+    // Busy: not reaped while the run runs.
+    expect(internals()._busy('p', p)).toBe(true);
+    live(node).costUsd = 0.6;
+    await expect(mgr.sendMessage('p', 'more')).rejects.toThrow(/budget/i);
+    // A stop cancels the run, and its end tells nobody.
+    const runId = r.runId as string;
+    await mgr.stopSession('p');
+    finish('late');
+    expect((await internals().kernel.wait(runId)).state).toBe('cancelled');
+  });
+
+  it('cancels a delegated run when the session is interrupted', async () => {
+    await start();
+    let finish!: (s: string) => void;
+    scriptBy.push([/^wf-/, [() => new Promise<string>((r) => (finish = r))]]);
+    const r = await call('p', 'delegate', { mode: oneAgent(), task: 'slow', name: 'slow', waitSeconds: 0 });
+    await until(() => !!runSession() && !!finish);
+    await mgr.interruptSession('p');
+    // The scripted turn ends as an engine's interrupted turn would.
+    finish('cut short');
+    const done = await call('p', 'delegate_wait', { name: 'slow', waitSeconds: 10 });
+    expect(done).toMatchObject({ ok: false, status: 'failed', error: expect.stringMatching(/interrupted/) });
+    expect((await internals().kernel.wait(r.runId)).state).toBe('cancelled');
+  });
+
+  it('tells the session a job it did not wait for has ended, and wakes it when idle unless notify is off', async () => {
+    await start();
+    let finish!: (s: string) => void;
+    script.set('p-d1', [() => new Promise<string>((r) => (finish = r))]);
+    expect(await call('p', 'delegate', { engine: 'codex', task: 'long', waitSeconds: 0 })).toMatchObject({
+      status: 'running',
+    });
+    expect(live('p').sends).toEqual([]);
+    finish('the long answer');
+    // Idle, it is woken with the notice.
+    await until(() => live('p').sends.length === 1);
+    expect(live('p').sends[0]).toMatch(
+      /\[notice from clawo\] delegate d1 \(codex[^)]*\) done ok \$0\.2500 — delegate_wait d1/,
+    );
+    expect(await call('p', 'delegate_wait', { name: 'd1' })).toMatchObject({
+      status: 'done',
+      reply: 'the long answer',
+    });
+
+    // A call that waited for the end gets the result, and no notice comes.
+    live('p-d1').replies.push('quick');
+    expect(await call('p', 'delegate_send', { name: 'd1', message: 'again', waitSeconds: 5 })).toMatchObject({
+      reply: 'quick',
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(live('p').sends).toHaveLength(1);
+  });
+
+  it('does not wake the session for a notice when notify is off: the notice rides its next turn', async () => {
+    await start({ delegation: { notify: false } });
+    let finish!: (s: string) => void;
+    script.set('p-d1', [() => new Promise<string>((r) => (finish = r))]);
+    await call('p', 'delegate', { engine: 'codex', task: 'long', waitSeconds: 0 });
+    finish('done');
+    await new Promise((r) => setTimeout(r, 200));
+    expect(live('p').sends).toEqual([]);
+    await mgr.sendMessage('p', 'next');
+    expect(live('p').sends[0]).toMatch(/delegate d1 \(codex[^)]*\) done ok/);
+    expect(live('p').sends[0]).toMatch(/next/);
+  });
+
+  it("writes a mode's answer from a child or a run into the session's conversation record", async () => {
+    await mgr.startSession({ name: 'm', cwd: tmpDir, engine: 'claude', noSessionPersistence: true });
+    script.set('m-boost-1', ['boosted for m']);
+    const r = await mgr.sendMessage('m', 'make it fast', { mode: 'boost@agy' });
+    expect(r.mode?.route).toMatchObject({ kind: 'source', engine: 'agy', session: 'm-boost-1' });
+    const entries = () => internals().sessions.get('m').transcript.entries as Array<{ role: string; text: string }>;
+    expect(entries()).toEqual([
+      { role: 'user', text: 'make it fast' },
+      { role: 'assistant', text: 'boosted for m' },
+    ]);
+  });
+});
+
+describe('delegating by reply blocks', () => {
+  it('runs the blocks between turns and starts the next turn with a report of each', async () => {
+    await start({ engine: 'agy' });
+    script.set('p-r', ['two findings']);
+    live('p').replies.push(
+      ['Asking for a review.', '<delegate engine="codex" name="r">review src/a.ts</delegate>', '<delegate-wait/>'].join(
+        '\n',
+      ),
+      'All done: two findings.',
+    );
+    const out = await mgr.sendMessage('p', 'go');
+    expect(live('p-r').sends).toEqual(['review src/a.ts']);
+    expect(live('p').sends).toHaveLength(2);
+    const report = live('p').sends[1];
+    expect(report).toMatch(
+      /<delegate-report name="r" status="done" cost-usd="0\.2500" reply-path="[^"]+">\ntwo findings\n<\/delegate-report>/,
+    );
+    expect(report).toMatch(/<delegate-report name="\?" status="refused">\nthe delegate-wait block names no agent/);
+    expect(out.output).toBe('All done: two findings.');
+    expect(out.orchestration).toBeUndefined();
+    const entries = internals().sessions.get('p').transcript.entries as Array<{ role: string; text: string }>;
+    expect(entries).toEqual([
+      { role: 'user', text: 'go' },
+      { role: 'assistant', text: 'All done: two findings.' },
+    ]);
+    // A later turn's blocks reach the agent it named: its next task, then its stop.
+    live('p').replies.push('<delegate-send name="r">and src/b.ts</delegate-send>', 'ok');
+    live('p-r').replies.push('one more');
+    await mgr.sendMessage('p', 'more');
+    expect(live('p-r').sends).toEqual(['review src/a.ts', 'and src/b.ts']);
+    expect(live('p').sends.at(-1)).toMatch(/<delegate-report name="r" status="done"[^>]*>\none more/);
+    live('p').replies.push('<delegate-stop name="r"/>', 'stopped it');
+    await mgr.sendMessage('p', 'stop it');
+    expect(live('p').sends.at(-1)).toMatch(/<delegate-report name="r" status="stopped" cost-usd="0\.5000">/);
+    expect(mgr.hasSession('p-r')).toBe(false);
+  });
+});
+
+describe('a workflow swarm node', () => {
+  it('leads its swarm while it carries the run it belongs to', async () => {
+    await mgr.startSession({
+      name: 'coord',
+      cwd: tmpDir,
+      engine: 'claude',
+      ownerRunId: 'wf-test-1',
+      swarm: { unattended: true },
+      messaging: false,
+      noSessionPersistence: true,
+    });
+    expect(mgr.swarmStatus('coord')).toBeDefined();
+    expect(managedConfig('coord').ownerRunId).toBe('wf-test-1');
+  });
+});
+
+describe("clawo delegate from a session's shell", () => {
+  it('acts for the session whose endpoint and token its engine process has', async () => {
+    await start({ engine: 'agy' });
+    script.set('p-d1', ['from the shell']);
+    const env = internals().sessions.get('p').memberEnv as Record<string, string>;
+    const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..');
+    const r = await new Promise<{ code: number | null; stdout: string }>((resolve) => {
+      const child = spawn(
+        path.join(root, 'node_modules', '.bin', 'tsx'),
+        [path.join(root, 'bin', 'cli.ts'), 'delegate', 'codex', 'review it', '--json'],
+        { env: { ...process.env, ...env, NODE_NO_WARNINGS: '1' } },
+      );
+      let stdout = '';
+      child.stdout.on('data', (d) => (stdout += d));
+      child.on('close', (code) => resolve({ code, stdout }));
+    });
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({
+      ok: true,
+      agent: 'd1',
+      session: 'p-d1',
+      status: 'done',
+      reply: 'from the shell',
+    });
+    expect(managedConfig('p-d1').delegatedBy).toBe('p');
   });
 });

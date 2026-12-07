@@ -484,11 +484,11 @@ describe('a session with fallbackEngines', () => {
       start({ fallbackEngines: ['codex'], delegation: true, engine: 'claude', model: 'opus' }),
     ).resolves.toBeTruthy();
     await mgr.stopSession('s');
+    // Delegation goes on on an engine with no MCP tools, or a read-only Cursor planner: by its shell or reply blocks.
     await expect(
       start({ fallbackEngines: ['agy'], delegation: true, engine: 'claude', model: 'opus' }),
-    ).rejects.toThrow(/fallbackEngines: agy: delegation needs MCP servers/);
-    // A planner plans under dontAsk on Claude Code, and on Cursor it would be held by Cursor's
-    // read-only mode, which runs no MCP tools: the check sees the planner as Cursor would run it.
+    ).resolves.toBeTruthy();
+    await mgr.stopSession('s');
     await expect(
       start({
         fallbackEngines: ['cursor'],
@@ -498,7 +498,8 @@ describe('a session with fallbackEngines', () => {
         permissionMode: undefined,
         executor: 'codex',
       }),
-    ).rejects.toThrow(/fallbackEngines: cursor: delegation is not supported on a read-only cursor session/);
+    ).resolves.toBeTruthy();
+    await mgr.stopSession('s');
     await expect(start({ engine: 'claude', model: 'opus', worktree: true })).rejects.toThrow(
       /fallbackEngines and worktree cannot be combined/,
     );

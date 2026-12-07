@@ -887,7 +887,7 @@ const plugin = {
     registerTool({
       name: 'engine_capabilities',
       description:
-        "What each engine can do and how: engine commands (text/rpc), quota, side questions, rewinds, compaction, structured output and plan per send (native, or clawo's fallback built from what every engine has), per-send model, live model and effort switches, images, native goal, mid-turn steering, resume and fork, read-only enforcement. For one engine, every engine, or a live session. Read from the engine wrappers themselves.",
+        "What each engine can do and how: engine commands (text/rpc), quota, side questions, rewinds, compaction, structured output and plan per send (native, or clawo's fallback built from what every engine has), per-send model, live model and effort switches, images, native goal, mid-turn steering, resume and fork, read-only enforcement, where each mode runs, and how an agent delegates (delegationChannels: its MCP tools, its shell, reply blocks). For one engine, every engine, or a live session. Read from the engine wrappers themselves.",
       parameters: {
         type: 'object',
         properties: {

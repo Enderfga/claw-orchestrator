@@ -200,11 +200,14 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
   delegation: {
     type: ['boolean', 'object'],
     description:
-      'Let the session\'s agent hand work to other engines itself, mid-turn: it gets clawo\'s delegation tools (delegate, delegate_wait, delegate_send, delegate_list, delegate_stop) as an MCP server. Each child is a session of its own, <name>-d<n> or the name the agent gives it, in the same directory, with this session\'s permissions (read-only stays read-only); it keeps its conversation, stops with this session, and this session\'s maxBudgetUsd covers what the children spend. true, or {"engines":["codex","agy:gemini-4-neon"],"maxDepth":2,"maxChildren":4}: the engines a child may run on (all, if absent; "engine" allows any of its models), how deep delegation goes (a child of a child …, default 2, at most 5) and how many children one session has at a time (default 4, at most 16). Refused at start on an engine that takes no MCP servers, on a read-only Cursor or OpenCode session, and with worktree.',
+      'Let the session\'s agent hand work to other agents itself, mid-turn: a task on another engine, a task through one of an engine\'s own commands (/boost), or a mode (boost, teamwork, swarm, workflow, best-of-n, deep-research, review, goal). It delegates by the channels its engine has (engine_capabilities delegationChannels): clawo\'s delegation tools (delegate, delegate_wait, delegate_send, delegate_list, delegate_stop) as an MCP server of its own, `clawo delegate` from its shell, or reply blocks (<delegate>, <delegate-send>, <delegate-wait/>, <delegate-stop/>) clawo runs between its turns. Each child is a session of its own, <name>-d<n> or the name the agent gives it, in the same directory, with this session\'s permissions (read-only stays read-only) and fallback engines; it keeps its conversation and stops with this session. A mode on clawo\'s route runs as a workflow run whose parent is this session. This session\'s maxBudgetUsd covers what children and runs spend, as they spend it. A job that ends while nobody waits for it is told to the session, waking it when idle. true, or {"engines":["codex","agy:gemini-4-neon"],"maxDepth":2,"maxChildren":4,"modes":["boost","review"],"notify":true,"contract":{...}}: the engines a child may run on (all, if absent; "engine" allows any of its models), how deep delegation goes (a child of a child …, default 2, at most 5), how many children and running runs one session has at a time (default 4, at most 16), the modes its agent may run (all, if absent), whether a job\'s end wakes the idle session (default true), and an acceptance contract each mode job is checked against. Not with worktree.',
     properties: {
       engines: { type: 'array', items: { type: 'string' } },
       maxDepth: { type: 'number' },
       maxChildren: { type: 'number' },
+      modes: { type: ['boolean', 'array'], items: { type: 'string' } },
+      notify: { type: 'boolean' },
+      contract: { type: 'object' },
     },
   },
   swarm: {

@@ -1,15 +1,19 @@
 /**
  * Delegation: a session's agent hands work to another engine itself, mid-turn
- * (`delegation` on session_start). The session gets clawo's delegation tools as
- * an MCP server of its own (bin/member-mcp.ts, given through `mcpServers`);
- * each tool call reaches the session manager's delegation endpoint with that
- * session's delegation token, and the session manager starts the child — a
- * session of its own, `<parent>-d<n>`, on the engine the agent named, in the
- * same directory and with the session's permissions — runs the task on it and
- * hands back the reply.
+ * (`delegation` on session_start) — a task on another engine, a task through one
+ * of an engine's own commands, or a mode (`src/modes.ts`). The agent reaches
+ * clawo by whichever channel its engine has (`delegationChannels`): the
+ * delegation tools as an MCP server of its own (bin/member-mcp.ts, given through
+ * `mcpServers`), `clawo delegate` from its shell (with the session's endpoint
+ * and token in its environment), or reply blocks clawo runs between turns
+ * (`delegate-blocks.ts`). Each call reaches the session manager's endpoint with
+ * that session's token, and the session manager starts the agent — a child
+ * session of its own, `<parent>-d<n>`, in the same directory and with the
+ * session's permissions, or, for a mode on clawo's route, a workflow run whose
+ * parent is the session — runs the task and hands back the result.
  *
- * This file holds the spec, the tools' definitions, the limits and the
- * endpoint; the session manager does the rest.
+ * This file holds the spec, the channels, the tools' definitions, the limits
+ * and the endpoint; the session manager does the rest.
  */
 
 import * as crypto from 'node:crypto';
@@ -18,6 +22,10 @@ import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { normalizeFallbackTarget, type FallbackTarget } from './failover.js';
+import { mcpServersUnsupported } from './mcp-servers.js';
+import { MODE_VERBS, modeVerbOf, type ModeVerb } from './modes.js';
+import type { EngineType, SessionConfig } from './types.js';
+import { contractProblems, normalizeContract, type AcceptanceContract } from './verify/contract.js';
 
 /** `delegation` as a session takes it. */
 export interface DelegationSpec {
@@ -25,9 +33,26 @@ export interface DelegationSpec {
   engines?: string[];
   /** How deep delegation goes: a child of a child of … the session, counting the session as 0 (default 2). */
   maxDepth?: number;
-  /** Children of one session at a time (default 4). */
+  /** Children of one session at a time (default 4); a mode running as a workflow run counts as one while it runs. */
   maxChildren?: number;
+  /** The modes its agent may run (`delegate` with `mode`): every one when `true` or absent, none with `[]`. */
+  modes?: true | ModeVerb[];
+  /**
+   * A job that ends while no call waits for it tells the session on the standing
+   * forum, and starts a turn of an idle session for it (default true). `false`:
+   * the notice waits for the session's next turn.
+   */
+  notify?: boolean;
+  /**
+   * Checks the caller declares for what the session's agent delegates: each mode
+   * job's work is checked against them (its `verdict`). A contract the agent
+   * writes itself is not taken.
+   */
+  contract?: AcceptanceContract;
 }
+
+/** The keys `delegation` takes. */
+const DELEGATION_KEYS = ['engines', 'maxDepth', 'maxChildren', 'modes', 'notify', 'contract'];
 
 export const DEFAULT_DELEGATION_DEPTH = 2;
 export const MAX_DELEGATION_DEPTH = 5;
@@ -50,7 +75,7 @@ export function normalizeDelegation(raw: unknown): DelegationSpec | undefined {
   if (raw === true) return {};
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('delegation must be true or an object');
   const spec = raw as Record<string, unknown>;
-  const unknown = Object.keys(spec).filter((k) => !['engines', 'maxDepth', 'maxChildren'].includes(k));
+  const unknown = Object.keys(spec).filter((k) => !DELEGATION_KEYS.includes(k));
   if (unknown.length) throw new Error(`delegation takes no ${unknown.join(', ')}`);
   const out: DelegationSpec = {};
   if (spec.engines !== undefined) {
@@ -70,7 +95,130 @@ export function normalizeDelegation(raw: unknown): DelegationSpec | undefined {
     }
     out[key] = v;
   }
+  if (spec.modes !== undefined) {
+    if (spec.modes === true) out.modes = true;
+    else if (Array.isArray(spec.modes)) {
+      out.modes = [
+        ...new Set(
+          spec.modes.map((m) => {
+            const verb = typeof m === 'string' ? modeVerbOf(m) : undefined;
+            if (!verb) {
+              throw new Error(`delegation.modes: unknown mode ${JSON.stringify(m)}: one of ${MODE_VERBS.join(', ')}`);
+            }
+            return verb;
+          }),
+        ),
+      ];
+    } else throw new Error('delegation.modes must be true or a list of modes');
+  }
+  if (spec.notify !== undefined) {
+    if (typeof spec.notify !== 'boolean') throw new Error('delegation.notify must be true or false');
+    out.notify = spec.notify;
+  }
+  if (spec.contract !== undefined) {
+    const contract = normalizeContract(spec.contract);
+    if (!contract) {
+      const problems = contractProblems(spec.contract).filter((p) => !p.endsWith('(optional, dropped)'));
+      throw new Error(`delegation.contract: ${problems.join('; ') || 'no recognised checks'}`);
+    }
+    out.contract = contract;
+  }
   return out;
+}
+
+/** Whether `delegation` lets the session's agent run `verb`. */
+export function modeAllowed(spec: DelegationSpec, verb: ModeVerb): boolean {
+  return spec.modes === undefined || spec.modes === true || spec.modes.includes(verb);
+}
+
+/** The verbs `delegation` lets the session's agent run. */
+export function allowedModes(spec: DelegationSpec): ModeVerb[] {
+  return MODE_VERBS.filter((v) => modeAllowed(spec, v));
+}
+
+/**
+ * How a session's agent reaches clawo to delegate:
+ *
+ *  - `mcp`: the delegation tools as an MCP server of its own — on an engine
+ *    that takes MCP servers per session, except a read-only Cursor or OpenCode
+ *    session, whose read-only mode runs no MCP tool.
+ *  - `shell`: `clawo delegate` from its shell, with the session's endpoint and
+ *    token its engine process has (`CLAWO_MEMBER_URL`, `CLAWO_MEMBER_TOKEN`) —
+ *    where its agent runs commands and they reach the loopback: a session that
+ *    writes, on an engine that runs here (not a remote A2A agent), outside
+ *    Codex's sandbox, which cuts the network unless the session runs
+ *    `danger-full-access`.
+ *  - `blocks`: reply blocks clawo runs between turns (`delegate-blocks.ts`),
+ *    for an agent that has no tools of clawo's: what it writes, clawo reads.
+ */
+export type DelegationChannel = 'mcp' | 'shell' | 'blocks';
+
+/** The channels a session on `engine` with `config` delegates by; `readOnly` as the session manager holds it. */
+export function delegationChannels(
+  engine: EngineType,
+  config: Partial<SessionConfig>,
+  readOnly: boolean,
+): DelegationChannel[] {
+  const out: DelegationChannel[] = [];
+  const mcp =
+    !mcpServersUnsupported(engine, { [DELEGATE_SERVER]: { command: 'node' } }) &&
+    !((engine === 'cursor' || engine === 'opencode') && readOnly);
+  if (mcp) out.push('mcp');
+  const codexSandbox = (engine === 'codex' || engine === 'codex-app') && config.sandboxMode !== 'danger-full-access';
+  if (!readOnly && engine !== 'a2a' && !codexSandbox) out.push('shell');
+  if (!mcp) out.push('blocks');
+  return out;
+}
+
+/**
+ * What a session's agent is told of delegating where it has no delegation
+ * tools (`shell`, `blocks`), appended to its system prompt: how to delegate by
+ * each channel it has, the modes it may run, and the engines it may use.
+ */
+export function delegationBrief(channels: DelegationChannel[], spec: DelegationSpec): string {
+  const engines = spec.engines?.length ? spec.engines.join(', ') : 'any engine clawo runs';
+  const modes = allowedModes(spec);
+  const lines = [
+    `You can hand work to other agents — on ${engines} — and get their result back. An agent works in this`,
+    'directory and does not see this conversation: give it everything it needs. An agent you name keeps its',
+    'conversation, so a later task to it builds on earlier ones.',
+  ];
+  if (modes.length) {
+    lines.push(
+      `A task can also run as a mode: ${modes.join(', ')} (natively where an engine has it, else clawo's own version).`,
+    );
+  }
+  lines.push("A task can go through one of an engine's own commands, e.g. /boost on agy.");
+  if (channels.includes('shell')) {
+    lines.push(
+      '',
+      'From your shell:',
+      '  clawo delegate <engine> "task" [--mode <verb>] [--command /name] [--name <name>] [--wait <seconds>]',
+      `    prints the reply, or "running" with the agent's name when it takes longer than --wait (default ${DEFAULT_DELEGATE_WAIT_SECONDS}).`,
+      '  clawo delegate wait <name> · clawo delegate send <name> "next task" · clawo delegate list · clawo delegate stop <name>',
+    );
+  }
+  if (channels.includes('blocks')) {
+    lines.push(
+      '',
+      `${channels.includes('shell') ? 'Or in' : 'In'} your reply, with a block at the start of a line (not in a code block):`,
+      '  <delegate name="reviewer" engine="codex" mode="review" command="/name" timeout-minutes="30">the task</delegate>',
+      '    (each attribute optional; with a mode the engine may be left out)',
+      '  <delegate-send name="reviewer">the next task</delegate-send>',
+      '  <delegate-wait name="reviewer"/>',
+      '  <delegate-stop name="reviewer"/>',
+      'clawo runs them when your turn ends and starts your next turn with a <delegate-report> for each: its',
+      'status, cost, the reply, and the file that holds the whole reply.',
+    );
+  }
+  lines.push('', 'When a job you did not wait for ends, you get a notice from clawo.');
+  return lines.join('\n');
+}
+
+/** What a session is told when a job it delegated ends and no call waits for it. */
+export function delegateNotice(agent: string, what: string, status: string, costUsd: number): string {
+  const how = status === 'done' ? 'done ok' : `done ${status}`;
+  return `[notice from clawo] delegate ${agent} (${what}) ${how} $${costUsd.toFixed(4)} — delegate_wait ${agent}`;
 }
 
 /** A wait the agent asked for, in seconds, held to what a tool call can wait. */
@@ -258,29 +406,45 @@ const WAIT = {
   description: `Seconds to wait for the reply before answering "running" (default ${DEFAULT_DELEGATE_WAIT_SECONDS}, at most ${MAX_DELEGATE_WAIT_SECONDS}); then call delegate_wait`,
 };
 
+const COMMAND = {
+  type: 'string',
+  description:
+    'One of the engine\'s own commands the task goes through, e.g. "/boost" on agy or "/code-review high" on claude',
+};
+
 /** The tools, as the MCP server lists them and the server's endpoint takes them. */
 export const DELEGATE_TOOLS = [
   {
     name: 'delegate',
-    description:
-      'Hand a task to an agent on another engine (or the same one), working in this directory: a session of its own that keeps its conversation, so later tasks to it (delegate_send) can build on earlier ones. Give it everything it needs: it does not see this conversation. Answers with its reply, or "running" if it takes longer than waitSeconds.',
+    description: `Hand a task to an agent working in this directory: on another engine (or the same one), through one of an engine's own commands, or as a mode — ${MODE_VERBS.join(', ')} — run natively where the engine has it, by an engine that has it, or as clawo's own multi-agent version. An agent keeps its conversation, so later tasks to it (delegate_send) build on earlier ones; a mode on clawo's route runs as a workflow run of its own. Give it everything it needs: it does not see this conversation. Answers with its reply, or "running" if it takes longer than waitSeconds; you get a notice when a job you did not wait for ends, and delegate_wait returns its result.`,
     inputSchema: {
       type: 'object' as const,
       properties: {
         engine: {
           type: 'string',
-          description: 'The engine, e.g. "codex", "codex:gpt-5.5", "claude:opus", "agy", "acp:<preset>"',
+          description:
+            'The engine, e.g. "codex", "codex:gpt-5.5", "claude:opus", "agy", "acp:<preset>"; with a mode it may be left out (the mode\'s route picks one)',
         },
         task: { type: 'string', description: 'What the agent should do, complete in itself' },
+        mode: {
+          type: 'string',
+          description: `Run the task as a mode: ${MODE_VERBS.join(', ')}; "verb@route" picks the route (boost@agy, review@clawo), or the options as JSON ({"verb":"best-of-n","engines":["codex","claude"],"n":3})`,
+        },
+        command: COMMAND,
         name: { type: 'string', description: 'A short name for the agent, to address it later (optional)' },
         waitSeconds: WAIT,
+        timeoutMinutes: {
+          type: 'number',
+          description:
+            "How long the task may run, in minutes (default: the command's or the mode's own, else the engine's)",
+        },
       },
-      required: ['engine', 'task'],
+      required: ['task'],
     },
   },
   {
     name: 'delegate_wait',
-    description: 'Wait for the reply of an agent still running a task (delegate answered "running").',
+    description: 'Wait for the result of an agent or run still on its task (delegate answered "running").',
     inputSchema: {
       type: 'object' as const,
       properties: { name: { type: 'string', description: 'The agent, as delegate named it' }, waitSeconds: WAIT },
@@ -289,12 +453,14 @@ export const DELEGATE_TOOLS = [
   },
   {
     name: 'delegate_send',
-    description: 'Give an agent you delegated to its next task, in the same conversation.',
+    description:
+      'Give an agent you delegated to its next task, in the same conversation (optionally through a command).',
     inputSchema: {
       type: 'object' as const,
       properties: {
         name: { type: 'string', description: 'The agent, as delegate named it' },
         message: { type: 'string', description: 'The next task' },
+        command: COMMAND,
         waitSeconds: WAIT,
       },
       required: ['name', 'message'],
@@ -302,12 +468,13 @@ export const DELEGATE_TOOLS = [
   },
   {
     name: 'delegate_list',
-    description: 'The agents this session delegated to: engine, model, whether a task runs, what each has spent.',
+    description:
+      'The agents and runs this session delegated to: engine or mode, whether a task runs, what each has spent.',
     inputSchema: { type: 'object' as const, properties: {} },
   },
   {
     name: 'delegate_stop',
-    description: 'Stop an agent you delegated to, and its conversation.',
+    description: 'Stop an agent you delegated to and its conversation, or cancel a run.',
     inputSchema: {
       type: 'object' as const,
       properties: { name: { type: 'string', description: 'The agent, as delegate named it' } },

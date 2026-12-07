@@ -18,7 +18,7 @@ import { quotaEngines } from './engine-quota.js';
 import { mcpTransports } from './mcp-servers.js';
 import { resolveModeRoute, SOURCE_NATIVE_MODES, sourceKey } from './mode-resolver.js';
 import { MODE_VERBS, type ModeVerb, type NativeModes } from './modes.js';
-import { delegateTarget } from './delegation.js';
+import { delegateTarget, delegationChannels, type DelegationChannel } from './delegation.js';
 import { PersistentClaudeSession } from './persistent-session.js';
 import { PersistentCodexAppServerSession } from './persistent-codex-app-session.js';
 import { noteEngineVersion, versionCommandOf } from './provenance.js';
@@ -118,6 +118,13 @@ export interface EngineCapabilities {
    * measured live.
    */
   modes: Partial<Record<ModeVerb, ModeCapability>>;
+  /**
+   * How an agent in a session of this engine delegates (`delegation`): its own
+   * MCP server of delegation tools (`mcp`), `clawo delegate` from its shell
+   * (`shell`), or reply blocks clawo runs between turns (`blocks`). For an
+   * engine, as a writing session of it would; for a session, as it runs.
+   */
+  delegationChannels: DelegationChannel[];
 }
 
 /** One mode's `auto` route, as `engine_capabilities` reports it. */
@@ -180,6 +187,8 @@ export interface DescribeContext {
    * (`acp:<preset>`), whether it only reads, the engines it may hand work to.
    */
   modes?: { target: string; readOnly?: boolean; allowedEngines?: string[] };
+  /** A live session's delegation channels, as the session manager reads them from its config. */
+  delegationChannels?: DelegationChannel[];
 }
 
 /** The capabilities of `session`, as its wrapper and clawo's fallbacks give them. */
@@ -236,6 +245,7 @@ export function describeCapabilities(session: ISession, ctx: DescribeContext): E
       readOnly: ctx.modes?.readOnly,
       ...(ctx.modes?.allowedEngines ? { allowedEngines: ctx.modes.allowedEngines } : {}),
     }),
+    delegationChannels: ctx.delegationChannels ?? delegationChannels(engine, { engine }, false),
   };
 }
 
