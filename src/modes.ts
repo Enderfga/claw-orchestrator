@@ -68,12 +68,17 @@ export interface ModeOptions {
   judges?: number;
   /** workflow: a saved workflow's name (native on an engine that has one), or a declarative clawo WorkflowSpec. */
   workflow?: string | Record<string, unknown>;
-  /** review: the review level; `ultra` is refused (it runs in a paid cloud). */
+  /** review: the review level, one of `REVIEW_LEVELS`; `ultra` is refused (it runs in a paid cloud). */
   level?: string;
   /** goal: judges on other engines decide completion; `true` picks them. */
   judge?: boolean | string[];
   /** An acceptance contract the caller declares; one an agent writes counts only as self-assessed. */
   contract?: AcceptanceContract;
+  /**
+   * `agent`: `contract` is the agent's own (a delegate call's mode), so a pass of it counts only
+   * as self-assessed. Set by clawo on the contract an agent writes, never needed from a caller.
+   */
+  contractBy?: 'agent';
   /** A writing mode lands on a branch of its own (`clawo/<runId>`) instead of the working tree. */
   worktree?: boolean;
   /** Wall-clock budget; defaults per verb (`MODE_DEFAULT_TIMEOUT_MIN`). */
@@ -133,8 +138,16 @@ export interface ModeMember {
 export interface ModeResult {
   verb: ModeVerb;
   route: ModeRouteDecision & { session?: string; runId?: string };
-  /** A contract's verdict, when one ran. */
-  verdict?: 'verified' | 'refuted' | 'self-assessed' | 'not-run';
+  /**
+   * The verdict on the work, when one was reached: `verified`, checks the caller declared passed;
+   * `refuted`, checks failed, or the mode's own final judge (boost's coordinator, teamwork's
+   * auditor) rejected the work; `self-assessed`, it passed only checks or a judgement of the
+   * agents' own; `unconfirmed`, the checks passed but the pass cannot stand as verified
+   * (`verdictReason` says why); `not-run`, a contract was declared and its checks did not run.
+   */
+  verdict?: 'verified' | 'refuted' | 'self-assessed' | 'unconfirmed' | 'not-run';
+  /** Why the verdict is what it is, where that needs saying. */
+  verdictReason?: string;
   text: string;
   /** The whole text on disk when `text` was cut. */
   textPath?: string;
@@ -171,6 +184,17 @@ export const MODE_DEFAULT_TIMEOUT_MIN: Readonly<Record<ModeVerb, number>> = {
   goal: 240,
 };
 
+/** The levels `review` takes. */
+export const REVIEW_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+/** The verbs whose agents only read, whatever the session: a branch of their own would hold nothing. */
+const READING_VERBS: ReadonlySet<ModeVerb> = new Set<ModeVerb>(['review', 'deep-research']);
+
+/** Whether `worktree` means anything for `verb` in a session: the mode writes, and the session may. */
+export function modeLandsOnBranch(verb: ModeVerb, readOnly: boolean): boolean {
+  return !readOnly && !READING_VERBS.has(verb);
+}
+
 /** A verb by any of its names; undefined for a name that is none. */
 export function modeVerbOf(name: string): ModeVerb | undefined {
   const n = name.trim().toLowerCase().replace(/^\//, '');
@@ -183,7 +207,8 @@ const clamp = (v: number | undefined, b: { min: number; max: number }): number |
 
 /**
  * A mode spec in its full form: the verb canonical, `'verb@route'` split, the
- * numbers clamped. Throws on an unknown verb, and on `review` at level `ultra`.
+ * numbers clamped, a review's level read. Throws on an unknown verb, and on a
+ * review level other than `REVIEW_LEVELS` (`ultra` among them).
  */
 export function parseModeSpec(spec: ModeSpec): ModeOptions {
   let opts: ModeOptions;
@@ -197,8 +222,17 @@ export function parseModeSpec(spec: ModeSpec): ModeOptions {
     if (!verb) throw new Error(`unknown mode '${String(spec?.verb)}': one of ${MODE_VERBS.join(', ')}`);
     opts = { ...spec, verb };
   }
-  if (opts.verb === 'review' && /^ultra$/i.test(opts.level ?? '')) {
-    throw new Error("review at level 'ultra' runs in a paid cloud and is not run by clawo; use high or max");
+  if (opts.verb === 'review' && opts.level !== undefined) {
+    // The level becomes part of an engine command (`/code-review <level>`): anything else in it would be
+    // arguments of that command (`--comment`, a cloud review), so only a level is taken.
+    const level = typeof opts.level === 'string' ? opts.level.trim().toLowerCase() : '';
+    if (level === 'ultra') {
+      throw new Error("review at level 'ultra' runs in a paid cloud and is not run by clawo; use high or max");
+    }
+    if (!(REVIEW_LEVELS as readonly string[]).includes(level)) {
+      throw new Error(`review level must be one of ${REVIEW_LEVELS.join(', ')}, not '${String(opts.level)}'`);
+    }
+    opts = { ...opts, level };
   }
   const n = clamp(opts.n, MODE_LIMITS.n);
   const rounds = clamp(opts.rounds, MODE_LIMITS.rounds);

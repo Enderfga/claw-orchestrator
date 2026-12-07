@@ -137,7 +137,9 @@ export interface ModeCapability {
 /**
  * The route `auto` takes for each verb on an engine with these native modes:
  * the resolver's decision without a quota reading. A verb the resolver refuses
- * (a route in the defaults file that cannot be taken) is left out.
+ * (a route in the defaults file that cannot be taken, or no route at all: a
+ * workflow with no engine to run it by name, a swarm in a session that only
+ * reads) is left out.
  */
 export function autoModeRoutes(
   target: string,

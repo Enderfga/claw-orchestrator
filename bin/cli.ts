@@ -420,6 +420,16 @@ addEngineFlags(
     noSessionPersistence: true,
   });
   if (!started.ok) return fail(started.error);
+  // Ctrl-C (or a kill) stops the session before the CLI exits, and with it what the mode started
+  // (a child session, a run): the server goes on with a send whose caller is gone otherwise.
+  let stopping: Promise<unknown> | undefined;
+  const stop = (): Promise<unknown> => (stopping ??= api('/session/stop', 'POST', { name }));
+  const onSignal = (signal: NodeJS.Signals): void => {
+    console.error(`[${verb}] ${signal}: stopping session ${name} and what the mode started`);
+    void stop().finally(() => process.exit(signal === 'SIGINT' ? 130 : 143));
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
   try {
     const r = await api('/session/send', 'POST', { name, message: task, mode });
     if (opts.json) {
@@ -457,7 +467,9 @@ addEngineFlags(
     }
     if (r.ok === false || r.error) process.exitCode = 1;
   } finally {
-    await api('/session/stop', 'POST', { name });
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    await stop();
   }
 });
 
@@ -1490,6 +1502,37 @@ function parseAgentList(list: string, seen = new Map<string, number>()): AgentBi
     });
 }
 
+/**
+ * An agent list whose agents may each run their turn as a mode or through an engine command, as
+ * `fanout_start`'s agents take `mode` and `command`: `engine[:model]+<mode>` (`codex+review`,
+ * `agy+boost@native`) or `engine[:model]+/<command>` (`agy+/teamwork`). Throws on a mode it cannot read.
+ */
+function parseAgentListWithModes(list: string): Array<AgentBindingArg & { mode?: string; command?: string }> {
+  const seen = new Map<string, number>();
+  return list
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((item) => {
+      const at = item.lastIndexOf('+');
+      const tail = at > 0 ? item.slice(at + 1).trim() : '';
+      const verbOf = (t: string) => modeVerbOf(t.split('@', 1)[0] ?? '');
+      // An A2A agent's URL may hold a '+' of its own: there, only a command or a mode's verb after one is split off.
+      const how = tail && (tail.startsWith('/') || verbOf(tail) || !/^a2a:/i.test(item)) ? tail : undefined;
+      const agent = parseAgentList(how ? item.slice(0, at) : item, seen)[0];
+      if (!agent) throw new Error(`'${item}' names no engine`);
+      if (!how) return agent;
+      if (how.startsWith('/')) {
+        if (!how.slice(1).trim()) throw new Error(`'${item}': a command after '+' needs a name, e.g. agy+/boost`);
+        return { ...agent, command: how };
+      }
+      if (!verbOf(how)) {
+        throw new Error(`'${item}': unknown mode '${how.split('@', 1)[0]}': one of ${MODE_VERBS.join(', ')}`);
+      }
+      return { ...agent, mode: how };
+    });
+}
+
 /** Refuse an unknown engine here rather than as a failed node a minute later. */
 async function enginesKnown(agents: AgentBindingArg[]): Promise<boolean> {
   const { ENGINE_TYPES } = await import('../src/types.js');
@@ -1730,8 +1773,14 @@ addAgentFlags(
     .option('--grok', 'Implement with Grok')
     .option('--opencode', 'Implement with OpenCode')
     .option('--acp <preset>', 'Implement with an ACP agent preset')
-    .option('--scouts <list>', 'Comma-separated triage agents, engine[:model] each (default: the implementer)')
-    .option('--reviewers <list>', 'Comma-separated reviewers, engine[:model] each')
+    .option(
+      '--scouts <list>',
+      'Comma-separated triage agents, engine[:model] each, +<mode> or +/<command> to run a turn as one (default: the implementer)',
+    )
+    .option(
+      '--reviewers <list>',
+      'Comma-separated reviewers, engine[:model] each, +<mode> or +/<command> to run a turn as one (codex+review)',
+    )
     .option(
       '-c, --check <command>',
       'Acceptance check the runtime runs itself, e.g. "npm test" (repeatable)',
@@ -1787,8 +1836,14 @@ addAgentFlags(
   // Scouts default to the implementer, less what an agent of a fan-out has no field for.
   const { appendSystemPrompt: _ignored, ...scoutFields } = implementer;
   void _ignored;
-  const scouts = opts.scouts ? parseAgentList(opts.scouts) : [scoutFields];
-  const reviewers = opts.reviewers ? parseAgentList(opts.reviewers) : undefined;
+  let scouts: AgentBindingArg[];
+  let reviewers: AgentBindingArg[] | undefined;
+  try {
+    scouts = opts.scouts ? parseAgentListWithModes(opts.scouts) : [scoutFields];
+    reviewers = opts.reviewers ? parseAgentListWithModes(opts.reviewers) : undefined;
+  } catch (err) {
+    return usage((err as Error).message);
+  }
   if (!(await enginesKnown([implementer, ...scouts, ...(reviewers ?? [])]))) return;
   const cwd = path.resolve(opts.cwd);
   const spec = solveWorkflow({
@@ -1813,7 +1868,7 @@ addAgentFlags(
     .argument('<task>', 'The prompt every agent gets')
     .option(
       '-e, --engines <list>',
-      'Comma-separated agents, engine[:model] each; acp:<preset> for an ACP agent, a2a:<preset|url> for an A2A agent (default: the configured default engine and codex)',
+      "Comma-separated agents, engine[:model] each; acp:<preset> for an ACP agent, a2a:<preset|url> for an A2A agent; +<mode> runs an agent's turn as a mode (codex+review, agy+boost@native), +/<command> through an engine command (agy+/teamwork) (default: the configured default engine and codex)",
     )
     .option('--claude', 'Add a Claude Code agent')
     .option('--codex', 'Add a Codex agent')
@@ -1866,7 +1921,13 @@ addAgentFlags(
     const first = defaultEngine();
     picks.push(first, first === 'codex' ? 'claude' : 'codex');
   }
-  const agents = parseAgentList(picks.join(',')).map((a) => ({ ...a, ...agentFields(opts) }));
+  let parsed: ReturnType<typeof parseAgentListWithModes>;
+  try {
+    parsed = parseAgentListWithModes(picks.join(','));
+  } catch (err) {
+    return usage((err as Error).message);
+  }
+  const agents = parsed.map((a) => ({ ...a, ...agentFields(opts) }));
   if (!agents.length) {
     console.error('Error: --engines needs at least one engine');
     process.exitCode = 1;

@@ -3,7 +3,7 @@
  */
 
 // Re-export model types and functions from centralized registry
-import type { ModeResult, ModeSpec, NativeModes } from './modes.js';
+import type { ModeResult, ModeSpec, ModeVerb, NativeModes } from './modes.js';
 import type { ModelPricing, ProviderName, ModelDef } from './models.js';
 import type { ExecutorOutcome, ExecutorSpec } from './orchestrator.js';
 import type { FailoverRecord } from './failover.js';
@@ -1010,15 +1010,30 @@ export interface SessionInfo {
   swarm?: Record<string, unknown>;
   /** A swarm's worker: the coordinator's session. */
   swarmOf?: string;
-  /** The sessions this session's agent delegated to, live now: engine, model, whether a task runs, what each spent. */
-  delegates?: Array<{
-    agent: string;
-    session: string;
-    engine: EngineType;
-    model?: string;
-    running: boolean;
-    costUsd: number;
-  }>;
+  /**
+   * The agents this session's agent delegated to: the sessions live now (engine, model), then the
+   * modes it delegated as runs (run id, verb, how the run stands); whether each is on a task, what
+   * each spent.
+   */
+  delegates?: Array<
+    | {
+        agent: string;
+        session: string;
+        engine: EngineType;
+        model?: string;
+        running: boolean;
+        costUsd: number;
+      }
+    | {
+        agent: string;
+        /** Absent until the run has started. */
+        runId?: string;
+        mode: ModeVerb;
+        status: 'running' | 'done' | 'failed' | 'budgetLimited';
+        running: boolean;
+        costUsd: number;
+      }
+  >;
   /** The engines the session has moved between on usage limits, oldest first (`fallbackEngines`). */
   failovers?: FailoverRecord[];
   /**

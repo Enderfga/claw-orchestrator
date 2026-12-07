@@ -439,13 +439,15 @@ import {
   type ModeRouteDecision,
   type ModeVerb,
 } from './modes.js';
-import { SOURCE_NATIVE_MODES, sourceKey, type ModeDefaults } from './mode-resolver.js';
+import { clawoRefusal, SOURCE_NATIVE_MODES, sourceKey, type ModeDefaults } from './mode-resolver.js';
 import {
+  childLimits,
   decideModeRoute,
   failedStatus,
   modeTimeoutMs,
   runAsWorkflow,
   runMode,
+  sessionLimits,
   type ModeHost,
   type ModeMemberUsage,
   type ModeSend,
@@ -2375,14 +2377,19 @@ export class SessionManager {
     }
     const args = [checked.command.slice(checked.word.length).trim(), message.trim()].filter(Boolean).join(' ');
     onDispatch?.();
+    // The call reports no usage of its own: what the session's counters moved by while it ran is its.
+    const before = this._statsSnapshot(managed);
     const outcome = await this.runSessionCommand(name, checked.word, args || undefined, {
       timeout: options.timeout,
       parentRunId: options.parentRunId,
     });
+    const after = this._statsSnapshot(managed);
+    const moved = (key: 'tokensIn' | 'tokensOut' | 'costUsd'): number => Math.max(0, after[key] - before[key]);
     return {
       output: outcome.text,
       sessionId: this._managedResumeId(managed),
       events: [],
+      usage: { tokensIn: moved('tokensIn'), tokensOut: moved('tokensOut'), costUsd: moved('costUsd') },
       ...(outcome.ok ? {} : { error: outcome.error || `/${checked.word} failed` }),
       ...(outcome.startedTurn ? {} : { localCommand: true as const }),
       ...(outcome.budgetLimited ? { budgetLimited: true as const } : {}),
@@ -3369,7 +3376,7 @@ export class SessionManager {
     const given = typeof args.name === 'string' && args.name.trim() ? args.name : undefined;
     const command = commandArg(args.command);
     const minutes = minutesArg(args.timeoutMinutes);
-    const opts =
+    let opts =
       args.mode !== undefined ? this._delegateModeOptions(parent, managed, spec, args.mode, minutes) : undefined;
     if (opts && command !== undefined) {
       throw new Error('command and mode cannot be combined: a mode runs its own command where it has one');
@@ -3414,7 +3421,33 @@ export class SessionManager {
     let mode: { opts: ModeOptions; decision: ModeRouteDecision } | undefined;
     if (opts) {
       const view = this._delegateModeView(parent, target);
-      const decision = await decideModeRoute(this._modeHost, view, opts);
+      // The engine the agent named is the one the mode runs on: where it has no native entry for
+      // the mode, clawo's version runs there rather than a child on another engine (whose quota is
+      // then not read). A route the agent gave still wins.
+      const honour = !!target && (!opts.route || opts.route === 'auto');
+      let decision = await decideModeRoute(
+        honour ? { ...this._modeHost, readQuota: undefined } : this._modeHost,
+        view,
+        opts,
+      );
+      if (honour) {
+        const label = String(args.engine).trim();
+        if (decision.kind === 'source') {
+          const refusal = clawoRefusal(opts, view.readOnly);
+          if (refusal) {
+            throw new Error(
+              `${label} has no native ${opts.verb}, and ${refusal}; give route '${decision.engine}' to run it there`,
+            );
+          }
+          decision = {
+            kind: 'clawo',
+            engine: view.target,
+            template: opts.verb,
+            reason: `${label} has no verified native ${opts.verb}: clawo's version runs on ${label}`,
+          };
+        }
+        if (decision.kind === 'clawo' && !opts.engines?.length) opts = { ...opts, engines: [label] };
+      }
       if (opts.verb === 'goal' || decision.kind === 'clawo') {
         return this._delegateRun(parent, managed, view, args.task, opts, decision, given, wait);
       }
@@ -3441,12 +3474,10 @@ export class SessionManager {
       ...(engineTarget.a2aAgent ? { a2aAgent: engineTarget.a2aAgent } : {}),
       cwd: managed.cwd,
       ...(cfg.addDir?.length ? { addDir: cfg.addDir } : {}),
-      ...(!readOnly && cfg.sandboxMode ? { sandboxMode: cfg.sandboxMode } : {}),
-      // A permission mode is an engine's own word; it carries to a child on the same engine.
-      ...(cfg.permissionMode && engineTarget.engine === this._engineOf(managed)
-        ? { permissionMode: cfg.permissionMode }
-        : {}),
-      ...(readOnly ? readOnlyOn(engineTarget.engine) : {}),
+      // No further than the session: its own limits on its engine, the same reach in another's words.
+      ...(readOnly
+        ? readOnlyOn(engineTarget.engine)
+        : childLimits(sessionLimits(cfg, this._engineOf(managed)), engineTarget.engine)),
       ...(cfg.fallbackEngines?.length ? { fallbackEngines: cfg.fallbackEngines } : {}),
       // Claude Code's workflows are a setting of the session that runs them.
       ...(mode?.decision.setting === 'ultracode' ? { ultracode: true } : {}),
@@ -3486,9 +3517,9 @@ export class SessionManager {
 
   /**
    * The mode a delegate call asks for, held to the session: a verb `delegation.modes` lets it run,
-   * engines `delegation.engines` lets it use, the caller's contract (`delegation.contract`) and
-   * never one the agent wrote, and a workflow the agent wrote held to the session as such a
-   * workflow is (`normalizeAgentSpec`).
+   * engines `delegation.engines` lets it use, the caller's contract (`delegation.contract`) over
+   * one the agent wrote, which counts only as self-assessed, and what the agent wrote (a
+   * workflow, a contract) held to the session as a workflow it writes is (`normalizeAgentSpec`).
    */
   private _delegateModeOptions(
     parent: string,
@@ -3519,29 +3550,44 @@ export class SessionManager {
         );
       }
     }
+    const cfg = managed.config;
+    const engine = this._engineOf(managed);
+    const readOnly = readsOnly(cfg);
+    const sandboxMode =
+      cfg.sandboxMode ?? (engine === 'codex' || engine === 'codex-app' ? 'workspace-write' : undefined);
+    const left = this._modeHost.session(parent).budgetLeftUsd;
+    // What the agent writes is held to the session as a workflow it writes is.
+    const held: AgentSpecParent = {
+      cwd: managed.cwd,
+      readOnly,
+      ...(cfg.permissionMode ? { permissionMode: cfg.permissionMode } : {}),
+      ...(sandboxMode ? { sandboxMode } : {}),
+      ...(spec.engines ? { engines: spec.engines } : {}),
+      ...(left !== undefined ? { maxBudgetUsd: left } : {}),
+      runsCommands:
+        !readOnly &&
+        !sandboxMode &&
+        (cfg.permissionMode === 'bypassPermissions' || cfg.dangerouslySkipPermissions === true),
+    };
     const opts: ModeOptions = { ...parsed };
     delete opts.contract;
-    if (spec.contract) opts.contract = spec.contract;
+    delete opts.contractBy;
+    // The caller's contract decides. With none, one the agent wrote is held as the contract of a
+    // workflow it wrote is (checks that run on the host only for a session that runs commands
+    // unsandboxed) and counts only as self-assessed.
+    if (spec.contract) {
+      opts.contract = spec.contract;
+    } else if (parsed.contract !== undefined) {
+      opts.contract = normalizeAgentSpec({ name: 'contract', nodes: [], contract: parsed.contract }, held).contract;
+      opts.contractBy = 'agent';
+    }
     if (minutes !== undefined) opts.timeoutMinutes = minutes;
     if (opts.workflow && typeof opts.workflow === 'object') {
-      const cfg = managed.config;
-      const engine = this._engineOf(managed);
-      const readOnly = readsOnly(cfg);
-      const sandboxMode =
-        cfg.sandboxMode ?? (engine === 'codex' || engine === 'codex-app' ? 'workspace-write' : undefined);
-      const left = this._modeHost.session(parent).budgetLeftUsd;
-      opts.workflow = normalizeAgentSpec(opts.workflow, {
-        cwd: managed.cwd,
-        readOnly,
-        ...(cfg.permissionMode ? { permissionMode: cfg.permissionMode } : {}),
-        ...(sandboxMode ? { sandboxMode } : {}),
-        ...(spec.engines ? { engines: spec.engines } : {}),
-        ...(left !== undefined ? { maxBudgetUsd: left } : {}),
-        runsCommands:
-          !readOnly &&
-          !sandboxMode &&
-          (cfg.permissionMode === 'bypassPermissions' || cfg.dangerouslySkipPermissions === true),
-      }) as unknown as Record<string, unknown>;
+      const wf = opts.workflow;
+      // An agent's own contract rides in its workflow, where the run counts its pass as self-assessed.
+      const withContract =
+        opts.contractBy === 'agent' && wf.contract === undefined ? { ...wf, contract: opts.contract } : wf;
+      opts.workflow = normalizeAgentSpec(withContract, held) as unknown as Record<string, unknown>;
     }
     return opts;
   }
@@ -4225,8 +4271,10 @@ export class SessionManager {
               : engine === 'a2a'
                 ? cfg.a2aAgent
                 : undefined;
-        // What is left under each cap over the session, the least of them.
-        const left = this._cappedChain(name, managed).map((c) => c.cap - this._treeSpentUsd(c.name, c.managed));
+        // What is left under each cap over the session, the least of them (`maxBudgetUsd: 0` caps nothing).
+        const left = this._cappedChain(name, managed)
+          .filter((c) => hasBudgetCap(c.cap))
+          .map((c) => c.cap - this._treeSpentUsd(c.name, c.managed));
         // A swarm's worker hands its mode only to the engines the swarm's workers may run on, an executor
         // only to its own and `executor.engines` when the spec lists them, and a run's member (a fan-out
         // agent, a seat, a node) only to those the session that started the run may delegate to.
@@ -4257,6 +4305,7 @@ export class SessionManager {
               ? { allowedEngines: heldTo }
               : {}),
           ...(left.length ? { budgetLeftUsd: Math.max(0, Math.min(...left)) } : {}),
+          limits: sessionLimits(cfg, engine),
         };
       },
       defaults: (): ModeDefaults => modeDefaults(),
@@ -4300,7 +4349,11 @@ export class SessionManager {
         } while (this.sessions.has(child) || this._pendingSessions.has(child));
         return child;
       },
-      startRun: (spec, opts) => this.workflowStart(spec, opts),
+      startRun: (spec, opts) => {
+        // Refused before anything starts, as a send is: the run's spend counts against the session's caps.
+        this._checkBudgets(opts.parentSession, this._getSession(opts.parentSession));
+        return this.workflowStart(spec, opts);
+      },
       waitRun: (runId) => this.kernel.wait(runId),
       runRecord: (runId) => this.kernel.get(runId),
       cancelRun: (runId) => {
@@ -4335,7 +4388,37 @@ export class SessionManager {
           if (managed.modeInterrupt === cancel) managed.modeInterrupt = undefined;
         };
       },
+      stopBackground: async (name) => {
+        const managed = this.sessions.get(name);
+        return managed ? this._stopModeBackground(name, managed) : 0;
+      },
     };
+  }
+
+  /**
+   * Stop the background work the session's turns left running past a mode's end (its time, an
+   * interrupt), keeping the session: its engine is started again in place on the same
+   * conversation, which ends the work with the old process. A session that cannot be resumed has
+   * its engine process stopped, as at a spend cap. How many pieces were pending; 0 for none.
+   */
+  private async _stopModeBackground(name: string, managed: ManagedSession): Promise<number> {
+    const pending = managed.session.pendingBackground?.() ?? 0;
+    if (pending === 0) return 0;
+    const resumeId = this._managedResumeId(managed);
+    if (!resumeId) return this._stopBackgroundWork(name, managed);
+    this.logger.warn(
+      `[SessionManager] ${name}: ${pending} piece(s) of background work ran past the mode; its engine is restarted on the same conversation`,
+    );
+    const config = { ...managed.config, name, resumeSessionId: resumeId };
+    try {
+      await this._withSendChain(name, managed, () => this._restartEngine(name, managed, config, config));
+    } catch (err) {
+      this.logger.warn(
+        `[SessionManager] ${name}: the restart failed (${(err as Error).message}); its engine is stopped`,
+      );
+      if (this.sessions.get(name) === managed) this._stopBackgroundWork(name, managed);
+    }
+    return pending;
   }
 
   /**
@@ -4367,9 +4450,10 @@ export class SessionManager {
 
   /**
    * A mode's child on the engine that runs it natively: in the session's directory, held to
-   * reading when the session is, on its `fallbackEngines`, working for it as a delegated agent
-   * does (its spend in the session's tree and under its caps; stopped with it), waiting for the
-   * background work its turns leave running, and not kept in the registry.
+   * reading when the session is and otherwise to how far the session may go (`childLimits`), on
+   * its `fallbackEngines`, working for it as a delegated agent does (its spend in the session's
+   * tree and under its caps; stopped with it), waiting for the background work its turns leave
+   * running, and not kept in the registry.
    */
   private async _startModeChild(
     parent: string,
@@ -4390,12 +4474,9 @@ export class SessionManager {
       ...(target.a2aAgent ? { a2aAgent: target.a2aAgent } : {}),
       cwd: managed.cwd,
       ...(cfg.addDir?.length ? { addDir: cfg.addDir } : {}),
-      ...(!readOnly && cfg.sandboxMode ? { sandboxMode: cfg.sandboxMode } : {}),
-      // A permission mode is an engine's own word; it carries to a child on the same engine.
-      ...(cfg.permissionMode && target.engine === this._engineOf(managed)
-        ? { permissionMode: cfg.permissionMode }
-        : {}),
-      ...(readOnly ? readOnlyOn(target.engine) : {}),
+      ...(readOnly
+        ? readOnlyOn(target.engine)
+        : childLimits(sessionLimits(cfg, this._engineOf(managed)), target.engine)),
       ...(cfg.fallbackEngines?.length ? { fallbackEngines: cfg.fallbackEngines } : {}),
       ...(ultracode ? { ultracode: true } : {}),
       ...(cfg.ownerRunId ? { ownerRunId: cfg.ownerRunId } : {}),
@@ -5858,7 +5939,9 @@ export class SessionManager {
     const readOnly = readsOnly(cfg);
     const sandboxMode =
       cfg.sandboxMode ?? (engine === 'codex' || engine === 'codex-app' ? ('workspace-write' as const) : undefined);
-    const left = this._cappedChain(name, managed).map((c) => c.cap - this._treeSpentUsd(c.name, c.managed));
+    const left = this._cappedChain(name, managed)
+      .filter((c) => hasBudgetCap(c.cap))
+      .map((c) => c.cap - this._treeSpentUsd(c.name, c.managed));
     return {
       cwd: managed.cwd,
       readOnly,
@@ -8827,19 +8910,30 @@ export class SessionManager {
       const swarm = this.swarmStatus(name);
       if (swarm) info.swarm = swarm;
     }
-    const delegates = this._delegatesOf(name).map((child) =>
-      this._delegateInfo(name, { kind: 'session', agent: this._agentName(name, child), session: child }),
-    );
-    if (delegates.length) {
-      info.delegates = delegates.map((d) => ({
+    const delegates: NonNullable<SessionInfo['delegates']> = this._delegatesOf(name).map((child) => {
+      const d = this._delegateInfo(name, { kind: 'session', agent: this._agentName(name, child), session: child });
+      return {
         agent: d.agent,
         session: d.session!,
         engine: d.engine!,
         ...(d.model ? { model: d.model } : {}),
         running: d.status === 'running',
         costUsd: d.costUsd,
-      }));
+      };
+    });
+    // The modes it delegated as runs, as `delegate_list` lists them.
+    for (const [agent, run] of managed.delegateRuns ?? []) {
+      const task = run.task;
+      delegates.push({
+        agent,
+        ...(run.runId ? { runId: run.runId } : {}),
+        mode: run.verb,
+        status: task.done ? task.done.status : 'running',
+        running: !task.done,
+        costUsd: this._delegateSpentUsd(name, { kind: 'run', agent, run }),
+      });
     }
+    if (delegates.length) info.delegates = delegates;
     if (managed.failover?.records.length) info.failovers = managed.failover.records.map((r) => ({ ...r }));
     return info;
   }

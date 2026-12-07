@@ -14,18 +14,31 @@
  *     verified, which the session may delegate to, and whose quota is not used
  *     up: a child on that engine. A read-only session takes it only where the
  *     entry runs read-only, since the child is held to reading as it is.
- *  5. Otherwise clawo's route.
+ *  5. Otherwise clawo's route, where clawo has a version of the mode.
  *
  * `goal` keeps its own meaning: clawo's goal loop unless `route: 'native'`,
  * which is the engine's own loop (`nativeGoal`). A writing mode asked to land on
- * a branch of its own (`worktree`) takes clawo's route, the one that can.
+ * a branch of its own (`worktree`) takes clawo's route, the one that can; a mode
+ * that only reads, or one in a session that only reads, has nothing to land and
+ * ignores it. A declarative WorkflowSpec given as `workflow` runs on clawo's
+ * route, the one that takes it. A mode clawo has no version of (`clawoRefusal`)
+ * is refused when no other route takes it, rather than sent to clawo's route,
+ * which cannot run it.
  *
  * Nothing here runs anything; `mode-runner.ts` takes the decision.
  */
 
 import { delegateTarget, engineAllowed } from './delegation.js';
 import type { FallbackTarget } from './failover.js';
-import type { ModeOptions, ModeRouteDecision, ModeVerb, NativeModeEntry, NativeModes } from './modes.js';
+import { MODE_TEMPLATES } from './kernel/templates/modes.js';
+import {
+  modeLandsOnBranch,
+  type ModeOptions,
+  type ModeRouteDecision,
+  type ModeVerb,
+  type NativeModeEntry,
+  type NativeModes,
+} from './modes.js';
 import { CLAUDE_NATIVE_MODES } from './persistent-session.js';
 import { CODEX_NATIVE_MODES } from './persistent-codex-session.js';
 import { CODEX_APP_NATIVE_MODES } from './persistent-codex-app-session.js';
@@ -106,6 +119,36 @@ function clawo(verb: ModeVerb, engine: string, reason: string): ModeRouteDecisio
   return { kind: 'clawo', engine, template: verb, reason };
 }
 
+/** A declarative WorkflowSpec given as `workflow`: clawo's route runs it. */
+function declarativeWorkflow(opts: ModeOptions): boolean {
+  return opts.verb === 'workflow' && !!opts.workflow && typeof opts.workflow === 'object';
+}
+
+/**
+ * Why clawo's route cannot run `opts` in a session that only reads when `readOnly`, or undefined
+ * when it can: it runs a template of its own (`MODE_TEMPLATES`), a goal, a swarm (whose workers
+ * write, so not for a session that only reads), and a declarative WorkflowSpec given as `workflow`.
+ */
+export function clawoRefusal(opts: ModeOptions, readOnly: boolean): string | undefined {
+  const verb = opts.verb;
+  if (verb === 'goal' || MODE_TEMPLATES[verb]) return undefined;
+  if (verb === 'swarm') return readOnly ? "a swarm's workers write, and the session only reads" : undefined;
+  if (verb === 'workflow') {
+    if (declarativeWorkflow(opts)) return undefined;
+    return typeof opts.workflow === 'string' && opts.workflow.trim()
+      ? `the saved workflow '${opts.workflow.trim()}' runs natively; clawo's route takes a declarative WorkflowSpec as workflow`
+      : "clawo's route runs a workflow only as a declarative WorkflowSpec given as workflow";
+  }
+  return `there is no clawo route for ${verb}`;
+}
+
+/** clawo's route for `opts`; throws when clawo has none for it. */
+function clawoOrRefuse(opts: ModeOptions, ctx: ModeRouteContext, reason: string): ModeRouteDecision {
+  const refusal = clawoRefusal(opts, ctx.readOnly);
+  if (refusal) throw new Error(refusal);
+  return clawo(opts.verb, ctx.engine, reason);
+}
+
 /**
  * The route `opts` takes in a session described by `ctx`. Throws on a route
  * that cannot be taken: `native` with no native entry, a source that has none
@@ -121,9 +164,10 @@ export function resolveModeRoute(opts: ModeOptions, ctx: ModeRouteContext): Mode
 
 function autoRoute(opts: ModeOptions, ctx: ModeRouteContext): ModeRouteDecision {
   const verb = opts.verb;
-  if (opts.engines?.length) return clawo(verb, ctx.engine, `engines given (${opts.engines.join(', ')})`);
-  if (opts.worktree) {
-    return clawo(verb, ctx.engine, "worktree: only clawo's route lands on a branch of its own");
+  if (opts.engines?.length) return clawoOrRefuse(opts, ctx, `engines given (${opts.engines.join(', ')})`);
+  if (declarativeWorkflow(opts)) return clawo(verb, ctx.engine, "a declarative WorkflowSpec runs on clawo's route");
+  if (opts.worktree && modeLandsOnBranch(verb, ctx.readOnly)) {
+    return clawoOrRefuse(opts, ctx, "worktree: only clawo's route lands on a branch of its own");
   }
   // A goal is clawo's loop unless the caller or the defaults file asks for the engine's own.
   if (verb !== 'goal') {
@@ -159,14 +203,21 @@ function autoRoute(opts: ModeOptions, ctx: ModeRouteContext): ModeRouteDecision 
       };
     }
   }
-  return clawo(verb, ctx.engine, `no verified native ${verb} on ${ctx.engine}${source ? ` or ${source}` : ''}`);
+  const reason = `no verified native ${verb} on ${ctx.engine}${source && source !== ctx.engine ? ` or ${source}` : ''}`;
+  const refusal = clawoRefusal(opts, ctx.readOnly);
+  if (refusal) throw new Error(`${verb} has no route here: ${reason}, and ${refusal}`);
+  return clawo(verb, ctx.engine, reason);
 }
 
 function explicitRoute(opts: ModeOptions, ctx: ModeRouteContext, route: string, said: string): ModeRouteDecision {
   const verb = opts.verb;
-  if (route === 'clawo') return clawo(verb, ctx.engine, said);
+  if (route === 'clawo') return clawoOrRefuse(opts, ctx, said);
+  // An engine's own workflows are saved by name: a spec given would be dropped on its way there.
+  if (declarativeWorkflow(opts)) {
+    throw new Error(`a declarative WorkflowSpec runs on clawo's route, not on route '${route}'`);
+  }
   const onBranch = (kind: string): void => {
-    if (opts.worktree) {
+    if (opts.worktree && modeLandsOnBranch(verb, ctx.readOnly)) {
       throw new Error(`${verb} with worktree runs on clawo's route: a ${kind} route works in the session's directory`);
     }
   };

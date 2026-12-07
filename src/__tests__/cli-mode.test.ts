@@ -4,8 +4,8 @@
  * agents and cost on stderr, the session stopped after, and the exit status.
  */
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { spawn } from 'node:child_process';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { spawn, type ChildProcess } from 'node:child_process';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -20,18 +20,30 @@ let url = '';
 let requests: Array<{ path: string; body: Record<string, unknown> }> = [];
 /** What the stub answers a send with. */
 let answer: Record<string, unknown> = {};
+/** The stub never answers a send: the mode runs on. */
+let sendHangs = false;
+/** Sends the stub has not answered, closed after each test. */
+const hanging: http.ServerResponse[] = [];
+
+function start(args: string[]): {
+  child: ChildProcess;
+  done: Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>;
+} {
+  const child = spawn(TSX, [CLI, ...args], {
+    env: { ...process.env, CLAWO_API_URL: url, CLAWO_AUTH_TOKEN: 'test-token', NODE_NO_WARNINGS: '1' },
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout!.on('data', (d) => (stdout += d));
+  child.stderr!.on('data', (d) => (stderr += d));
+  const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>(
+    (resolve) => child.on('close', (code, signal) => resolve({ code, signal, stdout, stderr })),
+  );
+  return { child, done };
+}
 
 function run(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    const child = spawn(TSX, [CLI, ...args], {
-      env: { ...process.env, CLAWO_API_URL: url, CLAWO_AUTH_TOKEN: 'test-token', NODE_NO_WARNINGS: '1' },
-    });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (d) => (stdout += d));
-    child.stderr.on('data', (d) => (stderr += d));
-    child.on('close', (code) => resolve({ code, stdout, stderr }));
-  });
+  return start(args).done;
 }
 
 beforeAll(async () => {
@@ -41,6 +53,10 @@ beforeAll(async () => {
     req.on('end', () => {
       const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
       requests.push({ path: req.url ?? '', body });
+      if (req.url === '/session/send' && sendHangs) {
+        hanging.push(res);
+        return;
+      }
       res.writeHead(200, { 'content-type': 'application/json' });
       if (req.url === '/session/send') res.end(JSON.stringify(answer));
       else res.end(JSON.stringify({ ok: true, engine: body.engine ?? 'claude' }));
@@ -51,6 +67,11 @@ beforeAll(async () => {
 });
 
 afterAll(() => server.close());
+
+afterEach(() => {
+  sendHangs = false;
+  for (const res of hanging.splice(0)) res.destroy();
+});
 
 beforeEach(() => {
   requests = [];
@@ -128,6 +149,54 @@ describe('clawo mode', () => {
     const r = await run(['mode', 'dance', 'x']);
     expect(r.code).toBe(1);
     expect(r.stderr).toMatch(/unknown mode 'dance'/);
+    expect(requests).toEqual([]);
+  }, 30_000);
+
+  it('stops the session, and what the mode started, when it is interrupted with Ctrl-C', async () => {
+    sendHangs = true;
+    const { child, done } = start(['mode', 'teamwork', 'build it']);
+    const until = Date.now() + 20_000;
+    while (!requests.some((q) => q.path === '/session/send') && Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(requests.map((q) => q.path)).toEqual(['/session/start', '/session/send']);
+    child.kill('SIGINT');
+    const r = await done;
+    expect(requests.map((q) => q.path)).toEqual(['/session/start', '/session/send', '/session/stop']);
+    expect(requests[2].body).toEqual({ name: requests[0].body.name });
+    expect(r.stderr).toMatch(/SIGINT: stopping session mode-teamwork-\S+ and what the mode started/);
+    expect(r.code === 130 || r.signal === 'SIGINT').toBe(true);
+  }, 30_000);
+});
+
+describe('clawo fanout and clawo solve', () => {
+  const agentsOf = (spec: unknown): Array<Record<string, unknown>> =>
+    ((spec as { nodes: Array<{ kind: string; agents?: Array<Record<string, unknown>> }> }).nodes.find(
+      (n) => n.kind === 'fanout',
+    )?.agents ?? []) as Array<Record<string, unknown>>;
+
+  it("take a mode or a command per agent in the agent list, as fanout_start's agents do", async () => {
+    const r = await run(['fanout', 'review the change', '-e', 'codex+review,agy:gemini-3.8-flash+/teamwork,claude']);
+    expect(r.code).toBe(0);
+    const spec = requests.find((q) => q.path === '/workflow/new')!.body.spec;
+    expect(agentsOf(spec)).toEqual([
+      expect.objectContaining({ name: 'codex', engine: 'codex', mode: 'review' }),
+      expect.objectContaining({ name: 'agy', engine: 'agy', model: 'gemini-3.8-flash', command: '/teamwork' }),
+      expect.not.objectContaining({ mode: expect.anything() }),
+    ]);
+    requests = [];
+    await run(['solve', 'fix it', '--codex', '--scouts', 'agy+boost@native', '--reviewers', 'codex+review']);
+    const solve = requests.find((q) => q.path === '/workflow/new')!.body.spec as {
+      nodes: Array<Record<string, unknown>>;
+    };
+    const fanouts = solve.nodes.filter((n) => n.kind === 'fanout') as Array<{ agents: Array<Record<string, unknown>> }>;
+    expect(fanouts.map((f) => f.agents.map((a) => a.mode))).toEqual([['boost@native'], ['review']]);
+  }, 30_000);
+
+  it('refuses a mode it cannot read before anything starts', async () => {
+    const r = await run(['fanout', 'x', '-e', 'codex+dance']);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(/'codex\+dance': unknown mode 'dance'/);
     expect(requests).toEqual([]);
   }, 30_000);
 });

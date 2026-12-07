@@ -15,6 +15,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type {
+  CommandOutcome,
   CostBreakdown,
   EffortLevel,
   EngineCommand,
@@ -27,6 +28,7 @@ import type {
 import { SESSION_EVENT } from '../constants.js';
 import type { NativeModes } from '../modes.js';
 import { AGY_NATIVE_MODES } from '../persistent-agy-session.js';
+import { CODEX_NATIVE_MODES } from '../persistent-codex-session.js';
 import { tableCommandTiming } from '../command-timeouts.js';
 import { claudeCommandList } from '../claude-commands.js';
 
@@ -58,6 +60,10 @@ interface Spec {
   members?: { conversations: number; tokensIn: number; tokensOut: number; costUsd: number };
   /** Each send waits until `release()`. */
   hold?: boolean;
+  /** Commands are calls of their own (Codex): each costs this much, as the engine counts it. */
+  rpc?: { costUsd: number };
+  /** Background work its turns left running, not reported back. */
+  background?: number;
 }
 
 class FakeSession extends EventEmitter implements ISession {
@@ -69,8 +75,10 @@ class FakeSession extends EventEmitter implements ISession {
   interrupted = 0;
   sends: Array<{ message: string; timeout?: number }> = [];
   freshReads = 0;
-  readonly commandStyle = 'text' as const;
+  readonly commandStyle: 'text' | 'rpc';
   listCommands?: (opts?: { fresh?: boolean }) => Promise<EngineCommand[]>;
+  runCommand?: (name: string, args?: string) => Promise<CommandOutcome>;
+  pendingBackground?: () => number;
   readonly nativeModes?: NativeModes;
   private waiting: Array<() => void> = [];
 
@@ -81,6 +89,18 @@ class FakeSession extends EventEmitter implements ISession {
   ) {
     super();
     this.nativeModes = spec.nativeModes;
+    this.commandStyle = spec.rpc ? 'rpc' : 'text';
+    const rpc = spec.rpc;
+    if (rpc) {
+      this.runCommand = async (name, args) => {
+        this.sends.push({ message: `${name} ${args ?? ''}`.trim() });
+        this.turns++;
+        this.cost += rpc.costUsd;
+        return { name, ok: true, text: `${name}: two findings`, startedTurn: true };
+      };
+    }
+    const background = spec.background;
+    if (background !== undefined) this.pendingBackground = () => (this.stopped ? 0 : background);
     if (spec.commands) {
       this.listCommands = async (opts) => {
         if (opts?.fresh) this.freshReads++;
@@ -281,6 +301,47 @@ describe('a send with a mode, on its native route', () => {
       /jsonSchema decides how its messages run/,
     );
     expect(fake('j').sends).toEqual([]);
+  });
+
+  it("reports what a Codex review, a call of the engine's own, spent: the session's counters as it ran", async () => {
+    await start('cx', 'codex', {}, { rpc: { costUsd: 0.4 }, nativeModes: CODEX_NATIVE_MODES });
+    const out = await mgr.sendMessage('cx', 'the auth change', { mode: 'review' });
+    expect(fake('cx').sends).toEqual([{ message: 'review the auth change' }]);
+    expect(out.mode).toMatchObject({ route: { kind: 'native', rpc: 'review' }, costUsd: 0.4 });
+    expect(out.mode!.members[0]).toMatchObject({ name: 'cx', costUsd: 0.4, tokensIn: 10, tokensOut: 2 });
+    expect(out.usage).toEqual({ tokensIn: 10, tokensOut: 2, costUsd: 0.4 });
+  });
+});
+
+describe('background work a native mode left running past its end', () => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const internals = () => mgr as any;
+
+  it('is stopped by starting the engine again on the same conversation, which keeps the session', async () => {
+    await start('c', 'claude', {}, { background: 2 });
+    const first = fake('c');
+    const stopped = await internals()._stopModeBackground('c', internals().sessions.get('c'));
+    expect(stopped).toBe(2);
+    expect(first.stopped).toBe(true);
+    expect(fake('c')).not.toBe(first);
+    expect(fake('c').config.resumeSessionId).toBe('fake-1');
+    expect(mgr.hasSession('c')).toBe(true);
+  });
+
+  it('is stopped with the engine process when the conversation cannot be resumed', async () => {
+    await start('d', 'claude', {}, { background: 1 });
+    const only = fake('d');
+    only.sessionId = undefined;
+    internals().sessions.get('d').claudeSessionId = undefined;
+    expect(await internals()._stopModeBackground('d', internals().sessions.get('d'))).toBe(1);
+    expect(only.stopped).toBe(true);
+    expect(fake('d')).toBe(only);
+  });
+
+  it('is left alone when there is none', async () => {
+    await start('e', 'claude');
+    expect(await internals()._stopModeBackground('e', internals().sessions.get('e'))).toBe(0);
+    expect(fake('e').stopped).toBe(false);
   });
 });
 

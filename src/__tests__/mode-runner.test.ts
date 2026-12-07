@@ -35,7 +35,7 @@ vi.mock('../kernel/templates/modes.js', async (importOriginal) => {
   };
 });
 
-const { runMode, MODE_TEXT_CHARS } = await import('../mode-runner.js');
+const { runMode, MODE_TEXT_CHARS, childLimits, sessionLimits } = await import('../mode-runner.js');
 type Host = import('../mode-runner.js').ModeHost;
 type View = import('../mode-runner.js').ModeSessionView;
 import { AGY_NATIVE_MODES } from '../persistent-agy-session.js';
@@ -70,6 +70,10 @@ class FakeHost implements Host {
   interrupt?: () => Promise<void>;
   released = 0;
   started: WorkflowSpec[] = [];
+  /** The pieces of background work `stopBackground` finds running. */
+  background = 0;
+  /** Runs before a start returns: what happens while a child or a run starts. */
+  whileStarting?: () => Promise<void>;
 
   private note(op: string, ...args: unknown[]): void {
     this.calls.push({ op, args });
@@ -99,6 +103,7 @@ class FakeHost implements Host {
   }
   async startChild(parent: string, spec: unknown) {
     this.note('startChild', parent, spec);
+    await this.whileStarting?.();
   }
   async sendChild(name: string, message: string, options: SendOptions) {
     this.note('sendChild', name, message, options);
@@ -120,6 +125,7 @@ class FakeHost implements Host {
   async startRun(spec: WorkflowSpec, opts: { cwd: string; parentSession: string }): Promise<RunRecord> {
     this.note('startRun', spec, opts);
     this.started.push(spec);
+    await this.whileStarting?.();
     return { runId: 'run-1', state: 'running', nodes: {} } as unknown as RunRecord;
   }
   /** A run that does not end by itself: what waits for it, until a cancel ends it. */
@@ -163,6 +169,12 @@ class FakeHost implements Host {
     return () => {
       this.interrupt = undefined;
     };
+  }
+  async stopBackground(name: string) {
+    this.note('stopBackground', name);
+    const n = this.background;
+    this.background = 0;
+    return n;
   }
 }
 
@@ -305,7 +317,8 @@ describe('the source route', () => {
   it('runs the mode in a child on the engine that has it, holds the session, and stops the child', async () => {
     view('cx', 'codex');
     const out = await runMode(host, 'cx', 'speed up the parser', {}, 'boost');
-    expect(host.ops()).toEqual(['readQuota', 'hold', 'startChild', 'onInterrupt', 'sendChild', 'stopChild']);
+    // The interrupt is wired before the child starts, so one that comes while it starts reaches it.
+    expect(host.ops()).toEqual(['readQuota', 'hold', 'onInterrupt', 'startChild', 'sendChild', 'stopChild']);
     expect(host.call('readQuota')).toEqual(['agy']);
     expect(host.call('startChild')).toEqual(['cx', { name: 'cx-boost-1', target: { engine: 'agy' } }]);
     const [child, message, options] = host.call('sendChild') as [string, string, SendOptions];
@@ -570,5 +583,408 @@ describe('a goal', () => {
     expect(goalNode(host.started[0])).toMatchObject({ engine: 'grok', nativeGoal: true });
     view('cx', 'codex');
     await expect(runMode(host, 'cx', 'x', {}, 'goal@native')).rejects.toThrow(/codex has no native goal/);
+  });
+
+  it("answers with the goal agent's last message, not the node's status line", async () => {
+    view('g', 'grok');
+    host.outputs = { goal: 'goal complete: 1200 tokens, 40s' };
+    host.run = {
+      state: 'completed',
+      outcome: 'unverified',
+      costUsd: 0,
+      nodes: { goal: { data: { lastMessage: 'The leak is in the cache: entries are never evicted.' } } } as never,
+    };
+    const out = await runMode(host, 'g', 'find the leak', {}, 'goal');
+    expect(out.output).toBe('The leak is in the cache: entries are never evicted.');
+    // With no message, the node's own output.
+    host.run = { state: 'completed', outcome: 'unverified', costUsd: 0 };
+    expect((await runMode(host, 'g', 'x', {}, 'goal')).output).toBe('goal complete: 1200 tokens, 40s');
+  });
+});
+
+// ─── review findings ────────────────────────────────────────────────────────
+
+describe("the session's limits", () => {
+  const limitsOf = (engine: string, config: Partial<SessionConfig>) =>
+    sessionLimits(config as SessionConfig, engine as View['engine']);
+
+  it("are the session's permission mode, its sandbox with the engine's default, and its tool limits", () => {
+    expect(limitsOf('codex', { permissionMode: 'acceptEdits' })).toEqual({
+      engine: 'codex',
+      permissionMode: 'acceptEdits',
+      sandboxMode: 'workspace-write',
+    });
+    expect(limitsOf('claude', { permissionMode: 'acceptEdits', dangerouslySkipPermissions: true })).toMatchObject({
+      permissionMode: 'bypassPermissions',
+    });
+    // Codex with no sandbox runs every command, whatever the permission mode says.
+    expect(limitsOf('codex', { permissionMode: 'acceptEdits', sandboxMode: 'danger-full-access' })).toMatchObject({
+      permissionMode: 'bypassPermissions',
+      sandboxMode: 'danger-full-access',
+    });
+    expect(limitsOf('claude', { permissionMode: 'default', disallowedTools: ['Bash'] })).toMatchObject({
+      disallowedTools: ['Bash'],
+    });
+  });
+
+  it('hold an agent on another engine as far, never further: bypass only for a session that bypasses', () => {
+    const acceptEdits = limitsOf('claude', { permissionMode: 'acceptEdits' });
+    expect(childLimits(acceptEdits, 'agy')).toEqual({ permissionMode: 'acceptEdits' });
+    expect(childLimits(acceptEdits, 'codex')).toEqual({
+      permissionMode: 'acceptEdits',
+      sandboxMode: 'workspace-write',
+    });
+    expect(childLimits(acceptEdits, 'grok')).toMatchObject({ sandboxMode: 'workspace-write' });
+    expect(childLimits(acceptEdits, 'cursor')).toMatchObject({ sandboxMode: 'workspace-write' });
+    // A stricter mode of the session's own engine stays as it is there.
+    expect(childLimits(limitsOf('claude', { permissionMode: 'default' }), 'claude')).toEqual({
+      permissionMode: 'default',
+    });
+    // A Codex session in its sandbox does not bypass on Claude Code.
+    expect(childLimits(limitsOf('codex', { permissionMode: 'bypassPermissions' }), 'claude')).toEqual({
+      permissionMode: 'acceptEdits',
+    });
+    const bypass = limitsOf('claude', { permissionMode: 'bypassPermissions' });
+    expect(childLimits(bypass, 'agy')).toEqual({ permissionMode: 'bypassPermissions' });
+    // Tool limits go to an engine that reads them; one that cannot does not bypass.
+    const noBash = limitsOf('claude', { permissionMode: 'bypassPermissions', disallowedTools: ['Bash'] });
+    expect(childLimits(noBash, 'grok')).toEqual({ permissionMode: 'bypassPermissions', disallowedTools: ['Bash'] });
+    expect(childLimits(noBash, 'agy')).toEqual({ permissionMode: 'acceptEdits' });
+    expect(childLimits(noBash, 'claude')).toEqual({ permissionMode: 'bypassPermissions', disallowedTools: ['Bash'] });
+  });
+
+  it("reach clawo's templates and a goal's agent, so no agent of the run goes further", async () => {
+    let seen: ModeTemplateInput | undefined;
+    const { MODE_TEMPLATES } = await import('../kernel/templates/modes.js');
+    const real = MODE_TEMPLATES['best-of-n']!;
+    (MODE_TEMPLATES as Record<string, unknown>)['best-of-n'] = (input: ModeTemplateInput) => {
+      seen = input;
+      return real(input);
+    };
+    const limits = limitsOf('codex', { permissionMode: 'acceptEdits', disallowedTools: ['shell'] });
+    view('cx', 'codex', { limits });
+    await runMode(host, 'cx', 'task', {}, { verb: 'best-of-n', route: 'clawo' });
+    expect(seen).toMatchObject({
+      permissionMode: 'acceptEdits',
+      sandboxMode: 'workspace-write',
+      disallowedTools: ['shell'],
+    });
+    (MODE_TEMPLATES as Record<string, unknown>)['best-of-n'] = real;
+
+    view('c', 'claude', { limits: limitsOf('claude', { permissionMode: 'acceptEdits', disallowedTools: ['Bash'] }) });
+    await runMode(host, 'c', 'x', {}, { verb: 'goal', engines: ['grok'] });
+    const goal = host.started.at(-1)!.nodes.find((n) => n.kind === 'goal') as unknown as Record<string, unknown>;
+    expect(goal).toMatchObject({ engine: 'grok', sandboxMode: 'workspace-write', disallowedTools: ['Bash'] });
+  });
+});
+
+describe('the spend caps over the session', () => {
+  const spec: WorkflowSpec = { name: 'w', nodes: [{ id: 'only', kind: 'agent', prompt: 'p' } as never] };
+
+  it("hold a caller's spec to what is left, the least of its own cap and that", async () => {
+    view('a', 'claude', { budgetLeftUsd: 1 });
+    await runMode(host, 'a', 'x', {}, { verb: 'workflow', route: 'clawo', workflow: { ...spec, maxBudgetUsd: 100 } });
+    expect(host.started.at(-1)!.maxBudgetUsd).toBe(1);
+    await runMode(host, 'a', 'x', {}, { verb: 'workflow', route: 'clawo', workflow: { ...spec, maxBudgetUsd: 0.5 } });
+    expect(host.started.at(-1)!.maxBudgetUsd).toBe(0.5);
+  });
+
+  it('refuse a run with a budget error when nothing is left, before it starts', async () => {
+    view('a', 'claude', { budgetLeftUsd: 0 });
+    await expect(runMode(host, 'a', 'x', {}, 'review@clawo')).rejects.toThrow(/^Budget exceeded/);
+    expect(host.ops()).not.toContain('startRun');
+  });
+});
+
+describe('a declarative WorkflowSpec under auto', () => {
+  it("runs on clawo's route on any engine, rather than reaching Claude Code without its spec", async () => {
+    view('cx', 'codex');
+    const spec: WorkflowSpec = { name: 'mine', nodes: [{ id: 'only', kind: 'agent', prompt: 'p' } as never] };
+    host.outputs.only = 'mine done';
+    const out = await runMode(host, 'cx', 'x', {}, { verb: 'workflow', workflow: spec as never });
+    expect(host.ops()).not.toContain('startChild');
+    expect(host.started.at(-1)!.name).toBe('mine');
+    expect(out.mode!.route).toMatchObject({ kind: 'clawo' });
+    expect(out.output).toBe('mine done');
+  });
+});
+
+describe("a native route's background work", () => {
+  it('is stopped when the mode ends before it does, and the result says so', async () => {
+    view('c', 'claude', {}, { ultracode: true });
+    host.background = 2;
+    host.reply = {
+      output: 'launched',
+      events: [],
+      usage: { tokensIn: 1, tokensOut: 1, costUsd: 0.1 },
+      error: "background work was still running after 1200s of waiting, at the send's timeout (2 not reported back)",
+    };
+    const out = await runMode(host, 'c', 'migrate', {}, { verb: 'workflow', timeoutMinutes: 20 });
+    expect(host.call('stopBackground')).toEqual(['c']);
+    expect(out.mode).toMatchObject({ status: 'timedOut' });
+    expect(out.error).toMatch(/the background work its turn left running \(2 pieces\) was stopped/);
+  });
+
+  it('is not looked for after a mode whose native entry ends with its turn', async () => {
+    view('a', 'agy');
+    await runMode(host, 'a', 'x', {}, 'boost');
+    expect(host.ops()).not.toContain('stopBackground');
+  });
+});
+
+describe('an interrupt or a stop while a child or a run starts', () => {
+  it('cancels the run once it has started, rather than leaving it to run', async () => {
+    view('a', 'claude');
+    host.runEnds = false;
+    host.whileStarting = async () => {
+      // The session is interrupted (or stopped) while the run starts.
+      await host.interrupt!();
+    };
+    const out = await runMode(host, 'a', 'x', {}, 'review@clawo');
+    expect(host.ops().indexOf('onInterrupt')).toBeLessThan(host.ops().indexOf('startRun'));
+    expect(host.call('cancelRun')).toEqual(['run-1']);
+    expect(out.mode).toMatchObject({ status: 'failed', error: 'review was interrupted (run run-1)' });
+  });
+
+  it('gives the child no task, and stops it', async () => {
+    view('cx', 'codex');
+    // A child that got no task has spent nothing.
+    host.childSpend = { ...host.childSpend, tokensIn: 0, tokensOut: 0, costUsd: 0 };
+    host.whileStarting = async () => {
+      await host.interrupt!();
+    };
+    await expect(runMode(host, 'cx', 'x', {}, 'boost')).rejects.toThrow(/boost was interrupted while its child/);
+    expect(host.ops()).not.toContain('sendChild');
+    expect(host.call('stopChild')).toEqual(['cx-boost-1']);
+    expect(host.released).toBe(1);
+  });
+});
+
+describe("clawo's swarm", () => {
+  it('runs as a swarm node: the coordinator on the first engine, held to the session, workers on its engines', async () => {
+    const limits = sessionLimits({ permissionMode: 'acceptEdits' } as SessionConfig, 'claude');
+    view('c', 'claude', { limits, budgetLeftUsd: 3 }, { model: 'opus' });
+    host.outputs = { swarm: 'the swarm did it' };
+    const out = await runMode(host, 'c', 'port the parser', {}, { verb: 'swarm', n: 4, engines: ['codex', 'agy'] });
+    const spec = host.started.at(-1)!;
+    expect(spec.maxBudgetUsd).toBe(3);
+    const node = spec.nodes[0] as unknown as Record<string, unknown>;
+    expect(node).toMatchObject({
+      kind: 'swarm',
+      task: 'port the parser',
+      coordinator: { engine: 'codex', permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' },
+      swarm: { engines: ['codex', 'agy'], maxWorkers: 4, unattended: true },
+    });
+    expect(out.output).toBe('the swarm did it');
+    // With no engines, the coordinator is the session's own and its workers go where the session may.
+    view('d', 'claude', { limits, allowedEngines: ['claude', 'codex'] }, { model: 'opus' });
+    await runMode(host, 'd', 'x', {}, 'swarm');
+    expect(host.started.at(-1)!.nodes[0]).toMatchObject({
+      coordinator: { engine: 'claude', model: 'opus' },
+      swarm: { engines: ['claude', 'codex'] },
+    });
+  });
+
+  it('is refused for a session that only reads', async () => {
+    view('r', 'claude', { readOnly: true });
+    await expect(runMode(host, 'r', 'x', {}, 'swarm')).rejects.toThrow(/swarm's workers write/);
+  });
+
+  it("puts a custom engine session's agents on the configured default engine", async () => {
+    let seen: ModeTemplateInput | undefined;
+    const { MODE_TEMPLATES } = await import('../kernel/templates/modes.js');
+    const real = MODE_TEMPLATES.review!;
+    (MODE_TEMPLATES as Record<string, unknown>).review = (input: ModeTemplateInput) => {
+      seen = input;
+      return real(input);
+    };
+    const savedConfig = process.env.CLAWO_CONFIG;
+    const file = path.join(ROOT, 'config-default-engine.json');
+    fs.writeFileSync(file, JSON.stringify({ defaults: { engine: 'codex' } }));
+    process.env.CLAWO_CONFIG = file;
+    try {
+      view('u', 'custom:my-cli');
+      await runMode(host, 'u', 'x', {}, 'review');
+      expect(seen?.engines).toEqual(['codex']);
+    } finally {
+      if (savedConfig === undefined) delete process.env.CLAWO_CONFIG;
+      else process.env.CLAWO_CONFIG = savedConfig;
+      (MODE_TEMPLATES as Record<string, unknown>).review = real;
+    }
+  });
+});
+
+describe('a branch of its own (worktree)', () => {
+  it('is not made for a mode that only reads, or in a session that only reads', async () => {
+    view('a', 'claude');
+    await runMode(host, 'a', 'x', {}, { verb: 'review', route: 'clawo', worktree: true });
+    expect(host.started.at(-1)!.isolation).toBeUndefined();
+    view('r', 'claude', { readOnly: true });
+    await runMode(host, 'r', 'x', {}, { verb: 'boost', route: 'clawo', worktree: true });
+    expect(host.started.at(-1)!.isolation).toBeUndefined();
+    await runMode(host, 'a', 'x', {}, { verb: 'boost', worktree: true });
+    expect(host.started.at(-1)!.isolation).toBe('worktree');
+  });
+});
+
+describe('a review level', () => {
+  it('is one of the levels, read without its spaces; anything else is refused before it reaches a command', async () => {
+    view('c', 'claude');
+    await runMode(host, 'c', 'the diff', {}, { verb: 'review', level: ' High ' });
+    expect((host.call('sendOwn')[2] as SendOptions).command).toBe('code-review high');
+    for (const level of ['ultra ', 'ultra --post', 'high --comment', 'everything']) {
+      await expect(runMode(host, 'c', 'x', {}, { verb: 'review', level })).rejects.toThrow(/paid cloud|level must be/);
+    }
+    expect(host.calls.filter((c) => c.op === 'sendOwn')).toHaveLength(1);
+  });
+});
+
+describe("a source engine's quota under auto", () => {
+  const quota = (windows: Array<{ name: string; remainingPercent: number }>): EngineQuota => ({
+    engine: 'agy',
+    windows,
+    source: 'agy /usage',
+    readAt: new Date().toISOString(),
+  });
+
+  it("counts only the windows that hold the child's model: agy's third-party group does not hold Gemini", async () => {
+    view('cx', 'codex');
+    host.quota = quota([
+      { name: 'Claude and GPT models weekly', remainingPercent: 0 },
+      { name: 'Gemini Models weekly', remainingPercent: 40 },
+    ]);
+    expect((await runMode(host, 'cx', 'x', {}, 'boost')).mode!.route).toMatchObject({ kind: 'source', engine: 'agy' });
+    host.quota = quota([
+      { name: 'Claude and GPT models weekly', remainingPercent: 60 },
+      { name: 'Gemini Models weekly', remainingPercent: 0 },
+    ]);
+    expect((await runMode(host, 'cx', 'x', {}, 'boost')).mode!.route).toMatchObject({ kind: 'clawo' });
+    // A window of the whole account holds every model.
+    host.quota = quota([{ name: 'weekly', remainingPercent: 0 }]);
+    expect((await runMode(host, 'cx', 'x', {}, 'boost')).mode!.route).toMatchObject({ kind: 'clawo' });
+  });
+});
+
+describe("clawo's route and the engines the session may hand work to", () => {
+  it('refuses engines outside delegation.engines, whoever asked, and lets the session run on its own', async () => {
+    view('a', 'claude', { allowedEngines: ['codex'] });
+    await expect(runMode(host, 'a', 'x', {}, { verb: 'best-of-n', engines: ['agy'] })).rejects.toThrow(
+      /best-of-n on agy is refused: the session delegates only to codex/,
+    );
+    await expect(runMode(host, 'a', 'x', {}, { verb: 'goal', judge: ['agy'] })).rejects.toThrow(/goal on agy/);
+    expect(host.ops()).not.toContain('startRun');
+    await runMode(host, 'a', 'x', {}, { verb: 'best-of-n', engines: ['codex'] });
+    await runMode(host, 'a', 'x', {}, 'review@clawo');
+    expect(host.ops().filter((o) => o === 'startRun')).toHaveLength(2);
+  });
+});
+
+describe('the verdict', () => {
+  const contract = { checks: [{ id: 't', type: 'command', cmd: 'true' }] } as never;
+
+  it("of a contract the agent wrote is self-assessed, on clawo's route and the native one", async () => {
+    view('a', 'claude');
+    host.run = { state: 'completed', outcome: 'verified', costUsd: 0 };
+    const clawoRoute = await runMode(
+      host,
+      'a',
+      'x',
+      {},
+      { verb: 'review', route: 'clawo', contract, contractBy: 'agent' },
+    );
+    expect(clawoRoute.mode!.verdict).toBe('self-assessed');
+    // Not handed to the run as the caller's: the run's own record says whose it is.
+    expect((host.call('startRun')[1] as Record<string, unknown>).contract).toBeUndefined();
+    view('g', 'agy');
+    const native = await runMode(host, 'g', 'x', {}, { verb: 'boost', contract, contractBy: 'agent' });
+    expect(native.mode!.verdict).toBe('self-assessed');
+    // The caller's own is the run's, and verified.
+    host.calls = [];
+    const caller = await runMode(host, 'a', 'x', {}, { verb: 'review', route: 'clawo', contract });
+    expect(caller.mode!.verdict).toBe('verified');
+    expect((host.call('startRun')[1] as Record<string, unknown>).contract).toBe(contract);
+  });
+
+  it('of checks that passed but cannot stand is unconfirmed, with why', async () => {
+    view('a', 'claude');
+    host.run = {
+      state: 'completed',
+      outcome: 'unverified',
+      outcomeReason: 'the tree changed after the verdict',
+      runContractVerdict: { node: 'verify', evidenceId: 'e1', passed: true },
+      costUsd: 0,
+    };
+    expect((await runMode(host, 'a', 'x', {}, { verb: 'review', route: 'clawo', contract })).mode).toMatchObject({
+      verdict: 'unconfirmed',
+      verdictReason: 'the tree changed after the verdict',
+    });
+  });
+
+  it('of a selection where no candidate passed is refuted', async () => {
+    view('a', 'claude');
+    host.run = {
+      state: 'failed',
+      outcome: 'unverified',
+      error: 'no candidate to land: none of the 3 candidates passed the contract',
+      costUsd: 0,
+      nodes: {
+        select: {
+          data: {
+            selection: {
+              decidedBy: 'none',
+              reason: 'none of the 3 candidates passed the contract',
+              candidates: [
+                { agent: 'candidate-1', branch: 'b1', passed: false },
+                { agent: 'candidate-2', branch: 'b2', passed: false },
+              ],
+            },
+          },
+        },
+      } as never,
+    };
+    expect((await runMode(host, 'a', 'x', {}, { verb: 'best-of-n', route: 'clawo', contract })).mode).toMatchObject({
+      verdict: 'refuted',
+      verdictReason: 'none of the 3 candidates passed the contract',
+      status: 'failed',
+    });
+  });
+
+  it("with no contract, is the template's own final judge's: a rejection fails the mode", async () => {
+    view('a', 'claude');
+    host.run = {
+      state: 'completed',
+      outcome: 'unverified',
+      costUsd: 0,
+      nodes: {
+        check: { structured: { verdict: 'fail', findings: ['x'], summary: 'the tests still time out' } },
+      } as never,
+    };
+    const rejected = await runMode(host, 'a', 'x', {}, 'boost@clawo');
+    // Failed, whatever words the judge used: the run did not time out.
+    expect(rejected.mode).toMatchObject({ verdict: 'refuted', status: 'failed' });
+    expect(rejected.error).toMatch(
+      /boost did not get the work done: the coordinator's last verdict was "fail": the tests still time out/,
+    );
+    // teamwork's auditor, when the work comes back once too often.
+    host.run = {
+      state: 'completed',
+      outcome: 'unverified',
+      costUsd: 0,
+      nodes: { audit: { structured: { verdict: 'continue', findings: [], summary: 'item 2 is missing' } } } as never,
+    };
+    expect((await runMode(host, 'a', 'x', {}, 'boost@clawo')).mode).toMatchObject({
+      verdict: 'refuted',
+      verdictReason: `the auditor's last verdict was "continue": item 2 is missing`,
+    });
+    host.run = {
+      state: 'completed',
+      outcome: 'unverified',
+      costUsd: 0,
+      nodes: { check: { structured: { verdict: 'pass', findings: [], summary: 'done' } } } as never,
+    };
+    expect((await runMode(host, 'a', 'x', {}, 'boost@clawo')).mode).toMatchObject({
+      verdict: 'self-assessed',
+      status: 'done',
+    });
   });
 });

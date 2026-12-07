@@ -132,7 +132,10 @@ describe('auto, with engines given', () => {
   it("takes clawo's route whatever the engine has natively", () => {
     expect(route('agy', { verb: 'boost', engines: ['codex', 'claude:opus'] })).toBe('clawo agy');
     expect(route('claude', { verb: 'review', engines: ['codex'] })).toBe('clawo claude');
-    expect(route('codex', { verb: 'workflow', engines: ['agy'] })).toBe('clawo codex');
+    // clawo runs a workflow only as a declarative spec: engines with none is refused here, not at the run.
+    expect(() => route('codex', { verb: 'workflow', engines: ['agy'] })).toThrow(/declarative WorkflowSpec/);
+    const spec = { name: 'w', nodes: [] };
+    expect(route('codex', { verb: 'workflow', engines: ['agy'], workflow: spec })).toBe('clawo codex');
   });
   it('an empty list is none', () => {
     expect(route('agy', { verb: 'boost', engines: [] })).toBe('native agy');
@@ -150,9 +153,11 @@ describe('auto, in a read-only session', () => {
     // agy /teamwork keeps its state in agy's app data: on agy it is not taken, and no other engine has it.
     expect(route('agy', { verb: 'teamwork' }, ro)).toBe('clawo agy');
     expect(route('codex', { verb: 'teamwork' }, ro)).toBe('clawo codex');
-    // A workflow writes: Claude Code's is not taken for a read-only session.
-    expect(route('claude', { verb: 'workflow' }, ro)).toBe('clawo claude');
-    expect(route('codex', { verb: 'workflow' }, ro)).toBe('clawo codex');
+    // A workflow writes: Claude Code's is not taken for a read-only session, and clawo's runs only a spec.
+    expect(() => route('claude', { verb: 'workflow' }, ro)).toThrow(/workflow has no route here/);
+    expect(() => route('codex', { verb: 'workflow' }, ro)).toThrow(/declarative WorkflowSpec/);
+    // A swarm's workers write: none for a read-only session.
+    expect(() => route('codex', { verb: 'swarm' }, ro)).toThrow(/swarm's workers write/);
     // boost runs read-only, so a read-only codex session still calls agy's.
     expect(route('codex', { verb: 'boost' }, ro)).toBe('source agy');
   });
@@ -252,9 +257,61 @@ describe('a mode that lands on a branch of its own (worktree)', () => {
     expect(route('agy', { verb: 'boost', worktree: true })).toBe('clawo agy');
     expect(resolveModeRoute({ verb: 'boost', worktree: true }, ctx('codex')).reason).toContain('worktree');
   });
+  it('means nothing to a mode that only reads, or in a session that only reads: the route is as without it', () => {
+    // Codex's own review sees the working tree; a worktree of HEAD would show it none of the change.
+    expect(route('codex', { verb: 'review', worktree: true })).toBe('native codex');
+    expect(route('claude', { verb: 'deep-research', worktree: true })).toBe('clawo claude');
+    expect(route('agy', { verb: 'boost', worktree: true }, { readOnly: true })).toBe('native agy');
+    expect(route('codex', { verb: 'review', route: 'native', worktree: true })).toBe('native codex');
+  });
   it('is refused on a route that works in the session’s directory', () => {
     expect(() => route('agy', { verb: 'boost', route: 'native', worktree: true })).toThrow(/worktree runs on clawo/);
     expect(() => route('codex', { verb: 'boost', route: 'agy', worktree: true })).toThrow(/worktree runs on clawo/);
     expect(route('codex', { verb: 'boost', route: 'clawo', worktree: true })).toBe('clawo codex');
+  });
+});
+
+describe('a declarative WorkflowSpec given as workflow', () => {
+  const workflow = { name: 'w', nodes: [{ id: 'a', kind: 'agent', prompt: 'p' }] };
+  it("runs on clawo's route under auto, whatever the engine runs natively", () => {
+    // Claude Code's ultracode and the auto source take a saved workflow by name, not a spec.
+    for (const engine of ['claude', 'codex', 'agy', 'grok', 'cursor', 'opencode']) {
+      expect(route(engine, { verb: 'workflow', workflow })).toBe(`clawo ${engine}`);
+    }
+    expect(route('claude', { verb: 'workflow', workflow }, { readOnly: true })).toBe('clawo claude');
+    // Before the defaults file's route, which names an engine that would drop it.
+    expect(route('codex', { verb: 'workflow', workflow }, { defaults: { workflow: { route: 'claude' } } })).toBe(
+      'clawo codex',
+    );
+  });
+  it('is refused on a native or source route, which would drop it', () => {
+    expect(() => route('claude', { verb: 'workflow', route: 'native', workflow })).toThrow(
+      /declarative WorkflowSpec runs on clawo's route, not on route 'native'/,
+    );
+    expect(() => route('codex', { verb: 'workflow', route: 'claude', workflow })).toThrow(/runs on clawo's route/);
+  });
+});
+
+describe('a verb clawo has no version of', () => {
+  it('is refused under auto when nothing else runs it, rather than sent to clawo', () => {
+    // A saved workflow by name, with Claude Code out of reach: no engine runs it, and clawo runs only a spec.
+    expect(() => route('codex', { verb: 'workflow', workflow: 'migrate' }, { allowedEngines: ['codex'] })).toThrow(
+      /workflow has no route here: no verified native workflow on codex or claude, and the saved workflow 'migrate' runs natively/,
+    );
+    expect(() => route('codex', { verb: 'workflow' }, { quotaExhausted: (e) => e === 'claude' })).toThrow(
+      /workflow has no route here/,
+    );
+  });
+  it("is refused on route clawo, with clawo's reason", () => {
+    expect(() => route('claude', { verb: 'workflow', route: 'clawo', workflow: 'migrate' })).toThrow(
+      /the saved workflow 'migrate' runs natively/,
+    );
+    expect(() => route('claude', { verb: 'swarm', route: 'clawo' }, { readOnly: true })).toThrow(
+      /swarm's workers write/,
+    );
+  });
+  it("runs a swarm on clawo's route, clawo's own swarm", () => {
+    expect(route('codex', { verb: 'swarm' })).toBe('clawo codex');
+    expect(route('claude', { verb: 'swarm', route: 'clawo' })).toBe('clawo claude');
   });
 });

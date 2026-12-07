@@ -6,7 +6,7 @@
  * runs on scripted sessions.
  */
 
-import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
@@ -34,6 +34,7 @@ import {
 import { readRunLedger, readRunOutcomes } from '../run-ledger.js';
 import type { NativeModes } from '../modes.js';
 import { AGY_NATIVE_MODES } from '../persistent-agy-session.js';
+import { CLAUDE_NATIVE_MODES } from '../persistent-session.js';
 
 const FAKE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-deleg-home-'));
 process.env.HOME = FAKE_HOME;
@@ -273,12 +274,12 @@ let script: Map<string, ScriptedSession['replies']>;
 let scriptBy: Array<[RegExp, ScriptedSession['replies']]>;
 const savedRuns = process.env.CLAWO_RUNS_DIR;
 
-function newManager(): SessionManager {
+function newManager(defaultPermissionMode: SessionConfig['permissionMode'] = 'acceptEdits'): SessionManager {
   const m = new SessionManager({
     claudeBin: 'mock-claude',
     maxConcurrentSessions: 12,
     sessionTtlMinutes: 120,
-    defaultPermissionMode: 'acceptEdits',
+    defaultPermissionMode,
     defaultEffort: 'auto',
   });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -799,6 +800,10 @@ describe('a delegating session: commands, modes and runs', () => {
     expect((await call('p', 'delegate_list')).agents).toEqual([
       { agent: 'finder', runId, mode: 'workflow', status: 'done', costUsd: 0.25 },
     ]);
+    // And with the session's status: its delegates are its runs too.
+    expect(mgr.getStatus('p').delegates).toEqual([
+      { agent: 'finder', runId, mode: 'workflow', status: 'done', running: false, costUsd: 0.25 },
+    ]);
     expect(await call('p', 'delegate_send', { name: 'finder', message: 'more' })).toMatchObject({
       ok: false,
       error: "'finder' is a run: it takes no further task; delegate a new one",
@@ -908,6 +913,126 @@ describe('a delegating session: commands, modes and runs', () => {
       { role: 'user', text: 'make it fast' },
       { role: 'assistant', text: 'boosted for m' },
     ]);
+  });
+});
+
+describe('modes held to the session that asks for them', () => {
+  // `auto` reads a source engine's quota, which runs the engine's CLI: none here.
+  beforeAll(async () => {
+    const { quotaEngines, unregisterQuotaReader } = await import('../engine-quota.js');
+    for (const engine of quotaEngines()) unregisterQuotaReader(engine);
+  });
+
+  const spec = (prompt = 'do it') => ({ name: 'w', nodes: [{ id: 'a', kind: 'agent', engine: 'codex', prompt }] });
+
+  it("runs clawo's version on the engine a delegate call names when that engine lacks the mode", async () => {
+    await start();
+    let finish!: (s: string) => void;
+    scriptBy.push([/^wf-/, [() => new Promise<string>((r) => (finish = r))]]);
+    const r = await call('p', 'delegate', { engine: 'codex', mode: 'boost', task: 'faster', waitSeconds: 0 });
+    expect(r).toMatchObject({ ok: true, status: 'running', mode: 'boost' });
+    // No child on agy: a run whose agents are all on codex.
+    expect([...byName.keys()].some((n) => n.startsWith('p-'))).toBe(false);
+    const run = internals().kernel.get(r.runId as string);
+    const agents = (run.spec.nodes as Array<{ kind: string; engine?: string }>).filter((n) => n.kind === 'agent');
+    expect(agents.length).toBeGreaterThan(1);
+    expect(agents.every((n) => n.engine === 'codex')).toBe(true);
+    await call('p', 'delegate_stop', { name: r.agent });
+    finish?.('stopped');
+    // A route the agent gives still wins.
+    script.set('p-d2', ['boosted on agy']);
+    expect(await call('p', 'delegate', { engine: 'codex', mode: 'boost@agy', task: 'x' })).toMatchObject({
+      engine: 'agy',
+      mode: { route: { kind: 'source', engine: 'agy' } },
+    });
+  });
+
+  it("holds a contract the agent wrote as its workflow's, and counts its pass as self-assessed", async () => {
+    await start();
+    scriptBy.push([/^wf-/, ['written']]);
+    fs.writeFileSync(path.join(tmpDir, 'NOTES.md'), 'notes');
+    const contract = { checks: [{ id: 'notes', type: 'file', path: 'NOTES.md' }] };
+    const r = await call('p', 'delegate', {
+      mode: JSON.stringify({ verb: 'workflow', route: 'clawo', workflow: spec(), contract }),
+      task: 'write the notes',
+      waitSeconds: 30,
+    });
+    expect(r).toMatchObject({ ok: true, status: 'done', mode: { verdict: 'self-assessed' } });
+    const run = internals().kernel.get(r.runId as string);
+    expect(run.spec.contract.checks[0]).toMatchObject({ id: 'notes' });
+    expect(run.selfAssessed).toMatchObject({ run: true });
+    // A check that runs on the host is the agent's only when the session runs commands unsandboxed.
+    const hostCheck = { checks: [{ id: 't', type: 'command', cmd: 'true' }] };
+    expect(
+      await call('p', 'delegate', {
+        mode: JSON.stringify({ verb: 'workflow', route: 'clawo', workflow: spec(), contract: hostCheck }),
+        task: 'x',
+      }),
+    ).toMatchObject({ ok: false, error: expect.stringMatching(/check 1 is a command check, which runs on the host/) });
+  });
+
+  it("holds a mode's child to the session's permissions and tools, not the server's default", async () => {
+    await mgr.shutdown();
+    mgr = newManager('bypassPermissions');
+    await mgr.startSession({
+      name: 'm',
+      cwd: tmpDir,
+      engine: 'claude',
+      permissionMode: 'acceptEdits',
+      disallowedTools: ['Bash'],
+      noSessionPersistence: true,
+      delegation: true,
+    });
+    await mgr.sendMessage('m', 'make it fast', { mode: 'boost@agy' });
+    expect(live('m-boost-1').config.permissionMode).toBe('acceptEdits');
+    // On its own engine, its tool limits too (Claude Code's workflow, in a child with ultracode).
+    live('m').nativeModes = CLAUDE_NATIVE_MODES;
+    await mgr.sendMessage('m', 'migrate', { mode: 'workflow' });
+    expect(live('m-workflow-2').config).toMatchObject({
+      permissionMode: 'acceptEdits',
+      disallowedTools: ['Bash'],
+      ultracode: true,
+    });
+    // A delegate on another engine likewise.
+    await call('m', 'delegate', { engine: 'agy', task: 'x' });
+    expect(live('m-d1').config.permissionMode).toBe('acceptEdits');
+    await call('m', 'delegate', { engine: 'codex', task: 'y' });
+    expect(live('m-d2').config).toMatchObject({ permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' });
+  });
+
+  it("gives a mode's child no task when the session is interrupted while the child starts, and stops it", async () => {
+    await mgr.startSession({ name: 'm', cwd: tmpDir, engine: 'claude', noSessionPersistence: true });
+    let open!: () => void;
+    startHolds.set('m-boost-1', new Promise<void>((r) => (open = r)));
+    const sending = mgr.sendMessage('m', 'x', { mode: 'boost@agy' });
+    await until(() => byName.has('m-boost-1'));
+    await mgr.interruptSession('m');
+    open();
+    await expect(sending).rejects.toThrow(/boost was interrupted while its child m-boost-1 started/);
+    expect(live('m-boost-1').sends).toEqual([]);
+    expect(mgr.hasSession('m-boost-1')).toBe(false);
+  });
+
+  it("holds clawo's route to the spend caps over the session", async () => {
+    scriptBy.push([/^wf-/, ['done']]);
+    // maxBudgetUsd 0 caps nothing: the run starts with no cap of 0.
+    await mgr.startSession({ name: 'z', cwd: tmpDir, engine: 'claude', maxBudgetUsd: 0, noSessionPersistence: true });
+    const free = await mgr.sendMessage('z', 'x', { mode: { verb: 'workflow', route: 'clawo', workflow: spec() } });
+    expect(free.mode).toMatchObject({ status: 'done' });
+    // A spec's own cap is held to what is left.
+    await mgr.startSession({ name: 'c', cwd: tmpDir, engine: 'claude', maxBudgetUsd: 5, noSessionPersistence: true });
+    const big = await mgr.sendMessage('c', 'x', {
+      mode: { verb: 'workflow', route: 'clawo', workflow: { ...spec(), maxBudgetUsd: 100 } },
+    });
+    expect(internals().kernel.get(big.mode!.route.runId).spec.maxBudgetUsd).toBe(5);
+    // Nothing left: refused with the cap, before a run starts.
+    await mgr.startSession({ name: 's', cwd: tmpDir, engine: 'claude', maxBudgetUsd: 0.2, noSessionPersistence: true });
+    await mgr.sendMessage('s', 'spend it');
+    const runs = internals().kernel.liveRecords().length;
+    await expect(
+      mgr.sendMessage('s', 'x', { mode: { verb: 'workflow', route: 'clawo', workflow: spec() } }),
+    ).rejects.toThrow(/Budget exceeded/);
+    expect(internals().kernel.liveRecords().length).toBe(runs);
   });
 });
 

@@ -146,6 +146,20 @@ describe('engine_capabilities', () => {
     expect(routes('acp')).toMatchObject({ boost: 'source agy', 'deep-research': 'clawo acp' });
   });
 
+  it('leaves out a mode no route runs, rather than listing a clawo route that would refuse it', async () => {
+    const { autoModeRoutes } = await import('../engine-capabilities.js');
+    const { CODEX_NATIVE_MODES } = await import('../persistent-codex-session.js');
+    // Read-only: Claude Code's workflow writes, clawo's runs only a spec, and a swarm's workers write.
+    const readOnly = autoModeRoutes('codex', CODEX_NATIVE_MODES, { readOnly: true });
+    expect(readOnly.workflow).toBeUndefined();
+    expect(readOnly.swarm).toBeUndefined();
+    expect(readOnly.review).toMatchObject({ route: 'native', engine: 'codex' });
+    // A session that may not hand work to Claude Code has no engine to run a saved workflow.
+    expect(autoModeRoutes('codex', CODEX_NATIVE_MODES, { allowedEngines: ['codex'] }).workflow).toBeUndefined();
+    // clawo's own swarm otherwise.
+    expect(autoModeRoutes('codex', CODEX_NATIVE_MODES).swarm).toEqual({ route: 'clawo', engine: 'codex' });
+  });
+
   it('reads the two Codex engines', () => {
     expect(of('codex')).toMatchObject({
       version: '0.172.0',
