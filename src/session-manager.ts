@@ -179,6 +179,7 @@ import {
   ULTRAREVIEW_FORUM_NORMS,
 } from './kernel/templates/index.js';
 import type { KernelEvent, RunRecord, RunState, WorkflowSpec } from './kernel/types.js';
+import { normalizeAgentSpec, type AgentSpecParent } from './kernel/agent-spec.js';
 import { councilInjectPost, councilNodeId, councilReviewsOf } from './kernel/nodes/council.js';
 import { isTerminalRunState } from './kernel/types.js';
 import {
@@ -614,6 +615,9 @@ const MEMBER_ROUTES: ReadonlySet<string> = new Set([
   'msg/who',
   'hook/claim',
 ]);
+
+/** The sessions' endpoint route a session's agent starts a workflow of its own with, held to the session. */
+const WORKFLOW_ROUTE = 'workflow/start';
 
 interface ManagedSession {
   session: ISession;
@@ -3003,16 +3007,46 @@ export class SessionManager {
     };
   }
 
-  /** The sessions' endpoint: the delegation tools and the messaging routes, each call with a session's token. */
+  /**
+   * The sessions' endpoint: the delegation tools, the messaging routes and an agent's own workflow,
+   * each call with a session's token.
+   */
   private _endpoint(): DelegationEndpoint {
     this._delegation ??= new DelegationEndpoint(
       (session, route, args) =>
         MEMBER_ROUTES.has(route)
           ? this._memberCall(session, route, args)
-          : this._delegateCall(session, route as DelegateToolName, args),
-      (route) => MEMBER_ROUTES.has(route) || DELEGATE_TOOLS.some((t) => t.name === route),
+          : route === WORKFLOW_ROUTE
+            ? this._workflowCall(session, args)
+            : this._delegateCall(session, route as DelegateToolName, args),
+      (route) => MEMBER_ROUTES.has(route) || route === WORKFLOW_ROUTE || DELEGATE_TOOLS.some((t) => t.name === route),
     );
     return this._delegation;
+  }
+
+  /**
+   * A workflow the session's agent wrote, sent with the session's token (the endpoint has checked
+   * it): started for a session that may start agents (`delegation`), held to that session.
+   */
+  private async _workflowCall(session: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const spec = this.sessions.get(session)?.config.delegation;
+    if (!spec || typeof spec !== 'object') {
+      throw new Error(`session '${session}' does not delegate, so its agent starts no workflow`);
+    }
+    if (!args.spec || typeof args.spec !== 'object' || Array.isArray(args.spec)) {
+      throw new Error('spec must be a workflow spec: { name, nodes }');
+    }
+    const record = await this.workflowStart(args.spec as WorkflowSpec, {
+      fromSession: session,
+      ...(args.contract !== undefined ? { contract: args.contract } : {}),
+    });
+    return {
+      ok: true,
+      runId: record.runId,
+      workflow: record.workflow,
+      state: record.state,
+      nodes: Object.keys(record.nodes),
+    };
   }
 
   /** What a plain session's engine processes are told: who they act for, and where to call back. */
@@ -4726,12 +4760,71 @@ export class SessionManager {
     };
   }
 
+  /**
+   * Start a workflow run. A spec an agent wrote — marked `authoredBy: 'agent'`,
+   * or sent with a session's token (`fromSession`) — is held first to the
+   * session it came from (`normalizeAgentSpec`): refused for what an agent's
+   * workflow may never carry, and its agents' permissions, sandbox, engines,
+   * directories and budget clamped to that session's; the run is that
+   * session's (`parentSession`), and a contract sent with the token is the
+   * agent's own (self-assessed). A spec marked so with no session named is held
+   * to the directory it runs in. A caller's own spec starts as given.
+   */
   async workflowStart(
     spec: WorkflowSpec,
-    opts: { runId?: string; cwd?: string; contract?: unknown; parentSession?: string } = {},
+    opts: { runId?: string; cwd?: string; contract?: unknown; parentSession?: string; fromSession?: string } = {},
   ): Promise<RunRecord> {
     refuseInternalNodes(spec);
-    return this.kernel.start(spec, opts);
+    const { fromSession, ...start } = opts;
+    if (fromSession === undefined && spec?.authoredBy !== 'agent') return this.kernel.start(spec, start);
+    const from = fromSession ?? start.parentSession;
+    let parent: AgentSpecParent;
+    let cwd = start.cwd ?? spec?.cwd;
+    if (from !== undefined) {
+      const managed = this._getSession(from);
+      // Refused before anything starts, like a delegation: the run's spend counts against the session's caps.
+      this._checkBudgets(from, managed);
+      parent = this._agentSpecParent(from, managed);
+    } else {
+      cwd = path.resolve(cwd ?? process.cwd());
+      parent = { cwd };
+    }
+    const contract = fromSession !== undefined && start.contract !== undefined ? { contract: start.contract } : {};
+    const held = normalizeAgentSpec({ ...spec, ...(cwd ? { cwd } : {}), ...contract }, parent);
+    const { contract: callerContract, ...rest } = start;
+    return this.kernel.start(held, {
+      ...rest,
+      cwd: held.cwd,
+      ...(fromSession === undefined && callerContract !== undefined ? { contract: callerContract } : {}),
+      ...(from !== undefined ? { parentSession: from } : {}),
+    });
+  }
+
+  /**
+   * The session an agent's workflow is held to: its directory, whether it only
+   * reads, its permission mode and the sandbox its turns run in (the engine's
+   * default included: Codex runs `workspace-write` when none is set), the
+   * engines it may delegate to, and what is left under the spend caps over it.
+   */
+  private _agentSpecParent(name: string, managed: ManagedSession): AgentSpecParent {
+    const cfg = managed.config;
+    const engine = this._engineOf(managed);
+    const readOnly = readsOnly(cfg);
+    const sandboxMode =
+      cfg.sandboxMode ?? (engine === 'codex' || engine === 'codex-app' ? ('workspace-write' as const) : undefined);
+    const left = this._cappedChain(name, managed).map((c) => c.cap - this._treeSpentUsd(c.name, c.managed));
+    return {
+      cwd: managed.cwd,
+      readOnly,
+      ...(cfg.permissionMode ? { permissionMode: cfg.permissionMode } : {}),
+      ...(sandboxMode ? { sandboxMode } : {}),
+      ...(typeof cfg.delegation === 'object' && cfg.delegation.engines ? { engines: cfg.delegation.engines } : {}),
+      ...(left.length ? { maxBudgetUsd: Math.max(0, Math.min(...left)) } : {}),
+      runsCommands:
+        !readOnly &&
+        cfg.permissionMode === 'bypassPermissions' &&
+        (sandboxMode === undefined || sandboxMode === 'danger-full-access'),
+    };
   }
 
   workflowStatus(runId: string): RunRecord {
