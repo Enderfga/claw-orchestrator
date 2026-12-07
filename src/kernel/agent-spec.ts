@@ -11,11 +11,15 @@
  *    name (a saved workflow is the caller's, not held to this session), and
  *    anything that carries or reaches credentials or the host directly:
  *    `launcher`, `customEngine`, a custom engine, `secrets`, an ACP or A2A
- *    agent given inline rather than by preset;
+ *    agent given inline rather than by preset, and what names another
+ *    session, thread or login (`sessionName`, `threadId`, `claudeAccount`);
  *  - clamped to the session: every agent's permissions and sandbox (a read-only
  *    session's agents read only), its engines (`delegation.engines`, when the
  *    session has the list), the node count, the loop bound, the budget, and
  *    the directories (inside the session's);
+ *  - a member's `mode` is held as a delegate's is: its verb one the session may
+ *    run (`delegation.modes`), its engines the session's, its contract the
+ *    agent's own, and a workflow it carries held as this one is;
  *  - an acceptance contract it carries is the agent's own: its pass is
  *    self-assessed (`RunRecord.selfAssessed`), and its checks may only run
  *    commands on the host when the session itself runs commands unsandboxed.
@@ -27,7 +31,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { engineAllowed } from '../delegation.js';
-import { normalizeFallbackTarget, type FallbackTarget } from '../failover.js';
+import { fallbackEnginesToolsProblem, normalizeFallbackTarget, type FallbackTarget } from '../failover.js';
 import { MODE_LIMITS, parseModeSpec, type ModeOptions, type ModeSpec } from '../modes.js';
 import type { PermissionMode } from '../types.js';
 import type { NodeSpec, WorkflowSpec } from './types.js';
@@ -101,6 +105,12 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
   'dangerouslyskippermissions',
   // Tools that run without asking: what an agent may do beyond its permission mode is the session's to say.
   'allowedtools',
+  // A session, conversation or login of someone else's: a pinned session name is any live or saved session
+  // of that name (the step would take its turn, read its reply and stop it), a goal's thread is any Codex
+  // thread, and a Claude account is a credential.
+  'sessionname',
+  'threadid',
+  'claudeaccount',
 ]);
 
 /**
@@ -141,6 +151,8 @@ function forbiddenKeys(value: unknown, at: string, out: string[], depth = 0, lim
   }
   if (!isObj(value)) return;
   for (const [key, v] of Object.entries(value)) {
+    // A key left undefined carries nothing (a template writes `threadId: undefined`).
+    if (v === undefined) continue;
     const here = at ? `${at}.${key}` : key;
     if (FORBIDDEN_KEYS.has(key.toLowerCase())) out.push(here);
     else if (AGENT_REF_KEY.test(key) && v !== undefined && typeof v !== 'string')
@@ -249,7 +261,19 @@ export function agentSpecProblems(spec: unknown): string[] {
   const keys: string[] = [];
   forbiddenKeys(spec, '', keys);
   for (const k of keys) problems.push(`${k}: not allowed in an agent's workflow`);
-  for (const { node, where } of eachNode(spec as unknown as WorkflowSpec)) {
+  problems.push(...nodeProblems(spec as unknown as WorkflowSpec, 0));
+  return problems;
+}
+
+/**
+ * The node kinds and engines of an agent's workflow that it may never have, its
+ * subflows' and its members' modes' workflows included (forbidden keys are found
+ * over the whole spec at once).
+ */
+function nodeProblems(spec: WorkflowSpec, depth: number): string[] {
+  const problems: string[] = [];
+  if (depth > 8) return ['its workflows are nested too deep'];
+  for (const { node, where } of eachNode(spec)) {
     const kind = String((node as unknown as Obj).kind);
     if (kind === 'human_gate') {
       problems.push(`node '${where}': human_gate waits for a person, and nobody answers an agent's run`);
@@ -272,6 +296,17 @@ export function agentSpecProblems(spec: unknown): string[] {
           problems.push(`node '${where}' ${list}: a custom engine is not allowed`);
         }
       }
+    }
+    // A member's mode may carry a workflow of its own, which runs as a run of its own: the same rules.
+    for (const site of agentSites(node)) {
+      const mode = site.obj.mode;
+      if (!isObj(mode) || mode.workflow === undefined || typeof mode.workflow === 'string') continue;
+      const label = `node '${where}'${site.where ? ` ${site.where}` : ''} mode workflow`;
+      if (!isObj(mode.workflow) || !Array.isArray(mode.workflow.nodes)) {
+        problems.push(`${label}: it is not a workflow spec (a name and nodes)`);
+        continue;
+      }
+      problems.push(...nodeProblems(mode.workflow as unknown as WorkflowSpec, depth + 1).map((p) => `${label}: ${p}`));
     }
   }
   return problems;
@@ -311,7 +346,8 @@ function modeEngineProblems(raw: unknown, engines: string[], label: string): str
   } catch (err) {
     return [`${label}: ${(err as Error).message}`];
   }
-  const named: string[] = [...(opts.engines ?? [])];
+  // A goal's judges run on engines of their own too.
+  const named: string[] = [...(opts.engines ?? []), ...(Array.isArray(opts.judge) ? opts.judge : [])];
   const route = typeof opts.route === 'string' ? opts.route.trim() : '';
   if (route && route !== 'auto' && route !== 'native' && route !== 'clawo') named.push(route);
   const out: string[] = [];
@@ -356,8 +392,8 @@ function setTarget(obj: Obj, engineKey: AgentSite['engineKey'], t: FallbackTarge
   if (t.a2aAgent) obj[synthesis ? 'synthesisA2aAgent' : 'a2aAgent'] = t.a2aAgent;
 }
 
-/** The engines a goal on `engine` is judged on with `judge: true`, among those allowed: one of another engine. */
-function judgeFor(goalEngine: unknown, allowed: string[]): string | undefined {
+/** The engine a goal on `goalEngine` is judged on with `judge: true`, among those allowed: the first of another engine. */
+export function judgeFor(goalEngine: unknown, allowed: string[]): string | undefined {
   const family = (e: string) => (e === 'codex-app' ? 'codex' : e);
   const own = family(typeof goalEngine === 'string' ? goalEngine : '');
   return allowed.find((entry) => {
@@ -419,6 +455,40 @@ export function normalizeAgentSpec(raw: unknown, parent: AgentSpecParent): Workf
     if (!inside(abs, root)) problems.push(`${where}: ${dir} is outside the session's directory ${root}`);
     return abs;
   };
+  /**
+   * A member's mode, held as a delegate's is: a verb the session may run, engines it may use,
+   * a contract that is the agent's own (self-assessed, its checks held as the workflow's are),
+   * and a workflow held as this one is. A verb or `verb@route` carries nothing more.
+   */
+  const heldMode = (raw: unknown, label: string): unknown => {
+    let opts: ModeOptions;
+    try {
+      opts = parseModeSpec(raw as ModeSpec);
+    } catch (err) {
+      problems.push(`${label}: mode: ${(err as Error).message}`);
+      return raw;
+    }
+    if (parent.modes && !parent.modes.includes(opts.verb)) {
+      problems.push(
+        `${label}: mode ${opts.verb} is not one the session may run (delegation.modes: ${parent.modes.join(', ') || 'none'})`,
+      );
+    }
+    if (engines) problems.push(...modeEngineProblems(raw, engines, label));
+    if (!isObj(raw)) return raw;
+    if (opts.contract !== undefined) {
+      problems.push(...contractProblems(opts.contract, runsCommands, `${label} mode contract: `));
+      if (readOnly && isObj(opts.contract)) (opts.contract as unknown as Obj).fixOnFailureRounds = 0;
+      opts.contractBy = 'agent';
+    }
+    if (opts.workflow !== undefined && typeof opts.workflow !== 'string') {
+      try {
+        opts.workflow = normalizeAgentSpec(opts.workflow, parent) as unknown as Record<string, unknown>;
+      } catch (err) {
+        problems.push(`${label} mode workflow: ${(err as Error).message.replace(/^The workflow was refused: /, '')}`);
+      }
+    }
+    return opts;
+  };
 
   for (const { node, where } of nodes) {
     const n = node as unknown as Obj;
@@ -438,6 +508,10 @@ export function normalizeAgentSpec(raw: unknown, parent: AgentSpecParent): Workf
     if (node.kind === 'swarm') {
       // A swarm's authors write on branches of their own: no swarm under a session that only reads.
       if (readOnly) problems.push(`node '${where}': a swarm's workers write, and the session only reads`);
+      // A coordinator named by nothing is held below as one named is: it would otherwise start bypassing
+      // permissions on the server's default engine.
+      if (n.coordinator === undefined) n.coordinator = {};
+      else if (!isObj(n.coordinator)) problems.push(`node '${where}': its coordinator is not an agent binding`);
       const swarm = (node.swarm ?? {}) as Obj;
       swarm.maxWorkers = Math.min(
         typeof swarm.maxWorkers === 'number' ? swarm.maxWorkers : AGENT_SPEC_MAX_SWARM_WORKERS,
@@ -470,8 +544,13 @@ export function normalizeAgentSpec(raw: unknown, parent: AgentSpecParent): Workf
     if (node.kind === 'council' && rank(node.defaultPermissionMode) > rank(readOnly ? 'plan' : parent.permissionMode)) {
       node.defaultPermissionMode = readOnly ? 'plan' : parent.permissionMode;
     }
-    // A verifier that repairs on red runs a fixer; with none named it would run unrestricted.
-    if (node.kind === 'verifier' && !node.fixer && (readOnly || parent.permissionMode || parent.sandboxMode)) {
+    // A verifier that repairs on red runs a fixer; with none named it would run unrestricted, on the
+    // server's default engine.
+    if (
+      node.kind === 'verifier' &&
+      !node.fixer &&
+      (readOnly || parent.permissionMode || parent.sandboxMode || engines)
+    ) {
       node.fixer = readOnly
         ? { sandboxMode: 'read-only', permissionMode: 'plan' }
         : {
@@ -483,14 +562,23 @@ export function normalizeAgentSpec(raw: unknown, parent: AgentSpecParent): Workf
       if (engines) setTarget(node.fixer as Obj, 'engine', normalizeFallbackTarget(engines[0]));
     }
 
+    for (const site of agentSites(node)) {
+      const label = `node '${where}'${site.where ? ` ${site.where}` : ''}`;
+      // A member's mode, its route and engines included. An `auto` route is held where it runs, by
+      // the run's session (`allowedEngines`).
+      if (site.obj.mode !== undefined) site.obj.mode = heldMode(site.obj.mode, label);
+      // Tools the agent denies hold on the engines it may move to at a usage limit too.
+      if (site.perms !== 'none' && Array.isArray(site.obj.disallowedTools)) {
+        const refused = fallbackEnginesToolsProblem(site.obj.fallbackEngines, site.obj.disallowedTools as string[]);
+        if (refused) problems.push(`${label}: ${refused}`);
+      }
+    }
+
     // Engines: the ones the session may delegate to.
     if (!engines) continue;
     for (const site of agentSites(node)) {
       const target = targetOf(site.obj, site.engineKey);
       const label = `node '${where}'${site.where ? ` ${site.where}` : ''}`;
-      // A member's mode may run on another engine: the route it names and the engines it gives are held too.
-      // An `auto` route is held where it runs, by the run's session (`allowedEngines`).
-      if (site.obj.mode !== undefined) problems.push(...modeEngineProblems(site.obj.mode, engines, label));
       if (!target) {
         // Unnamed: the first engine the session may use, not the server's default.
         setTarget(site.obj, site.engineKey, normalizeFallbackTarget(engines[0]));

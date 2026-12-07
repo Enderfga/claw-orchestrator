@@ -71,7 +71,7 @@ import {
 import { classifyUsageLimit, isUsageLimitCode } from '../../usage-limit.js';
 import { fenceAgentText } from '../forum/grammar.js';
 import { judgeTarget, runJudge, targetLabel } from '../judges.js';
-import { heldPermissions, limitsReadOnly, toolLimitsProblem } from '../limits.js';
+import { heldPermissions, limitsReadOnly, toolLimitsProblem, type PermissionLimits } from '../limits.js';
 
 export type GoalStatus = 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete';
 
@@ -205,21 +205,34 @@ export const GOAL_JUDGE_SCHEMA = {
   required: ['complete', 'reason'],
 } as const;
 
-/** A goal's judges, resolved: the engines, how many rejections, one judge's turn. Undefined for none. */
+/**
+ * A goal's judges, resolved: the engines, how many rejections, one judge's turn. Undefined for none.
+ * Under `limits` that deny tools, `judge: true` picks an engine that can be held to them, and a judge
+ * on one that cannot is refused: a judge, read-only as it is, runs without the session's denials there.
+ * Throws when a judge cannot run.
+ */
 export function goalJudges(
   spec: Pick<GoalNode, 'judge' | 'engine'>,
+  limits?: PermissionLimits,
 ): { targets: FallbackTarget[]; maxRounds: number; timeoutMs?: number } | undefined {
   const j = spec.judge;
   if (j === undefined || j === false) return undefined;
   const family = (e: string) => (e === 'codex-app' ? 'codex' : e);
   if (j === true) {
     const own = family(goalSessionEngine(spec.engine));
-    const pick = DEFAULT_GOAL_JUDGE_ENGINES.find((e) => e !== own) ?? 'codex';
+    const others = DEFAULT_GOAL_JUDGE_ENGINES.filter((e) => e !== own);
+    const pick = others.find((e) => !toolLimitsProblem(e, limits));
+    if (!pick) throw new Error(toolLimitsProblem(others[0] ?? 'codex', limits) ?? 'no engine to judge on');
     return { targets: [judgeTarget(pick)], maxRounds: DEFAULT_GOAL_JUDGE_ROUNDS };
   }
   const given = Array.isArray(j) ? { engines: j } : j;
+  const targets = given.engines.map((e) => judgeTarget(e));
+  for (const t of targets) {
+    const refused = toolLimitsProblem(t.engine, limits);
+    if (refused) throw new Error(`the judge on ${targetLabel(t)}: ${refused}`);
+  }
   return {
-    targets: given.engines.map((e) => judgeTarget(e)),
+    targets,
     maxRounds: given.maxRounds ?? DEFAULT_GOAL_JUDGE_ROUNDS,
     ...(given.timeoutMs ? { timeoutMs: given.timeoutMs } : {}),
   };
@@ -361,7 +374,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
 
   let judges: ReturnType<typeof goalJudges>;
   try {
-    judges = goalJudges(spec);
+    judges = goalJudges(spec, limits);
   } catch (err) {
     return { ok: false, error: `goal node '${spec.id}': judge: ${(err as Error).message}` };
   }
@@ -633,6 +646,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
           runId: ctx.runId,
           ...(judges.timeoutMs ? { timeoutMs: judges.timeoutMs } : {}),
           ...(share !== undefined ? { budgetUsd: share } : {}),
+          // The tools the session the run is for denies, as every agent of the run is held to them.
+          ...(limits?.disallowedTools?.length ? { disallowedTools: limits.disallowedTools } : {}),
         }),
       ),
     );

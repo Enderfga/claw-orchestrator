@@ -48,6 +48,8 @@ export interface SessionManagerLike {
   freeSessionSlots?(): number;
   /** The swarm a coordinator session leads, live or the last it led (`SwarmRuntime.statusOf`), for the `swarm` node. */
   swarmStatus?(name: string): Record<string, unknown> | undefined;
+  /** Whether a session of this name is running; a step never takes over one it did not start. */
+  hasSession?(name: string): boolean;
 }
 
 export interface AgentStepArgs {
@@ -73,6 +75,12 @@ export interface AgentStepArgs {
   mode?: ModeSpec;
   /** The turn goes through this engine command (`AgentBinding.command`). */
   command?: string;
+  /**
+   * The attempt's cancel flag: set while the session started (a cancel, the
+   * attempt's timeout), the step stops the session and sends nothing. The stop
+   * asked then found the session still starting, and could not reach it.
+   */
+  signal?: { aborted: boolean };
   logger?: Logger;
 }
 
@@ -122,6 +130,11 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
 
   try {
     if (!args.reuseSession) {
+      // A session of this name that is running is someone else's: starting it would hand back that session
+      // as it is (its permissions, not the step's), its turn would be this step's and its stop the step's.
+      if (manager.hasSession?.(sessionName)) {
+        throw new Error(`a session named '${sessionName}' is already running; a step starts a session of its own`);
+      }
       await manager.startSession({
         name: sessionName,
         permissionMode: 'bypassPermissions',
@@ -129,6 +142,7 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
       });
       started = true;
     }
+    if (args.signal?.aborted) throw new Error('cancelled');
 
     const before = statsOf(manager, sessionName);
     const result = await manager.sendMessage(sessionName, prompt, {

@@ -19,7 +19,9 @@
  *    sandboxed an agent is held to accepting edits, which is as far as an engine
  *    without an OS sandbox (Claude Code, Antigravity) goes; every agent runs in
  *    `workspace-write`, the OS sandbox of Codex, Grok and Cursor (an A2A agent,
- *    which works on a machine of its own, gets none);
+ *    which works on a machine of its own, gets none). An agent on an engine that
+ *    has neither a permission mode nor an OS sandbox (OpenCode, a custom engine)
+ *    cannot be held there, and only reads;
  *  - a session that bypasses permissions unsandboxed, or names no limits: the
  *    agents run as they say, `bypassPermissions` when they say nothing;
  *  - the session's tool lists go to every agent on an engine that takes them
@@ -28,7 +30,8 @@
  *    other engine; `toolLimitsProblem` says so, and the caller refuses the agent.
  */
 
-import type { PermissionMode } from '../types.js';
+import type { EngineType, PermissionMode } from '../types.js';
+import { turnWritesWorkspace } from '../workspace-lock.js';
 
 export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 
@@ -63,6 +66,14 @@ export const WORKSPACE_SANDBOX_ENGINES: ReadonlySet<string> = new Set(['codex', 
  * when the agent cannot be held to that.
  */
 const REMOTE_ENGINES: ReadonlySet<string> = new Set(['a2a']);
+
+/**
+ * Engines whose writing agent cannot be held short of bypassing permissions: OpenCode
+ * takes no permission mode and has no OS sandbox (its default policy lets a turn run
+ * any command), and a custom engine's flags are its config's, which clawo cannot read
+ * here. Under limits that do not bypass, an agent on one of them only reads.
+ */
+const UNHELD_WRITER_ENGINES: ReadonlySet<string> = new Set(['opencode', 'custom']);
 
 /** Whether a sandbox on `engine` is one of this machine (every engine but a remote agent). */
 export function sandboxedHere(engine: string | undefined): boolean {
@@ -130,11 +141,23 @@ export function heldPermissions(
     ...(own.disallowedTools?.length ? { disallowedTools: own.disallowedTools } : {}),
   };
   if (!limits) return out;
-  const ownReadOnly = own.sandboxMode === 'read-only' || own.permissionMode === 'plan';
-  if (limitsReadOnly(limits)) {
+  // Read-only as its engine holds it, not as it asked: `plan` reads only where the engine has a
+  // plan mode (Codex and OpenCode take none, and run a `plan` agent's sandbox as it says).
+  const ownReadOnly = !turnWritesWorkspace({
+    engine: (engine ?? 'claude') as EngineType,
+    ...(own.permissionMode ? { permissionMode: own.permissionMode as PermissionMode } : {}),
+    ...(own.sandboxMode ? { sandboxMode: own.sandboxMode } : {}),
+  });
+  if (limitsReadOnly(limits) || (!limitsBypass(limits) && UNHELD_WRITER_ENGINES.has(engine ?? ''))) {
     out.permissionMode = 'plan';
     out.sandboxMode = 'read-only';
-  } else if (!ownReadOnly && !limitsBypass(limits)) {
+  } else if (!limitsBypass(limits) && ownReadOnly) {
+    // It reads: a sandbox it names beside that reads too (an ACP agent takes none, and reads by `plan`).
+    if (out.sandboxMode && out.sandboxMode !== 'read-only') {
+      if (engine === 'acp') delete out.sandboxMode;
+      else out.sandboxMode = 'read-only';
+    }
+  } else if (!limitsBypass(limits)) {
     const cap = writerCap(limits);
     if (permissionRank(out.permissionMode) > permissionRank(cap)) out.permissionMode = cap;
     if (sandboxedHere(engine)) out.sandboxMode = 'workspace-write';
@@ -186,6 +209,25 @@ export function toolLimitsProblem(
   if (denied.length === 0 || TOOL_LIST_ENGINES.has(engine ?? 'claude')) return undefined;
   return (
     `the session denies tools (${denied.join(', ')}), and an agent on engine '${engine}' cannot be held to that ` +
+    `(engines ${[...TOOL_LIST_ENGINES].join(', ')})`
+  );
+}
+
+/**
+ * Why an agent that denies `denied` tools (its own and the session's) cannot go on to
+ * the fallback `engines` it names: a session moves to one at a usage limit, and one
+ * that takes no tool list would run with those tools. Undefined when every one can,
+ * or nothing is denied.
+ */
+export function fallbackToolsProblem(
+  engines: readonly string[],
+  denied: readonly string[] | undefined,
+): string | undefined {
+  if (!denied?.length) return undefined;
+  const bad = [...new Set(engines.filter((e) => !TOOL_LIST_ENGINES.has(e)))];
+  if (bad.length === 0) return undefined;
+  return (
+    `fallbackEngines: ${bad.join(', ')} cannot be held to the denied tools (${denied.join(', ')}) ` +
     `(engines ${[...TOOL_LIST_ENGINES].join(', ')})`
   );
 }

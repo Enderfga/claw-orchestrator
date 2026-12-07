@@ -30,6 +30,8 @@ import {
 } from '../../swarm.js';
 import type { NodeSpec, SwarmNode } from '../types.js';
 import type { PermissionMode } from '../../types.js';
+import { fallbackEnginesToolsProblem } from '../../failover.js';
+import { deniedToolsProblem, heldPermissions } from '../limits.js';
 
 /** How often the node reads the swarm's state while it runs. */
 export const SWARM_POLL_MS = 2_000;
@@ -64,12 +66,27 @@ export async function executeSwarmNode(node: NodeSpec, ctx: NodeContext): Promis
   const visit = ctx.record.nodes[spec.id]?.visits ?? 1;
   const name = `${ctx.runId}-${spec.id}-v${visit}a${ctx.attempt}`;
   const c = spec.coordinator ?? {};
+  // No further than the session the run is for (`RunRecord.permissionLimits`): the coordinator is held as
+  // every agent of a run is, and its workers take its permissions and tool lists (`_startSwarmWorker`).
+  const limits = ctx.record.permissionLimits;
+  const denied = [...new Set([...(c.disallowedTools ?? []), ...(limits?.disallowedTools ?? [])])];
+  const refused =
+    deniedToolsProblem(c.engine, c.disallowedTools, limits) ?? fallbackEnginesToolsProblem(c.fallbackEngines, denied);
+  if (refused) return { ok: false, error: `swarm '${spec.id}': the coordinator cannot start: ${refused}` };
+  // As `clawo swarm`: its members run commands with nobody there to approve them, unless told otherwise.
+  const held = heldPermissions(c, c.engine, limits);
   const data: SwarmNodeData = { coordinator: name };
+  // Stopped once a stop of it went through: one asked while its start was still pending is refused,
+  // and must be asked again once it has started.
   let stopped = false;
   const stop = async () => {
     if (stopped) return;
-    stopped = true;
-    await manager.stopSession(name).catch(() => undefined);
+    try {
+      await manager.stopSession(name);
+      stopped = true;
+    } catch {
+      // Not started yet, or gone already: a later stop, or the end of the start, tries again.
+    }
   };
   ctx.setHandle({ abort: () => void stop() });
 
@@ -83,10 +100,11 @@ export async function executeSwarmNode(node: NodeSpec, ctx: NodeContext): Promis
       ...(c.acpAgent ? { acpAgent: c.acpAgent } : {}),
       ...(c.a2aAgent ? { a2aAgent: c.a2aAgent } : {}),
       ...(c.fallbackEngines?.length ? { fallbackEngines: c.fallbackEngines } : {}),
-      ...(c.sandboxMode ? { sandboxMode: c.sandboxMode } : {}),
+      ...(held.sandboxMode ? { sandboxMode: held.sandboxMode } : {}),
+      ...(held.allowedTools ? { allowedTools: held.allowedTools } : {}),
+      ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
       ...(c.appendSystemPrompt ? { appendSystemPrompt: c.appendSystemPrompt } : {}),
-      // As `clawo swarm`: its members run commands with nobody there to approve them, unless told otherwise.
-      permissionMode: (c.permissionMode as PermissionMode | undefined) ?? 'bypassPermissions',
+      permissionMode: held.permissionMode as PermissionMode,
       swarm,
       ownerRunId: ctx.runId,
       // The whole swarm's cap: the coordinator's tree holds its workers.
@@ -96,6 +114,11 @@ export async function executeSwarmNode(node: NodeSpec, ctx: NodeContext): Promis
     });
   } catch (err) {
     return { ok: false, error: `swarm '${spec.id}': the coordinator could not start: ${(err as Error).message}` };
+  }
+  // Cancelled, or timed out, while it started: the stop asked then could not reach it. It gets no task.
+  if (ctx.signal.aborted) {
+    await stop();
+    return { ok: false, error: 'cancelled', data };
   }
 
   try {

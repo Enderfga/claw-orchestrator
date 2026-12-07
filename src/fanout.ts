@@ -31,6 +31,7 @@ import { DEFAULT_WORKSPACE_WAIT_MS } from './workspace-lock.js';
 import { fenceForumText } from './kernel/forum/render.js';
 import { memberSendOptions, memberTurnTimeoutMs } from './member-run.js';
 import { deniedToolsProblem, heldPermissions, type PermissionLimits } from './kernel/limits.js';
+import { fallbackEnginesToolsProblem } from './failover.js';
 import * as path from 'node:path';
 
 /** Minimal SessionManager surface used by Fanout (avoids a circular import). */
@@ -125,6 +126,13 @@ export interface FanoutConfig {
    * One execution, one identity.
    */
   runId?: string;
+  /**
+   * What the agents' and the synthesis pass's session names start with
+   * (`<prefix>-<agent>`); default the fan-out's id. The kernel names them for
+   * the node's visit and attempt, so an attempt it abandoned, still stopping its
+   * own sessions, never stops a retry's.
+   */
+  sessionPrefix?: string;
   /** Polled before each queued agent starts and before synthesis; set by the kernel. */
   signal?: { aborted: boolean };
   /** Text put in front of an agent's message, such as the run forum's brief for it. */
@@ -184,6 +192,8 @@ export interface FanoutAgentResult {
   /** An agent in a worktree of its own (kernel `workspace: 'worktree'`): its branch, and the commit its work was saved as. */
   branch?: string;
   commit?: string;
+  /** Where that worktree was; it is still there when its work could not be committed. */
+  worktree?: string;
 }
 
 export interface FanoutSession {
@@ -228,6 +238,8 @@ function agentMessage(spec: FanoutAgentSpec, task: string): string {
 export class Fanout {
   private session: FanoutSession;
   private _aborted = false;
+  /** The sessions of turns in flight: an abort stops them, as a cancelled agent node's is. */
+  private readonly _live = new Set<string>();
 
   constructor(
     private config: FanoutConfig,
@@ -253,6 +265,13 @@ export class Fanout {
   abort(): void {
     this._aborted = true;
     this.session.status = 'aborted';
+    // A turn in flight stops too: left running, it went on editing the tree and spending after the abort.
+    for (const name of this._live) void this.manager.stopSession(name).catch(() => undefined);
+  }
+
+  /** The name of the session `who` (an agent, or `synthesis`) runs in. */
+  private _sessionName(who: string): string {
+    return `${this.config.sessionPrefix ?? this.session.id}-${who}`;
   }
 
   async run(): Promise<FanoutSession> {
@@ -296,7 +315,7 @@ export class Fanout {
         durationMs: 0,
       };
     }
-    const sessionName = `${this.session.id}-${spec.name}`;
+    const sessionName = this._sessionName(spec.name);
     const start = Date.now();
     // An agent that runs as a mode or through a command gets at least that run's own time.
     const timeoutMs = memberTurnTimeoutMs({ ...spec, engine }, this.config.agentTimeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS);
@@ -308,7 +327,11 @@ export class Fanout {
       cwd = spec.cwd ? sanitizeCwd(path.resolve(this.config.projectDir, spec.cwd))! : this.config.projectDir;
       // No further than the session the fan-out runs for may go: bypassPermissions only where it does.
       const limits = this.config.permissionLimits;
-      const refused = deniedToolsProblem(engine, spec.disallowedTools, limits);
+      const refused =
+        deniedToolsProblem(engine, spec.disallowedTools, limits) ??
+        fallbackEnginesToolsProblem(spec.fallbackEngines, [
+          ...new Set([...(spec.disallowedTools ?? []), ...(limits?.disallowedTools ?? [])]),
+        ]);
       if (refused) throw new Error(refused);
       const held = heldPermissions(spec, engine, limits);
       await this.manager.startSession({
@@ -341,6 +364,9 @@ export class Fanout {
         ...(spec.a2aAgent === undefined ? {} : { a2aAgent: spec.a2aAgent }),
         ...this._owner(),
       });
+      this._live.add(sessionName);
+      // Aborted while it started: the stop could not reach it then. It gets no task (stopped below).
+      if (this._stopped()) throw new Error('aborted before its turn');
       leave = this.config.onAgentSession?.(spec.name, sessionName);
       const preface = this.config.agentPreface?.(spec.name);
       const message = agentMessage(spec, this.config.task);
@@ -393,6 +419,7 @@ export class Fanout {
       };
     } finally {
       leave?.();
+      this._live.delete(sessionName);
       await this.manager.stopSession(sessionName).catch(() => {
         // Best-effort cleanup; a dead session is fine to ignore.
       });
@@ -445,7 +472,7 @@ export class Fanout {
   }
 
   private async _synthesize(results: FanoutAgentResult[]): Promise<string | undefined> {
-    const sessionName = `${this.session.id}-synthesis`;
+    const sessionName = this._sessionName('synthesis');
     // The agents' answers are its material, and the forum posts written as
     // blocks in them were posted already: fenced, a synthesis that quotes one
     // does not post it again.
@@ -483,6 +510,8 @@ export class Fanout {
         maxBudgetUsd: this.config.maxBudgetUsd,
         ...this._owner(),
       });
+      this._live.add(sessionName);
+      if (this._stopped()) throw new Error('aborted before its turn');
       leave = name ? this.config.onAgentSession?.(name, sessionName) : undefined;
       const preface = name ? this.config.agentPreface?.(name) : undefined;
       const result = await this.manager.sendMessage(sessionName, this._withPreface(task, preface), {
@@ -518,6 +547,7 @@ export class Fanout {
       return undefined;
     } finally {
       leave?.();
+      this._live.delete(sessionName);
       await this.manager.stopSession(sessionName).catch(() => {
         // Best-effort cleanup.
       });

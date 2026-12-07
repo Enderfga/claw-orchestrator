@@ -52,9 +52,18 @@ function refPart(raw: string): string {
   return clean === raw ? clean : `${clean}-${crypto.createHash('sha256').update(raw).digest('hex').slice(0, 6)}`;
 }
 
-/** Where a fan-out agent's worktree is, and its branch. */
-export function agentWorktreePlace(runId: string, nodeId: string, agent: string): { branch: string; worktree: string } {
-  const name = `${refPart(nodeId)}-${refPart(agent)}`;
+/**
+ * Where a fan-out agent's worktree is, and its branch. `scope` keeps one visit's or
+ * attempt's apart from another's (`attemptScope`): an attempt the kernel abandoned
+ * may still be working in its own.
+ */
+export function agentWorktreePlace(
+  runId: string,
+  nodeId: string,
+  agent: string,
+  scope?: string,
+): { branch: string; worktree: string } {
+  const name = `${refPart(nodeId)}-${scope ? `${refPart(scope)}-` : ''}${refPart(agent)}`;
   const run = refPart(runId);
   return {
     branch: `clawo/fanout-${run}/${name}`,
@@ -63,15 +72,26 @@ export function agentWorktreePlace(runId: string, nodeId: string, agent: string)
 }
 
 /**
+ * The part of a worktree's name that keeps a node's visits and attempts apart:
+ * none on the first attempt of the first visit, `v<visit>a<attempt>` after it.
+ * A retry starts its own branch from HEAD rather than work in the worktree of
+ * the attempt the kernel abandoned, which may still be running.
+ */
+export function attemptScope(visit: number, attempt: number): string | undefined {
+  return visit > 1 || attempt > 1 ? `v${visit}a${attempt}` : undefined;
+}
+
+/**
  * The agent's worktree, made from the HEAD of `projectDir`'s repository, or the
- * one it had (a retry, a resume: the branch as it is). Throws when the
- * directory is in no repository with a commit.
+ * one it had (a resume: the branch as it is). Throws when the directory is in no
+ * repository with a commit.
  */
 export async function prepareAgentWorktree(
   projectDir: string,
   runId: string,
   nodeId: string,
   agent: string,
+  scope?: string,
 ): Promise<AgentWorktree> {
   const repo = await repoState(projectDir);
   if (!repo) {
@@ -79,7 +99,7 @@ export async function prepareAgentWorktree(
       `${projectDir} is not in a git repository with a commit, so agent '${agent}' cannot have a worktree of its own; commit first`,
     );
   }
-  const place = agentWorktreePlace(runId, nodeId, agent);
+  const place = agentWorktreePlace(runId, nodeId, agent, scope);
   const made = await addWorkerWorktree({
     repo: repo.repo,
     cwd: projectDir,

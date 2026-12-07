@@ -1163,8 +1163,9 @@ export interface EngineDefaults {
 }
 
 /**
- * The engine each `agent`, `goal`, fan-out and council agent runs on, written
- * into the spec where it names none.
+ * The engine each `agent`, `goal`, fan-out and council agent, map agent, swarm
+ * coordinator and repairing verifier's fixer runs on, written into the spec where
+ * it names none.
  *
  * Done when the run starts, from the configured default, so the run keeps that
  * engine for good: a resume after the default changed must not hand a Codex
@@ -1192,6 +1193,13 @@ export function stampEngines(spec: WorkflowSpec, defaults: EngineDefaults): Work
     if (node.kind === 'swarm' && !node.coordinator?.engine) {
       changed = true;
       return { ...node, coordinator: { ...node.coordinator, engine: defaults.session } };
+    }
+    // A verifier that repairs on red starts a fixer: its engine is recorded, and the run's limits are
+    // checked against it, rather than a default read when the first round starts.
+    const contract = node.kind === 'verifier' ? (node.contract === 'run' ? spec.contract : node.contract) : undefined;
+    if (node.kind === 'verifier' && !node.fixer?.engine && (contract?.fixOnFailureRounds ?? 0) > 0) {
+      changed = true;
+      return { ...node, fixer: { ...node.fixer, engine: defaults.session } };
     }
     return node;
   });

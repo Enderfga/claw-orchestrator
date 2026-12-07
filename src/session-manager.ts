@@ -179,7 +179,7 @@ import {
   ULTRAREVIEW_FORUM_NORMS,
 } from './kernel/templates/index.js';
 import type { KernelEvent, RunRecord, RunState, WorkflowSpec } from './kernel/types.js';
-import type { PermissionLimits } from './kernel/limits.js';
+import { TOOL_LIST_ENGINES, toolLimitsProblem, type PermissionLimits } from './kernel/limits.js';
 import { normalizeAgentSpec, type AgentSpecParent } from './kernel/agent-spec.js';
 import { councilInjectPost, councilNodeId, councilReviewsOf } from './kernel/nodes/council.js';
 import { isTerminalRunState } from './kernel/types.js';
@@ -520,6 +520,7 @@ import { classifyUsageLimit, type UsageLimit } from './usage-limit.js';
 import {
   failoverConfig,
   fallbackLabel,
+  fallbackEnginesToolsProblem,
   newFailoverState,
   nextTarget,
   normalizeFallbackEngines,
@@ -2119,6 +2120,24 @@ export class SessionManager {
     // Read before anything spawns: an entry that names no engine fails the start.
     if (fullConfig.fallbackEngines === undefined) delete fullConfig.fallbackEngines;
     else {
+      // A session that denies tools moves only to engines that take a tool list, or it would run with them
+      // after a usage limit. A list the caller gave is refused; one from the registry or the defaults file
+      // keeps only the engines that can hold them.
+      const denied = fullConfig.disallowedTools;
+      if (fallbackEnginesToolsProblem(fullConfig.fallbackEngines, denied)) {
+        if (config.fallbackEngines !== undefined) {
+          throw new CapabilityUnsupportedError(fallbackEnginesToolsProblem(config.fallbackEngines, denied)!);
+        }
+        const holds = (e: unknown): boolean => !fallbackEnginesToolsProblem([e], denied);
+        const list = Array.isArray(fullConfig.fallbackEngines)
+          ? fullConfig.fallbackEngines
+          : normalizeFallbackEngines(fullConfig.fallbackEngines).map(fallbackLabel);
+        this.logger.warn(
+          `[SessionManager] ${name}: fallbackEngines ${list.filter((e) => !holds(e)).join(', ')} left out: ` +
+            `the session denies tools (${denied!.join(', ')}), which they cannot hold`,
+        );
+        fullConfig.fallbackEngines = list.filter(holds);
+      }
       // An engine the session could never go on on is refused now, not found out at a limit.
       for (const target of normalizeFallbackEngines(fullConfig.fallbackEngines)) {
         const label = fallbackLabel(target);
@@ -4783,6 +4802,14 @@ export class SessionManager {
     const engine = (target?.engine ?? member.engine) as EngineType;
     const sameEngine = engine === this._engineOf(coordinator);
     const where = member.workspace.cwd;
+    // The tools the coordinator may not use, no worker uses either: a worker on an engine that takes no tool
+    // list would run with them, so it is refused and the add fails. Its allowed tools go to a writer.
+    const denied = cfg.disallowedTools?.length ? cfg.disallowedTools : undefined;
+    const refused = toolLimitsProblem(engine, denied ? { disallowedTools: denied } : undefined);
+    if (refused) throw new Error(`worker '${member.name}' cannot start: ${refused}`);
+    const lists = TOOL_LIST_ENGINES.has(engine);
+    const allowed =
+      !member.readOnly && !readsOnly(cfg) && lists && cfg.allowedTools?.length ? cfg.allowedTools : undefined;
     const config: Partial<SessionConfig> & { name: string } = {
       name: member.session,
       engine,
@@ -4810,6 +4837,8 @@ export class SessionManager {
             ...(cfg.permissionMode && !readsOnly(cfg) ? { permissionMode: cfg.permissionMode } : {}),
             ...(cfg.dangerouslySkipPermissions && !readsOnly(cfg) ? { dangerouslySkipPermissions: true } : {}),
           }),
+      ...(denied && lists ? { disallowedTools: [...denied] } : {}),
+      ...(allowed ? { allowedTools: [...allowed] } : {}),
       ...(cfg.fallbackEngines?.length ? { fallbackEngines: cfg.fallbackEngines } : {}),
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
       ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),

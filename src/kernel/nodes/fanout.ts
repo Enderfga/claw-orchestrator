@@ -36,7 +36,7 @@ import type { GoalNodeData } from './goal.js';
 import { loadRun, runDir } from '../store.js';
 import { sanitizeCwd } from '../../validation.js';
 import type { EngineType } from '../../types.js';
-import { finishAgentWorktree, prepareAgentWorktree, type AgentWorktree } from '../candidates.js';
+import { attemptScope, finishAgentWorktree, prepareAgentWorktree, type AgentWorktree } from '../candidates.js';
 import { deniedToolsProblem, heldPermissions } from '../limits.js';
 import { loadNodeSchema, settleStructured } from '../structured.js';
 import type { LoadedSchema } from '../../structured-output.js';
@@ -82,6 +82,8 @@ async function runFanout(node: NodeSpec, ctx: NodeContext, kernel: RunKernel | u
       if (!s) continue;
       r.branch = s.branch;
       if (s.commit) r.commit = s.commit;
+      // Where its worktree was: a verifier picking among the candidates works there, and finds one kept.
+      r.worktree = s.worktree;
     }
   }
   // The node's structured output: each agent's value, in the spec's order, where agents have a schema;
@@ -107,11 +109,13 @@ async function prepareAgents(spec: FanoutNode, ctx: NodeContext, projectDir: str
   const worktrees = new Map<string, AgentWorktree>();
   const schemas = new Map<string, LoadedSchema>();
   const refused = new Map<string, string>();
+  // Each visit's and attempt's agents on branches of their own: an attempt the kernel abandoned may still work in its.
+  const scope = attemptScope(ctx.record.nodes[spec.id]?.visits ?? 1, ctx.attempt);
   for (const a of spec.agents) {
     if (ctx.signal.aborted) break;
     if (a.workspace === 'worktree') {
       try {
-        worktrees.set(a.name, await prepareAgentWorktree(projectDir, ctx.runId, spec.id, a.name));
+        worktrees.set(a.name, await prepareAgentWorktree(projectDir, ctx.runId, spec.id, a.name, scope));
       } catch (err) {
         refused.set(a.name, (err as Error).message);
         continue;
@@ -144,13 +148,13 @@ async function saveWorktrees(
   spec: FanoutNode,
   ctx: NodeContext,
   worktrees: Map<string, AgentWorktree>,
-): Promise<Record<string, { branch: string; commit?: string; error?: string }>> {
-  const saved: Record<string, { branch: string; commit?: string; error?: string }> = {};
+): Promise<Record<string, { branch: string; worktree: string; commit?: string; error?: string }>> {
+  const saved: Record<string, { branch: string; worktree: string; commit?: string; error?: string }> = {};
   if (worktrees.size === 0) return saved;
   for (const [agent, w] of worktrees) {
     const done = await finishAgentWorktree(w, `clawo ${ctx.runId} ${spec.id}: ${agent}'s work`);
     if (done.error) ctx.logger.warn?.(`[fanout ${ctx.runId}/${spec.id}] ${done.error}`);
-    saved[agent] = { branch: w.branch, ...done };
+    saved[agent] = { branch: w.branch, worktree: w.worktree, ...done };
   }
   ctx.emit({
     ts: new Date().toISOString(),
@@ -509,6 +513,9 @@ async function runTurnAgents(
       // One identity for the whole execution: the ledger's `parentRunId` is the
       // kernel run id, so rows group by the run they belong to.
       runId: ctx.runId,
+      // Sessions named for the visit and attempt, as an agent node's: an attempt the kernel abandoned
+      // still stops its own sessions as it unwinds, and must not stop a retry's.
+      sessionPrefix: `${ctx.runId}-${spec.id}-v${ctx.record.nodes[spec.id]?.visits ?? 1}a${ctx.attempt}`,
       task: spec.prompt,
       projectDir,
       agents: agents.map((a) => ({

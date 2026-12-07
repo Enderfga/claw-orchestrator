@@ -41,6 +41,9 @@ import { judgeTarget, runJudge } from '../judges.js';
 import { deniedToolsProblem, heldPermissions, limitsReadOnly } from '../limits.js';
 import { addWorkerWorktree, branchDiff, landBranch, removeWorktree, repoState } from '../../swarm-git.js';
 import type { FanoutAgentResult } from '../../fanout.js';
+import { snapshotTests, type TestSnapshot } from '../../verify/protected-tests.js';
+import { defaultEngine } from '../../clawo-config.js';
+import { exec } from '../exec.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -61,10 +64,13 @@ function makeFixer(ctx: NodeContext, spec: VerifierNode, spent: { costUsd: numbe
   const visit = ctx.record.nodes[spec.id]?.visits ?? 1;
   const binding = spec.fixer ?? {};
   const manager = ctx.manager;
+  // The engine it runs on, stamped at start (`stampEngines`); a record from before that runs the default,
+  // which is what its limits are checked against, not an engine it does not run on.
+  const engine = binding.engine ?? defaultEngine();
   // No further than the session the run is for may go: bypassPermissions only where it does.
   const limits = ctx.record.permissionLimits;
-  const held = heldPermissions(binding, binding.engine, limits);
-  const refused = deniedToolsProblem(binding.engine, binding.disallowedTools, limits);
+  const held = heldPermissions(binding, engine, limits);
+  const refused = deniedToolsProblem(engine, binding.disallowedTools, limits);
   const readOnly = binding.sandboxMode === 'read-only' || binding.permissionMode === 'plan' || limitsReadOnly(limits);
   return async ({ cwd, failures, failingCheck, tail, round }) => {
     if (refused) {
@@ -113,6 +119,7 @@ function makeFixer(ctx: NodeContext, spec: VerifierNode, spent: { costUsd: numbe
           manager,
           sessionName,
           parentRunId: ctx.runId,
+          signal: ctx.signal,
           logger: ctx.logger,
           timeoutMs: FIXER_TURN_TIMEOUT_MS,
           ...(relay
@@ -125,7 +132,7 @@ function makeFixer(ctx: NodeContext, spec: VerifierNode, spent: { costUsd: numbe
             : {}),
           config: {
             cwd,
-            ...(binding.engine ? { engine: binding.engine } : {}),
+            engine,
             ...(binding.model ? { model: binding.model } : {}),
             ...(binding.effort ? { effort: binding.effort } : {}),
             ...(binding.acpAgent ? { acpAgent: binding.acpAgent } : {}),
@@ -313,6 +320,8 @@ async function pickAndLand(
   const candidates: Candidate[] = results
     .filter((r) => r.ok && r.branch)
     .map((r) => ({ agent: r.agent, branch: r.branch!, engine: r.engine, ...(r.model ? { model: r.model } : {}) }));
+  /** Where each candidate's worktree was, as the fan-out recorded it. */
+  const worktreeOf = new Map(results.filter((r) => r.worktree).map((r) => [r.agent, r.worktree!]));
   const cwd = spec.cwd || ctx.cwd;
   const refuse = (selection: CandidateSelection, error: string): Picked => ({
     ok: false,
@@ -349,7 +358,7 @@ async function pickAndLand(
     signal: ctx.signal,
     evaluate: async (c) => {
       // The fan-out's own place for the agent's worktree: one a crash left behind is reused, not doubled.
-      const place = agentWorktreePlace(ctx.runId, sourceId, c.agent);
+      const place = { worktree: worktreeOf.get(c.agent) ?? agentWorktreePlace(ctx.runId, sourceId, c.agent).worktree };
       // One already there is the fan-out's, kept because its work could not be committed: it stays.
       const existed = fs.existsSync(place.worktree);
       const made = await addWorkerWorktree({
@@ -360,10 +369,18 @@ async function pickAndLand(
         baseSha: repo.head,
       });
       try {
+        // The tests as the run found them, held over the candidate's own worktree: a candidate that changed
+        // the tests its checks run is out, as a run that did is refuted, and is never landed.
+        const baseTests = ctx.record.baseTests
+          ? await candidateTests(ctx.record.baseTests, repo.repo, place.worktree, made.cwd, c.branch, repo.head)
+          : ctx.record.baseSha
+            ? null
+            : undefined;
         const r = await runContract(contract!, {
           cwd: made.cwd,
           artifactDir: path.join(dir, 'candidates', safeName(spec.id), safeName(c.agent)),
           baseSha: ctx.record.baseSha,
+          ...(baseTests !== undefined ? { baseTests } : {}),
           baselines,
           ...(checkEnv?.env ? { env: checkEnv.env } : {}),
           logger: ctx.logger,
@@ -411,6 +428,61 @@ async function pickAndLand(
     selection,
     summary: `Picked ${selection.winner} (${selection.branch}): ${selection.reason}; ${landed}.\n${reportLines(selection)}`,
   };
+}
+
+/**
+ * The run's test snapshot (`RunRecord.baseTests`) as a candidate's worktree is held
+ * to it. The worktree was made from a commit, and the run's tree may have held
+ * uncommitted changes it lacks, so a protected file is compared only where the
+ * candidate changed it (on its branch, or uncommitted in a worktree the fan-out
+ * kept), and must be as the run found it; one it left alone is taken as the
+ * worktree has it. A snapshot of another repository
+ * than the candidate's is handed on as it is, and the check says it did not run;
+ * one that cannot be held over the worktree fails the check.
+ */
+async function candidateTests(
+  atStart: TestSnapshot,
+  repo: string,
+  worktree: string,
+  worktreeCwd: string,
+  branch: string,
+  head: string,
+): Promise<TestSnapshot> {
+  if (atStart.error || realPath(atStart.root) !== realPath(repo)) return atStart;
+  const root = realPath(worktree);
+  const failed = (why: string): TestSnapshot => ({ root, files: {}, error: why });
+  const now = await snapshotTests(
+    worktreeCwd,
+    (atStart.extra ?? []).map((p) => path.join(root, p)),
+  );
+  if (!now) return failed(`${worktree} is not a git worktree`);
+  if (now.error) return failed(now.error);
+  const base = await exec('git', ['-C', root, 'merge-base', branch, head], { timeoutMs: 30_000 });
+  const changes =
+    base.code === 0
+      ? // The worktree against the base: what the branch committed, and what a worktree kept uncommitted holds.
+        await exec('git', ['-C', root, 'diff', '--name-only', '-z', '--no-renames', base.out.trim()], {
+          timeoutMs: 30_000,
+        })
+      : base;
+  if (changes.code !== 0) return failed(`could not read what ${branch} changed: ${changes.err.trim()}`);
+  const changed = new Set(changes.out.split('\0').filter(Boolean));
+  const files: Record<string, string | null> = {};
+  for (const f of new Set([...Object.keys(atStart.files), ...Object.keys(now.files)])) {
+    // Changed on the branch: as the run found it (a file the branch added is held by the check's own rules).
+    if (changed.has(f)) {
+      if (f in atStart.files) files[f] = atStart.files[f];
+    } else if (f in now.files) files[f] = now.files[f];
+  }
+  return { root: now.root, files, ...(atStart.extra?.length ? { extra: atStart.extra } : {}) };
+}
+
+function realPath(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
 }
 
 /** One line per candidate: what the contract, the metric and the judges said of it. */

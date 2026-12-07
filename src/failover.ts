@@ -12,6 +12,7 @@
 import { ENGINE_TYPES, EFFORT_LEVELS, type EffortLevel, type EngineType, type SessionConfig } from './types.js';
 import type { UsageLimit } from './usage-limit.js';
 import { turnWritesWorkspace } from './workspace-lock.js';
+import { fallbackToolsProblem, TOOL_LIST_ENGINES } from './kernel/limits.js';
 
 /** One engine a session may move to. */
 export interface FallbackTarget {
@@ -94,6 +95,34 @@ export function normalizeFallbackEngines(raw: unknown): FallbackTarget[] {
   if (raw === undefined || raw === null) return [];
   const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : [raw];
   return list.filter((e) => !(typeof e === 'string' && !e.trim())).map(normalizeFallbackTarget);
+}
+
+/**
+ * Why a session or agent that denies `denied` tools cannot list these fallback
+ * engines: one without tool lists would run with the tools after a usage limit
+ * (`fallbackToolsProblem`). An entry that names no engine is left to
+ * `normalizeFallbackEngines` to refuse. Undefined when every one can hold them.
+ */
+export function fallbackEnginesToolsProblem(
+  fallbacks: unknown,
+  denied: readonly string[] | undefined,
+): string | undefined {
+  if (!denied?.length || fallbacks === undefined || fallbacks === null) return undefined;
+  const engines: string[] = [];
+  const list = Array.isArray(fallbacks)
+    ? fallbacks
+    : typeof fallbacks === 'string'
+      ? fallbacks.split(',')
+      : [fallbacks];
+  for (const entry of list) {
+    if (typeof entry === 'string' && !entry.trim()) continue;
+    try {
+      engines.push(normalizeFallbackTarget(entry).engine);
+    } catch {
+      // Refused where the list is read.
+    }
+  }
+  return fallbackToolsProblem(engines, denied);
 }
 
 /** How a target is named in a record: `codex`, `codex:gpt-5.5`, `acp:kimi-code`. */
@@ -273,8 +302,9 @@ export function pushRecord(state: FailoverState, record: FailoverRecord): void {
  * What a session keeps when it moves to `target`: everything about where and
  * how it works (directory, permission and sandbox mode, effort, spend cap,
  * system prompts, launcher, the run it belongs to, its executor and its own
- * fallback list), and nothing tied to the engine it leaves (model, tool lists
- * in that engine's tool names, resume ids, profiles, engine commands).
+ * fallback list), its tool lists where the new engine takes them (Claude Code's
+ * tool names, which Grok's rules take too), and nothing tied to the engine it
+ * leaves (model, resume ids, profiles, engine commands).
  */
 export function failoverConfig(config: SessionConfig, target: FallbackTarget): Partial<SessionConfig> {
   const kept: Partial<SessionConfig> = {
@@ -319,6 +349,12 @@ export function failoverConfig(config: SessionConfig, target: FallbackTarget): P
     delete kept.sandboxMode;
     delete kept.dangerouslySkipPermissions;
     Object.assign(kept, readOnlyOn(target.engine));
+  }
+  // Denied tools hold on the engine it moves to: a session refuses at start a fallback engine that takes no
+  // tool list while it denies tools (`fallbackEnginesToolsProblem`).
+  if (TOOL_LIST_ENGINES.has(target.engine)) {
+    if (config.disallowedTools?.length) kept.disallowedTools = [...config.disallowedTools];
+    if (config.allowedTools?.length) kept.allowedTools = [...config.allowedTools];
   }
   for (const k of Object.keys(kept) as (keyof SessionConfig)[]) {
     if (kept[k] === undefined) delete kept[k];
