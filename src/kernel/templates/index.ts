@@ -681,9 +681,35 @@ export function legacyUltraplanWorkflow(args: LegacyUltraplanArgs): WorkflowSpec
   };
 }
 
-export type TemplateName = 'council' | 'fanout' | 'solve' | 'goal';
+// clawo's own versions of the modes (boost, teamwork, best-of-n, deep-research, review).
+import { MODE_TEMPLATE_NAMES, type ModeTemplateName } from './modes.js';
 
-export const TEMPLATE_NAMES: readonly TemplateName[] = ['council', 'fanout', 'solve', 'goal'];
+export type TemplateName = 'council' | 'fanout' | 'solve' | 'goal' | ModeTemplateName;
+
+/** Every built-in workflow by name: the four above, and the mode templates (`./modes.ts`). */
+export const TEMPLATE_NAMES: readonly TemplateName[] = ['council', 'fanout', 'solve', 'goal', ...MODE_TEMPLATE_NAMES];
+
+export {
+  BOOST_RECHECKS,
+  DEEP_RESEARCH_BREADTH,
+  MODE_TEMPLATES,
+  MODE_TEMPLATE_NAMES,
+  REVIEW_LENSES,
+  TEAMWORK_MAX_ITEMS,
+  bestOfNWorkflow,
+  boostWorkflow,
+  deepResearchWorkflow,
+  modeEngineBinding,
+  modeEngineEntry,
+  modeTemplateDefaults,
+  modeTemplateName,
+  modeTemplateVerb,
+  reviewWorkflow,
+  teamworkWorkflow,
+  type ModeTemplate,
+  type ModeTemplateInput,
+  type ModeTemplateName,
+} from './modes.js';
 
 export interface UltraappArgs {
   /** UltraApp's own run id, which its store is keyed by. */

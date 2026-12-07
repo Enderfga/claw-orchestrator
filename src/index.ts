@@ -35,10 +35,16 @@ import {
   councilWorkflow,
   fanoutWorkflow,
   goalWorkflow,
+  MODE_TEMPLATE_NAMES,
+  MODE_TEMPLATES,
+  modeEngineEntry,
+  modeTemplateDefaults,
+  modeTemplateVerb,
   solveWorkflow,
   type GoalArgs,
   type SolveArgs,
 } from './kernel/templates/index.js';
+import { defaultEngine } from './clawo-config.js';
 import { isValidRunId, readEvents as readKernelEvents, runIsDetached } from './kernel/store.js';
 import { resolveSecretRefs } from './kernel/secrets.js';
 import { runReport } from './kernel/projections.js';
@@ -1469,9 +1475,9 @@ const plugin = {
           },
           template: {
             type: 'string',
-            enum: ['solve', 'council', 'fanout', 'goal'],
+            enum: ['solve', 'council', 'fanout', 'goal', ...MODE_TEMPLATE_NAMES],
             description:
-              'Build a built-in workflow instead of supplying `spec`. `solve` = triage → implement → review → verify → repair-until-green. `goal` = a /goal on one Codex thread or Claude Code session (`task` is the objective) → verify → repair on the same thread.',
+              "Build a built-in workflow instead of supplying `spec`. `solve` = triage → implement → review → verify → repair-until-green. `goal` = a /goal on one Codex thread or Claude Code session (`task` is the objective) → verify → repair on the same thread. `mode-boost`, `mode-teamwork`, `mode-best-of-n`, `mode-deep-research` and `mode-review` = clawo's own versions of those modes, agents on any engines (see `modeOptions`).",
           },
           task: { type: 'string', description: 'Task text, when using `template`.' },
           agents: {
@@ -1536,7 +1542,7 @@ const plugin = {
             type: 'string',
             enum: ['worktree'],
             description:
-              "`solve` / `goal`: run in a git worktree of the repository's HEAD. What the run leaves is committed to a local branch clawo/<runId> when it ends (verified or not; nothing is pushed), and the caller's checkout is never written. A spec sets the same with `isolation` at its top level.",
+              "`solve` / `goal` / writing `mode-*`: run in a git worktree of the repository's HEAD. What the run leaves is committed to a local branch clawo/<runId> when it ends (verified or not; nothing is pushed), and the caller's checkout is never written. A spec sets the same with `isolation` at its top level.",
           },
           maxRounds: { type: 'number', description: '`council` only: max collaboration rounds (default 15).' },
           maxRepairs: {
@@ -1577,6 +1583,41 @@ const plugin = {
             items: { type: 'string' },
             description:
               '`goal` only: argv prefix the engine runs under, e.g. a sandbox wrapper. It runs with your authority, like a contract command check.',
+          },
+          modeOptions: {
+            type: 'object',
+            description: '`mode-*` templates: the engines its roles take in turn, and its numbers.',
+            properties: {
+              engines: {
+                type: 'array',
+                items: { type: 'string' },
+                description:
+                  'Engines the roles take in turn: "codex", "claude:opus", "acp:<preset>". Default: the engines of `agents`, else the configured default engine.',
+              },
+              n: {
+                type: 'number',
+                description:
+                  'best-of-n: candidates (2-8, default 3); deep-research: sub-questions (2-6, default 4); review: reviewers (2-8, default 3).',
+              },
+              rounds: {
+                type: 'number',
+                description:
+                  'boost: improver rounds; teamwork: times the auditor may send the work back (1-5, default 2).',
+              },
+              judges: {
+                type: 'number',
+                description:
+                  'best-of-n: judges; deep-research: critics; review: refuters per batch of findings (1-5, default 2).',
+              },
+              readOnly: {
+                type: 'boolean',
+                description: 'Every agent only reads; deep-research and review always do.',
+              },
+              timeoutMinutes: {
+                type: 'number',
+                description: 'No node or turn runs longer (1-480; default per mode).',
+              },
+            },
           },
           cwd: { type: 'string', description: 'Working directory for the run.' },
           runId: { type: 'string', description: 'Explicit run id (defaults to a generated one).' },
@@ -1649,6 +1690,30 @@ const plugin = {
               synthesize: agents.length >= 2,
               ...(typeof args.maxBudgetUsd === 'number' ? { maxBudgetUsd: args.maxBudgetUsd } : {}),
               ...(args.forum ? { forum: args.forum as boolean } : {}),
+            });
+          } else if (modeTemplateVerb(template)) {
+            const verb = modeTemplateVerb(template)!;
+            const opts = (args.modeOptions ?? {}) as Record<string, unknown>;
+            const num = (v: unknown, fallback: number) => (typeof v === 'number' ? v : fallback);
+            const defaults = modeTemplateDefaults(verb);
+            // The engines given, else the agents' engines, else the configured default.
+            const given = Array.isArray(opts.engines)
+              ? (opts.engines as unknown[]).filter((e): e is string => typeof e === 'string')
+              : [];
+            const fromAgents = (args.agents as SolveArgs['scouts'] | undefined)?.filter((a) => a.engine) ?? [];
+            const engines = given.length ? given : fromAgents.map((a) => modeEngineEntry(a));
+            spec = MODE_TEMPLATES[verb]!({
+              task,
+              cwd: cwd ?? process.cwd(),
+              engines: engines.length ? engines : [defaultEngine()],
+              n: num(opts.n, defaults.n),
+              rounds: num(opts.rounds, defaults.rounds),
+              judges: num(opts.judges, defaults.judges),
+              ...(args.contract ? { contract: args.contract as never } : {}),
+              worktree: args.isolation === 'worktree',
+              readOnly: opts.readOnly === true,
+              timeoutMinutes: num(opts.timeoutMinutes, defaults.timeoutMinutes),
+              ...(typeof args.maxBudgetUsd === 'number' ? { maxBudgetUsd: args.maxBudgetUsd } : {}),
             });
           } else if (template === 'goal') {
             spec = goalWorkflow({

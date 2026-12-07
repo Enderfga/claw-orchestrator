@@ -8,12 +8,14 @@
  * the turns finish, and more than `maxItems` are cut and said to be.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { mapNodeBudget, RunKernel, validateSpec } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
-import { mapPrompt, type MapNodeData } from '../../kernel/nodes/map.js';
+import { mapItemWorktreeName, mapPrompt, type MapNodeData } from '../../kernel/nodes/map.js';
+import { agentWorktreePlace } from '../../kernel/candidates.js';
 import { primitiveView } from '../../kernel/projections.js';
 import type { WorkflowSpec } from '../../kernel/types.js';
 
@@ -223,8 +225,65 @@ describe('map node', () => {
     expect(bad({ engines: ['custom:x'] })).toThrow(/custom engine/);
     expect(bad({ engines: ['nope'] })).toThrow(/engines/);
     expect(bad({ agent: { prompt: ' ' } })).toThrow(/agent.prompt/);
+    expect(bad({ agent: { prompt: 'x', workspace: 'tmp' } })).toThrow(/agent.workspace is 'worktree' or absent/);
+    expect(bad({ agent: { prompt: 'x', workspace: 'worktree', cwd: 'sub' } })).toThrow(/drop agent.cwd/);
     expect(bad({})).not.toThrow();
     expect(mapNodeBudget({ maxItems: 2, agent: { prompt: 'x', timeoutMs: 1000 } })).toBeGreaterThan(2000);
+  });
+});
+
+describe('map node in worktrees', () => {
+  const git = (cwd: string, ...a: string[]) =>
+    execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], {
+      encoding: 'utf8',
+    }).trim();
+
+  it('runs each item in a worktree of its own, keeps its work on a branch, and starts new branches on a revisit', async () => {
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(tmp, 'repo-')));
+    git(repo, 'init', '-q', '-b', 'main');
+    fs.writeFileSync(path.join(repo, 'README.md'), 'hello\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'init');
+    const m = manager({
+      items: ['a', 'b'],
+      answer: (_prompt, config) => {
+        const index = /-(\d+)$/.exec(String(config.name))![1];
+        fs.writeFileSync(path.join(String(config.cwd), `item-${index}.txt`), `${String(config.name)}\n`);
+        return { output: `wrote item ${index}` };
+      },
+    });
+    const spec: WorkflowSpec = {
+      ...mapSpec({ agent: { prompt: 'do {{item}}', engine: 'claude', workspace: 'worktree' } }),
+      cwd: repo,
+    };
+    // The map runs twice: a router sends control back to it once.
+    spec.nodes.push({
+      id: 'again',
+      kind: 'router',
+      routes: [{ when: { type: 'visits_lt', node: 'each', n: 2 }, to: 'each' }],
+    });
+    const kernel = kernelWith(m);
+    const done = (await kernel.wait((await kernel.start(spec)).runId))!;
+    expect(done.error).toBeUndefined();
+    expect(done.nodes.each.visits).toBe(2);
+
+    const results = (done.nodes.each.data as MapNodeData).results;
+    expect(results.map((r) => r.branch)).toEqual([
+      agentWorktreePlace(done.runId, 'each', mapItemWorktreeName(2, 1)).branch,
+      agentWorktreePlace(done.runId, 'each', mapItemWorktreeName(2, 2)).branch,
+    ]);
+    for (const visit of [1, 2]) {
+      for (const index of [1, 2]) {
+        const place = agentWorktreePlace(done.runId, 'each', mapItemWorktreeName(visit, index));
+        // The work is on the branch, the worktree is gone, and the checkout was never written.
+        expect(git(repo, 'show', `${place.branch}:item-${index}.txt`)).toMatch(/-each-v\d+a1-\d+$/);
+        expect(fs.existsSync(place.worktree)).toBe(false);
+      }
+    }
+    expect(results.every((r) => /^[0-9a-f]{40}$/.test(r.commit ?? ''))).toBe(true);
+    expect(fs.existsSync(path.join(repo, 'item-1.txt'))).toBe(false);
+    expect(done.nodes.each.output).toContain(`, branch ${results[0].branch}`);
+    git(repo, 'worktree', 'prune');
   });
 });
 
