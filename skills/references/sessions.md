@@ -180,21 +180,22 @@ for every message of a session (`mode` on `session_start`, below), by a session'
 ([Delegation](#delegation)), and on a member of a fan-out, a council, a workflow node, a swarm or an executor's
 task ([Members that run as a mode](#members-that-run-as-a-mode)). It is a verb, `"verb@route"` (`"boost@agy"`,
 `"review@clawo"`), or the options `{ verb, route?, engines?, n?, rounds?, judges?, level?, workflow?, judge?,
-contract?, worktree?, timeoutMinutes? }`; numbers out of bounds are clamped:
+contract?, worktree?, timeoutMinutes? }`; numbers out of bounds are clamped, a number written as a string (a mode
+given as JSON) is read as one, and anything else is refused, as is `engines` that is not a list:
 
-| Option           | Meaning                                                                                                                                                                                            |
-| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `route`          | `auto` (default), `native`, `clawo`, `"<engine>[:<model>]"` or `"acp:<preset>"` (below)                                                                                                            |
-| `engines`        | The engines clawo's agents run on (`"codex"`, `"claude:opus"`, `"acp:<preset>"`), the roles taking them in turn. Given, the route is clawo's                                                       |
-| `n`              | best-of-n candidates and review reviewers (2-8, default 3); deep-research sub-questions (2-6, default 4); swarm workers at a time                                                                  |
-| `rounds`         | boost improver rounds; teamwork, the times the auditor may send the work back (1-5, default 2)                                                                                                     |
-| `judges`         | best-of-n judges, deep-research critics, review refuters per batch of findings (1-5, default 2)                                                                                                    |
-| `level`          | review: `low`, `medium`, `high`, `xhigh` or `max` (Claude Code's `/code-review` runs `high` when none is given); `ultra`, which runs in a paid cloud, is refused                                   |
-| `workflow`       | workflow: a saved workflow's name, run natively by an engine that keeps them, or a declarative `WorkflowSpec`, which runs on clawo's route                                                         |
-| `judge`          | goal: judges on other engines decide when the goal is met; `true` picks one, a list names the engines ([workflow.md](./workflow.md#judges))                                                        |
-| `contract`       | An acceptance contract the work is checked against ([verification.md](./verification.md)); its outcome is the result's `verdict`                                                                   |
-| `worktree`       | A mode that writes lands its work on a branch of its own, `clawo/<runId>`, instead of the working tree                                                                                             |
-| `timeoutMinutes` | The mode's wall-clock budget in minutes (1-480). Default: the send's `timeout`, else per verb: boost 60, teamwork 240, swarm 120, workflow 60, best-of-n 60, deep-research 45, review 30, goal 240 |
+| Option           | Meaning                                                                                                                                                                                                                                                                 |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `route`          | `auto` (default), `native`, `clawo`, `"<engine>[:<model>]"` or `"acp:<preset>"` (below)                                                                                                                                                                                 |
+| `engines`        | The engines clawo's agents run on (`"codex"`, `"claude:opus"`, `"acp:<preset>"`), the roles taking them in turn. Given, the route is clawo's                                                                                                                            |
+| `n`              | best-of-n candidates and review reviewers (2-8, default 3); deep-research sub-questions (2-6, default 4); swarm workers at a time                                                                                                                                       |
+| `rounds`         | boost improver rounds; teamwork, the times the auditor may send the work back (1-5, default 2)                                                                                                                                                                          |
+| `judges`         | best-of-n judges, deep-research critics, review refuters per batch of findings (1-5, default 2)                                                                                                                                                                         |
+| `level`          | review: `low`, `medium`, `high`, `xhigh` or `max` (Claude Code's `/code-review` runs `high` when none is given); `ultra`, which runs in a paid cloud, is refused                                                                                                        |
+| `workflow`       | workflow: a saved workflow's name, run natively by an engine that keeps them, or a declarative `WorkflowSpec`, which runs on clawo's route                                                                                                                              |
+| `judge`          | goal: judges on other engines decide when the goal is met; `true` picks one, a list names the engines ([workflow.md](./workflow.md#judges))                                                                                                                             |
+| `contract`       | An acceptance contract the work is checked against ([verification.md](./verification.md)); its outcome is the result's `verdict`                                                                                                                                        |
+| `worktree`       | A mode that writes lands its work on a branch of its own, `clawo/<runId>`, instead of the working tree                                                                                                                                                                  |
+| `timeoutMinutes` | The mode's wall-clock budget in minutes (1-480). Default: the send's `timeout`, else per verb: boost 60, teamwork 240, swarm 120, workflow 60, best-of-n 60, deep-research 45, review 30, goal 240. No mode runs longer than 480 minutes, whatever the send's `timeout` |
 
 **Routes.** A mode runs on one of three routes:
 
@@ -228,7 +229,9 @@ session that only reads (Claude Code's workflows write), unless it is a declarat
 only reads. An explicit `native` takes an entry that is not verified (the reason says `not verified live`), and is
 refused where the engine has none, or where its entry writes outside clawo's sandbox in a session that only reads;
 a route naming the session's own engine without a model is its native route. `engine_capabilities` lists the
-route `auto` takes for each verb on an engine or a live session, quota aside.
+route `auto` takes for each verb on an engine or a live session, quota aside; for a live session as its sends take
+it, its denied tools and its `ultracode` setting counted (a Claude Code session without `ultracode` lists `workflow`
+as a `source` route on `claude`, the child that has it).
 
 **What each engine runs natively.** Each wrapper declares its own (`ISession.nativeModes`); an entry not measured
 end to end is `verified: false`, and only an explicit route takes it:
@@ -243,8 +246,8 @@ end to end is `verified: false`, and only an explicit route takes it:
 | `codex-app`                 | `goal`          | the thread's goal (`thread/goal/set`)                        | no              | no        |
 | `agy`                       | `boost`         | `/boost`                                                     | yes, on 1.5.19  | yes       |
 | `agy`                       | `teamwork`      | `/teamwork`, which keeps state in agy's app data             | yes, on 1.5.19  | no        |
-| `agy`                       | `swarm`         | `/swarm`                                                     | no              | no        |
-| `agy`                       | `workflow`      | `/run-workflow <name>`                                       | no              | no        |
+| `agy`                       | `swarm`         | `/swarm`                                                     | yes, on 1.5.25  | no        |
+| `agy`                       | `workflow`      | `/run-workflow <name>`                                       | yes, on 1.5.25  | no        |
 | `agy`                       | `goal`          | `/goal`                                                      | no              | no        |
 | `grok`                      | `goal`          | `/goal`                                                      | yes, on 2.0.13  | no        |
 | `acp:grok`                  | `deep-research` | `/deep-research <query>`, in the background                  | no              | no        |
@@ -252,11 +255,15 @@ end to end is `verified: false`, and only an explicit route takes it:
 | `cursor` (Cursor CLI build) | `best-of-n`     | `/best-of-n`, in worktrees under `~/.cursor`                 | no              | no        |
 | `cursor` (Cursor CLI build) | `review`        | `/multi-model-review`                                        | no              | yes       |
 | `cursor` (Cursor CLI build) | `goal`          | `/goal`                                                      | no              | no        |
-| `opencode` (OpenCode 2)     | `review`        | `/review`                                                    | no              | yes       |
+| `opencode` (OpenCode 2)     | `review`        | `/review`                                                    | yes, on 2.4.5   | no        |
 | `opencode` (OpenCode 2)     | `goal`          | `/goal`                                                      | no              | no        |
 
 Cursor's entries hold only while `cursor-agent` runs the Cursor CLI's own build; on the unified Grok CLI it has
-none. OpenCode 1, custom engines, A2A agents and other ACP agents have none. How each engine runs them is in
+none. On agy 1.5.25 print mode returns once every `/swarm` worker has finished, and once the workflow `/run-workflow`
+starts in the background has ended. OpenCode 2's `/review` was measured in a session that may write, so a session
+that only reads does not take it. An ephemeral Codex session or `codex-app` thread (`noSessionPersistence`) has no
+native review (nor `codex-app` its goal): the reviewer writes no rollout to bill. OpenCode 1, custom engines, A2A
+agents and other ACP agents have none. How each engine runs them is in
 [multi-engine.md](./multi-engine.md#modes-on-each-engine).
 
 **How each route runs.**
@@ -264,26 +271,39 @@ none. OpenCode 1, custom engines, A2A agents and other ACP agents have none. How
 - **native**: the session's own turn, through the entry's command as a send's `command` runs one, or an RPC on
   Codex. The send waits for the background work the turn leaves running ([Background work](#background-work)).
   Work still running when the mode's time is up or the turn is interrupted is stopped by restarting the engine on
-  the same conversation, and the result's `error` says how many pieces were stopped.
+  the same conversation (a session that keeps no transcript, `noSessionPersistence`, is stopped instead), and the
+  result's `error` says how many pieces were stopped. Background work the session's earlier turns left running is
+  not the mode's: a native mode that runs in the background (Claude Code's workflow or `/deep-research`, grok's runs
+  on `acp:grok`) on a session with background work of its own runs in a child on the session's engine and model, a
+  `source` route whose reason says why; and a mode whose turn never reached the engine stops nothing.
 - **source**: a child named `<session>-<verb>-<n>`, in the session's directory and `addDir`, held to reading when
   the session reads and to the session's limits otherwise (below), on the session's `fallbackEngines`, working for
-  the session (its spend in the session's tree and under its caps), waiting for its background work, not
-  persisted, and stopped when the send returns. The send holds the session's send chain meanwhile. An interrupt
-  or a stop of the session reaches the child; one that comes while it starts means it gets no task.
-- **clawo**: clawo's template for the verb (`boost`, `teamwork`, `best-of-n`, `deep-research`, `review`), one
-  swarm node for `swarm` (its coordinator on the first engine adds up to `n` workers at a time, unattended), the
-  goal workflow for `goal`, or the declarative spec given as `workflow`, started as a workflow run whose parent is
-  the session (`parentSession`) and waited for within the mode's time, after which it is cancelled. Its agents
-  take `engines`, else the defaults file's `modes.<verb>.engines`, else the session's own engine and model (a
-  custom session's: the configured default engine). Engines named, from the defaults file or as a goal's judges,
-  are held to the session's `delegation.engines`. An interrupt or a stop of the session cancels the run, also one
-  that comes while it starts. The run counts in the session's tree while it runs and after: its spend, and its
-  being busy.
+  the session (its spend in the session's tree and under its caps), waiting for its background work, kept out of
+  clawo's registry (its engine keeps the conversation its spend is read from), and stopped when the send returns. A
+  child on the session's own engine (Claude Code's workflow on a session without `ultracode`, a mode beside the
+  session's own background work) keeps the session's model and effort. The send holds the session's send chain
+  meanwhile. An interrupt or a stop of the session reaches the child; one that comes while it starts means it gets
+  no task.
+- **clawo**: clawo's template for the verb (`boost`, `teamwork`, `best-of-n`, `deep-research`, `review`), one swarm node
+  for `swarm` (its coordinator on the first engine adds up to `n` workers at a time, unattended), the goal workflow for
+  `goal`, or the declarative spec given as `workflow`, started as a workflow run whose parent is the session
+  (`parentSession`) and waited for within the mode's time, after which it is cancelled. Its agents take `engines`, else
+  the defaults file's `modes.<verb>.engines`, else the session's own engine, model and effort (a custom engine
+  session's: the configured default engine, or the first engine of `delegation.engines` when that one is not allowed;
+  refused when no engine there can run them). Engines named, from the defaults file or as a goal's judges, are held to
+  the session's `delegation.engines`. A goal's `judge: true` picks a judge on another engine than the goal's among those
+  the session may hand work to, Codex, then Claude Code, then agy first, and, when the session denies tools, only one
+  that can be held to them (Claude Code, Grok); the goal is refused before it runs when none fits, and so is a judge
+  named on an engine that cannot hold the denied tools. A `swarm` mode's coordinator carries the session's allowed and
+  denied tools, and in a session that denies tools its workers run only on Claude Code or Grok, the swarm refused when
+  none of the engines it may use is one. A declarative spec's own `cwd` (a subdirectory) is kept. An interrupt or a stop
+  of the session cancels the run, also one that comes while it starts. The run counts in the session's tree while it
+  runs and after: its spend, and its being busy.
 
 A send as a mode is refused with `plan` and with `command` (a mode runs its own command where it has one), and on
-a session with `executor`, `swarm` or `jsonSchema`. A per-send `model` reaches only the native route (name a
-source's model in the route: `"agy:gemini-4-neon-high"`), and `images` do not reach clawo's route, whose agents get
-the task as text.
+a session with `executor`, `swarm` or `jsonSchema`. A per-send `model` reaches the native route and a child on the
+session's own engine (name another source's model in the route: `"agy:gemini-4-neon-high"`), and `images` do not
+reach clawo's route, whose agents get the task as text.
 
 **Read-only sessions.** In a session that only reads (`sandboxMode: 'read-only'`, or `permissionMode: 'plan'`)
 a native entry must run read-only, a source child is held to reading, and every agent of clawo's route only reads
@@ -297,25 +317,39 @@ is refused, since those work in the session's directory. `review`, `deep-researc
 ignore it.
 
 **How the agents are held to the session.** No agent a mode starts goes further than the session may itself. The
-same rule holds every agent a session's work starts: a mode's child or run, a delegate, a goal's agent, a swarm's
-coordinator, and every agent of a run started for the session (`RunRecord.permissionLimits`,
-[workflow.md](./workflow.md#runs-started-for-a-session)):
+same rule holds every agent a session's work starts: a mode's child or run, a delegate, a goal's agent and its
+judges, a swarm's coordinator and through it its workers, a verifier's fixer, and every agent of a run started for
+the session (`RunRecord.permissionLimits`, [workflow.md](./workflow.md#runs-started-for-a-session)):
 
 - A session that only reads: every agent only reads.
 - A session that does not bypass permissions, or whose commands run sandboxed to its workspace: no agent bypasses
   them. An agent runs under the session's permission mode at most (accepting edits at most where the session is
   sandboxed), with its commands in a `workspace-write` sandbox on an engine that has one (Codex, Grok, Cursor; an
-  A2A agent, which works on a machine of its own, gets none).
+  A2A agent, which works on a machine of its own, gets none). A writer on OpenCode or a custom engine, which can be
+  held neither by a permission mode nor by an OS sandbox, only reads. An agent that asks for `plan` counts as one
+  that reads only where its engine has a plan mode: on Codex and OpenCode, which have none, it is held as a writer.
 - A session that bypasses permissions unsandboxed (`bypassPermissions`, `dangerouslySkipPermissions`, or Codex
   with `danger-full-access`): agents run as they ask, bypassing permissions where they ask for nothing. A Codex
   session with no `sandboxMode` runs `workspace-write`, so it counts as sandboxed.
-- Tool lists: the session's denied tools go to every agent on Claude Code and Grok, its allowed tools to the
-  agents there that write. A session that denies tools refuses an agent on any other engine, which would run with
-  those tools all the same, and `auto` calls no such engine.
+- Tool lists: the session's denied tools go to every agent on Claude Code and Grok, a read-only session's included,
+  its allowed tools to the agents there that write. A session that denies tools refuses an agent on any other
+  engine, which would run with those tools all the same, and one whose `fallbackEngines` names such an engine; and
+  `auto` calls no such engine.
 
 **Budget.** A clawo run's cap is the least of the spec's own and what is left under the spend caps over the
 session; with nothing left, the mode is refused before a run starts. `maxBudgetUsd: 0` is no cap. A child's and a
 run's spend count in the session's tree as they spend ([observability.md](./observability.md#spend-caps)).
+
+**Contracts.** A mode's `contract` is checked by clawo after the work, on every route. On the native and source
+routes its checks get the environment clawo's route would give them: minimal when the agent that did the work (the
+session, or its child) ran sandboxed or does not bypass permissions, unless the contract's `checkEnv` says otherwise
+([verification.md](./verification.md#the-checks-environment)).
+
+**In a workflow an agent wrote.** A session working for a run whose workflow an agent wrote (`authoredBy: 'agent'`) runs
+its modes as that agent's: the verb is held to the `delegation.modes` of the session the workflow came from, the engines
+to its `delegation.engines`, a contract's checks that run on the host are refused unless that session runs commands
+unsandboxed with permissions bypassed, a passing contract counts as `self-assessed`, and a run the mode starts is held
+to that session's directory, permissions and budget ([workflow.md](./workflow.md#workflows-an-agent-writes)).
 
 **A session's mode.** `mode` on `session_start` (`clawo session-start --mode`) runs every message of the session as
 that mode, except a `plan` send, a send with its own `command`, a message that is itself a command, and a turn
@@ -344,7 +378,8 @@ on a failover, and never taken from the defaults file, so the children a mode st
   its checks did not run. `verdictReason` says why where that needs saying.
 - `members` lists each agent with its spend: the session or child that ran a native or source route (on agy, the
   agents its turn started as a member of their own), each agent of a clawo run from the run ledger. `costUsd` is
-  the mode's total; on a native route it is the turn's `usage`.
+  the mode's total; on a native route it is the turn's `usage`, or, for a turn stopped at a spend cap or failed
+  with no usage to read, what the session spent since the mode began.
 - A mode answered off the session — by a child or a run — goes into the session's conversation record as a turn
   of its own, so a handoff carries it.
 
@@ -364,20 +399,27 @@ While work is pending:
   `~/.claw-orchestrator/runs/engine-turns/<session>/<time>.md`, readable by its owner only (`CLAWO_RUNS_DIR` moves
   it), named as `textPath` on its entry in `coding_session_status` `engineTurns`.
 
-On `acp:grok` a run is matched by grok's run id, so another run's report releases nothing, and counts for at most
-the timeout of the command that launched it (`/deep-research` 45 minutes, `/workflow` 120): one that never reports,
-such as a run stopped with `/workflow stop`, then stops counting, with a log line. An engine turn that reports no
-background work, such as a `/loop` tick or a scheduled wakeup, does not count as activity: an unattended loop is
-reaped at `sessionTtlMinutes`.
+On `acp:grok` a run is matched by grok's run id, so another run's report releases nothing, and counts for the
+timeout of the command that launched it (`/deep-research` 45 minutes, `/workflow` 120), and at least until a minute
+past the timeout of the send that launched it: one that never reports, such as a run stopped with `/workflow stop`,
+then stops counting, with a log line. On Claude Code a task that ended counts until the turn that reports it has
+ended, or for a minute when the CLI starts no turn for it (a task that was killed); when the CLI stops a workflow's
+agents at its own spend cap (`--max-budget-usd`, the session's `maxBudgetUsd`, which counts them), it says so with
+its running total, which the session takes as its spend, and the stopped work stops counting at once. An engine turn
+that reports no background work, such as a `/loop` tick or a scheduled wakeup, does not count as activity: an
+unattended loop is reaped at `sessionTtlMinutes`.
 
-`awaitBackground` (a session field, and per send; default false) makes a send wait for that work. It returns the
-launch reply followed by the full text of the turns that report the work, with their spend in `usage`. The wait
-counts toward the send's timeout — the caller's, else the command's own (grok `/deep-research` 45 minutes,
-`/workflow` 120) — and holds the session's send chain. At the timeout, an interrupt or a stop it returns what there
-is with `error` set, naming what was still running and, after a timeout or an interrupt, the directory the rest is
-written to. A spend cap over the session measures the work while it waits
-([observability.md](./observability.md#spend-caps)). The sessions clawo starts to work for another wait this way
-always: delegated agents, a mode's children, fan-out agents and the synthesis session, and council seats.
+`awaitBackground` (a session field, and per send; default false) makes a send wait for that work. It returns the launch
+reply followed by the full text of the turns that report the work, with their spend in `usage`. The wait counts toward
+the send's timeout — the caller's, else the command's own (grok `/deep-research` 45 minutes, `/workflow` 120) — and
+holds the session's send chain. At the timeout, an interrupt or a stop it returns what there is with `error` set, naming
+what was still running and, after a timeout or an interrupt, the directory the rest is written to. Work that stopped
+counting without reporting back (a grok run past its time) is not taken for work that is done: the send returns with
+`error` saying it may still be running, and where the text of a turn that reports it is written. A spend cap over the
+session measures the work while it waits ([observability.md](./observability.md#spend-caps)), and a wait that ends with
+the session over its cap (the work stopped by Claude Code's own cap, say) returns with `budgetLimited: true` and the
+cap's message. The sessions clawo starts to work for another wait this way always: delegated agents, a mode's children,
+fan-out agents and the synthesis session, and council seats.
 
 ### MCP servers
 
@@ -426,7 +468,7 @@ Each message goes like this:
 
 `executor` is `"engine"`, `"engine:model"`, `"acp:<preset>"`, `"a2a:<preset|url>"`, `"custom:<preset>"`, or an object: `engine`, `model`, `effort`, `permissionMode`, `sandboxMode`, `turnCommand` (agy `/boost` on every task, for example), `acpAgent`, `a2aAgent`, `customEngine`, `maxRounds`, `fallbackEngines` (the engines the executor moves to on a usage limit, as a session's `fallbackEngines`), `engines` (below). The executor runs with the session's directory and `addDir`, and that engine's defaults from the defaults file for anything the spec leaves out.
 
-A task block may say how the task runs: `<executor-task engine="codex" mode="boost" command="/name">…</executor-task>`, each attribute optional. `mode` runs the task as a mode ([Modes](#modes)), `command` through an engine command; not both. `executor.engines` (`["codex", "claude:opus"]`) lists more engines tasks may run on: a task that names none takes them in turn, and one may name one of them. A task on an engine other than the executor's own runs on an executor beside it, `<name>-executor-<engine>`, with the same permissions and sandbox; the executor's `turnCommand` applies only on its own engine. A task naming an engine that is neither the executor's nor in `engines` comes back to the planner as a failed task, and each report names the engine it ran on (`<executor-report engine="…">`). A mode a task asks for is held to the engines the executor may use.
+A task block may say how the task runs: `<executor-task engine="codex" mode="boost" command="/name">…</executor-task>`, each attribute optional. `mode` runs the task as a mode ([Modes](#modes)), `command` through an engine command; not both. `executor.engines` (`["codex", "claude:opus"]`) lists more engines tasks may run on: a task that names none takes them in turn, and one may name one of them. A task on an engine other than the executor's own runs on an executor beside it, `<name>-executor-<engine>`, with the same permissions and sandbox; the executor's `turnCommand` applies only on its own engine. A task naming an engine that is neither the executor's nor in `engines` comes back to the planner as a failed task, and each report names the engine it ran on (`<executor-report engine="…">`). A mode a task asks for runs only on the engines the executor may use: its own, with the model or preset it pins, and `executor.engines`. A task through `/ultrareview` or `/ultraplan`, or a review at level `ultra` or with `--comment` or `--post`, comes back failed: those run in a paid cloud or post outside this machine, and the planner is an agent.
 
 The planner reads but does not change the workspace: it runs read-only (`sandboxMode: 'read-only'`); on Claude Code under `permissionMode: 'dontAsk'`, since Claude Code's read-only mode is plan mode, which presents a plan for approval instead of handing it on; on an ACP agent, and on a custom engine that maps `plan` to a flag of its CLI, under `permissionMode: 'plan'`. An A2A agent, a custom engine with no such flag and the legacy gemini engine cannot be held to reading: there the brief alone tells the planner not to change the workspace. A Claude Code planner under `dontAsk` gets no tool of the session's MCP servers approved, so it runs none that `allowedTools` does not name ([MCP servers](#mcp-servers)); clawo's delegation tools stay approved, since the agents a planner delegates to are read-only. A `sandboxMode` or `permissionMode` given for the session, or in the defaults file, is kept. A question that needs no work is answered by the planner alone.
 
@@ -473,7 +515,7 @@ An agent with no `mcp` channel is told in its system prompt how to delegate by i
 <delegate-stop name="reviewer"/>
 ```
 
-Every attribute is optional, but a `<delegate>` names an engine or a mode. clawo runs a turn's blocks when the turn ends, in order — each `<delegate>` starts its agent, each `<delegate-send>` waits for that agent's last task to end, each `<delegate-stop>` stops it — then waits for every task they started or reached, and starts the session's next turn with one `<delegate-report name="…" status="…" cost-usd="…" reply-path="…">` for each, the reply fenced and cut at 20,000 characters. `status` is `done`, `failed`, `budgetLimited` or `stopped`, or `refused` for a block clawo did not run, with why. One message takes at most 5 rounds of blocks (an orchestrated session's `maxRounds`); the last report tells the session to answer. The user is shown the reply without its blocks; `session_interrupt` stops the round.
+Every attribute is optional, but a `<delegate>` names an engine or a mode. clawo runs a turn's blocks when the turn ends, in order — each `<delegate>` starts its agent, each `<delegate-send>` waits for that agent's last task to end, each `<delegate-stop>` stops it — then waits for every task they started or reached, and starts the session's next turn with one `<delegate-report name="…" status="…" cost-usd="…" reply-path="…">` for each, the reply fenced and cut at 20,000 characters. `status` is `done`, `failed`, `budgetLimited` or `stopped`, or `refused` for a block clawo did not run, with why. One message takes at most 5 rounds of blocks (an orchestrated session's `maxRounds`); the last report tells the session to answer. The user is shown the reply without its blocks; `session_interrupt` stops the round. A send through a command, or as a mode on the session's native route, is a turn of the session's own agent, so the blocks in its reply run too; blocks a mode's child or run writes are not the session's, and are not run.
 
 ```bash
 clawo session-start lead --claude -m sonnet --delegation
@@ -489,26 +531,28 @@ await manager.startSession({ name: 'lead', engine: 'claude', model: 'sonnet', cw
 
 Unlike an orchestrated session, where clawo runs the protocol between a planner and one executor, a delegating agent decides itself whether to delegate, to which engines and how many, and when to wait. Each agent it starts is a session of its own:
 
-- It is named `<name>-d<n>`, or `<name>-<the name the agent gave it>`, and works in the session's directory and `addDir`, on the session's `fallbackEngines`, held to how far the session may go ([Modes](#modes), how the agents are held): a read-only session's agents are read-only, and the tools tell its engine they change nothing, so an engine that runs only read-only MCP tools in a read-only session runs them. (On Claude Code a read-only session is in plan mode, and the model judges whether delegating is allowed there: Sonnet delegates; Haiku was measured to decline.)
-- It keeps its conversation between tasks, does not see the session's, and stops with the session — when the session is stopped, and when it is idled out (a session is not idled out while one of its agents works). It is not persisted, takes its settings from the session only (`executor` and `delegation` in the defaults file do not apply to it), and waits for the background work its turns leave running ([Background work](#background-work)).
+- It is named `<name>-d<n>`, or `<name>-<the name the agent gave it>`, and works in the session's directory and `addDir`, on the session's `fallbackEngines`, held to how far the session may go ([Modes](#modes), how the agents are held): a read-only session's agents are read-only and carry its denied tools on Claude Code and Grok (a session that denies tools refuses an agent on any other engine, read-only or not), and the tools tell its engine they change nothing, so an engine that runs only read-only MCP tools in a read-only session runs them. (On Claude Code a read-only session is in plan mode, and the model judges whether delegating is allowed there: Sonnet delegates; Haiku was measured to decline.)
+- It keeps its conversation between tasks, does not see the session's, and stops with the session — when the session is stopped, and when it is idled out (a session is not idled out while one of its agents works). It is kept out of clawo's registry, while its engine keeps the conversation (a Claude Code transcript, a Codex rollout or thread) that its live spend, sub-agents and reviewers are read from; it takes its settings from the session only (`executor` and `delegation` in the defaults file and the registry do not apply to it), and waits for the background work its turns leave running ([Background work](#background-work)). One on the session's own engine keeps the session's model and effort.
 - An agent can delegate too, by the channels its engine has, under the root session's limits, up to `maxDepth` levels (default 2, at most 5); the last level works on its own.
-- Agents still starting and runs still running count against `maxChildren`, as `delegate` calls can run at once. An agent whose session was stopped or interrupted while it started is stopped and gets no task. The time an agent takes to start comes off the call's `waitSeconds`, so the call is answered within what its engine waits for a tool.
+- Agents still starting, runs still running, a mode call whose route is still being decided, and a workflow the agent started through the endpoint (below) count against `maxChildren`, as `delegate` calls can run at once. An agent whose session was stopped or interrupted while it started is stopped and gets no task. The time an agent takes to start comes off the call's `waitSeconds`, so the call is answered within what its engine waits for a tool.
 - The session's `maxBudgetUsd` covers what it and every agent and run under it spend, as they spend it, the stopped ones included; a turn anywhere in the tree that would start over the cap is refused. A task refused or stopped at the cap ends `budgetLimited`; a `delegate` call that would start a new agent there is refused.
 - Its turns have their own run-ledger rows, with `delegatedBy` set to the session that delegated them. `coding_session_status` lists the session's `delegates` and shows `delegatedBy` on each agent.
 - `session_interrupt` on the session interrupts the tasks its agents are running and cancels its runs; `session_stop` stops them.
 - What a stopped or idled-out agent spent stays on the session, for its cap.
 - A writing agent takes its turn in the session's workspace while the session's turn holds it, as an executor does ([Workspace turns](#workspace-turns)); two agents of the session that both write take turns.
 
-**Modes.** A `delegate` call with `mode` decides the route for the engine it names, as a session on that engine would, else for the session's own; an engine named without a native entry for the mode runs clawo's version on that engine, unless the call gives a route. A native or source route runs on a child session on the engine that has the mode. clawo's route, and every goal, runs as a workflow run whose parent is the session, kept as one of its agents under the name the call gave or `d<n>`; the session's turn goes on while it runs. `delegation.modes` limits the verbs (every one when absent, none with `[]`), and the engines a mode names or the defaults file gives it are held to `delegation.engines`. `delegation.contract` is an acceptance contract each mode job is checked against (its `verdict`). A contract the agent writes into its mode counts only as self-assessed, may hold checks that run commands on the host only when the session runs commands unsandboxed with permissions bypassed, and gives way to `delegation.contract`; a workflow it writes as `workflow` is held to the session as every workflow an agent writes is ([workflow.md](./workflow.md#workflows-an-agent-writes)).
+**Modes.** A `delegate` call with `mode` decides the route for the engine it names, as a session on that engine would, else for the session's own; an engine named without a native entry for the mode runs clawo's version on that engine, unless the call gives a route. A native or source route runs on a child session on the engine that has the mode. clawo's route, and every goal, runs as a workflow run whose parent is the session, kept as one of its agents under the name the call gave or `d<n>`; the session's turn goes on while it runs. `delegate` with `engine: 'claude'` (or `claude:<model>`) and the `workflow` mode runs Claude Code's workflow natively on that target, in a child started with `ultracode`. A name that a run of the session holds while it runs is refused for a new agent; once that run has ended, a new agent takes the name. `delegation.modes` limits the verbs (every one when absent, none with `[]`), and the engines a mode names or the defaults file gives it are held to `delegation.engines`. `delegation.contract` is an acceptance contract each mode job is checked against (its `verdict`). A contract the agent writes into its mode counts only as self-assessed, may hold checks that run commands on the host only when the session runs commands unsandboxed with permissions bypassed, and gives way to `delegation.contract`; a workflow it writes as `workflow` is held to the session as every workflow an agent writes is ([workflow.md](./workflow.md#workflows-an-agent-writes)).
 
 **What a call answers.** `{ ok, agent, session | runId, engine?, model?, mode?, status, runningSeconds?, liveCostUsd?, reply, replyPath?, structured?, images?, videos?, branch?, changedFiles?, error?, costUsd, durationMs }`. While the task runs, `status` is `running`, with `runningSeconds` and the spend so far as `liveCostUsd`. Once it has ended, `status` is `done`, `failed` or `budgetLimited`; `reply` is cut at 20,000 characters, the whole of it in `replyPath` (`~/.claw-orchestrator/runs/delegates/<session>/`, readable by its owner only, or a mode's own `textPath`); `changedFiles` are the files the task changed in the working tree, or on its branch for a mode with `worktree`; `mode` is the `ModeResult` of a task that ran as a mode (the verb, while a run is on its task).
 
 **Notices.** A job that ends while no call waits for it sends the session a notice on the standing forum:
 `[notice from clawo] delegate reviewer (review) done ok $0.4210 — delegate_wait reviewer`. With `notify` (default true) the notice starts a turn of the session when it is idle, within the wake rules' limit on two members waking each other ([inbox.md](./inbox.md#wake-rules)); with `notify: false` it waits for the session's next turn. A job stopped or interrupted from the session's side sends none.
 
-`delegation` is `true` or an object: `engines` (the engines an agent may run on; an entry naming the engine alone allows any of its models; all engines when absent), `maxDepth`, `maxChildren` (agents and running runs of one session at a time, default 4, at most 16), `modes`, `notify` and `contract`. It is refused together with `worktree` (the agents work in the session's directory).
+**Commands.** A command a call or block asks for, or a task that is itself one (`/teamwork …`), counts as the mode it runs for `delegation.modes`: a verb or one of its names (`/boost`, `/teamwork`, `/swarm`, `/run-workflow`, `/goal`), or the command an engine's native mode runs (`/code-review`, `/multi-model-review`, `/best-of-n`). Whatever the session allows, `/ultrareview` and `/ultraplan` are never run for an agent, nor is a review at level `ultra` (`--level=ultra` included) or one with `--comment` or `--post`: they run in a paid cloud or post outside this machine. The same refusals hold an executor's tasks and a swarm's workers.
 
-Each call — a tool, `clawo delegate`, a round of blocks — reaches a loopback-only endpoint of the session manager with a token of the session's own, so it works the same under `clawo serve`, the MCP server, the OpenClaw plugin and the SDK, and an agent can act only for its own session. The token and the added server stay off the session's saved config. The same endpoint takes `workflow/start` (`{ spec, contract? }`) from a session with `delegation`: a workflow its agent wrote, held to the session before it starts ([workflow.md](./workflow.md#workflows-an-agent-writes)).
+`delegation` is `true` or an object: `engines` (the engines an agent may run on; an entry naming the engine alone allows any of its models; all engines when absent), `maxDepth`, `maxChildren` (agents and running runs of one session at a time, default 4, at most 16), `modes`, `notify` and `contract`. It is refused together with `worktree` (the agents work in the session's directory), and together with `jsonSchema` where the agent would delegate by reply blocks, on its engine or on one of its `fallbackEngines` (agy, a read-only Cursor or OpenCode session, …): a reply held to a schema cannot carry them.
+
+Each call — a tool, `clawo delegate`, a round of blocks — reaches a loopback-only endpoint of the session manager with a token of the session's own, so it works the same under `clawo serve`, the MCP server, the OpenClaw plugin and the SDK, and an agent can act only for its own session. The token and the added server stay off the session's saved config. The same endpoint takes `workflow/start` (`{ spec, contract?, name?, timeoutMinutes? }`) from a session with `delegation`: a workflow its agent wrote, held to the session before it starts ([workflow.md](./workflow.md#workflows-an-agent-writes)). It runs as one of the session's delegations, the `workflow` mode on clawo's route: held to `delegation.modes` and `maxChildren`, given 60 minutes unless `timeoutMinutes` says otherwise, kept as one of the session's agents under `name` or `d<n>` (`delegate_list`, `delegate_wait`, `delegate_stop`), and sending a notice when it ends. It answers once the run has started, with `agent`, `runId`, `status` and `mode` beside the run's `workflow`, `state` and `nodes`. A spec's own `cwd`, a directory inside the session's, is kept.
 
 ### Members that run as a mode
 
@@ -522,7 +566,7 @@ A member of an orchestration can run its turn as a mode, or through one of its e
 | A swarm worker                            | `<swarm-add mode="…">` or `command="…"` ([Swarm](#swarm))                                     |
 | An executor's task                        | `<executor-task mode="…">` or `command="…"` ([Orchestrated sessions](#orchestrated-sessions)) |
 
-A member takes one or the other, not both, and `mode` is refused with `jsonSchema` and on a fan-out goal agent (`objective`). A member's command is checked against its engine's listing first. Its turn gets at least the mode's or the command's own time (boost 60 minutes, teamwork 240, …), even past the orchestration's per-agent timeout, and the node's budget counts it. A member's mode is held to the engines that the session which started the run, the swarm or the executor allows.
+A member takes one or the other, not both, and `mode` is refused with `jsonSchema` and on a fan-out goal agent (`objective`). A member's command is checked against its engine's listing first. Its turn gets at least the mode's or the command's own time (boost 60 minutes, teamwork 240, …), even past the orchestration's per-agent timeout, and the node's budget counts it. A member's mode is held to the engines that the session which started the run, the swarm or the executor allows (an executor: its own engine, with the model or preset it pins, and `executor.engines`). In a workflow an agent wrote, a member's mode is held as a delegate's: its verb to the session's `delegation.modes`, its engines, route and goal judges to `delegation.engines`, its contract the agent's own (self-assessed), and a workflow it carries held as the outer one is ([workflow.md](./workflow.md#workflows-an-agent-writes)).
 
 ### Swarm
 
@@ -572,15 +616,17 @@ A user's message to the coordinator carries the posts for it too, except a send'
 is itself a command, whose turn leaves the posts for the next one; a swarm turn never starts while a send to the
 member is in flight or waiting.
 
-**Members.** A worker is the session `<coordinator>-<name>`, `swarmOf` the coordinator. It runs on the engine the
-add names, else on the coordinator's engine and model, with the coordinator's `fallbackEngines`, so a worker at a
-usage limit moves engine as any session does. The add may also give it `model` and `effort`, and `mode` or
-`command` for each of its turns: `<swarm-add name="hardener" engine="agy" mode="boost">brief</swarm-add>`. A mode
-worker runs every turn as that mode ([Modes](#modes)), with the board's posts as its task; a command worker runs
-every turn through the command, command first. An add whose command the engine does not list fails, a mode routed
-to an engine outside the swarm's `engines` is refused, and so is `mode="swarm"` (the coordinator adds more workers
-instead). Such a turn gets at least the mode's or the command's own time unless the swarm sets `turnTimeoutMs`, and
-the roster shows it (`, each turn as mode boost`, `, each turn through /boost`). Its workspace:
+**Members.** A worker is the session `<coordinator>-<name>`, `swarmOf` the coordinator. It runs on the engine the add
+names, else on the coordinator's engine and model, with the coordinator's `fallbackEngines`, so a worker at a usage
+limit moves engine as any session does. The add may also give it `model` and `effort`, and `mode` or `command` for each
+of its turns: `<swarm-add name="hardener" engine="agy" mode="boost">brief</swarm-add>`. A mode worker runs every turn as
+that mode ([Modes](#modes)), with the board's posts as its task; a command worker runs every turn through the command,
+command first. An add whose command the engine does not list fails, and so does one whose command runs in a paid cloud
+or posts outside this machine (`/ultrareview`, `/ultraplan`, a review at level `ultra` or with `--comment` or `--post`),
+as a delegate's would; a mode routed to an engine outside the swarm's `engines` is refused, and so is `mode="swarm"`
+(the coordinator adds more workers instead). Such a turn gets at least the mode's or the command's own time unless the
+swarm sets `turnTimeoutMs`, and the roster shows it (`, each turn as mode boost`, `, each turn through /boost`). Its
+workspace:
 
 - `worktree` (the default): a git worktree of its own under `~/.claw-orchestrator/worktrees/`, on the branch
   `clawo/swarm-<id>/<name>` from the coordinator's HEAD, with untracked `node_modules` and `.venv` linked in. The
@@ -593,8 +639,10 @@ the roster shows it (`, each turn as mode boost`, `, each turn through /boost`).
 
 A writing worker takes the coordinator's `permissionMode` (and `dangerouslySkipPermissions`) on whichever engine it
 runs, as a failover carries them, and the coordinator's `sandboxMode` unless that is read-only; a read-only worker
-reads only on its engine. A worker is not on the session forum and not in the registry: the swarm keeps what
-starting it again takes.
+reads only on its engine. Every worker on Claude Code or Grok takes the coordinator's `disallowedTools`, and a
+writing one its `allowedTools` too; while the coordinator denies tools, an add on an engine that takes no tool list
+fails. A worker is not on the session forum and not in the registry, and takes no `delegation` or `executor` from
+the defaults file: the swarm keeps what starting it again takes.
 
 **Landing.** `<swarm-land>` commits what the worker left uncommitted, then checks the merge without touching any
 tree (`git merge-tree`). A conflict is not merged: clawo merges the coordinator's HEAD into the worker's branch
@@ -791,8 +839,9 @@ limit:
    ledger counters and `maxBudgetUsd` stay the session's. It keeps what the session was given about
    where and how to work (directory, `addDir`, permission and sandbox mode, effort, spend cap, turn
    limit, system prompts, `launcher`, `mcpServers`, `jsonSchema`, `delegation`, `mode`, `awaitBackground`, workspace turns, the
-   run it belongs to, its executor and its fallback list) and nothing written for the engine it
-   leaves (model, tool lists in that engine's tool names, resume ids, profiles, `turnCommand`). A
+   run it belongs to, its executor and its fallback list), its `allowedTools` and `disallowedTools` when the new
+   engine is Claude Code or Grok (which take Claude Code's tool names), and nothing written for the engine it
+   leaves (model, tool lists on any other engine, resume ids, profiles, `turnCommand`). A
    session that reads only — read-only, or in a plan mode — runs read-only on the new engine
    (`sandboxMode: 'read-only'`), whatever way the engine it left had of holding it there; and a turn
    that writes on the new engine where it did not on the old (a plan send the new engine takes as an
@@ -826,7 +875,10 @@ still first in its list.
 
 The list is checked when the session starts: an engine that could never take the session — one that
 takes no MCP servers when the session has `mcpServers` — fails the start, and so does a list on a session with
-`worktree` (the worktree is its engine's own). A delegating session's agent delegates on the next engine by the
+`worktree` (the worktree is its engine's own). A session that denies tools (`disallowedTools`) moves only to
+engines that take tool lists (Claude Code, Grok), or it would run with those tools after a limit: a list the caller
+gives with another engine fails the start, and a list from the registry or the defaults file loses those entries,
+with a warning. A delegating session's agent delegates on the next engine by the
 channels that engine has. On a session of your own (not
 one a run or an orchestrated session started) the session forum records each move with an `INFO`
 post. An executor takes a fallback list of its own (`executor.fallbackEngines`),

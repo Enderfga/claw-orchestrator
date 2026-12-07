@@ -637,7 +637,10 @@ Runs one task as a mode on any engine — `boost`, `teamwork`, `swarm`, `workflo
 `deep-research`, `review` or `goal` — natively where the engine has it, on an engine that has it, or as clawo's
 own version ([sessions.md](./sessions.md#modes)). It starts a session, sends the task as the mode, prints the answer
 on stdout and the route, the agents with their spend, the status, the verdict and the branch on stderr, and stops
-the session.
+the session. It runs unattended, as `solve`, `fanout`, `swarm` and `goal` do: a mode's agents run tests and builds
+with nobody there to approve them, so without `--permission-mode` or `--sandbox` the session starts with
+`bypassPermissions`. Every agent the mode starts goes no further than that session, so `--sandbox read-only` or
+`--permission-mode acceptEdits` holds them all.
 
 ```bash
 clawo mode boost "Port the parser to Rust" --codex                     # agy's /boost, from a Codex session
@@ -647,22 +650,26 @@ clawo mode deep-research "How do other CLIs stream tool calls?" --route clawo --
 clawo mode teamwork@agy "Add an export page" --max-budget 20
 ```
 
-| Flag                    | Description                                                                                              |
-| ----------------------- | -------------------------------------------------------------------------------------------------------- |
-| `<verb>`                | The mode, or `verb@route` (`boost@agy`)                                                                  |
-| engine shorthand, `-e`  | The session's engine (`--codex`, `-e claude:opus`, `-e acp:grok`; default the configured default engine) |
-| `--route <route>`       | `auto` (default), `native`, `clawo`, `<engine>[:<model>]` or `acp:<preset>`                              |
-| `--engines <list>`      | Engines for clawo's route, `engine[:model]` each, comma-separated; the roles take them in turn           |
-| `--n <n>`               | best-of-n candidates, swarm workers, deep-research sub-questions                                         |
-| `--rounds <n>`          | boost improver rounds, teamwork audit rounds (1-5)                                                       |
-| `--judges <n>`          | review refuters, best-of-n judges, deep-research critics (1-5)                                           |
-| `--level <level>`       | review level: `low`, `medium`, `high`, `xhigh`, `max`                                                    |
-| `-c, --check <command>` | An acceptance check clawo runs itself, e.g. `"npm test"` (repeatable); the result's `verdict`            |
-| `--max-budget <usd>`    | Spend cap for the session and everything the mode starts                                                 |
-| `--worktree`            | Land the work on a branch of its own (`clawo/<runId>`), not the working tree                             |
-| `--timeout-minutes <n>` | The mode's wall-clock budget (default per mode: boost 60, teamwork 240, review 30, …)                    |
-| `-d, --cwd <dir>`       | Project directory                                                                                        |
-| `--json`                | Print the whole result as JSON                                                                           |
+| Flag                                 | Description                                                                                                                      |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `<verb>`                             | The mode, or `verb@route` (`boost@agy`)                                                                                          |
+| engine shorthand, `-e`               | The session's engine (`--codex`, `-e claude:opus`, `-e acp:grok`; default the configured default engine)                         |
+| `--route <route>`                    | `auto` (default), `native`, `clawo`, `<engine>[:<model>]` or `acp:<preset>`                                                      |
+| `--engines <list>`                   | Engines for clawo's route, `engine[:model]` each, comma-separated; the roles take them in turn                                   |
+| `--n <n>`                            | best-of-n candidates, swarm workers, deep-research sub-questions                                                                 |
+| `--rounds <n>`                       | boost improver rounds, teamwork audit rounds (1-5)                                                                               |
+| `--judges <n>`                       | review refuters, best-of-n judges, deep-research critics (1-5)                                                                   |
+| `--level <level>`                    | review level: `low`, `medium`, `high`, `xhigh`, `max`                                                                            |
+| `-c, --check <command>`              | An acceptance check clawo runs itself, e.g. `"npm test"` (repeatable); the result's `verdict`                                    |
+| `--max-budget <usd>`                 | Spend cap for the session and everything the mode starts                                                                         |
+| `--permission-mode <mode>`           | The session's permission mode (default `bypassPermissions` when no `--sandbox` is given either); the mode's agents go no further |
+| `--sandbox <mode>`, `--sandbox-mode` | The session's sandbox mode; `read-only` makes every agent of the mode read only                                                  |
+| `--effort <level>`                   | The session's effort                                                                                                             |
+| `--append-system-prompt <text>`      | Standing instructions for the session                                                                                            |
+| `--worktree`                         | Land the work on a branch of its own (`clawo/<runId>`), not the working tree                                                     |
+| `--timeout-minutes <n>`              | The mode's wall-clock budget (default per mode: boost 60, teamwork 240, review 30, …)                                            |
+| `-d, --cwd <dir>`                    | Project directory                                                                                                                |
+| `--json`                             | Print the whole result as JSON                                                                                                   |
 
 Ctrl-C or `SIGTERM` stops the session, and with it what the mode started (a child session, a run), before the CLI
 exits with 130 or 143. A mode that failed exits 1.

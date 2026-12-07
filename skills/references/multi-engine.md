@@ -234,14 +234,14 @@ Wraps the `codex exec` subcommand. Each `send()` spawns a new process. Tested wi
 
 - Non-interactive execution via `codex exec --sandbox workspace-write --skip-git-repo-check --json`
 - No approval is ever asked: every `codex exec` run of clawo's (`exec`, `exec resume`, `exec fork`, `exec review`, `codex_resume`, `codex_review`) passes `-c approval_policy="never"`, and the sandbox mode is the boundary. Up to 0.172 `codex exec` forced that itself; from 0.174 it takes the user's configured approval policy and reviewer. Measured on 0.174.0: with `approval_policy = "on-request"` and `approvals_reviewer = "auto_review"` configured, a read-only run asked for escalation, was approved and wrote a file; with `never` it is refused in the sandbox and asks nothing
-- Real `usage` from the `turn.completed` JSON event (input, output, cached, reasoning tokens). **These are cumulative over the thread, not per turn**, so they replace the session totals rather than being added to them; subtracting consecutive values gives one turn's prompt
+- Real `usage` from the `turn.completed` JSON event (input, output, cached, reasoning tokens). **These are cumulative over the thread, not per turn**, so they replace the session totals rather than being added to them; subtracting consecutive values gives one turn's prompt. A turn that ends with no `turn.completed` (interrupted, stopped at a spend cap, timed out, failed) is billed as it ends from the newest totals the thread's rollout recorded, a lower bound that the next `turn.completed` brings up to date; an `--ephemeral` thread has no rollout to read
 - `contextPercent` is the per-turn prompt measured against **codex's own context limit** (`model_context_window`, read from the thread's rollout file), not the model's published window in the registry. Resuming a thread also seeds the token baseline from the rollout, so the first send does not count the whole thread history as one prompt. This is best-effort: an unreadable or `--ephemeral` thread falls back to the registry window
 - `item.completed` parsing distinguishes `reasoning` / `todo_list` (logged, not counted) from real tool items (`command_execution`, `file_change`, `mcp_tool_call`, `web_search`, which increment `toolCalls`; a non-zero `command_execution.exit_code` increments `toolErrors`)
 - Reasoning effort: the engine-agnostic `effort` maps to `-c model_reasoning_effort=<level>` for `low|medium|high|xhigh|max|ultra`; `auto` passes nothing. Only those levels are passed, because codex does not validate `-c` values at spawn: an unlisted one would fail at the API rather than at the command line. A send's own `effort` applies to that turn's process only
 - Per-send model (`perSendModel`): `session_send` `model` → `--model` for that turn's process only, billed at that model; the next turn goes back to the session's. `session_switch_model` and effort switches are live (`live: true`): each turn is a new process, so nothing restarts
 - Plan mode: `codex exec` has none, so `plan: true` on a send (or `turnCommand: "/plan"` on the session) puts the planning prefix the Claude and custom engines use in front of the message
 - Sub-agents (on by default; proactive at effort `ultra`) are threads of their own, and `turn.completed` reports the main thread's usage only. After each turn the session reads the sub-agents' ids from the thread's rollout (`SubAgentActivity.agent_thread_id`) and each sub-agent's total from its own rollout, and adds them to the session's usage, priced at the sub-agent's model. An `--ephemeral` thread writes no rollouts, so its sub-agents go uncounted. A thread taken up with `resumeSessionId` or a fork is billed from the totals its rollout already holds when the session takes it up, the sub-agents it started before included, so the session's tokens and cost are its own turns'. While a turn runs, the rollouts are read as they grow (each sub-agent's path looked up once), which is what a live spend cap reads mid-turn
-- Modes: a `review` mode runs as the app-server's `review/start` (the `review` command, 30 minutes when the caller gives no timeout), the task going in as the reviewer's instructions; measured on 0.172.0. A send's own `command` runs as that RPC with the message as its arguments ([sessions.md](./sessions.md#modes)). An agent of a Codex session delegates by its MCP tools; its shell reaches clawo only under `sandboxMode: 'danger-full-access'`, since the sandbox cuts the network
+- Modes: a `review` mode runs as the app-server's `review/start` (the `review` command, 30 minutes when the caller gives no timeout), the task going in as the reviewer's instructions; measured on 0.172.0. Before the session's first message it runs on a thread started for it (below), and an ephemeral session (`noSessionPersistence`) has no native review: `/review` is refused there, since its reviewer writes no rollout to bill, and `auto` runs the `review` mode elsewhere. A send's own `command` runs as that RPC with the message as its arguments ([sessions.md](./sessions.md#modes)). An agent of a Codex session delegates by its MCP tools; its shell reaches clawo only under `sandboxMode: 'danger-full-access'`, since the sandbox cuts the network
 - `appendSystemPrompt`: codex has no system-prompt flag, so it is placed at the top of the first message of each new conversation (a resumed thread already carries it)
 - `jsonSchema` → `--output-schema <file>` (written to a temp file, accepted by `exec` and `exec resume`)
 - The turn's result is the final message, which codex writes to the file named by `--output-last-message` (a temp file per turn, removed after it is read). The JSON stream carries every agent message of the turn, commentary included ("Running the command." before the answer, with no phase to tell them apart), and those still stream through `onText`; when codex writes no file, the result falls back to all of them
@@ -270,8 +270,14 @@ Wraps the `codex exec` subcommand. Each `send()` spawns a new process. Tested wi
   engines pass it as `--enable`).
 - **Through a short-lived app-server.** What `codex exec` cannot do runs on a `codex app-server` started for the
   job, with the session's `codexConfig`, `codexFeatures` and effort, that loads the thread (`thread/resume`) and
-  is stopped when the job ends; the next `codex exec resume` goes on from what it left in the rollout. Each
-  needs the thread (after the first send) and a persisted one (not `noSessionPersistence`):
+  is stopped when the job ends; the next `codex exec resume` goes on from what it left in the rollout. While a job
+  that works on the thread runs (a review, a compaction, a side question, a rewind, `inject`, `shell`), the session
+  is busy and its `pid` is that app-server's; `session_interrupt` and `session_stop` close the server, which ends
+  the job, and a spend cap can stop a review mid-way, its reviewer's rollout being read as it grows. Each job needs
+  the thread (after the first send) and a persisted one (not `noSessionPersistence`), except a review before the
+  first message, which runs on a thread started for it (`thread/start`): read-only, in the session's directory and
+  model, with `appendSystemPrompt` as its developer instructions. That review is not part of the session's
+  conversation, whose own thread starts with its first message:
   - `session_compact` and `autoCompactPercent`: `thread/compact/start`, waiting for the compaction's turn to end.
     Before the first send, or on an ephemeral thread, the outcome is `ok: false` with the reason, and no process starts
   - `session_aside`: `thread/sample` after the thread's latest turn (`experimentalApi`); the answer is not added
@@ -321,7 +327,7 @@ Wraps `codex app-server --listen stdio:// --enable goals` as a long-running JSON
 - `appendSystemPrompt` → `developerInstructions` and `systemPrompt` → `baseInstructions` on `thread/start` (`baseInstructions` replaces codex's own base prompt). Each reaches the model as a developer message of its own; a resumed or forked thread already carries the ones it was opened with, so they are not sent again
 - The turn's result is the agent message the server marks `phase: "final_answer"`, else a plan-mode turn's plan, else the turn's last agent message: the turn's commentary arrives as agent messages too. Every message still streams through `onText`
 - The turn's diff (`turn/diff/updated`, the last of the turn) is on its result event as `diff` and answers the `diff` command. Codex reports the edits its patch tool made; a file written by a shell command is not in it
-- `noSessionPersistence` → `ephemeral: true` on `thread/start` (an ephemeral thread cannot list its turns, so `codex_rollback` does not work on it); `jsonSchema` → `outputSchema` (the parsed schema) on every `turn/start`, refused at start if it is not JSON
+- `noSessionPersistence` → `ephemeral: true` on `thread/start` (an ephemeral thread cannot list its turns, so `codex_rollback` does not work on it, and its reviewer writes no rollout, so `/review` is refused and the session declares no native `review` or `goal` mode); `jsonSchema` → `outputSchema` (the parsed schema) on every `turn/start`, refused at start if it is not JSON
 - `images` on a send → `localImage` inputs before the text of `turn/start`
 - `addDir` (workspace-write only) → `sandboxPolicy` on every `turn/start`: the policy `thread/start` reported, with the directories added to its `writableRoots`, so the network access and roots the user's config gives are kept. It applies from the first send on; a goal loop started before any send runs without them
 - Project trust: `thread/start` with a writable sandbox in a git repository records the project as trusted in the
@@ -411,7 +417,7 @@ others wait for the send in flight.
 | `turn model=… effort=… summary=…` (codex-app)                             | `turn/settings/update` on the turn in flight (needs `codexFeatures` `step_model_switching`)                                             | no                   |
 | `diff` (codex-app)                                                        | the last turn's `turn/diff/updated`                                                                                                     | no                   |
 | `compact`                                                                 | `thread/compact/start`                                                                                                                  | not billed as a turn |
-| `review [uncommitted \| base <branch> \| commit <sha> \| <instructions>]` | `review/start` inline                                                                                                                   | yes                  |
+| `review [uncommitted \| base <branch> \| commit <sha> \| <instructions>]` | `review/start` inline; on `codex` before the first message, on a read-only thread started for it; refused on an ephemeral session       | yes                  |
 | `init`                                                                    | Codex's `/init` prompt as a turn                                                                                                        | yes                  |
 | `implement <plan \| plan file>` (codex-app)                               | `thread/prepareApprovedPlan`, then the turn it prepares                                                                                 | yes                  |
 | `inject <text>`                                                           | `thread/inject_items`: a user message in the history, no turn                                                                           | no                   |
@@ -1013,7 +1019,10 @@ How each of grok's headless features is reached, measured on 1.0.92.
   '<name>' started in the background.` on 1.0.x). Runs are matched by grok's run id (`workflow_updated`'s
   `run_id`, the report's `turn_completed` `prompt_id` `workflow-completed-<run>-<rev>`), so another run's
   report releases nothing; a run that never reports (one stopped with `/workflow stop`) stops counting after
-  its command's timeout (deep research 45 minutes, workflow 120), with a log line. A command given with
+  its command's timeout (deep research 45 minutes, workflow 120), and never before a minute past the timeout of
+  the send that launched it, with a log line; a send waiting for it is told it may still be running. Between
+  prompts, while a run counts, the turns grok's other sessions (the run's workers) report are what a spend cap
+  reads, so a run can be stopped mid-way; that spend is not added to the session's totals. A command given with
   arguments (`turnCommand: '/workflow nightly-audit'`) is looked up by its name. These two are grok's native
   `deep-research` and `workflow` modes on the `acp:grok` route, declared and not measured end to end
   ([sessions.md](./sessions.md#modes)).
@@ -1289,7 +1298,7 @@ Drives any agent that serves the [Agent Client Protocol](https://agentclientprot
 - One agent process per session; each send is one `session/prompt` on one ACP session, so the conversation carries over between sends. `initialize` advertises no `fs` or `terminal` capability: the agent reads, writes and runs commands with its own tools.
 - A turn succeeds when the agent ends it with `stopReason: "end_turn"`; any other stop reason (`refusal`, `max_tokens`, `cancelled`, …) fails it. A turn that runs past its timeout is cancelled with `session/cancel`. An agent that exits mid-turn fails the turn and the session.
 - `session_interrupt`, and a spend cap a turn passes while it runs, send `session/cancel` for the prompt in flight: the agent ends the turn with stop reason `cancelled`, and the send fails with `stopped the turn: cancelled`. The agent process and its session are kept, and the next send goes on in the same conversation. A turn interrupted while clawo is still setting its model, effort or mode sends no prompt and is not a turn; a permission request the agent sends after the cancel is answered `cancelled`. A turn the agent started itself cannot be interrupted.
-- `session/request_permission` is answered at once from `permissionMode`: `bypassPermissions`, `acceptEdits`, `auto` and `dontAsk` pick an allow option, the others a reject option. Nothing waits on a person.
+- `session/request_permission` is answered at once from `permissionMode` and the tool call's kind (ACP `ToolKind`), as Claude Code's modes allow: `bypassPermissions` and `auto` pick an allow option for every call; `acceptEdits` for reads and file edits (kinds `read`, `search`, `think`, `edit`, `delete`, `move`), and a reject option for a command, a fetch or anything else (`execute`, `fetch`, `switch_mode`, `other`, or no kind); `dontAsk` for reads only; any other mode rejects every call. Under the default `acceptEdits` an agent that asks before running a command is refused, so give the session `bypassPermissions` or `auto` for work that runs commands. Nothing waits on a person.
 - Resume: the agent's session id is the resume id (`stats.acpSessionId`). A resumed session reattaches it with `session/resume`, or `session/load` when that is all the agent offers; an agent with neither fails the start rather than opening a new conversation.
 - Usage and cost are whatever the agent reports (`PromptResponse.usage`, `usage_update`, or its extension's turn reports). With `pricing` set and no reported cost, the cost is estimated from the reported tokens. Kimi Code 2.3.1 and dsh 0.2.1-rc.2 report neither, so their sessions show 0 tokens and $0. OpenCode reports tokens; grok, through its extension, tokens and cost.
 - `sandboxMode: 'read-only'` is refused at start. The agent's tools run inside the agent process and this client sees only the permission requests the agent chooses to send, so nothing here can stop a write. `permissionMode: 'plan'` rejects every permission request the agent does send.
@@ -1396,27 +1405,27 @@ real executable.
 A mode ([sessions.md](./sessions.md#modes)) runs natively where the session's engine has it, on a child on an
 engine that has it, or as clawo's own version on the workflow kernel. What each engine runs natively, and how:
 
-| Engine                       | Verb            | How it runs                                                                                                                                             | Verified     |
-| ---------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
-| Claude Code                  | `workflow`      | A setting, not a command: a turn of a session with `ultracode`; the Workflow tool's run reports back in a turn the CLI starts, which the send waits for | yes, 2.1.337 |
-| Claude Code                  | `review`        | `/code-review <level>` (`high` by default), a forked command whose agents only read; 30 minutes by default                                              | yes, 2.1.332 |
-| Claude Code                  | `deep-research` | `/deep-research`, a named workflow, in the background                                                                                                   | no           |
-| Claude Code                  | `goal`          | `/goal` (`nativeGoal`)                                                                                                                                  | no           |
-| Codex (`codex`, `codex-app`) | `review`        | An RPC: the app-server's `review/start`, a reviewer agent of Codex's own over the change, the task as its instructions; 30 minutes by default           | yes, 0.172.0 |
-| `codex-app`                  | `goal`          | The thread's own goal (`thread/goal/set`)                                                                                                               | no           |
-| Antigravity                  | `boost`         | `/boost` as the turn's command; 60 minutes by default. A `/boost` review ran 12 minutes in a read-only session                                          | yes, 1.5.19  |
-| Antigravity                  | `teamwork`      | `/teamwork [skip-interview]`; 240 minutes by default. The team keeps state in agy's app data, outside clawo's sandbox                                   | yes, 1.5.19  |
-| Antigravity                  | `swarm`         | `/swarm`; 120 minutes by default                                                                                                                        | no           |
-| Antigravity                  | `workflow`      | `/run-workflow <name>`; 60 minutes by default                                                                                                           | no           |
-| Antigravity                  | `goal`          | `/goal` (`nativeGoal`); 240 minutes by default                                                                                                          | no           |
-| Grok (print)                 | `goal`          | `/goal` (`nativeGoal`); 240 minutes by default                                                                                                          | yes, 2.0.13  |
-| Grok (`acp:grok`)            | `deep-research` | `/deep-research <query>`, a run that reports back in a turn grok starts (background); 45 minutes by default                                             | no           |
-| Grok (`acp:grok`)            | `workflow`      | `/workflow <name>`, the same way; 120 minutes by default                                                                                                | no           |
-| Cursor (its own build)       | `best-of-n`     | `/best-of-n`, in worktrees under `~/.cursor`, outside clawo's sandbox; 60 minutes by default                                                            | no           |
-| Cursor (its own build)       | `review`        | `/multi-model-review`                                                                                                                                   | no           |
-| Cursor (its own build)       | `goal`          | `/goal`                                                                                                                                                 | no           |
-| OpenCode 2                   | `review`        | `/review`, through the held server                                                                                                                      | no           |
-| OpenCode 2                   | `goal`          | `/goal` (`nativeGoal`)                                                                                                                                  | no           |
+| Engine                       | Verb            | How it runs                                                                                                                                                                                         | Verified     |
+| ---------------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| Claude Code                  | `workflow`      | A setting, not a command: a turn of a session with `ultracode`; the Workflow tool's run reports back in a turn the CLI starts, which the send waits for                                             | yes, 2.1.337 |
+| Claude Code                  | `review`        | `/code-review <level>` (`high` by default), a forked command whose agents only read; 30 minutes by default                                                                                          | yes, 2.1.332 |
+| Claude Code                  | `deep-research` | `/deep-research`, a named workflow, in the background                                                                                                                                               | no           |
+| Claude Code                  | `goal`          | `/goal` (`nativeGoal`)                                                                                                                                                                              | no           |
+| Codex (`codex`, `codex-app`) | `review`        | An RPC: the app-server's `review/start`, a reviewer agent of Codex's own over the change, the task as its instructions; 30 minutes by default. Not on an ephemeral session (`noSessionPersistence`) | yes, 0.172.0 |
+| `codex-app`                  | `goal`          | The thread's own goal (`thread/goal/set`); not on an ephemeral thread                                                                                                                               | no           |
+| Antigravity                  | `boost`         | `/boost` as the turn's command; 60 minutes by default. A `/boost` review ran 12 minutes in a read-only session                                                                                      | yes, 1.5.19  |
+| Antigravity                  | `teamwork`      | `/teamwork [skip-interview]`; 240 minutes by default. The team keeps state in agy's app data, outside clawo's sandbox                                                                               | yes, 1.5.19  |
+| Antigravity                  | `swarm`         | `/swarm`; 120 minutes by default. Print mode returns once every worker has finished                                                                                                                 | yes, 1.5.25  |
+| Antigravity                  | `workflow`      | `/run-workflow <name>`; 60 minutes by default. Print mode returns once the workflow it starts in the background has ended                                                                           | yes, 1.5.25  |
+| Antigravity                  | `goal`          | `/goal` (`nativeGoal`); 240 minutes by default                                                                                                                                                      | no           |
+| Grok (print)                 | `goal`          | `/goal` (`nativeGoal`); 240 minutes by default                                                                                                                                                      | yes, 2.0.13  |
+| Grok (`acp:grok`)            | `deep-research` | `/deep-research <query>`, a run that reports back in a turn grok starts (background); 45 minutes by default                                                                                         | no           |
+| Grok (`acp:grok`)            | `workflow`      | `/workflow <name>`, the same way; 120 minutes by default                                                                                                                                            | no           |
+| Cursor (its own build)       | `best-of-n`     | `/best-of-n`, in worktrees under `~/.cursor`, outside clawo's sandbox; 60 minutes by default                                                                                                        | no           |
+| Cursor (its own build)       | `review`        | `/multi-model-review`                                                                                                                                                                               | no           |
+| Cursor (its own build)       | `goal`          | `/goal`                                                                                                                                                                                             | no           |
+| OpenCode 2                   | `review`        | `/review`, through the held server. Measured in a session that may write, and not taken in one that only reads (`auto` runs clawo's review there)                                                   | yes, 2.4.5   |
+| OpenCode 2                   | `goal`          | `/goal` (`nativeGoal`)                                                                                                                                                                              | no           |
 
 The modes are read from each wrapper (`nativeModes`), as `engine_capabilities` reports them. Cursor's entries hold
 only while `cursor-agent` runs the Cursor CLI's own build: on the unified Grok CLI it declares none. Grok's
@@ -1446,8 +1455,9 @@ mode, which reaches Claude Code's workflows from any session. Claude Code comman
 A session that only reads has no `shell` channel.
 
 **A session's limits on other engines.** The agents a session's work starts — a mode's child or run, a delegate, a
-goal's agent, a swarm's coordinator, every agent of a run started for the session — are held to the session, on
-whatever engine they run, through each engine's own settings:
+goal's agent and its judges, a swarm's coordinator and through it its workers, a verifier's fixer, every agent of a
+run started for the session — are held to the session, on whatever engine they run, through each engine's own
+settings:
 
 - A session that bypasses permissions (`bypassPermissions` or `dangerouslySkipPermissions` unsandboxed, Codex with
   `danger-full-access`) lets its agents bypass them too.
@@ -1455,10 +1465,16 @@ whatever engine they run, through each engine's own settings:
   session runs sandboxed to its workspace (a Codex session with no `sandboxMode` does), and runs them in
   `workspace-write` on Codex, Grok and Cursor, whose OS sandbox holds a command to the workspace. On Claude Code and
   Antigravity, which have no OS sandbox, `acceptEdits` is as far as they go. An A2A agent works on a machine of its
-  own and gets no sandbox.
+  own and gets no sandbox. OpenCode has neither a permission mode nor an OS sandbox, and a custom engine's flags are
+  its own config's, so a writer on either only reads under such a session.
+- An agent that asks for `plan` counts as one that only reads where its engine has a plan mode; on Codex and
+  OpenCode, which have none, its sandbox decides, and is held as a writer's.
 - A session that only reads holds every agent to reading, in each engine's read-only mode.
 - Tool lists reach Claude Code and Grok, the engines that take them: the session's denied tools on every agent there,
-  its allowed tools on the writing ones. A session that denies tools refuses an agent on any other engine.
+  a read-only session's included, its allowed tools on the writing ones. A session that denies tools refuses an
+  agent on any other engine: a delegate, a mode's child, a swarm worker, a goal's judge, and an agent whose
+  `fallbackEngines` names such an engine, which it would move to at a usage limit. A failover to Claude Code or Grok
+  keeps the session's tool lists.
 
 ## ISession Interface
 

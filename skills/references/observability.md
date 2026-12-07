@@ -164,7 +164,10 @@ Notes:
   nothing mid-turn. Size the cap accordingly.
 - A cap of `0` or a negative number means _unset_, not _refuse everything_.
 - Claude Code still receives `--max-budget-usd` as well: an in-CLI stop happens
-  earlier and therefore costs less than an after-the-fact refusal.
+  earlier and therefore costs less than an after-the-fact refusal. The CLI's cap counts
+  a workflow's background agents too; when it stops them it says so on stderr with its
+  running total (`Budget limit reached ($2.15 of $2); stopping background agents.`, 2.1.337),
+  which the session takes as its spend, and the stopped work no longer counts as pending.
 - `session_list` / `GET /session/list` expose `costUsd`, and `budgetUsd` and
   `budgetExhausted` when a cap is set, so a stalled session shows _why_ it stopped
   taking turns.
@@ -206,17 +209,20 @@ session's spend when the wait starts, the base moving to the landed spend after 
 past the cap the work is stopped by stopping the engine process, so the session takes no further turn, the result
 has `budgetLimited: true` and the error says `The background work in flight was stopped.` A turn the cap stopped has
 the background work it launched stopped with it, and nothing waits for that work: the error ends with `the
-background work its turn launched was stopped with the engine process (N not reported back)`.
+background work its turn launched was stopped with the engine process (N not reported back)`. Work the engine
+stopped at its own cap (Claude Code's `--max-budget-usd`, above) sends no report: a wait for it ends there, with
+`budgetLimited: true` and the cap's message. Work that stopped counting without reporting back (a grok run past
+its time) ends a wait with `error` saying it may still be running, rather than as work that reported back.
 
 What each engine reports mid-turn:
 
-| Engine      | Read while the turn runs                                                                                                                     |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `claude`    | Each request's usage on the stream, sub-agents included, priced from the registry; pending background sub-agents' requests between turns too |
-| `agy`       | The turn's own steps, and its members' transcripts as they grow (`/boost`, `/teamwork`, `/swarm` agents)                                     |
-| `acp`       | The agent's `usage_update` cost, or its extension's turn reports, sub-agent sessions included                                                |
-| `codex`     | The thread's rollout and its sub-agents', read as they grow                                                                                  |
-| `codex-app` | The thread's live usage, and a reviewer's rollout                                                                                            |
+| Engine      | Read while the turn runs                                                                                                                                                                                                         |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `claude`    | Each request's usage on the stream, sub-agents included, priced from the registry; pending background sub-agents' requests between turns too                                                                                     |
+| `agy`       | The turn's own steps, and its members' transcripts as they grow (`/boost`, `/teamwork`, `/swarm` agents)                                                                                                                         |
+| `acp`       | The agent's `usage_update` cost, or its extension's turn reports, sub-agent sessions included; between prompts, while a background run counts (`acp:grok`), the turns its workers report, which stay out of the session's totals |
+| `codex`     | The thread's rollout and its sub-agents', read as they grow; while a review runs on a short-lived app-server, its reviewer's rollout                                                                                             |
+| `codex-app` | The thread's live usage, and a reviewer's rollout                                                                                                                                                                                |
 
 `grok` in print mode, `cursor`, `opencode`, custom engines and A2A agents report nothing until the turn ends, so
 they are capped by what their totals show between turns. Where the engine prices only at the end of a turn the
@@ -233,9 +239,10 @@ What a session's work starts spends under the session's caps, and counts in its 
   row names `parentSession`. Its cap is the least of the spec's own `maxBudgetUsd` and what is left under the caps
   over the session, and a mode is refused before a run starts when nothing is left. A run under a session's cap
   holds its own caps under that.
-- A mode's result says what it cost: `mode.costUsd`, and `mode.members` with each agent's engine, model, role,
-  tokens and cost (a clawo run's from the run ledger's rows for it). The run's spend is counted once, through the
-  link, not charged to the session again. A Codex review run as a command (an RPC) has its spend in the send's
+- A mode's result says what it cost: `mode.costUsd`, and `mode.members` with each agent's engine, model, role, tokens
+  and cost (a clawo run's from the run ledger's rows for it). The run's spend is counted once, through the link, not
+  charged to the session again. A native route whose turn was stopped at a cap, or failed with no usage to read, reports
+  what the session spent since the mode began. A Codex review run as a command (an RPC) has its spend in the send's
   `usage`. A mode's text past 20,000 characters is written to `~/.claw-orchestrator/runs/modes/`, a delegated reply to
   `runs/delegates/<session>/`, both readable by their owner only.
 - Inside a run: each map item's session is capped by the node's `maxBudgetUsd` held to its share of what is left of
@@ -288,17 +295,17 @@ Where the engine reports usage, those counts are the engine's own. Where it does
 not, the wrapper falls back to `estimateTokens()` (characters ÷ 4) and the row is
 flagged `tokensEstimated: true`; the CLI marks those costs with a trailing `~`.
 
-| Engine      | Token counts                                                                                                                                                                                                                                                         |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `claude`    | Engine-reported, including the **cost** (see below)                                                                                                                                                                                                                  |
-| `codex`     | Engine-reported. A thread taken up with `resumeSessionId` or a fork is billed from the totals its rollout already holds, its earlier sub-agents' included, so only the session's own turns count                                                                     |
-| `codex-app` | Engine-reported                                                                                                                                                                                                                                                      |
-| `grok`      | Engine-reported — and so is the **cost**: this engine reports `total_cost_usd`, which the wrapper passes through instead of pricing tokens from the registry, so registry drift cannot affect a grok row                                                             |
-| `acp`       | Agent-reported when the prompt response carries `usage`. Cost is the agent's own `usage_update` figure when it sends one in USD, else priced from the preset's `pricing`, else 0. Never estimated — see [`multi-engine.md`](./multi-engine.md#acp-agents-engine-acp) |
-| `cursor`    | Engine-reported (`usage`: input without cache reads, which are added on top), else estimated; priced as the model Cursor reports                                                                                                                                     |
-| `opencode`  | Engine-reported when the run JSON carries `tokens`, else estimated. The **cost** is opencode's own per-step `cost` when it reports one, else priced from the registry                                                                                                |
-| `agy`       | Engine-reported when the result event carries usage, else estimated                                                                                                                                                                                                  |
-| `custom`    | Depends on the CLI; estimated when it emits no usage                                                                                                                                                                                                                 |
+| Engine      | Token counts                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `claude`    | Engine-reported, including the **cost** (see below)                                                                                                                                                                                                                                                                                                                                                           |
+| `codex`     | Engine-reported. A thread taken up with `resumeSessionId` or a fork is billed from the totals its rollout already holds, its earlier sub-agents' included, so only the session's own turns count. A turn that ends with no `turn.completed` (interrupted, stopped at a cap, timed out, failed) is billed from the newest totals its rollout recorded, a lower bound the next completed turn brings up to date |
+| `codex-app` | Engine-reported                                                                                                                                                                                                                                                                                                                                                                                               |
+| `grok`      | Engine-reported — and so is the **cost**: this engine reports `total_cost_usd`, which the wrapper passes through instead of pricing tokens from the registry, so registry drift cannot affect a grok row                                                                                                                                                                                                      |
+| `acp`       | Agent-reported when the prompt response carries `usage`. Cost is the agent's own `usage_update` figure when it sends one in USD, else priced from the preset's `pricing`, else 0. Never estimated — see [`multi-engine.md`](./multi-engine.md#acp-agents-engine-acp)                                                                                                                                          |
+| `cursor`    | Engine-reported (`usage`: input without cache reads, which are added on top), else estimated; priced as the model Cursor reports                                                                                                                                                                                                                                                                              |
+| `opencode`  | Engine-reported when the run JSON carries `tokens`, else estimated. The **cost** is opencode's own per-step `cost` when it reports one, else priced from the registry                                                                                                                                                                                                                                         |
+| `agy`       | Engine-reported when the result event carries usage, else estimated                                                                                                                                                                                                                                                                                                                                           |
+| `custom`    | Depends on the CLI; estimated when it emits no usage                                                                                                                                                                                                                                                                                                                                                          |
 
 How a `claude` row's cost is taken:
 
