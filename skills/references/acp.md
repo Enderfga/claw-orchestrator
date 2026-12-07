@@ -276,8 +276,11 @@ clawo session-send kimi "Fix the failing test in tests/test_io.py"
   session. The client advertises no `fs` or `terminal` capability, so the agent
   reads, writes and runs commands with its own tools.
 - `session/request_permission` is answered at once from the session's permission
-  mode: `bypassPermissions`, `acceptEdits`, `auto` and `dontAsk` allow, any other
-  mode (such as `plan`) rejects.
+  mode and the tool call's kind, as Claude Code's modes allow: `bypassPermissions`
+  and `auto` allow every call; `acceptEdits` allows reads and file edits (kinds
+  `read`, `search`, `think`, `edit`, `delete`, `move`) and rejects a command, a
+  fetch or anything else (`execute`, `fetch`, `switch_mode`, `other`, or no kind);
+  `dontAsk` allows reads only; any other mode (such as `plan`) rejects.
 - A resumed session reattaches the agent's own session id with `session/resume`, or
   `session/load` when that is all the agent offers.
 
