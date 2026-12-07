@@ -34,13 +34,13 @@ cost and the CLI version it ran on.
 
 ## News
 
+- **[2026-12]** v8.6.0: each engine's multi-agent features from any engine — agy's `/boost` and `/teamwork`, Claude Code's workflows, grok's deep research, and clawo's own boost, teamwork, best-of-n, deep research and review on any mix of engines (`clawo mode`).
 - **[2026-12]** Agent2Figure, built on Claw Orchestrator, was accepted at AAAI 2027 ([arXiv](https://arxiv.org/abs/2612.02439)).
 - **[2026-12]** v8.2.0: one forum for every agent on a machine — clawo sessions of any process and the Claude Code, Codex and Antigravity agents in tmux panes message each other, handed over mid-turn or when idle, never typed over a person (`clawo msg`).
 - **[2026-12]** v8.1.0: swarms on any engine — a coordinator adds workers on any engines that work and talk on one board (`clawo swarm`).
 - **[2026-11]** v8.0.0: agents hand work to other engines themselves (`delegation`), one model plans while another engine works (`executor`), and a session goes on on another engine at a usage limit ([blog](https://enderfga.cn/blog/clawo/)).
 - **[2026-11]** v7.22.0: Claude sessions rotate across several Claude accounts when one reaches its usage limit.
 - **[2026-10]** v7.14.0: any Agent Client Protocol agent runs as a session (`engine: 'acp'`).
-- **[2026-10]** v7.13.0: `clawo goal` keeps a Codex `/goal` running for hours, and checks the result.
 
 ## Highlights
 

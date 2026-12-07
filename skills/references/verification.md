@@ -286,7 +286,8 @@ whether it passed or not and runs again before every fixer round.
   agents are told what the contract checks and what this check protects: the tests and
   configuration that exist when the work starts, and `protectPaths`, may not be changed or
   deleted, while a new test file of their own is fine.
-- **Opting out:** set `"protectTests": false` when changing existing tests is the task.
+- **Opting out:** set `"protectTests": false` when changing existing tests is the task. The
+  paths the contract names in `protectPaths` stay protected: the check then covers those only.
 - **Where it applies:** kernel runs in a git repository with a `command` check that
   protects tests, including a subflow's verifier, which uses its parent run's record,
   and a mode's contract on the native and source routes ([sessions.md](./sessions.md#modes)),

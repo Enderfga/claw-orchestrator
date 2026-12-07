@@ -222,6 +222,8 @@ command>` for swarm workers, and `executor.engines` with `<executor-task engine 
 
 ### Fixed
 
+- A contract with `protectTests: false` no longer leaves its `protectPaths` unchecked: changing one refutes the
+  run, as the contract says, and the check then covers those paths only.
 - A Codex thread taken up with `resumeSessionId` or a fork is no longer billed for its whole history on the first
   turn, and the sub-agents it started before are no longer counted.
 - On `codex`, a review (`/review`, the `review` mode) before the session's first message runs on a thread started

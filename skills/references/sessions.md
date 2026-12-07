@@ -235,8 +235,8 @@ session that only reads (Claude Code's workflows write), unless it is a declarat
 only reads. An explicit `native` takes an entry that is not verified (the reason says `not verified live`), and is
 refused where the engine has none, or where its entry writes outside clawo's sandbox in a session that only reads;
 a route naming the session's own engine without a model is its native route. `engine_capabilities` lists the
-route `auto` takes for each verb on an engine or a live session, quota and spend caps aside; for a live session as
-its sends take it, its denied tools and its `ultracode` setting counted (a Claude Code session without `ultracode`
+route `auto` takes for each verb on an engine or a live session, quota aside; for a live session as
+its sends take it, its denied tools, a spend cap over it and its `ultracode` setting counted (a Claude Code session without `ultracode`
 lists `workflow` as a `source` route on `claude`, the child that has it).
 
 **What each engine runs natively.** Each wrapper declares its own (`ISession.nativeModes`); an entry not measured

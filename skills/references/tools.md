@@ -423,11 +423,11 @@ delegationChannels }] }`:
 - `mcpServers`: the transports `mcpServers` takes (`stdio`, `http`, `sse`); empty where the engine takes no MCP
   servers, where `delegation` then goes by `clawo delegate` or reply blocks. An ACP agent read without a live
   session lists `stdio` only; a live one adds what its `mcpCapabilities` declare.
-- `modes`: where each mode runs with `route: 'auto'`, quota and spend caps aside: `{ <verb>: { route: 'native' |
-'source' | 'clawo', engine, verified? } }`, `verified` saying whether the native entry taken was measured live (a
-  session with a spend cap over it takes clawo's route where this lists grok's ACP `/deep-research`). A verb no
-  route can take is left out. For a live session it is decided as the session's sends would decide it (its preset,
-  whether it only reads, its `delegation.engines`, whether it denies tools, its `ultracode` setting): a Claude Code
+- `modes`: where each mode runs with `route: 'auto'`, quota aside: `{ <verb>: { route: 'native' |
+'source' | 'clawo', engine, verified? } }`, `verified` saying whether the native entry taken was measured live. A
+  verb no route can take is left out. For a live session it is decided as the session's sends would decide it (its
+  preset, whether it only reads, its `delegation.engines`, whether it denies tools, whether a spend cap is over it —
+  which keeps it off grok's ACP `/deep-research`, whose spend is seen only at its end — its `ultracode` setting): a Claude Code
   session without `ultracode` lists `workflow` as `source` on `claude`, the child that runs it, and an ephemeral
   Codex session lists no native `review` ([sessions.md](./sessions.md#modes)).
 - `delegationChannels`: how an agent in a session of the engine delegates: `mcp` (its delegation tools), `shell`
