@@ -343,6 +343,9 @@ describe("a native mode's contract", () => {
       mode: { verb: 'boost', route: 'native', contract },
     });
     expect(out.mode!.verdict).toBe('refuted');
+    // It was told what the contract checks and that the tests were not its to change.
+    expect(fake('t').sends[0].message).toContain('The runtime checks the work with these acceptance checks');
+    expect(fake('t').sends[0].message).toContain('a run that changes or deletes one is refuted');
     // Left as it was, the same contract verifies.
     await start(
       'u',

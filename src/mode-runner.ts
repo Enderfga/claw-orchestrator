@@ -40,7 +40,12 @@ import {
 } from './kernel/limits.js';
 import { DEFAULT_GOAL_JUDGE_ENGINES } from './kernel/nodes/goal.js';
 import { goalWorkflow } from './kernel/templates/index.js';
-import { MODE_TEMPLATES, modeTemplateDefaults, type ModeTemplateInput } from './kernel/templates/modes.js';
+import {
+  contractNote,
+  MODE_TEMPLATES,
+  modeTemplateDefaults,
+  type ModeTemplateInput,
+} from './kernel/templates/modes.js';
 import { GOAL_ENGINES, type NodeSpec, type RunRecord, type SwarmNode, type WorkflowSpec } from './kernel/types.js';
 import {
   clawoRefusal,
@@ -715,7 +720,10 @@ async function runOnSession(
   onDispatch?: () => void,
 ): Promise<SendResult> {
   const command = commandFor(decision, opts);
-  const text = decision.setting === 'ultracode' ? workflowMessage(message, opts) : message;
+  // A writing mode under a contract tells its agent what the runtime checks and what it may not change.
+  const checked = opts.contract && !view.readOnly ? normalizeContract(opts.contract) : undefined;
+  const asked = checked ? message + contractNote(checked) : message;
+  const text = decision.setting === 'ultracode' ? workflowMessage(asked, opts) : asked;
   const sendOptions: SendOptions = {
     ...(options.effort ? { effort: options.effort } : {}),
     ...(options.images ? { images: options.images } : {}),
