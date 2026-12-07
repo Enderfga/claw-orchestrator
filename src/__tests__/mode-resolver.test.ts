@@ -71,8 +71,8 @@ describe('auto, on each engine (design table 3.1, verified entries only)', () =>
       claude: 'native claude',
       codex: 'source claude',
       'codex-app': 'source claude',
-      // agy's /run-workflow is not verified, so Claude Code's is called.
-      agy: 'source claude',
+      // agy's own /run-workflow (verified live).
+      agy: 'native agy',
       grok: 'source claude',
       'acp:grok': 'source claude',
       cursor: 'source claude',
@@ -208,9 +208,9 @@ describe("auto, with the defaults file's route", () => {
 
 describe('an explicit route', () => {
   it("native takes the engine's entry, verified or not, and refuses where there is none", () => {
-    expect(resolveModeRoute({ verb: 'workflow', route: 'native' }, ctx('agy'))).toMatchObject({
+    expect(resolveModeRoute({ verb: 'best-of-n', route: 'native' }, ctx('cursor'))).toMatchObject({
       kind: 'native',
-      command: 'run-workflow',
+      command: 'best-of-n',
       reason: expect.stringContaining('not verified'),
     });
     expect(route('acp:grok', { verb: 'deep-research', route: 'native' })).toBe('native acp:grok');

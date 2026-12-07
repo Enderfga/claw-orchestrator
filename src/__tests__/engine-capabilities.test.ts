@@ -138,7 +138,7 @@ describe('engine_capabilities', () => {
       boost: 'native agy',
       teamwork: 'native agy',
       swarm: 'native agy',
-      workflow: 'source claude',
+      workflow: 'native agy',
     });
     expect(routes('codex')).toMatchObject({ boost: 'source agy', review: 'native codex', workflow: 'source claude' });
     // The Cursor CLI's own build declares its modes, none of them measured.

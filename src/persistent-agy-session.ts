@@ -467,7 +467,13 @@ export const AGY_NATIVE_MODES: NativeModes = {
     verified: true,
     note: 'measured on agy 1.5.25: print mode returns once every worker has finished',
   },
-  workflow: { command: 'run-workflow', completes: 'turn', readOnlyOk: false, verified: false, note: 'not measured' },
+  workflow: {
+    command: 'run-workflow',
+    completes: 'turn',
+    readOnlyOk: false,
+    verified: true,
+    note: 'measured on agy 1.5.25: print mode returns once the workflow it starts in the background has ended',
+  },
   goal: {
     command: 'goal',
     completes: 'turn',
