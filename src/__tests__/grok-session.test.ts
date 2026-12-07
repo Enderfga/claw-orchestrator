@@ -419,6 +419,44 @@ describe('PersistentGrokSession — accounting', () => {
     expect(mockSpawn.mock.calls.filter((c) => (c[1] as string[])[0] === 'usage')).toHaveLength(0);
   });
 
+  it('returns the image and the video its media tools saved, with the prompt each was given', async () => {
+    const s = new PersistentGrokSession({ name: 't', cwd: '/tmp', permissionMode: 'bypassPermissions' });
+    await s.start();
+    let event: Record<string, unknown> | undefined;
+    s.on('result', (e: Record<string, unknown>) => (event = e));
+    const p = s.send('draw and film', { waitForComplete: true });
+    setTimeout(() => {
+      const lines = [
+        { type: 'tool_call', toolCallId: 'i1', status: 'pending', rawInput: { prompt: 'a cat' } },
+        {
+          type: 'tool_call_update',
+          toolCallId: 'i1',
+          status: 'completed',
+          rawOutput: { type: 'ImageGen', path: '/g/cat.jpg' },
+        },
+        { type: 'tool_call', toolCallId: 'v1', status: 'pending', rawInput: { prompt: 'the cat walks' } },
+        {
+          type: 'tool_call_update',
+          toolCallId: 'v1',
+          status: 'completed',
+          rawOutput: { type: 'ImageToVideo', path: '/g/cat.mp4' },
+        },
+        { type: 'tool_call', toolCallId: 'w1', status: 'pending', rawInput: { file_path: '/x' } },
+        {
+          type: 'tool_call_update',
+          toolCallId: 'w1',
+          status: 'completed',
+          rawOutput: { type: 'SearchReplace', path: '/x' },
+        },
+      ];
+      mockProc.stdout.push(lines.map((l) => JSON.stringify(l) + '\n').join(''));
+      reply(OK_RESULT);
+    }, 5);
+    await p;
+    expect(event?.generated_images).toEqual([{ path: '/g/cat.jpg', revisedPrompt: 'a cat' }]);
+    expect(event?.generated_videos).toEqual([{ path: '/g/cat.mp4', revisedPrompt: 'the cat walks' }]);
+  });
+
   it('accumulates per-turn usage and cost across turns', async () => {
     const s = new PersistentGrokSession({ name: 't', cwd: '/tmp', permissionMode: 'bypassPermissions' });
     await s.start();

@@ -21,7 +21,7 @@
  * too.
  */
 
-import { grokRegistryCost } from './grok-cli.js';
+import { grokGeneratedMedia, grokRegistryCost } from './grok-cli.js';
 import { registerAcpExtension, type AcpTurnEnd } from './persistent-acp-session.js';
 
 interface GrokAcpUsage {
@@ -80,5 +80,7 @@ export function grokTurnEnd(params: unknown): AcpTurnEnd | undefined {
 // and leaves it `unavailable` in `_x.ai/mcp/list`: it takes HTTP servers only.
 registerAcpExtension('grok', {
   turnEnds: { '_x.ai/session_notification': grokTurnEnd },
+  // grok's image and video tools report the file they saved (`{ type: 'ImageGen', path }`).
+  media: (rawOutput, prompt) => grokGeneratedMedia(rawOutput, prompt),
   mcpCapabilities: { http: true },
 });

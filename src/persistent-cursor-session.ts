@@ -43,11 +43,14 @@ import { CursorGoalSession, CursorNativeGoalUnavailable } from './cursor-goal-se
 import {
   GROK_SANDBOX_NOT_APPLIED_RE,
   GROK_SANDBOX_PROFILES,
+  generatedMediaFields,
   grokEffort,
+  grokGeneratedMedia,
   grokSandboxRefusal,
   readGrokCliKind,
   resolvedBinPath,
   type GrokCliKind,
+  type GrokMedia,
 } from './grok-cli.js';
 // The `cursor` ACP preset's extension (its own config directory, its todo list as the plan).
 import './cursor-acp-extension.js';
@@ -201,6 +204,33 @@ export function cursorFunctionPlanText(toolCall: unknown): string | undefined {
 }
 
 /**
+ * The image or video a completed tool call saved, from either shape: the Cursor
+ * CLI's `generateImageToolCall` (`args.description`, `result.success.filePath`
+ * beside the image data) and `generateVideoToolCall` (`result.success.filePath`
+ * and its duration) — 2026.12.04, measured for images, read from its schema for
+ * videos — or the unified Grok CLI's `function` call (`image_gen`, the video
+ * tools; see `grokGeneratedMedia`). Undefined for any other call.
+ */
+export function cursorGeneratedMedia(toolCall: unknown): GrokMedia | undefined {
+  const call = toolCall as Record<string, { args?: Record<string, unknown>; result?: unknown }> | undefined;
+  if (!call || typeof call !== 'object') return undefined;
+  for (const [key, kind] of [
+    ['generateImageToolCall', 'image'],
+    ['generateVideoToolCall', 'video'],
+  ] as const) {
+    const entry = call[key];
+    if (!entry) continue;
+    const filePath = (entry.result as { success?: { filePath?: unknown } } | undefined)?.success?.filePath;
+    if (typeof filePath !== 'string' || !filePath) return undefined;
+    const prompt = entry.args?.description ?? entry.args?.prompt;
+    return { kind, path: filePath, ...(typeof prompt === 'string' && prompt ? { prompt } : {}) };
+  }
+  const fn = cursorFunctionCall(call);
+  if (!fn) return undefined;
+  return grokGeneratedMedia((fn.result as { success?: unknown } | undefined)?.success, fn.args.prompt);
+}
+
+/**
  * A Cursor plugin directory holding the session's `agents` as Cursor subagents
  * (`agents/<name>.md`: front matter with the name and description, the prompt
  * as the body), loaded with `--plugin-dir`. A `model` given for an agent goes
@@ -284,6 +314,8 @@ interface CursorRun {
   usageSinceTick: boolean;
   /** Ended by `interruptRun()`: the output is still read, and the turn is not a success. */
   interrupted: boolean;
+  /** Images and videos the process's tools saved, returned on the send result. */
+  media: GrokMedia[];
 }
 
 // ─── PersistentCursorSession ────────────────────────────────────────────────
@@ -297,6 +329,12 @@ export class PersistentCursorSession extends BaseOneShotSession {
   readonly planPerSend = true;
   readonly readOnlyMode =
     "Cursor's Ask mode (--mode ask) and a deny-all-writes .cursor/cli.json; on the unified Grok CLI, its OS sandbox (--sandbox read-only)";
+  readonly mediaGeneration = {
+    images:
+      "Cursor's image tool (GenerateImage; image_gen on the unified Grok CLI), when the account has image generation",
+    videos:
+      "Cursor's video tool (GenerateVideo; the unified Grok CLI's video tools), when the account has video generation",
+  } as const;
 
   private _currentRl: readline.Interface | null = null;
   /** Throwaway dir holding the read-only `.cursor/cli.json`; removed on stop(). */
@@ -720,6 +758,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
         lastEventAt: Date.now(),
         usageSinceTick: false,
         interrupted: false,
+        media: [],
       };
       this._runState = run;
 
@@ -872,6 +911,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
           type: 'result',
           result: run.text,
           stop_reason: ok ? 'end_turn' : 'error',
+          ...generatedMediaFields(run.media),
         };
 
         this.emit(SESSION_EVENT.RESULT, event);
@@ -1016,6 +1056,8 @@ export class PersistentCursorSession extends BaseOneShotSession {
           if ((call?.shellToolCall?.result as { isBackground?: unknown } | undefined)?.isBackground === true) {
             run.armed = true;
           }
+          const media = cursorGeneratedMedia(call);
+          if (media) run.media.push(media);
           // In plan mode the plan is only here, in the tool call's arguments —
           // or, on the unified Grok CLI, in the file its result names.
           const planText = cursorPlanText(call?.createPlanToolCall?.args) ?? cursorFunctionPlanText(call);

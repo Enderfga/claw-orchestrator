@@ -941,10 +941,26 @@ describe('SessionManager', () => {
       expect(result.images).toEqual([{ path: '/g/a.png' }]);
     });
 
+    it('returns the videos an engine reports on its result event', async () => {
+      await mgr.startSession({ name: 'vid', cwd: '/tmp', engine: 'grok' });
+      lastMock().sendImplementation = async () => ({
+        text: 'filmed',
+        event: {
+          type: 'result',
+          generated_images: [{ path: '/g/still.jpg' }],
+          generated_videos: [{ path: '/g/clip.mp4', revisedPrompt: 'a boat' }, { nope: 1 }],
+        },
+      });
+      const result = await mgr.sendMessage('vid', 'film');
+      expect(result.images).toEqual([{ path: '/g/still.jpg' }]);
+      expect(result.videos).toEqual([{ path: '/g/clip.mp4', revisedPrompt: 'a boat' }]);
+    });
+
     it('leaves the field out when there are none', async () => {
       await mgr.startSession({ name: 'noimg', cwd: '/tmp' });
       const result = await mgr.sendMessage('noimg', 'hi');
       expect(result).not.toHaveProperty('images');
+      expect(result).not.toHaveProperty('videos');
     });
   });
 

@@ -55,11 +55,15 @@ import { StringDecoder } from 'node:string_decoder';
 import type { ChildProcess } from 'node:child_process';
 import { killEngineTree, spawnEngine } from './engine-spawn.js';
 import {
+  GROK_MEDIA_GENERATION,
   GROK_SANDBOX_NOT_APPLIED_RE,
   GROK_SANDBOX_PROFILES,
+  generatedMediaFields,
   grokEffort,
+  grokGeneratedMedia,
   grokRegistryCost,
   grokSandboxRefusal,
+  type GrokMedia,
 } from './grok-cli.js';
 
 export { grokRegistryCost };
@@ -133,6 +137,9 @@ interface GrokStreamEvent extends GrokJsonResult {
   data?: unknown;
   /** On `tool_call` and `tool_call_update`. */
   toolCallId?: string;
+  /** A tool call's input (`tool_call`) and its result (`tool_call_update` when it ends). */
+  rawInput?: unknown;
+  rawOutput?: unknown;
   /** `pending`, `in_progress`, `completed` or `failed`; null on a progress update. */
   status?: string | null;
   /** On `available_commands`: the commands and the tools the run offers. */
@@ -159,6 +166,9 @@ interface TurnState {
   started: Set<string>;
   finished: Set<string>;
   failed: Set<string>;
+  /** The prompt each media tool call was given, by `toolCallId`, and the files those calls saved. */
+  mediaPrompts: Map<string, string>;
+  media: GrokMedia[];
 }
 
 /** Wrapper-internal choices for one turn, on top of the caller's options. */
@@ -326,6 +336,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
   /** `--fork-session` with `--resume`. */
   readonly forksConversation = true;
   readonly readOnlyMode = "grok's OS sandbox (--sandbox read-only)";
+  readonly mediaGeneration = GROK_MEDIA_GENERATION;
 
   /** What the last run's `available_commands` line offered. */
   private advertisedCommands?: string[];
@@ -625,12 +636,18 @@ export class PersistentGrokSession extends BaseOneShotSession {
         if (!id) break;
         if (evt.type === 'tool_call' && !turn.started.has(id)) {
           turn.started.add(id);
+          const prompt = (evt.rawInput as { prompt?: unknown } | undefined)?.prompt;
+          if (typeof prompt === 'string' && prompt) turn.mediaPrompts.set(id, prompt);
           notify(options.callbacks?.onToolUse, evt);
           this.emit(SESSION_EVENT.TOOL_USE, evt);
         }
         if ((evt.status === 'completed' || evt.status === 'failed') && !turn.finished.has(id)) {
           turn.finished.add(id);
           if (evt.status === 'failed') turn.failed.add(id);
+          // An image or a video grok's media tools saved: returned on the send result.
+          const media =
+            evt.status === 'completed' ? grokGeneratedMedia(evt.rawOutput, turn.mediaPrompts.get(id)) : undefined;
+          if (media) turn.media.push(media);
           notify(options.callbacks?.onToolResult, evt);
           this.emit(SESSION_EVENT.TOOL_RESULT, evt);
         }
@@ -731,6 +748,8 @@ export class PersistentGrokSession extends BaseOneShotSession {
         started: new Set(),
         finished: new Set(),
         failed: new Set(),
+        mediaPrompts: new Map(),
+        media: [],
       };
       // A chunk can end inside a line, and inside a multi-byte character.
       const decoder = new StringDecoder('utf8');
@@ -914,6 +933,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
           result: text,
           stop_reason: ok ? 'end_turn' : 'error',
           session_id: this.grokSessionId,
+          ...generatedMediaFields(turn.media),
         };
         this.emit(SESSION_EVENT.RESULT, event);
         this.emit(SESSION_EVENT.TURN_COMPLETE, event);

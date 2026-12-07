@@ -11,7 +11,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  generatedMediaFields,
   grokCliKindOf,
+  grokGeneratedMedia,
   grokEffort,
   grokSandboxRefusal,
   readGrokCliKind,
@@ -197,5 +199,36 @@ describe('the unified build in commands and streams', () => {
       tool_call: { function: { name: 'write', arguments: '{}', result: { error: { message: 'denied' } } } },
     });
     expect(failed).toMatchObject({ event: 'tool_result', data: { name: 'write', isError: true } });
+  });
+});
+
+describe("grok's media tools", () => {
+  it('reads the file each image and video tool saved, by its result type', () => {
+    expect(grokGeneratedMedia({ type: 'ImageGen', path: '/a/x.jpg', filename: 'x.jpg' }, 'a cat')).toEqual({
+      kind: 'image',
+      path: '/a/x.jpg',
+      prompt: 'a cat',
+    });
+    expect(grokGeneratedMedia({ type: 'ImageEdit', path: '/a/e.png' })?.kind).toBe('image');
+    expect(grokGeneratedMedia({ type: 'ImageToVideo', path: '/a/v.mp4' })?.kind).toBe('video');
+    expect(grokGeneratedMedia({ type: 'ReferenceToVideo', path: '/a/r.mp4' })?.kind).toBe('video');
+    expect(grokGeneratedMedia({ type: 'VideoGen', path: '/a/t.mp4' })?.kind).toBe('video');
+    // Any other tool, or a result with no file, is not media.
+    expect(grokGeneratedMedia({ type: 'SearchReplace', path: '/a/x.ts' })).toBeUndefined();
+    expect(grokGeneratedMedia({ type: 'ImageGen' })).toBeUndefined();
+    expect(grokGeneratedMedia(undefined)).toBeUndefined();
+  });
+
+  it('puts them on a result event as generated_images and generated_videos', () => {
+    expect(
+      generatedMediaFields([
+        { kind: 'image', path: '/a/x.jpg', prompt: 'p' },
+        { kind: 'video', path: '/a/v.mp4' },
+      ]),
+    ).toEqual({
+      generated_images: [{ path: '/a/x.jpg', revisedPrompt: 'p' }],
+      generated_videos: [{ path: '/a/v.mp4' }],
+    });
+    expect(generatedMediaFields([])).toEqual({});
   });
 });

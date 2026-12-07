@@ -179,3 +179,59 @@ export function grokRegistryCost(modelUsage: unknown): number | undefined {
   }
   return priced ? total : undefined;
 }
+
+/** A file the unified Grok CLI's image or video tool saved, and the prompt it was given. */
+export interface GrokMedia {
+  kind: 'image' | 'video';
+  path: string;
+  prompt?: string;
+}
+
+const VIDEO_FILE = /\.(?:mp4|mov|m4v|webm)$/i;
+const IMAGE_FILE = /\.(?:png|jpe?g|webp|gif)$/i;
+
+/**
+ * The file a media tool of the unified Grok CLI saved, read from the tool's
+ * result: `{ type: 'ImageGen', path, filename }` for `image_gen` (2.0.13), and
+ * likewise `ImageEdit`, `ImageToVideo`, `ReferenceToVideo` and the text-to-video
+ * tool's. The grok engine reads it from `rawOutput` on `tool_call_update`, the
+ * cursor engine from a `function` call's `result.success`. Undefined for any
+ * other tool's result.
+ */
+export function grokGeneratedMedia(result: unknown, prompt?: unknown): GrokMedia | undefined {
+  const r = result as { type?: unknown; path?: unknown } | undefined;
+  if (!r || typeof r.type !== 'string' || typeof r.path !== 'string' || !r.path) return undefined;
+  if (!/^(?:Image|Video|TextTo|ReferenceTo)\w*$/.test(r.type)) return undefined;
+  const kind =
+    /Video/.test(r.type) || VIDEO_FILE.test(r.path)
+      ? 'video'
+      : /Image/.test(r.type) || IMAGE_FILE.test(r.path)
+        ? 'image'
+        : undefined;
+  if (!kind) return undefined;
+  return { kind, path: r.path, ...(typeof prompt === 'string' && prompt ? { prompt } : {}) };
+}
+
+/** The `generated_images` / `generated_videos` fields of a result event, for what a turn generated. */
+export function generatedMediaFields(media: readonly GrokMedia[]): {
+  generated_images?: Array<{ path: string; revisedPrompt?: string }>;
+  generated_videos?: Array<{ path: string; revisedPrompt?: string }>;
+} {
+  const of = (kind: GrokMedia['kind']) =>
+    media
+      .filter((m) => m.kind === kind)
+      .map((m) => ({ path: m.path, ...(m.prompt ? { revisedPrompt: m.prompt } : {}) }));
+  const images = of('image');
+  const videos = of('video');
+  return {
+    ...(images.length ? { generated_images: images } : {}),
+    ...(videos.length ? { generated_videos: videos } : {}),
+  };
+}
+
+/** What grok generates (`mediaGeneration` of the grok engine, and of the cursor engine on the unified Grok CLI). */
+export const GROK_MEDIA_GENERATION = {
+  images: "grok's image tool (image_gen, image_edit; the bundled imagine skill), when the account has image generation",
+  videos:
+    "grok's video tool (text, an image or reference images to a 1-15 s MP4; the bundled imagine-video skill), when the account has video generation",
+} as const;

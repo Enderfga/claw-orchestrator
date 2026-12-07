@@ -34,7 +34,7 @@ afterAll(() => {
   rmSync(testTmp, { recursive: true, force: true });
 });
 
-const { PersistentCursorSession, cursorFunctionPlanText, parseCursorPlanFile } =
+const { PersistentCursorSession, cursorFunctionPlanText, parseCursorPlanFile, cursorGeneratedMedia } =
   await import('../persistent-cursor-session.js');
 const { CursorNativeGoalUnavailable } = await import('../cursor-goal-session.js');
 
@@ -259,6 +259,29 @@ describe('the cursor engine on the unified Grok CLI', () => {
     session.stop();
   });
 
+  it('returns the image its image tool saved on the result event', async () => {
+    const session = await started();
+    let event: Record<string, unknown> | undefined;
+    session.on('result', (e: Record<string, unknown>) => (event = e));
+    await turn(session, 'draw', [
+      {
+        type: 'tool_call',
+        subtype: 'completed',
+        tool_call: {
+          function: {
+            name: 'image_gen',
+            arguments: JSON.stringify({ prompt: 'a duck' }),
+            result: { success: { type: 'ImageGen', path: '/g/duck.jpg', filename: 'duck.jpg' } },
+          },
+        },
+      },
+      result,
+    ]);
+    expect(event?.generated_images).toEqual([{ path: '/g/duck.jpg', revisedPrompt: 'a duck' }]);
+    expect(event).not.toHaveProperty('generated_videos');
+    session.stop();
+  });
+
   it('counts a function call whose result is an error as an errored tool', async () => {
     const session = await started();
     await turn(session, 'write', [
@@ -296,5 +319,37 @@ describe('plan files and function tool calls', () => {
     expect(text).toBe('## Gone\n\nOverview only.');
     expect(cursorFunctionPlanText({ function: { name: 'grep', arguments: '{}' } })).toBeUndefined();
     expect(cursorFunctionPlanText({ shellToolCall: { args: {} } })).toBeUndefined();
+  });
+});
+
+describe("Cursor's media tools", () => {
+  it("reads the Cursor CLI's image and video calls and the unified Grok CLI's", () => {
+    expect(
+      cursorGeneratedMedia({
+        generateImageToolCall: {
+          args: { description: 'a leaf' },
+          result: { success: { filePath: '/c/leaf.jpg', imageData: '...' } },
+        },
+      }),
+    ).toEqual({ kind: 'image', path: '/c/leaf.jpg', prompt: 'a leaf' });
+    expect(
+      cursorGeneratedMedia({
+        generateVideoToolCall: { result: { success: { filePath: '/c/clip.mp4', durationSeconds: 3 } } },
+      }),
+    ).toEqual({ kind: 'video', path: '/c/clip.mp4' });
+    expect(
+      cursorGeneratedMedia({
+        function: {
+          name: 'image_to_video',
+          arguments: '{}',
+          result: { success: { type: 'ImageToVideo', path: '/g/v.mp4' } },
+        },
+      }),
+    ).toEqual({ kind: 'video', path: '/g/v.mp4' });
+    // A failed generation saved nothing; other tools are not media.
+    expect(
+      cursorGeneratedMedia({ generateImageToolCall: { result: { error: { error: 'refused' } } } }),
+    ).toBeUndefined();
+    expect(cursorGeneratedMedia({ shellToolCall: { args: {}, result: { success: {} } } })).toBeUndefined();
   });
 });

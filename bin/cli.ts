@@ -651,6 +651,12 @@ program
     if (opts.json) return console.log(JSON.stringify(r));
     const yes = (b: unknown) => (b ? 'yes' : 'no');
     // An ACP agent described without a live session: what it adds to stdio is in its own mcpCapabilities.
+    // What the engine generates itself: images, videos, or none.
+    const mediaLine = (c: Record<string, unknown>): string => {
+      const m = c.media as { images?: string; videos?: string } | undefined;
+      const kinds = [...(m?.images ? ['images'] : []), ...(m?.videos ? ['videos'] : [])];
+      return kinds.length ? kinds.join(', ') : 'none';
+    };
     const mcpLine = (c: Record<string, unknown>): string => {
       const t = (c.mcpServers as string[] | undefined) ?? [];
       if (!t.length) return 'no';
@@ -680,6 +686,7 @@ program
         ['model per send', yes(c.perSendModel)],
         ['live switch', `model ${yes(c.liveModelSwitch)}, effort ${yes(c.liveEffortSwitch)}`],
         ['images', yes(c.images)],
+        ['generates', mediaLine(c)],
         ['native goal', yes(c.nativeGoal)],
         ['mid-turn steering', yes(c.midTurnSteering)],
         ['resume / fork', `${yes(c.resume)} / ${yes(c.fork)}`],

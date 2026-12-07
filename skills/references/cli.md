@@ -184,6 +184,9 @@ On a session with `--fallback-engines`, a turn that moved to another engine on a
 `[usage limit on grok: answered by codex — You’ve reached your free Grok Build usage limit …]`. `--json` has the
 moves under `failovers`.
 
+Images and videos the engine generated in the turn are named on stderr after the reply, one line each:
+`[generated image: <path>]`, `[generated video: <path>]` (`--json` carries them as `images` and `videos`).
+
 ### session-stop
 
 ```bash
@@ -275,6 +278,8 @@ send, live model and effort switches, images, a native goal, mid-turn steering, 
 enforced, and the context breakdown, with the engine CLI's version. No engine: every engine but the legacy
 `gemini`, a custom engine in its one-shot and persistent modes. `--session`: what that live session can do. Read
 from the engine wrappers themselves. Tool: `engine_capabilities`.
+
+The `generates` row says what the engine generates itself and returns as files: `images`, `videos`, or `none`.
 
 ### session-aside
 

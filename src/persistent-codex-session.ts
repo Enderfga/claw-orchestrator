@@ -176,6 +176,10 @@ export class PersistentCodexSession extends BaseOneShotSession {
   /** `thread/revert` drops turns; the files stay as they are. */
   readonly rewindTargets = ['turns'] as const;
   readonly readOnlyMode = 'Codex sandbox (--sandbox read-only)';
+  readonly mediaGeneration = {
+    images:
+      "Codex's built-in image generation (the image_generation feature, on by default; the $imagegen skill); an animated GIF with codexFeatures enable image_generation_animation (under development)",
+  } as const;
 
   /**
    * Captured from the first `thread.started` event. Each subsequent send()

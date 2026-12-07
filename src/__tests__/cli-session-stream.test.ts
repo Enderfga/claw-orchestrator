@@ -259,6 +259,17 @@ describe('the plain result', () => {
     printSendResult({ ok: true, output: 'x', workspaceWaitMs: 40 }, {}, io);
     expect(err).toEqual([]);
   });
+
+  it('names on stderr the images and videos the engine generated', () => {
+    const err: string[] = [];
+    const io = { out: () => {}, err: (s: string) => err.push(s), sharedTerminal: false };
+    printSendResult(
+      { ok: true, output: 'made', images: [{ path: '/g/a.jpg' }], videos: [{ path: '/g/b.mp4', revisedPrompt: 'p' }] },
+      {},
+      io,
+    );
+    expect(err.join('')).toBe('[generated image: /g/a.jpg]\n[generated video: /g/b.mp4]\n');
+  });
 });
 
 describe('the plain send', () => {

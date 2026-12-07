@@ -257,11 +257,14 @@ Wraps the `codex exec` subcommand. Each `send()` spawns a new process. Tested wi
 - Requires `codex` CLI >= 0.119 (for `exec resume`): `npm install -g @openai/codex`
 - The prompt is sent on stdin (`codex exec … -`), never on the command line.
 - **Windows:** the npm `.cmd` shim launches through `src/engine-spawn.ts` (cross-spawn), which escapes the remaining arguments for `cmd.exe`. Because the prompt is on stdin it arrives unchanged, newlines and quotes included. A timed-out turn ends the whole process tree (`taskkill /T /F`), not only `cmd.exe`.
-- **Image generation**: ask for an image and Codex generates it with its built-in tool and saves it under
+- **Image generation**: ask for an image (or use its `$imagegen` skill) and Codex generates it with its built-in
+  tool (the `image_generation` feature, on by default) and saves it under
   `$CODEX_HOME/generated_images/<thread_id>/`. `codex exec --json` reports no event for it, so the
   adapter lists the files the turn added there and returns them as `images` on the send result
   (`codex-app` reads them from the `imageGeneration` item, with the revised prompt). It uses the
-  account's image-generation allowance.
+  account's image-generation allowance. An animated GIF needs Codex's `image_generation_animation` feature,
+  under development and off by default: `codexFeatures: { enable: ['image_generation_animation'] }` (both Codex
+  engines pass it as `--enable`).
 - **Through a short-lived app-server.** What `codex exec` cannot do runs on a `codex app-server` started for the
   job, with the session's `codexConfig`, `codexFeatures` and effort, that loads the thread (`thread/resume`) and
   is stopped when the job ends; the next `codex exec resume` goes on from what it left in the rollout. Each
@@ -980,6 +983,13 @@ How each of grok's headless features is reached, measured on 1.0.92.
   its use. The free tier's rolling 24-hour token window appears only in a refusal, so it is reported from
   the last usage-limit refusal in grok's log (`~/.grok/logs/unified.jsonl`, "tokens (actual/limit):
   601197/600000") while no model call has succeeded since.
+- **Images and videos**: grok's own tools generate them when the account has them (measured on the unified
+  build with a Cursor Team account): `image_gen` and `image_edit`, and video from text, from an image, or from
+  reference images (1–15 s MP4). Ask for one, or use the bundled skills (`/builtin:imagine`,
+  `/builtin:imagine-video` on the unified build; `/bundled:imagine` on the stock build). grok saves each file
+  under `~/.grok/agent-host/projects/<project>/assets/` and reports its path on the tool's result; the send
+  result returns them as `images` and `videos`, each with the prompt the tool was given (`revisedPrompt`).
+  Generation draws on the plan's allowance; the turn's cost counts only its model tokens.
 - **Long-lived route for background features**: the `grok` ACP preset (`engine: 'acp', acpAgent:
 'grok'`) runs `grok agent stdio` for the session's life. There `/deep-research <query>`,
   `/workflow <name>` and `/loop` keep running after their turn; a finished workflow run reports back,
@@ -1086,6 +1096,11 @@ Tested with `cursor-agent` **2026.12.04**.
     which is read into the reply (up to 200,000 characters).
 - **Images**: `session_send` `images` are attached with `--image <path>`, one per image (a flag
   `--help` does not list).
+- **Generated images and videos**: Cursor's image and video tools, when the account has them: the Cursor CLI's
+  `GenerateImage` (measured on 2026.12.04: `generateImageToolCall`, the file under
+  `~/.cursor/projects/<project>/assets/`) and `GenerateVideo`, and on the unified Grok CLI grok's media tools
+  (see the Grok Build section). The send result returns the files as `images` and `videos`, with the prompt each
+  tool was given.
 - **Commands and skills**: a `/name args` message runs a Cursor command (`.cursor/commands`, user
   and team commands) or skill (Cursor's built-in ones, `.cursor/skills`, user skills — which include
   `~/.claude/skills`). `session_command list` returns what the session's directory offers, read

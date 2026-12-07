@@ -26,6 +26,7 @@ import { randomUUID } from 'node:crypto';
 import { planEntries, type AcpPlanEntry } from './acp-capabilities.js';
 import { CursorConfigMirror } from './cursor-config-dir.js';
 import { grokTurnEnd } from './grok-acp-extension.js';
+import { grokGeneratedMedia } from './grok-cli.js';
 import { registerAcpExtension, type AcpExtension, type AcpPlanReport } from './persistent-acp-session.js';
 
 /** The file `cursor-agent acp` writes the selected model variant into. */
@@ -62,6 +63,8 @@ export const cursorAcpExtension: AcpExtension = {
   // When the Cursor CLI has switched `cursor-agent` to the unified Grok CLI, its
   // ACP is grok's: each turn's usage comes in `_x.ai/session_notification`.
   turnEnds: { '_x.ai/session_notification': grokTurnEnd },
+  // On the unified Grok CLI its image and video tools report the file they saved, as grok's do.
+  media: (rawOutput, prompt) => grokGeneratedMedia(rawOutput, prompt),
   environment() {
     const mirror = new CursorConfigMirror(path.join(os.tmpdir(), `claw-cursor-acp-${randomUUID()}`), {
       copy: [CURSOR_ACP_CONFIG_FILE],

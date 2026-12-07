@@ -1028,11 +1028,19 @@ export interface SendResult {
   permissionDenials?: PermissionDenial[];
   /**
    * Images the engine generated during this turn, as files on this machine.
-   * Present only when there was at least one. Codex is the engine that
-   * generates them (its built-in image generation); the reply text may name
-   * the same files, but this list is the one to read.
+   * Present only when there was at least one. Codex generates them with its
+   * built-in image generation (an animated GIF with its `image_generation_animation`
+   * feature), and the grok and cursor engines on the unified Grok CLI with its
+   * image tool; the reply text may name the same files, or copies of them, but
+   * this list is the one to read.
    */
   images?: GeneratedImage[];
+  /**
+   * Videos the engine generated during this turn, as files on this machine
+   * (MP4). Present only when there was at least one. The grok and cursor
+   * engines on the unified Grok CLI generate them with its video tool.
+   */
+  videos?: GeneratedVideo[];
   /**
    * Tokens and cost this send added to the session's running totals — `getStats()` accumulates
    * over the session, so it cannot say what one turn cost. Measured inside the per-session send
@@ -1073,6 +1081,13 @@ export interface SendResult {
 
 export interface GeneratedImage {
   /** Absolute path of the saved image. */
+  path: string;
+  /** The prompt the engine actually used, when it reports one. */
+  revisedPrompt?: string;
+}
+
+export interface GeneratedVideo {
+  /** Absolute path of the saved video. */
   path: string;
   /** The prompt the engine actually used, when it reports one. */
   revisedPrompt?: string;
@@ -1345,6 +1360,11 @@ export interface ISession {
   readonly rewindTargets?: ReadonlyArray<'turns' | 'messageId' | 'files'>;
   /** How a `sandboxMode: 'read-only'` session is held to it. Absent: such a session is refused or not enforced. */
   readonly readOnlyMode?: string;
+  /**
+   * The media the engine generates itself, returned as files on the send result
+   * (`images`, `videos`), each with how it is had. Absent: none.
+   */
+  readonly mediaGeneration?: { readonly images?: string; readonly videos?: string };
   /** The MCP server transports this live session's engine takes, where they are its own (an ACP agent's). */
   readonly mcpTransports?: ReadonlyArray<McpTransport>;
   /** The executable the session runs, as the wrapper resolved it (its `--version` is the ledger's `engineVersion`). */

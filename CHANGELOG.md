@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.5.0] - 2026-12-07
+
+### Added
+
+- **Images and videos come back as files.** A send now returns the videos an engine generated as `videos`
+  (`{ path, revisedPrompt? }`, MP4) beside `images`, and more engines fill both:
+  - grok: its image tools (`image_gen`, `image_edit`) and video tools (video from text, from an image, or from
+    reference images, 1-15 s), when the account has them; on the unified Grok CLI the bundled skills are
+    `/builtin:imagine` and `/builtin:imagine-video`.
+  - Cursor: the Cursor CLI's `GenerateImage` and `GenerateVideo`, and grok's tools when `cursor-agent` runs the
+    unified Grok CLI.
+  - The `grok` and `cursor` ACP presets, the same tools.
+  - Codex already returned its images; an animated GIF needs Codex's `image_generation_animation` feature
+    (under development, off by default): `codexFeatures: { enable: ['image_generation_animation'] }`, or
+    `--codex-features` on `clawo session-start`.
+- `engine_capabilities` and `clawo capabilities` say what each engine generates (`media`: images, videos).
+- `clawo session-send` names the generated files on stderr after the reply.
+
 ## [8.4.0] - 2026-12-07
 
 ### Added

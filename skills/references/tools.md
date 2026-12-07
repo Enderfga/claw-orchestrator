@@ -111,7 +111,7 @@ Send a message and get the response.
 | `timeout` | number   |          | Timeout in ms (default 300000)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `stream`  | boolean  |          | Also return the text chunks, in the order they arrived, as `chunks[]` on the result. The turn reaches the caller as it runs whatever this says: as MCP progress notifications when the call carries a `progressToken`, as partial results on a host that takes them (OpenClaw's `onUpdate`)                                                                                                                                                                                                                                                                                                                                                                                                           |
 
-Returns `{ ok, output, sessionId, error?, usage, permissionDenials?, images?, localCommand?, orchestration?, failovers?, workspaceWaitMs?, structuredOutput?, structuredOutputError?, chunks? }`.
+Returns `{ ok, output, sessionId, error?, usage, permissionDenials?, images?, videos?, localCommand?, orchestration?, failovers?, workspaceWaitMs?, structuredOutput?, structuredOutputError?, chunks? }`.
 `failovers` lists the engines the send moved the session to on usage limits (`fallbackEngines`), in order:
 `[{ from, to, at, reason, resetsAt? }]`, `reason` being the engine's own words and `resetsAt` when its limit
 lifts, if it said; `output` is the answer of the engine that took the turn, and `usage` covers the refused
@@ -139,8 +139,12 @@ calls the engine refused during the turn — `[{ toolName, toolUseId?, input? }]
 when there was at least one. Check it even when `error` is absent: a turn whose tool calls were all
 denied still ends as a success. See [sessions.md](./sessions.md) on what "succeeded" does and does
 not mean. `images` lists the images the engine generated in this turn as `{ path, revisedPrompt? }`,
-with `path` a file on the machine running the orchestrator; Codex (`codex` and `codex-app`) generates
-them when asked for an image.
+with `path` a file on the machine running the orchestrator, and `videos` the videos (MP4) the same way;
+each is present only when there was at least one. Codex (`codex` and `codex-app`) generates images when
+asked for one (an animated GIF with `codexFeatures: { enable: ['image_generation_animation'] }`); grok and
+Cursor generate images and videos (on the unified Grok CLI, also through the `grok` and `cursor` ACP
+presets), when the account has them. `revisedPrompt` is the prompt the engine's tool was given. The reply
+may name copies of the files; these lists are the files the tools saved.
 
 While the turn runs, a call that carries a `progressToken` gets one MCP `notifications/progress` per event of the
 turn: a piece of reply text, a tool call starting or ending, the executor's text on an orchestrated session
@@ -374,7 +378,7 @@ is kept in a separate table.
 
 Returns `{ ok, engines: [{ engine, variant?, source, session?, version?, conversation, commands, commandList,
 quota, aside, rewind, compact, structuredOutput, plan, perSendModel, liveModelSwitch, liveEffortSwitch, images,
-nativeGoal, midTurnSteering, messagesMidTurn, resume, fork, readOnly?, contextBreakdown, mcpServers }] }`:
+nativeGoal, midTurnSteering, messagesMidTurn, resume, fork, readOnly?, media?, contextBreakdown, mcpServers }] }`:
 
 - `source`: `engine` (a session the wrapper constructs and never starts, at the version the installed CLI's
   `--version` prints, which decides OpenCode 1 or 2) or `session` (the live session `name`). `version` is that
@@ -395,6 +399,9 @@ nativeGoal, midTurnSteering, messagesMidTurn, resume, fork, readOnly?, contextBr
 - `rewind`: what `session_rewind` takes (`turns`, `messageId`, `files`); empty where the engine cannot rewind.
 - `perSendModel`, `liveModelSwitch`, `liveEffortSwitch`, `images`, `nativeGoal`, `midTurnSteering`
   (`deliverMidTurn`), `resume`, `fork` (`forkSession`), `contextBreakdown`: booleans.
+- `media`: what the engine generates itself and returns as files on `session_send`'s `images` and `videos`:
+  `{ images?, videos? }`, each saying how (Codex: images, and animated GIFs behind a feature; grok and Cursor:
+  images and videos; an ACP agent whose extension reads its media tools). Absent where it generates none.
 - `messagesMidTurn`: how a message from another agent reaches a session of the engine while it is in a turn:
   `steer` (into the turn), `hook` (agy and `codex`: the engine's own hook hands it over before a model call or
   after a tool call, once `clawo hooks install` has run) or `next-turn`.

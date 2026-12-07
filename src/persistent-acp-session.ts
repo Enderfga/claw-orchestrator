@@ -65,6 +65,7 @@ import type {
 } from './types.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { acpMcpServers, type AcpMcpCapabilities } from './mcp-servers.js';
+import { generatedMediaFields, type GrokMedia } from './grok-cli.js';
 
 const DEFAULT_TURN_TIMEOUT_MS = 600_000;
 /** How long a mode, model or effort change may take the agent. */
@@ -109,6 +110,12 @@ export interface AcpExtension {
   environment?(): { env: Record<string, string>; dispose(): void } | undefined;
   /** The remote MCP transports the agent connects with, where they differ from the `mcpCapabilities` it declares. */
   mcpCapabilities?: AcpMcpCapabilities;
+  /**
+   * The image or video a finished tool call saved, read from its `rawOutput`
+   * (`prompt` is the call's own, from its `rawInput`); returned on the send
+   * result as `images` / `videos`.
+   */
+  media?(rawOutput: unknown, prompt: string | undefined): GrokMedia | undefined;
 }
 
 const ACP_EXTENSIONS = new Map<string, AcpExtension>();
@@ -205,6 +212,19 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
 
   /** The turn in flight: its text so far and how to fail it if the process dies. */
   private turnText = '';
+  /** The media the agent's tools generate, where its extension reads what they saved. */
+  get mediaGeneration(): { images: string; videos: string } | undefined {
+    return this.extension?.media
+      ? {
+          images: "the agent's image tool, read by its extension (grok's and Cursor's)",
+          videos: "the agent's video tool, read by its extension (grok's and Cursor's)",
+        }
+      : undefined;
+  }
+
+  /** Images and videos the turn's tool calls saved, and the prompt each media call was given, by id. */
+  private turnMedia: GrokMedia[] = [];
+  private toolPrompts = new Map<string, string>();
   private turnFail: ((e: Error) => void) | null = null;
   /** The turn in flight's usage, as the agent's extension reported it before the prompt answered. */
   private turnUsage?: AcpTurnEnd['usage'];
@@ -597,6 +617,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     const sessionId = this.acpSessionId!;
     this.turnText = '';
     this.turnUsage = undefined;
+    this.turnMedia = [];
+    this.toolPrompts.clear();
     const planVersion = this.state.planVersion;
     const call = (fn: () => void) => {
       try {
@@ -654,6 +676,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         total_cost_usd: this._stats.costUsd,
         // The plan as the agent last reported it during this turn.
         ...(planned && this.state.plan ? { plan: this.state.plan } : {}),
+        ...generatedMediaFields(this.turnMedia),
       };
       this._addHistory({ time: this._stats.lastActivity, type: 'result', event });
       this.emit(SESSION_EVENT.RESULT, event);
@@ -897,10 +920,14 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
           this.emit(SESSION_EVENT.TEXT, update.content.text);
         }
         break;
-      case 'tool_call':
+      case 'tool_call': {
         this._stats.toolCalls++;
         this.emit(SESSION_EVENT.TOOL_USE, { id: update.toolCallId, name: update.title, input: update.rawInput });
         if (update.status === 'failed') this._stats.toolErrors++;
+        const prompt = (update.rawInput as { prompt?: unknown } | undefined)?.prompt;
+        if (this.extension?.media && typeof prompt === 'string' && prompt)
+          this.toolPrompts.set(update.toolCallId, prompt);
+        if (update.status === 'completed') this._noteMedia(update.toolCallId, update.rawOutput);
         // A call can be reported once, already over.
         if (update.status === 'completed' || update.status === 'failed') {
           this.emit(SESSION_EVENT.TOOL_RESULT, {
@@ -910,8 +937,10 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
           });
         }
         break;
+      }
       case 'tool_call_update':
         if (update.status === 'failed') this._stats.toolErrors++;
+        if (update.status === 'completed') this._noteMedia(update.toolCallId, update.rawOutput);
         if (update.status === 'completed' || update.status === 'failed') {
           this.emit(SESSION_EVENT.TOOL_RESULT, {
             id: update.toolCallId,
@@ -965,6 +994,13 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
    * ends with its response, so its report only carries usage; any other is a
    * turn the agent started, delivered as an engine turn.
    */
+  /** An image or video a finished call of the turn in flight saved, as the agent's extension reads it. */
+  private _noteMedia(toolCallId: string, rawOutput: unknown): void {
+    if (!this._isBusy || !this.extension?.media) return;
+    const media = this.extension.media(rawOutput, this.toolPrompts.get(toolCallId));
+    if (media && !this.turnMedia.some((m) => m.path === media.path)) this.turnMedia.push(media);
+  }
+
   private _onTurnEnd(end: AcpTurnEnd | undefined): void {
     // Subagents' own sessions report their turns too.
     if (!end || end.sessionId !== this.acpSessionId) return;

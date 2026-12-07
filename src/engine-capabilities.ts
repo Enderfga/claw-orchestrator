@@ -94,6 +94,11 @@ export interface EngineCapabilities {
   fork: boolean;
   /** How `sandboxMode: 'read-only'` is enforced; absent where such a session is refused or not enforced. */
   readOnly?: string;
+  /**
+   * The media the engine generates itself and returns as files on the send
+   * result (`images`, `videos`), each with how; absent where it generates none.
+   */
+  media?: { images?: string; videos?: string };
   /** `contextBreakdown` reads the context's size from the engine. */
   contextBreakdown: boolean;
   /**
@@ -161,6 +166,9 @@ export function describeCapabilities(session: ISession, ctx: DescribeContext): E
     resume,
     fork: !!session.forksConversation,
     ...(readOnlyOf(session, engine, custom) ? { readOnly: readOnlyOf(session, engine, custom) } : {}),
+    ...(session.mediaGeneration && (session.mediaGeneration.images || session.mediaGeneration.videos)
+      ? { media: { ...session.mediaGeneration } }
+      : {}),
     contextBreakdown: typeof session.contextBreakdown === 'function',
     mcpServers: [...(session.mcpTransports ?? mcpTransports(engine))],
   };

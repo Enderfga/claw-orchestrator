@@ -170,6 +170,15 @@ describe('engine_capabilities', () => {
     expect(of('a2a')).toMatchObject({ conversation: true, aside: 'fallback', plan: 'fallback', mcpServers: [] });
   });
 
+  it('says which engines generate images and videos', () => {
+    expect(of('grok').media).toEqual({ images: expect.any(String), videos: expect.any(String) });
+    expect(of('cursor').media).toEqual({ images: expect.any(String), videos: expect.any(String) });
+    expect(of('codex').media).toEqual({ images: expect.stringMatching(/image_generation_animation/) });
+    expect(of('codex-app').media?.images).toBeTruthy();
+    expect(of('claude')).not.toHaveProperty('media');
+    expect(of('agy')).not.toHaveProperty('media');
+  });
+
   it('reads Grok', () => {
     expect(of('grok')).toMatchObject({
       version: '1.0.92',

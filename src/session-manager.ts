@@ -1313,9 +1313,12 @@ function applyAutoloopFreshStartBoundary(
  * engine emits a result event of its own shape, so anything that is not an
  * array of objects naming a tool is ignored rather than trusted.
  */
-/** Images an engine attached to its result event as `generated_images`. */
-function readGeneratedImages(evt: Record<string, unknown> | undefined): GeneratedImage[] {
-  const raw = evt?.generated_images;
+/** Images or videos an engine attached to its result event as `generated_images` / `generated_videos`. */
+function readGeneratedMedia(
+  evt: Record<string, unknown> | undefined,
+  field: 'generated_images' | 'generated_videos',
+): GeneratedImage[] {
+  const raw = evt?.[field];
   if (!Array.isArray(raw)) return [];
   return raw.filter(
     (i): i is GeneratedImage => !!i && typeof i === 'object' && typeof (i as GeneratedImage).path === 'string',
@@ -2365,7 +2368,8 @@ export class SessionManager {
           // through. The result event was dropped at this line, and it is the
           // only record of a blocked call: the turn itself still reports success.
           const permissionDenials = readPermissionDenials(evt);
-          const images = readGeneratedImages(evt);
+          const images = readGeneratedMedia(evt, 'generated_images');
+          const videos = readGeneratedMedia(evt, 'generated_videos');
           // An info command the engine answered itself is not a turn: no ledger
           // row, and nothing a handoff should carry as conversation.
           localCommand = result.localCommand === true;
@@ -2400,6 +2404,7 @@ export class SessionManager {
             usage,
             ...(permissionDenials.length ? { permissionDenials } : {}),
             ...(images.length ? { images } : {}),
+            ...(videos.length ? { videos } : {}),
             ...(localCommand ? { localCommand: true as const } : {}),
             ...(value !== undefined ? { structuredOutput: value } : {}),
             ...(structured?.structuredOutputError ? { structuredOutputError: structured.structuredOutputError } : {}),

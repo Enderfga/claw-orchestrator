@@ -149,4 +149,10 @@ describe('grok ACP route', () => {
     // The cursor preset reads the same notification: `cursor-agent acp` is grok's ACP once switched.
     expect(cursorAcpExtension.turnEnds?.['_x.ai/session_notification']).toBe(grokTurnEnd);
   });
+
+  it("reads the files grok's media tools saved, on both presets", () => {
+    const raw = { type: 'ImageGen', path: '/g/a.jpg', filename: 'a.jpg' };
+    expect(cursorAcpExtension.media?.(raw, 'a fox')).toEqual({ kind: 'image', path: '/g/a.jpg', prompt: 'a fox' });
+    expect(cursorAcpExtension.media?.({ type: 'Bash', output: [] }, undefined)).toBeUndefined();
+  });
 });
