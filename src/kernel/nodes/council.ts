@@ -72,6 +72,8 @@ export async function executeCouncilNode(node: NodeSpec, ctx: NodeContext): Prom
         effort: a.effort as never,
         ultracode: a.ultracode,
         ...(a.fallbackEngines?.length ? { fallbackEngines: a.fallbackEngines } : {}),
+        ...(a.mode !== undefined ? { mode: a.mode } : {}),
+        ...(a.command !== undefined ? { command: a.command } : {}),
         customEngine: customEngines[a.name] as never,
       })),
       maxRounds,

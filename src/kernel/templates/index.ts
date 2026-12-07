@@ -28,6 +28,7 @@ import { createConsoleLogger } from '../../logger.js';
 import { ULTRAAPP_COUNCIL_SEATS } from '../../ultraapp/council-adapter.js';
 import { FIXER_TURN_TIMEOUT_MS } from '../nodes/verifier.js';
 import { fanoutAgentsBudget, fanoutNodeBudget } from '../engine.js';
+import { memberTurnTimeoutMs, type MemberRun } from '../../member-run.js';
 import {
   DEFAULT_AGENT_TIMEOUT_MS as COUNCIL_AGENT_TIMEOUT_MS,
   DEFAULT_MAX_ROUNDS,
@@ -55,11 +56,19 @@ export function councilNodeBudget(
   agents: number,
   maxRounds: number | undefined,
   agentTimeoutMs = COUNCIL_AGENT_TIMEOUT_MS,
+  seats: MemberRun[] = [],
 ): number {
-  const perAgent =
-    (EMPTY_RESPONSE_MAX_RETRIES + 1) * (agentTimeoutMs + SESSION_READY_TIMEOUT_MS + EMPTY_RESPONSE_RETRY_DELAY_MS) +
+  const perAgent = (turnMs: number): number =>
+    (EMPTY_RESPONSE_MAX_RETRIES + 1) * (turnMs + SESSION_READY_TIMEOUT_MS + EMPTY_RESPONSE_RETRY_DELAY_MS) +
     FOLLOWUP_MAX_RETRIES * (FOLLOWUP_TIMEOUT_MS + EMPTY_RESPONSE_RETRY_DELAY_MS);
-  return (maxRounds ?? DEFAULT_MAX_ROUNDS) * (Math.max(1, agents) * perAgent + INTER_ROUND_DELAY_MS);
+  // A seat that runs as a mode or through a command is held to at least that run's time (`Council`).
+  const longer = seats.reduce(
+    (sum, s) => sum + perAgent(memberTurnTimeoutMs(s, agentTimeoutMs)) - perAgent(agentTimeoutMs),
+    0,
+  );
+  return (
+    (maxRounds ?? DEFAULT_MAX_ROUNDS) * (Math.max(1, agents) * perAgent(agentTimeoutMs) + longer + INTER_ROUND_DELAY_MS)
+  );
 }
 
 export interface CommonArgs {
@@ -132,7 +141,7 @@ export function councilWorkflow(args: CouncilArgs): WorkflowSpec {
         projectDir: args.cwd,
         maxRounds,
         agentTimeoutMs: COUNCIL_AGENT_TIMEOUT_MS,
-        timeoutMs: councilNodeBudget(args.agents.length, maxRounds),
+        timeoutMs: councilNodeBudget(args.agents.length, maxRounds, COUNCIL_AGENT_TIMEOUT_MS, args.agents),
       },
     ],
   };
@@ -235,7 +244,7 @@ export function solveWorkflow(args: SolveArgs): WorkflowSpec {
       synthesize: args.scouts.length >= 2,
       cwd: args.cwd,
       agentTimeoutMs: FANOUT_AGENT_TIMEOUT_MS,
-      timeoutMs: fanoutNodeBudget(args.scouts.length, args.scouts.length >= 2),
+      timeoutMs: fanoutAgentsBudget(args.scouts, args.scouts.length >= 2, FANOUT_AGENT_TIMEOUT_MS),
     },
   ];
 
@@ -286,7 +295,7 @@ export function solveWorkflow(args: SolveArgs): WorkflowSpec {
       synthesize: reviewers.length >= 2,
       cwd: args.cwd,
       agentTimeoutMs: FANOUT_AGENT_TIMEOUT_MS,
-      timeoutMs: fanoutNodeBudget(reviewers.length, reviewers.length >= 2),
+      timeoutMs: fanoutAgentsBudget(reviewers, reviewers.length >= 2, FANOUT_AGENT_TIMEOUT_MS),
       onFailure: 'continue',
     });
   }
@@ -532,7 +541,12 @@ export function legacyCouncilWorkflow(args: LegacyCouncilArgs): WorkflowSpec {
         // node timeout, which is the whole council's budget, not one agent's.
         // `||`: a zero or negative timeout means "use the default" to Council itself.
         agentTimeoutMs: args.timeoutMs || COUNCIL_AGENT_TIMEOUT_MS,
-        timeoutMs: councilNodeBudget(args.agents.length, args.maxRounds, args.timeoutMs || COUNCIL_AGENT_TIMEOUT_MS),
+        timeoutMs: councilNodeBudget(
+          args.agents.length,
+          args.maxRounds,
+          args.timeoutMs || COUNCIL_AGENT_TIMEOUT_MS,
+          args.agents,
+        ),
         maxTurnsPerAgent: args.maxTurnsPerAgent,
         maxBudgetUsd: args.maxBudgetUsd,
         defaultPermissionMode: args.defaultPermissionMode,

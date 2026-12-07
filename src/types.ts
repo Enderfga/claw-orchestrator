@@ -104,6 +104,16 @@ export interface AgentBinding {
   fallbackEngines?: string[];
   /** The agent an `a2a` engine talks to: a bundled preset id or the agent's URL. */
   a2aAgent?: string;
+  /**
+   * The agent's turn runs as this mode (`src/modes.ts`: `"boost"`, `"review@clawo"`, or the
+   * options), as `session_send` `mode` runs a send. Not with `command`.
+   */
+  mode?: ModeSpec;
+  /**
+   * The agent's turn goes through this engine command (`/boost`, `/best-of-n`), as `session_send`
+   * `command` runs a send: checked against the engine's command list first. Not with `mode`.
+   */
+  command?: string;
 }
 
 /**

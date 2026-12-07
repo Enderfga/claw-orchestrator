@@ -12,6 +12,9 @@ import { lastPostId, pendingFor, recordDelivered, recordSettled } from './kernel
 import { addStandaloneMember, recordRuntimeEvents, viewOf } from './kernel/forum/store.js';
 import type { ForumPost } from './kernel/forum/index.js';
 import { engineAllowed } from './delegation.js';
+import { commandWord } from './command-timeouts.js';
+import { parseModeSpec } from './modes.js';
+import { EFFORT_LEVELS, type EffortLevel, type EngineType } from './types.js';
 import {
   blockRecipients,
   checkWorkerName,
@@ -698,8 +701,19 @@ export class SwarmRuntime {
     const coordinator = this.state.members[COORDINATOR];
     const raw = (b.attrs.engine ?? '').trim();
     const target = raw ? workerTarget(raw) : undefined;
-    if (target && !engineAllowed(target, this.state.spec.engines)) {
+    const run = workerRun(b.attrs);
+    // A model named apart from the engine is the worker's, and the engine list holds it as one named with it.
+    const allowedAs = run.model
+      ? { ...(target ?? { engine: coordinator.engine as EngineType }), model: run.model }
+      : target;
+    if (allowedAs && !engineAllowed(allowedAs, this.state.spec.engines)) {
       throw new Error(`this swarm's workers run only on ${this.state.spec.engines!.join(', ')}`);
+    }
+    // A mode sent to another engine goes only where the swarm's workers may run.
+    if (run.source && !engineAllowed(workerTarget(run.source), this.state.spec.engines)) {
+      throw new Error(
+        `mode="${run.mode}" runs on ${run.source}, and this swarm's workers run only on ${this.state.spec.engines!.join(', ')}`,
+      );
     }
     const engine = target?.engine ?? coordinator.engine;
     const roAttr = b.attrs['read-only'] ?? b.attrs.readonly;
@@ -753,8 +767,17 @@ export class SwarmRuntime {
       name,
       session,
       engine,
-      ...(target?.model ? { model: target.model } : !target ? coordinatorModel(coordinator) : {}),
+      ...(run.model
+        ? { model: run.model }
+        : target?.model
+          ? { model: target.model }
+          : !target
+            ? coordinatorModel(coordinator)
+            : {}),
       ...(raw ? { target: raw } : {}),
+      ...(run.effort ? { effort: run.effort } : {}),
+      ...(run.mode ? { mode: run.mode } : {}),
+      ...(run.command ? { command: run.command } : {}),
       workspace,
       readOnly: !!readOnly,
       state: 'idle',
@@ -909,6 +932,9 @@ export class SwarmRuntime {
         session: m.session,
         engine: m.engine,
         ...(m.model ? { model: m.model } : {}),
+        ...(m.effort ? { effort: m.effort } : {}),
+        ...(m.mode ? { mode: m.mode } : {}),
+        ...(m.command ? { command: m.command } : {}),
         state: working.has(m.session) ? 'working' : m.state,
         workspace: m.workspace.kind,
         cwd: m.workspace.cwd,
@@ -1018,6 +1044,43 @@ export class SwarmRuntime {
   settled(): Promise<void> {
     return this.actions;
   }
+}
+
+/**
+ * What a `<swarm-add>` says of how its worker runs, besides its engine: `model`, `effort`, and
+ * `mode` or `command` for each of its turns. `source`: the engine a mode's route names, when it
+ * names one. Throws on a value that is none, as an engine that is none is refused.
+ */
+export function workerRun(attrs: Record<string, string>): {
+  model?: string;
+  effort?: EffortLevel;
+  mode?: string;
+  command?: string;
+  source?: string;
+} {
+  const model = (attrs.model ?? '').trim();
+  const effort = (attrs.effort ?? '').trim().toLowerCase();
+  const mode = (attrs.mode ?? '').trim();
+  const command = (attrs.command ?? '').trim();
+  if (effort && !(EFFORT_LEVELS as readonly string[]).includes(effort)) {
+    throw new Error(`effort="${effort}" is none of ${EFFORT_LEVELS.join(', ')}`);
+  }
+  if (mode && command) throw new Error('a worker runs its turns as a mode or through a command, not both');
+  if (command && !commandWord(command)) throw new Error('command must name an engine command, e.g. command="/boost"');
+  let source: string | undefined;
+  if (mode) {
+    const opts = parseModeSpec(mode);
+    if (opts.verb === 'swarm') throw new Error('a worker runs no swarm of its own: add more workers instead');
+    const route = opts.route?.trim();
+    if (route && route !== 'auto' && route !== 'native' && route !== 'clawo') source = route;
+  }
+  return {
+    ...(model ? { model } : {}),
+    ...(effort ? { effort: effort as EffortLevel } : {}),
+    ...(mode ? { mode } : {}),
+    ...(command ? { command } : {}),
+    ...(source ? { source } : {}),
+  };
 }
 
 function coordinatorModel(c: SwarmMember): { model?: string } {

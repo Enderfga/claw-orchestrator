@@ -251,6 +251,31 @@ const ACP_AGENT_ID_SCHEMA = {
   description: 'With engine "acp": the id of a bundled ACP agent preset (`clawo engines`), such as kimi-code or dsh.',
 };
 
+/** A member's `mode` (`AgentBinding.mode`): its turn runs as a mode, as `session_send` `mode` runs a send. */
+const MEMBER_MODE_SCHEMA = {
+  type: ['string', 'object'],
+  description:
+    'This agent\'s turn runs as a mode, as session_send mode runs a message: boost, teamwork, workflow, best-of-n, deep-research, review, goal or swarm; "verb@route" picks the route ("boost@agy"), or the options {verb, route, engines, n, rounds, judges, level, worktree, timeoutMinutes}. It gets at least the mode\'s own time (boost 60 min, teamwork 240, …). Not with command, jsonSchema or objective.',
+  properties: {
+    verb: { type: 'string' },
+    route: { type: 'string' },
+    engines: { type: 'array', items: { type: 'string' } },
+    n: { type: 'number' },
+    rounds: { type: 'number' },
+    judges: { type: 'number' },
+    level: { type: 'string' },
+    worktree: { type: 'boolean' },
+    timeoutMinutes: { type: 'number' },
+  },
+};
+
+/** A member's `command` (`AgentBinding.command`): its turn goes through an engine command. */
+const MEMBER_COMMAND_SCHEMA = {
+  type: 'string',
+  description:
+    'This agent\'s turn goes through an engine command of its engine ("/boost", "/teamwork", "/best-of-n", "review" on Codex), as session_send command runs a message: checked against the engine\'s command list first, and given at least the command\'s own time. Not with mode.',
+};
+
 /** `a2aAgent` where a stored run spec holds it: a preset id or the agent's URL, never an inline config. */
 const A2A_AGENT_ID_SCHEMA = {
   type: 'string',
@@ -1316,7 +1341,7 @@ const plugin = {
     registerTool({
       name: 'fanout_start',
       description:
-        "Run one task across N engine/model agents IN PARALLEL and collect their answers (optional synthesis): the way to have Claude Code, Codex, Antigravity and others review, analyse or compare the same thing at once. Each agent can have its own engine, model (the engine's own id, e.g. gpt-6.2-astra, gemini-4-neon-high), effort, cwd and sandboxMode. No rounds, votes, or worktrees — use council for isolated parallel edits; agents that can write and share a directory take turns (workspaceLock), read-only ones run at once. Runs in background; poll with fanout_status, whose results name each answer's file (outputFile) for reading long reports whole.",
+        "Run one task across N engine/model agents IN PARALLEL and collect their answers (optional synthesis): the way to have Claude Code, Codex, Antigravity and others review, analyse or compare the same thing at once. Each agent can have its own engine, model (the engine's own id, e.g. gpt-6.2-astra, gemini-4-neon-high), effort, cwd and sandboxMode, and run its turn as a mode or through an engine command (mode, command). No rounds, votes, or worktrees — use council for isolated parallel edits; agents that can write and share a directory take turns (workspaceLock), read-only ones run at once. Runs in background; poll with fanout_status, whose results name each answer's file (outputFile) for reading long reports whole.",
       parameters: {
         type: 'object',
         properties: {
@@ -1333,7 +1358,7 @@ const plugin = {
             type: 'array',
             maxItems: 64,
             description:
-              "Agent specs: { name, engine?, model?, effort?, prompt?, persona?, cwd?, baseUrl?, permissionMode?, sandboxMode?, customEngine?, acpAgent?, a2aAgent? }. cwd gives an agent its own working directory (absolute, or relative to projectDir); agents that all write code need one each, or they edit the same files. permissionMode uses each engine's own permission handling as in session_start; workers that must not write should set sandboxMode to read-only. sandboxMode uses the same values and per-engine behavior as session_start.",
+              "Agent specs: { name, engine?, model?, effort?, prompt?, persona?, cwd?, baseUrl?, permissionMode?, sandboxMode?, customEngine?, acpAgent?, a2aAgent?, mode?, command? }. cwd gives an agent its own working directory (absolute, or relative to projectDir); agents that all write code need one each, or they edit the same files. permissionMode uses each engine's own permission handling as in session_start; workers that must not write should set sandboxMode to read-only. sandboxMode uses the same values and per-engine behavior as session_start. mode runs an agent's turn as a mode (boost, best-of-n, review, …) and command through an engine command, as session_send does.",
             items: {
               type: 'object',
               properties: {
@@ -1403,6 +1428,11 @@ const plugin = {
                     'Engines the agent goes on on when its turn, or its goal, hits a usage limit, as session_start fallbackEngines.',
                 },
                 a2aAgent: A2A_AGENT_ID_SCHEMA,
+                mode: MEMBER_MODE_SCHEMA,
+                command: {
+                  ...MEMBER_COMMAND_SCHEMA,
+                  description: `${MEMBER_COMMAND_SCHEMA.description} A goal agent (objective) takes it on each of clawo's goal turns, not on Claude Code or Codex.`,
+                },
               },
               required: ['name'],
             },
@@ -1505,7 +1535,7 @@ const plugin = {
           spec: {
             type: 'object',
             description:
-              'WorkflowSpec: { name, nodes[], cwd?, contract?, maxNodeVisits? }. See skills/references/workflow.md for the node shapes.',
+              "WorkflowSpec: { name, nodes[], cwd?, contract?, maxNodeVisits? }. See skills/references/workflow.md for the node shapes. An agent node, a fanout or council agent and a map agent take mode (its turn runs as a mode) or command (through an engine command), as session_send does; a goal node, and a fanout goal agent, take command (on each of clawo's goal turns) and no mode.",
           },
           template: {
             type: 'string',
@@ -1517,7 +1547,8 @@ const plugin = {
           agents: {
             type: 'array',
             maxItems: 64,
-            description: 'Agents for the template: { name, engine?, model?, effort?, persona?, acpAgent?, a2aAgent? }.',
+            description:
+              "Agents for the template: { name, engine?, model?, effort?, persona?, acpAgent?, a2aAgent?, mode?, command? }. mode runs an agent's turn as a mode and command through an engine command, as session_send does (council, fanout, and solve's scouts).",
             items: {
               type: 'object',
               properties: {
@@ -1528,6 +1559,8 @@ const plugin = {
                 persona: { type: 'string' },
                 acpAgent: ACP_AGENT_ID_SCHEMA,
                 a2aAgent: A2A_AGENT_ID_SCHEMA,
+                mode: MEMBER_MODE_SCHEMA,
+                command: MEMBER_COMMAND_SCHEMA,
               },
               required: ['name'],
             },
@@ -1546,6 +1579,8 @@ const plugin = {
                 persona: { type: 'string' },
                 acpAgent: ACP_AGENT_ID_SCHEMA,
                 a2aAgent: A2A_AGENT_ID_SCHEMA,
+                mode: MEMBER_MODE_SCHEMA,
+                command: MEMBER_COMMAND_SCHEMA,
               },
               required: ['name'],
             },
@@ -2086,7 +2121,7 @@ const plugin = {
     registerTool({
       name: 'council_start',
       description:
-        "Start a multi-agent council that collaborates on a task using git worktree isolation, round-based execution, and consensus voting. Each agent can use its own engine and model. The seats share the run's forum: each round report is posted there, and seats ask each other and post reviews on it. Runs in background; poll with council_status.",
+        "Start a multi-agent council that collaborates on a task using git worktree isolation, round-based execution, and consensus voting. Each agent can use its own engine and model, and run its turns as a mode or through an engine command (mode, command). The seats share the run's forum: each round report is posted there, and seats ask each other and post reviews on it. Runs in background; poll with council_status.",
       parameters: {
         type: 'object',
         properties: {
@@ -2126,6 +2161,8 @@ const plugin = {
                   type: 'boolean',
                   description: 'Per-agent ultracode / dynamic workflows (claude engine only).',
                 },
+                mode: MEMBER_MODE_SCHEMA,
+                command: MEMBER_COMMAND_SCHEMA,
               },
               required: ['name', 'emoji', 'persona'],
             },

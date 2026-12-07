@@ -273,6 +273,9 @@ async function runAgentNode(
     keepConversation: !!spec.sessionName || !!spec.continueConversation,
     prompt,
     parentRunId: ctx.runId,
+    // Its turn runs as its mode, or through its command, as a send with them does.
+    ...(spec.mode !== undefined ? { mode: spec.mode } : {}),
+    ...(spec.command !== undefined ? { command: spec.command } : {}),
     // The node's own budget. Left out, the send fell back to the session
     // manager's five-minute turn default, so `solve`'s implementer was cut off
     // at five minutes inside a node allowed thirty.

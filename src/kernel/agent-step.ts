@@ -16,6 +16,8 @@
  */
 
 import type { Logger } from '../logger.js';
+import { memberSendOptions } from '../member-run.js';
+import type { ModeSpec } from '../modes.js';
 import type { SendOptions, SendResult, SessionConfig, SessionInfo, SessionStats } from '../types.js';
 import type { GoalSession } from './nodes/goal.js';
 import type { ClaudeGoalOpen as GoalSessionOpen } from '../claude-goal-session.js';
@@ -67,6 +69,10 @@ export interface AgentStepArgs {
   keepConversation?: boolean;
   /** The turn's text as it streams. */
   onChunk?: (text: string) => void;
+  /** The turn runs as this mode (`AgentBinding.mode`). */
+  mode?: ModeSpec;
+  /** The turn goes through this engine command (`AgentBinding.command`). */
+  command?: string;
   logger?: Logger;
 }
 
@@ -129,6 +135,7 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
       timeout: args.timeoutMs,
       parentRunId: args.parentRunId,
       ...(args.onChunk ? { onChunk: args.onChunk } : {}),
+      ...memberSendOptions(args),
     });
     const after = statsOf(manager, sessionName);
 

@@ -27,7 +27,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { engineAllowed } from '../delegation.js';
 import { normalizeFallbackTarget, type FallbackTarget } from '../failover.js';
-import { MODE_LIMITS } from '../modes.js';
+import { MODE_LIMITS, parseModeSpec, type ModeOptions, type ModeSpec } from '../modes.js';
 import type { PermissionMode } from '../types.js';
 import type { NodeSpec, WorkflowSpec } from './types.js';
 
@@ -286,6 +286,34 @@ function inside(dir: string, root: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+/** Why a member's mode would run on an engine outside `engines`: the source its route names, the engines it gives. */
+function modeEngineProblems(raw: unknown, engines: string[], label: string): string[] {
+  let opts: ModeOptions;
+  try {
+    opts = parseModeSpec(raw as ModeSpec);
+  } catch (err) {
+    return [`${label}: ${(err as Error).message}`];
+  }
+  const named: string[] = [...(opts.engines ?? [])];
+  const route = typeof opts.route === 'string' ? opts.route.trim() : '';
+  if (route && route !== 'auto' && route !== 'native' && route !== 'clawo') named.push(route);
+  const out: string[] = [];
+  for (const entry of named) {
+    let target: FallbackTarget;
+    try {
+      target = normalizeFallbackTarget(entry);
+    } catch (err) {
+      out.push(`${label}: mode: ${(err as Error).message.replace(/a fallback engine/g, 'an engine')}`);
+      continue;
+    }
+    if (target.engine === 'custom') out.push(`${label}: mode: a custom engine is not allowed`);
+    else if (!engineAllowed(target, engines)) {
+      out.push(`${label}: mode runs on ${entry}, not one the session may use (${engines.join(', ')})`);
+    }
+  }
+  return out;
+}
+
 /** The engine a binding names, as a target `engineAllowed` reads. */
 function targetOf(obj: Obj, engineKey: AgentSite['engineKey']): FallbackTarget | undefined {
   const engine = obj[engineKey];
@@ -443,6 +471,9 @@ export function normalizeAgentSpec(raw: unknown, parent: AgentSpecParent): Workf
     for (const site of agentSites(node)) {
       const target = targetOf(site.obj, site.engineKey);
       const label = `node '${where}'${site.where ? ` ${site.where}` : ''}`;
+      // A member's mode may run on another engine: the route it names and the engines it gives are held too.
+      // An `auto` route is held where it runs, by the run's session (`allowedEngines`).
+      if (site.obj.mode !== undefined) problems.push(...modeEngineProblems(site.obj.mode, engines, label));
       if (!target) {
         // Unnamed: the first engine the session may use, not the server's default.
         setTarget(site.obj, site.engineKey, normalizeFallbackTarget(engines[0]));

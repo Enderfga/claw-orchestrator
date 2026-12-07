@@ -10,6 +10,7 @@
  *   <swarm-post to="verifier,parser">…</swarm-post>      any member
  *   <swarm-sync/>                                          an author, in its worktree
  *   <swarm-add name="parser" engine="codex" workspace="worktree">brief</swarm-add>
+ *     (also model, effort, read-only, and mode or command: each of the worker's turns as a mode or through a command)
  *   <swarm-kill name="parser"/>  <swarm-land name="parser"/>  <swarm-done>summary</swarm-done>
  *                                                          the coordinator
  *
@@ -23,6 +24,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { normalizeFallbackTarget, type FallbackTarget } from './failover.js';
+import type { EffortLevel } from './types.js';
 import {
   agentBlocks,
   blockRecipients as agentBlockRecipients,
@@ -282,6 +284,10 @@ What it owns, what it must not touch, what it needs to know, and what done looks
   workspace: "worktree" (its own git worktree and branch, from your HEAD: for anyone who edits),
   "inherit" (your directory; read-only unless read-only="false"), or a worker's name (that worker's
   worktree: for a verifier of its work). read-only="true" makes any worker read-only.
+  model="<id>" and effort="low|medium|high|xhigh|max" set its model and reasoning effort.
+  mode="boost" (or teamwork, best-of-n, deep-research, review, workflow; "boost@agy" names where it runs)
+  runs each of its turns as that multi-agent mode, on its engine or another's; command="/name" runs each
+  turn through that engine command of its engine. One or the other; such a turn takes longer and costs more.
 <swarm-post to="parser,verifier">text</swarm-post>
   Posts on the board. to= names who it is for (a name, "all"); only they are woken.
 <swarm-land name="parser"/>
@@ -356,6 +362,12 @@ export interface SwarmMember {
   model?: string;
   /** The engine as the coordinator named it (`"codex:gpt-5.5"`), to start it again. */
   target?: string;
+  /** Its reasoning effort (`effort=`). */
+  effort?: EffortLevel;
+  /** Each of its turns runs as this mode (`mode="boost"`, `"review@clawo"`). */
+  mode?: string;
+  /** Each of its turns goes through this engine command (`command="/boost"`). */
+  command?: string;
   workspace: SwarmWorkspace;
   readOnly: boolean;
   state: SwarmMemberState;

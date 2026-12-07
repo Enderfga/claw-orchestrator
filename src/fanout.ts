@@ -29,6 +29,7 @@ import { mapBounded } from './concurrency.js';
 import { sanitizeCwd } from './validation.js';
 import { DEFAULT_WORKSPACE_WAIT_MS } from './workspace-lock.js';
 import { fenceForumText } from './kernel/forum/render.js';
+import { memberSendOptions, memberTurnTimeoutMs } from './member-run.js';
 import * as path from 'node:path';
 
 /** Minimal SessionManager surface used by Fanout (avoids a circular import). */
@@ -286,7 +287,8 @@ export class Fanout {
     }
     const sessionName = `${this.session.id}-${spec.name}`;
     const start = Date.now();
-    const timeoutMs = this.config.agentTimeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS;
+    // An agent that runs as a mode or through a command gets at least that run's own time.
+    const timeoutMs = memberTurnTimeoutMs({ ...spec, engine }, this.config.agentTimeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS);
     // What the agent has written so far, kept for a turn that does not finish.
     let streamed = '';
     let leave: (() => void) | undefined;
@@ -329,6 +331,8 @@ export class Fanout {
         timeout: timeoutMs,
         parentRunId: this.session.id,
         nodeKind: 'fanout',
+        // Its turn runs as its mode, or through its command, as a send with them does.
+        ...memberSendOptions(spec),
         onChunk: (text: string) => {
           streamed += text;
           this.config.onAgentText?.(spec.name, streamed);
