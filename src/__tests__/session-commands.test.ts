@@ -460,6 +460,31 @@ describe('the messages waiting for a session, and a command turn', () => {
     expect(fake('b').sends).toHaveLength(1);
   });
 
+  it('include a notice, which wakes no idle session, in the next turn of a turnCommand session', async () => {
+    await start('b', { commandStyle: 'text' }, { turnCommand: '/teamwork' });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const messaging = (mgr as any)._messaging;
+    const r = await messaging.sendAndDeliver(
+      {
+        from: 'orchestrator',
+        to: [messaging.memberName('b')],
+        kind: 'notice',
+        summary: 'not delivered to c',
+        text: 'Your message m-1 to c could not be handed over within 30 minutes and expired.',
+      },
+      { admit: false },
+    );
+    expect(r.queued).toHaveLength(1);
+    await settle(80);
+    // A notice starts no turn of its own.
+    expect(fake('b').sends).toHaveLength(0);
+    await mgr.sendMessage('b', 'build it');
+    const sent = fake('b').sends[0].message;
+    expect(sent.startsWith('/teamwork build it\n\n')).toBe(true);
+    expect(sent).toContain('could not be handed over within 30 minutes');
+    expect(mgr.sessionInbox('b')).toEqual([]);
+  });
+
   it("are kept out of a send's own command that has no message, which still runs", async () => {
     await waiting({ commandStyle: 'text' });
     await mgr.sendMessage('b', '', { command: 'compact' });

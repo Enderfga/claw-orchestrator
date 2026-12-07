@@ -388,6 +388,13 @@ describe('a command per send', () => {
     expect(fake('c').sends).toEqual([{ message: '/review the diff', timeout: 30 * MIN }]);
   });
 
+  it('is found on Claude Code by an alias its initialize listing gives (`/review`)', async () => {
+    const listing = claudeCommandList({ commands: [{ name: 'code-review', aliases: ['review'], builtin: true }] }, {});
+    await start('c', 'claude', {}, { commands: listing });
+    await mgr.sendMessage('c', '', { command: '/review' });
+    expect(fake('c').sends).toEqual([{ message: '/review', timeout: 30 * MIN }]);
+  });
+
   it('reads the listing once more, past its cache, before refusing a name it lacks', async () => {
     const skill: EngineCommand = { name: 'my-skill', source: 'skill', startsTurn: true };
     await start('a', 'agy', {}, { commands: AGY_LISTING, freshCommands: [...AGY_LISTING, skill] });

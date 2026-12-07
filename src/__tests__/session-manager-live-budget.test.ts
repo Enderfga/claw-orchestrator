@@ -3,7 +3,11 @@
  * Every 15 s the tree's spend is measured with the turns in flight counted as
  * far as their engines can say (`ISession.liveSpend`); past the cap the turn is
  * interrupted, and its engine's process tree killed when it has not ended 10 s
- * later. The engine is a fake whose turn runs until it is told to end.
+ * later (and again 10 s after that). A cap passed while a send moves to another
+ * engine sends no further turn. The background work a send waits for
+ * (`awaitBackground`) is held to the cap too, and stopped with the engine
+ * process past it, as is the work of a turn the cap stopped. The engine is a
+ * fake whose turn runs until it is told to end.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
@@ -21,6 +25,7 @@ import type {
   TurnResult,
 } from '../types.js';
 import { readRunLedger } from '../run-ledger.js';
+import { SESSION_EVENT } from '../constants.js';
 import { BudgetExceededError, LIVE_BUDGET_KILL_GRACE_MS, LIVE_BUDGET_POLL_MS } from '../budget.js';
 
 // The process tree a stopped turn is killed by; what the kill does is the fake engine's.
@@ -44,7 +49,10 @@ type SessionManager = InstanceType<typeof SessionManager>;
 /** An engine whose turn runs until `end()`, an interrupt, or a kill; `live` is what it has spent so far. */
 class LiveEngine extends EventEmitter implements ISession {
   sessionId?: string;
-  readonly pid = 4242;
+  /** Its process; undefined while a one-shot engine has none. */
+  pid: number | undefined = 4242;
+  /** `start()` waits for it, when set: an engine a send moves to that is still starting. */
+  startGate?: Promise<void>;
   costUsd = 0;
   turns = 0;
   /** What the turn in flight has spent so far, as `liveSpend` reports it. */
@@ -66,12 +74,19 @@ class LiveEngine extends EventEmitter implements ISession {
     return this.running;
   }
   async start(): Promise<this> {
+    if (this.startGate) await this.startGate;
     this.sessionId = 'live-1';
     return this;
   }
   stop(): void {}
   pause(): void {}
   resume(): void {}
+
+  /** The turn is refused on a usage limit, having spent `cost`: the send rejects with the engine's words. */
+  refuse(text: string, cost = 0): void {
+    this.finish(cost);
+    this.settle?.reject(new Error(text));
+  }
 
   send(_message: string | unknown[], _options?: SessionSendOptions): Promise<TurnResult> {
     this.running = true;
@@ -162,9 +177,50 @@ class LiveEngine extends EventEmitter implements ISession {
   }
 }
 
+/**
+ * A LiveEngine whose turns may leave background work running (`pendingBackground`), which spends
+ * between turns too: `live` is read while it is pending, and stopping the engine ends it.
+ */
+class BackgroundEngine extends LiveEngine {
+  pending = 0;
+  ready = true;
+  stops = 0;
+  get isReady() {
+    return this.ready;
+  }
+  stop(): void {
+    this.stops++;
+    this.ready = false;
+    if (this.pending) {
+      this.pending = 0;
+      this.emit(SESSION_EVENT.BACKGROUND_DONE);
+    }
+    this.emit(SESSION_EVENT.CLOSE, 143);
+  }
+  pendingBackground(): number {
+    return this.pending;
+  }
+  liveSpend(): number | undefined {
+    this.liveReads++;
+    return this.running || this.pending > 0 ? this.live : undefined;
+  }
+  /** A turn the engine starts to report one piece of the work: its spend lands, and the live reading starts again. */
+  report(text: string, cost: number): void {
+    this.turns++;
+    this.costUsd += cost;
+    this.live = undefined;
+    this.emit(SESSION_EVENT.UNSOLICITED_RESULT, { text, event: { type: 'result', result: text } });
+    this.pending = Math.max(0, this.pending - 1);
+    if (this.pending === 0) this.emit(SESSION_EVENT.BACKGROUND_DONE);
+  }
+}
+
 let tmpDir: string;
 let savedRunsDir: string | undefined;
 const engines = new Map<string, LiveEngine>();
+/** Every engine session made, in order: a send that moves to another engine makes a second under the same name. */
+const created: LiveEngine[] = [];
+let makeEngine: (engine: string) => LiveEngine = () => new LiveEngine();
 
 function makeManager(): SessionManager {
   const mgr = new SessionManager({
@@ -175,9 +231,10 @@ function makeManager(): SessionManager {
     defaultEffort: 'auto',
   });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  (mgr as any)._createSession = (_engine: string, config: SessionConfig): ISession => {
-    const s = new LiveEngine();
+  (mgr as any)._createSession = (engine: string, config: SessionConfig): ISession => {
+    const s = makeEngine(engine);
     engines.set(config.name ?? '', s);
+    created.push(s);
     return s;
   };
   return mgr;
@@ -212,6 +269,8 @@ beforeEach(() => {
   savedRunsDir = process.env.CLAWO_RUNS_DIR;
   process.env.CLAWO_RUNS_DIR = tmpDir;
   engines.clear();
+  created.length = 0;
+  makeEngine = () => new LiveEngine();
   kills.length = 0;
   onKill = undefined;
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
@@ -432,6 +491,218 @@ describe('spend cap on a turn in flight', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ ok: false, limited: 'budget' });
     expect(rows[0].error).toMatch(/^Budget exceeded for session "teamwork"/);
+    await mgr.shutdown();
+  });
+});
+
+describe('spend cap on a turn and the engine it runs on', () => {
+  it('kills the process the turn runs in when the grace period is over, and kills it again if it is still running', async () => {
+    const mgr = makeManager();
+    await start(mgr, 'late', { maxBudgetUsd: 0.5 });
+    const engine = engines.get('late')!;
+    // A one-shot engine whose process is not up yet when the cap is passed.
+    engine.pid = undefined;
+    engine.ignoresInterrupt = true;
+    const outcome = sending(mgr, 'late');
+    await until(() => engine.running);
+    engine.live = 0.6;
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_POLL_MS);
+    expect(engine.interrupts).toBe(1);
+    engine.pid = 5151;
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_KILL_GRACE_MS);
+    expect(kills).toEqual([5151]);
+    // It outlived the first kill (a SIGTERM it handles): a grace period later the kill goes again, as SIGKILL.
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_KILL_GRACE_MS);
+    expect(kills).toEqual([5151, 5151]);
+    engine.die();
+    const { error } = await outcome;
+    expect(error).toBeInstanceOf(BudgetExceededError);
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_KILL_GRACE_MS * 4);
+    expect(kills).toEqual([5151, 5151]);
+    await mgr.shutdown();
+  });
+
+  it('sends no turn once the cap is passed while the send moves to another engine on a usage limit', async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    makeEngine = (engine) => {
+      const e = new LiveEngine();
+      if (engine === 'grok') e.startGate = gate;
+      return e;
+    };
+    const mgr = makeManager();
+    await start(mgr, 'mover', { maxBudgetUsd: 1, fallbackEngines: ['grok'] });
+    const first = created[0];
+    const outcome = sending(mgr, 'mover');
+    let settled = false;
+    void outcome.then(() => (settled = true));
+    await until(() => first.running);
+    // Refused on the account's limit, its spend landed: past the cap, with no turn running.
+    first.refuse(
+      "You've hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at Dec 1st, 2026 3:00 PM.",
+      1.2,
+    );
+    await until(() => created.length === 2);
+    const second = created[1];
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_POLL_MS);
+    // Nothing runs, so nothing is interrupted.
+    expect(first.interrupts + second.interrupts).toBe(0);
+    open();
+    await until(() => settled);
+    expect(second.turns).toBe(0);
+    const { error } = await outcome;
+    expect(error).toBeInstanceOf(BudgetExceededError);
+    // No turn was running to stop, and the error says none was.
+    expect(error?.message).toMatch(
+      /^Budget exceeded for session "mover" \(\w+\): spent \$1\.2000 of \$1\.0000 cap\. Raise maxBudgetUsd/,
+    );
+    expect((error as BudgetExceededError).stoppedTurnOf).toBeUndefined();
+    // The grace period passes with no process to kill.
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_KILL_GRACE_MS * 3);
+    expect(kills).toEqual([]);
+    await mgr.shutdown();
+  });
+});
+
+describe('spend cap on the background work a turn leaves running', () => {
+  /** A send of `name` whose launch turn leaves `pieces` of background work running, having spent `launchCost`. */
+  async function launch(mgr: SessionManager, name: string, pieces: number, launchCost: number) {
+    const engine = engines.get(name) as BackgroundEngine;
+    const outcome = sending(mgr, name, 'LAUNCH');
+    const state = { settled: false };
+    void outcome.then(() => (state.settled = true));
+    await until(() => engine.running);
+    engine.pending = pieces;
+    engine.end('launched', launchCost);
+    // The wait has started, measured from what the launch turn spent (the launch turn's own watch read from 0).
+    await until(() => Math.abs((baseOf(mgr, name) ?? -1) - launchCost) < 1e-9);
+    return { engine, outcome, state };
+  }
+
+  it('measures the work while the send waits, and stops it with the engine process past the cap', async () => {
+    makeEngine = () => new BackgroundEngine();
+    const mgr = makeManager();
+    await start(mgr, 'seat', { maxBudgetUsd: 2, awaitBackground: true });
+    const { engine, outcome, state } = await launch(mgr, 'seat', 1, 0.3);
+
+    engine.live = 1.2; // 1.5 in all: under the cap
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_POLL_MS);
+    expect(engine.stops).toBe(0);
+    expect(state.settled).toBe(false);
+
+    engine.live = 1.8; // 2.1: past it
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_POLL_MS);
+    expect(engine.stops).toBe(1);
+    await until(() => state.settled);
+    const { result, error } = await outcome;
+    expect(error).toBeUndefined();
+    expect(result!.output).toBe('launched');
+    expect(result!.budgetLimited).toBe(true);
+    expect(result!.error).toMatch(
+      /^Budget exceeded for session "seat" \(codex\): spent \$2\.1000 of \$2\.0000 cap\. The background work in flight was stopped\./,
+    );
+
+    // Nothing polls once the wait is over.
+    const reads = engine.liveReads;
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_POLL_MS * 4);
+    expect(engine.liveReads).toBe(reads);
+    expect(baseOf(mgr, 'seat')).toBeUndefined();
+    await mgr.shutdown();
+  });
+
+  it('counts the work reported so far with what still runs, across the turns that report it', async () => {
+    makeEngine = () => new BackgroundEngine();
+    const mgr = makeManager();
+    await start(mgr, 'seat', { maxBudgetUsd: 2, awaitBackground: true });
+    const { engine, outcome, state } = await launch(mgr, 'seat', 2, 0.3);
+
+    engine.live = 1.0; // 1.3
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_POLL_MS);
+    expect(engine.stops).toBe(0);
+    // One piece reports back: its spend lands (1.3 in all), and the rest reads from nothing again.
+    engine.report('first part', 1.0);
+    expect(state.settled).toBe(false);
+    engine.live = 0.8; // 2.1
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_POLL_MS);
+    expect(engine.stops).toBe(1);
+    await until(() => state.settled);
+    const { result } = await outcome;
+    expect(result!.output).toBe('launched\n\nfirst part');
+    expect(result!.budgetLimited).toBe(true);
+    expect(result!.error).toMatch(/spent \$2\.1000 of \$2\.0000 cap\. The background work in flight was stopped\./);
+    await mgr.shutdown();
+  });
+
+  it('polls nothing while it waits for work under no cap', async () => {
+    makeEngine = () => new BackgroundEngine();
+    const mgr = makeManager();
+    await start(mgr, 'free', { awaitBackground: true });
+    const engine = engines.get('free') as BackgroundEngine;
+    const outcome = sending(mgr, 'free', 'LAUNCH');
+    await until(() => engine.running);
+    engine.pending = 1;
+    engine.end('launched', 0.3);
+    engine.live = 100;
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_POLL_MS * 2);
+    expect(engine.liveReads).toBe(0);
+    engine.report('the report', 5);
+    const { result } = await outcome;
+    expect(result!.output).toBe('launched\n\nthe report');
+    expect(result!.error).toBeUndefined();
+    expect(engine.stops).toBe(0);
+    await mgr.shutdown();
+  });
+
+  it('stops the work a command turn run through session_command left running, once the cap stops the turn', async () => {
+    makeEngine = () => new BackgroundEngine();
+    const mgr = makeManager();
+    await start(mgr, 'research', { maxBudgetUsd: 1 });
+    const engine = engines.get('research') as BackgroundEngine;
+    Object.assign(engine, {
+      commandStyle: 'text',
+      runCommand: async (name: string) => {
+        const r = await engine.send(`/${name}`);
+        return { name, ok: true, text: r.text, startedTurn: true };
+      },
+    });
+    const run = mgr.runSessionCommand('research', 'deep-research', 'the market').then(
+      (r) => ({ result: r, error: undefined as Error | undefined }),
+      (e: Error) => ({ result: undefined, error: e }),
+    );
+    await until(() => engine.running);
+    engine.pending = 1;
+    engine.live = 1.5;
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_POLL_MS);
+    const { result } = await run;
+    expect(result!.budgetLimited).toBe(true);
+    expect(engine.stops).toBe(1);
+    expect(engine.pending).toBe(0);
+    await mgr.shutdown();
+  });
+
+  it('waits for no work a turn stopped at the cap left running, and stops that work', async () => {
+    makeEngine = () => new BackgroundEngine();
+    const mgr = makeManager();
+    await start(mgr, 'seat', { maxBudgetUsd: 1, awaitBackground: true });
+    const engine = engines.get('seat') as BackgroundEngine;
+    const outcome = sending(mgr, 'seat', 'LAUNCH');
+    let settled = false;
+    void outcome.then(() => (settled = true));
+    await until(() => engine.running);
+    // The turn launches its work, and passes the cap before it ends.
+    engine.pending = 1;
+    engine.live = 1.5;
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_POLL_MS);
+    expect(engine.interrupts).toBe(1);
+    await until(() => settled);
+    expect(engine.stops).toBe(1);
+    expect(engine.pending).toBe(0);
+    const { result } = await outcome;
+    expect(result!.output).toBe('partial work');
+    expect(result!.budgetLimited).toBe(true);
+    expect(result!.error).toMatch(/^Budget exceeded for session "seat" \(codex\)/);
+    expect(result!.error).toContain('The turn in flight was stopped.');
+    expect(result!.error).toContain('the background work its turn launched was stopped with the engine process');
     await mgr.shutdown();
   });
 });

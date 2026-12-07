@@ -746,6 +746,8 @@ interface BackgroundWaiter {
   turns: Array<Omit<KeptEngineTurn, 'at'>>;
   /** Called when one more has ended. */
   wake?: () => void;
+  /** The spend cap over the work while the send waits for it (`_watchBackgroundBudget`). */
+  budgetWatch?: LiveBudgetWatch;
 }
 
 /** Where the full text of a session's engine turns is written. */
@@ -2549,8 +2551,12 @@ export class SessionManager {
       if ((options.awaitBackground ?? managed.config.awaitBackground) === true && managed.session.pendingBackground) {
         background = managed.background = { turns: [] };
       }
-      const backgroundDeadline = Date.now() + (options.timeout || TURN_TIMEOUT_MS);
+      // The wait ends where the send's turn would: at its timeout, else its command's own (a grok
+      // `/deep-research` launches its run in seconds and reports it up to 45 minutes later).
+      const backgroundDeadline = Date.now() + (sendOpts.timeout as number);
       let launched: SendResult;
+      // The pieces of background work a turn stopped at its spend cap had left running, stopped with it.
+      let stoppedBackground = 0;
 
       try {
         // A session handed off from another engine carries that conversation in
@@ -2578,8 +2584,25 @@ export class SessionManager {
         if (msgInbox) this._messaging.handed(name, msgInbox.ids, turnId);
         msgDispatched = true;
         const lineage = this._lineage(name);
+        // Whether one of this send's turns is with the engine now: not while it moves to another
+        // engine or account, or waits for the workspace, between them.
+        let inFlight = false;
         // Under a spend cap the turn is measured while it runs, and stopped once its tree passes the cap.
-        budgetWatch = this._watchTurnBudget(name, managed);
+        budgetWatch = this._watchTurnBudget(name, managed, () => inFlight);
+        // Each of the send's turns, its first, one sent again after a move, a structured-output retry.
+        // A cap passed since the last one sends no other: the move (an engine starting, the workspace
+        // waited for) ran no turn the watch could stop.
+        const sendNow = async (text: string): Promise<Awaited<ReturnType<ISession['send']>>> => {
+          if (budgetWatch?.tripped) throw budgetWatch.tripped;
+          inFlight = true;
+          try {
+            return await runInLineage(lineage, () =>
+              runWithSessionEnv(managed.memberEnv, () => managed.session.send(text, sendOpts)),
+            );
+          } finally {
+            inFlight = false;
+          }
+        };
         let result!: Awaited<ReturnType<ISession['send']>>;
         // A turn refused on a usage limit goes on on the session's next engine and is
         // sent again there, at most once per engine (`fallbackEngines`, `_failOver`).
@@ -2588,16 +2611,12 @@ export class SessionManager {
           let limit: UsageLimit | undefined;
           let refusal: { error: unknown } | undefined;
           try {
-            result = await runInLineage(lineage, () =>
-              runWithSessionEnv(managed.memberEnv, () => managed.session.send(outgoing, sendOpts)),
-            );
+            result = await sendNow(outgoing);
             // An account that refused the turn: continue the conversation under the next
             // account in the rotation and send the turn again, at most once per account.
             for (let tries = this._rotationSize(); tries > 0 && !budgetWatch?.tripped; tries--) {
               if (!(await this._rotateAfterTurn(name, managed))) break;
-              result = await runInLineage(lineage, () =>
-                runWithSessionEnv(managed.memberEnv, () => managed.session.send(outgoing, sendOpts)),
-              );
+              result = await sendNow(outgoing);
             }
             limit = this._turnLimit(managed, { result }, startedAt);
           } catch (err) {
@@ -2638,9 +2657,7 @@ export class SessionManager {
             result,
             schema,
             async (retry) => {
-              const r = await runInLineage(lineage, () =>
-                runWithSessionEnv(managed.memberEnv, () => managed.session.send(retry, sendOpts)),
-              );
+              const r = await sendNow(retry);
               return 'text' in r ? r : { text: '', event: { type: 'result' } };
             },
             // The retry is a turn: it runs only under the spend cap.
@@ -2771,6 +2788,9 @@ export class SessionManager {
         throw thrown;
       } finally {
         budgetWatch?.stop();
+        // A turn stopped at its spend cap: so is the background work it left running, which would
+        // spend on past the cap with no turn to stop. Nobody waits for it.
+        if (budgetWatch?.tripped) stoppedBackground = this._stopBackgroundWork(name, managed);
         // Started with the session; a row waits for it only on a first turn quicker than `--version`.
         const versionRead = pendingEngineVersion(managed.versionCommand);
         if (versionRead) await versionRead;
@@ -2789,8 +2809,19 @@ export class SessionManager {
           );
         }
       }
+      if (stoppedBackground) {
+        launched = {
+          ...launched,
+          error: [
+            launched.error,
+            `the background work its turn launched was stopped with the engine process (${stoppedBackground} not reported back)`,
+          ]
+            .filter(Boolean)
+            .join('; '),
+        };
+      }
       // The launch turn has its ledger row; the engine turns that report its work have theirs.
-      return background
+      return background && !budgetWatch?.tripped
         ? await this._awaitBackground(name, managed, background, launched, backgroundDeadline)
         : launched;
     } finally {
@@ -2810,7 +2841,8 @@ export class SessionManager {
    * the engine turns that reported it, their spend added to the send's. The caller holds the send
    * chain and the workspace meanwhile. The wait ends at the send's deadline, at an interrupt, or when
    * the session stops or its engine process ends; the result then says so, and where the text of
-   * the turns that report the rest is written.
+   * the turns that report the rest is written. Under a spend cap the work is measured while the send
+   * waits, and past the cap it is stopped with the engine process it runs in, which ends the wait.
    */
   private async _awaitBackground(
     name: string,
@@ -2824,39 +2856,50 @@ export class SessionManager {
     if (pending() === 0) return launched;
     const interrupts = managed.interrupts ?? 0;
     const startedAt = Date.now();
-    const outcome = await new Promise<'done' | 'timeout' | 'interrupted' | 'stopped'>((resolve) => {
-      const check = (): void => {
-        const ended =
-          this.sessions.get(name) !== managed || managed.session !== session || !session.isReady
-            ? 'stopped'
-            : pending() === 0
-              ? 'done'
-              : (managed.interrupts ?? 0) !== interrupts
-                ? 'interrupted'
-                : Date.now() >= deadline
-                  ? 'timeout'
-                  : undefined;
-        if (!ended) return;
-        clearInterval(poll);
-        clearTimeout(timer);
-        session.removeListener(SESSION_EVENT.BACKGROUND_DONE, check);
-        session.removeListener(SESSION_EVENT.CLOSE, check);
-        waiter.wake = undefined;
-        resolve(ended);
-      };
-      const poll = setInterval(check, BACKGROUND_POLL_MS);
-      const timer = setTimeout(check, Math.max(0, deadline - Date.now()));
-      session.on(SESSION_EVENT.BACKGROUND_DONE, check);
-      session.on(SESSION_EVENT.CLOSE, check);
-      waiter.wake = check;
-    });
+    const watch = (waiter.budgetWatch = this._watchBackgroundBudget(name, managed, waiter));
+    let outcome: 'done' | 'timeout' | 'interrupted' | 'stopped' | 'budget';
+    try {
+      outcome = await new Promise((resolve) => {
+        const check = (): void => {
+          const ended = watch?.tripped
+            ? 'budget'
+            : this.sessions.get(name) !== managed || managed.session !== session || !session.isReady
+              ? 'stopped'
+              : pending() === 0
+                ? 'done'
+                : (managed.interrupts ?? 0) !== interrupts
+                  ? 'interrupted'
+                  : Date.now() >= deadline
+                    ? 'timeout'
+                    : undefined;
+          if (!ended) return;
+          clearInterval(poll);
+          clearTimeout(timer);
+          session.removeListener(SESSION_EVENT.BACKGROUND_DONE, check);
+          session.removeListener(SESSION_EVENT.CLOSE, check);
+          waiter.wake = undefined;
+          resolve(ended);
+        };
+        const poll = setInterval(check, BACKGROUND_POLL_MS);
+        const timer = setTimeout(check, Math.max(0, deadline - Date.now()));
+        session.on(SESSION_EVENT.BACKGROUND_DONE, check);
+        session.on(SESSION_EVENT.CLOSE, check);
+        waiter.wake = check;
+      });
+    } finally {
+      watch?.stop();
+      waiter.budgetWatch = undefined;
+    }
     const turns = waiter.turns;
     const sum = (key: 'tokensIn' | 'tokensOut' | 'costUsd'): number =>
       (launched.usage?.[key] ?? 0) + turns.reduce((n, t) => n + t[key], 0);
     const notes: string[] = [];
     const failed = turns.filter((t) => !t.ok).length;
     if (failed) notes.push(`${failed} of the engine turns that reported background work failed`);
-    if (outcome !== 'done') {
+    if (outcome === 'budget') {
+      // The cap's own words: which session's cap, what was spent, and that the work was stopped.
+      notes.push((watch?.tripped as BudgetExceededError).message);
+    } else if (outcome !== 'done') {
       const left = pending();
       const why =
         outcome === 'timeout'
@@ -2878,6 +2921,7 @@ export class SessionManager {
       output: [launched.output, ...turns.map((t) => t.text)].filter((t) => t.trim()).join('\n\n'),
       usage: { tokensIn: sum('tokensIn'), tokensOut: sum('tokensOut'), costUsd: sum('costUsd') },
       ...(notes.length ? { error: [launched.error, ...notes].filter(Boolean).join('; ') } : {}),
+      ...(outcome === 'budget' ? { budgetLimited: true as const } : {}),
     };
   }
 
@@ -3470,8 +3514,14 @@ export class SessionManager {
    * The first of the spend caps a turn of the session is held to (see
    * `_checkBudgets`) that is reached, or undefined. `live`: the turns in flight
    * in each tree count with what they have spent so far (`_liveSpentUsd`).
+   * `stopping`: what of the session's is stopped at the cap, which the error says.
    */
-  private _budgetOver(name: string, managed: ManagedSession, live = false): BudgetExceededError | undefined {
+  private _budgetOver(
+    name: string,
+    managed: ManagedSession,
+    live = false,
+    stopping?: 'turn' | 'background',
+  ): BudgetExceededError | undefined {
     for (const capped of this._cappedChain(name, managed)) {
       const spent = this._treeSpentUsd(capped.name, capped.managed, 0, live);
       if (isBudgetExceeded(spent, capped.cap)) {
@@ -3479,7 +3529,7 @@ export class SessionManager {
           { session: capped.name, engine: capped.managed.config.engine || 'claude' },
           spent,
           capped.cap,
-          live ? { stoppedTurnOf: name } : {},
+          stopping ? { stoppedTurnOf: name, ...(stopping === 'background' ? { background: true } : {}) } : {},
         );
       }
     }
@@ -3543,37 +3593,118 @@ export class SessionManager {
    * `LIVE_BUDGET_POLL_MS` each capped tree is measured with its turns in flight
    * (`_budgetOver` live); past a cap the turn is interrupted, and its engine's
    * process tree is killed if the turn has not ended `LIVE_BUDGET_KILL_GRACE_MS`
-   * later. Undefined, and nothing polled, when no cap applies.
+   * later, and again (`SIGKILL`) a grace period after that. `inFlight`: whether
+   * a turn the watch is for is with the engine now; a cap passed while none is
+   * (a send moving to another engine) interrupts and kills nothing, and the
+   * caller sends no further turn. Undefined, and nothing polled, when no cap applies.
    */
-  private _watchTurnBudget(name: string, managed: ManagedSession): LiveBudgetWatch | undefined {
+  private _watchTurnBudget(
+    name: string,
+    managed: ManagedSession,
+    inFlight: () => boolean = () => true,
+  ): LiveBudgetWatch | undefined {
     if (!this._cappedChain(name, managed).some((c) => hasBudgetCap(c.cap))) return undefined;
     managed.liveSpendBase = this._spentUsd(managed);
     // The turn's engine process as it was when the cap was passed: the interrupt may
     // end it, and a one-shot engine no longer reports its pid after that.
     let pid: number | undefined;
+    let kills = 0;
     return new LiveBudgetWatch({
       // `budgetExhausted` is left to the spend the turn ends with, as after any turn: a
       // reading mid-turn is an estimate on some engines.
       check: () => {
-        const over = this._budgetOver(name, managed, true);
-        if (over) this.logger.warn(`[SessionManager] ${name}: stopping its turn — ${over.message}`);
+        const running = inFlight();
+        const over = this._budgetOver(name, managed, true, running ? 'turn' : undefined);
+        if (over) {
+          this.logger.warn(
+            `[SessionManager] ${name}: ${running ? 'stopping its turn' : 'it sends no further turn'} — ${over.message}`,
+          );
+        }
         return over;
       },
       interrupt: () => {
+        if (!inFlight()) return undefined;
         pid = managed.session.pid;
         return interruptRunning(managed.session, this._engineOf(managed));
       },
       kill: () => {
-        if (pid === undefined || !killEngineTreeOf(pid)) return;
+        if (!inFlight()) return;
+        // Read now, as the turn's process may have started after the interrupt (a one-shot engine
+        // that had not spawned it yet); else the one the interrupt stopped.
+        const target = managed.session.pid ?? pid;
+        if (target === undefined || !killEngineTreeOf(target)) return;
+        kills++;
         this.logger.warn(
-          `[SessionManager] ${name}: the turn was still running ${LIVE_BUDGET_KILL_GRACE_MS / 1000} s after ` +
-            "the interrupt; its engine's process tree was killed",
+          `[SessionManager] ${name}: the turn was still running ` +
+            `${(kills * LIVE_BUDGET_KILL_GRACE_MS) / 1000} s after the interrupt; its engine's process tree was killed` +
+            (kills > 1 ? ' again' : ''),
         );
       },
       stopped: () => {
         managed.liveSpendBase = undefined;
       },
     });
+  }
+
+  /**
+   * Hold the background work a send waits for (`awaitBackground`) to the spend
+   * caps over its session, as a turn in flight is held: measured every
+   * `LIVE_BUDGET_POLL_MS` from what the session had spent when the wait began,
+   * the work's requests counted as far as the engine can say
+   * (`ISession.liveSpend`), and the base moved to the session's spend as each
+   * turn that reports part of the work lands it (`_onEngineTurn`). Past a cap the
+   * work is stopped with the engine process it runs in, which ends the wait.
+   * Undefined, and nothing polled, when no cap applies.
+   */
+  private _watchBackgroundBudget(
+    name: string,
+    managed: ManagedSession,
+    waiter: BackgroundWaiter,
+  ): LiveBudgetWatch | undefined {
+    if (!this._cappedChain(name, managed).some((c) => hasBudgetCap(c.cap))) return undefined;
+    managed.liveSpendBase = this._spentUsd(managed);
+    const session = managed.session;
+    let pid: number | undefined;
+    return new LiveBudgetWatch({
+      check: () => {
+        const over = this._budgetOver(name, managed, true, 'background');
+        if (over) this.logger.warn(`[SessionManager] ${name}: stopping its background work — ${over.message}`);
+        return over;
+      },
+      interrupt: () => {
+        pid = session.pid;
+        this._stopBackgroundWork(name, managed);
+        waiter.wake?.();
+      },
+      // The process outlived its stop: its tree is killed.
+      kill: () => {
+        if (pid !== undefined) killEngineTreeOf(pid);
+      },
+      stopped: () => {
+        managed.liveSpendBase = undefined;
+      },
+    });
+  }
+
+  /**
+   * Stop the background work the session's turns left running (a Claude workflow or background
+   * sub-agents, a grok run), past a spend cap: it runs inside the engine process, which is stopped,
+   * so the session takes no further turn. How many pieces of work were pending; 0, and nothing
+   * stopped, when none were.
+   */
+  private _stopBackgroundWork(name: string, managed: ManagedSession): number {
+    const pending = managed.session.pendingBackground?.() ?? 0;
+    if (pending === 0) return 0;
+    this.logger.warn(
+      `[SessionManager] ${name}: past its spend cap with ${pending} piece(s) of background work running; ` +
+        'its engine process is stopped, which ends them',
+    );
+    try {
+      managed.session.stop();
+    } catch {
+      // Already gone, and the work with it.
+    }
+    return pending;
   }
 
   /**
@@ -4378,7 +4509,12 @@ export class SessionManager {
     if (!managed || managed.session !== session) return;
     const turn = engineTurnOf(payload);
     if (!turn) return;
-    managed.lastActivity = Date.now();
+    // A turn that reports background work, or ends while a send waits for some, is activity: the
+    // session is not idle from when the work was launched. A `/loop` tick or a scheduled wakeup is
+    // not: a loop nobody sends to any more is reaped at the idle TTL, and stops with it.
+    if (managed.background || (session.pendingBackground?.() ?? 0) > 0) managed.lastActivity = Date.now();
+    // The spend of the work this turn reports has landed: what still runs is measured from here.
+    if (managed.background?.budgetWatch) managed.liveSpendBase = this._spentUsd(managed);
     // An info command that ran no model is not a turn.
     if (turn.localCommand) {
       managed.ledgerMark = this._statsSnapshot(managed);
@@ -5179,6 +5315,8 @@ export class SessionManager {
         throw watch?.tripped ?? err;
       } finally {
         watch?.stop();
+        // So is the background work its turn left running (a grok `/deep-research` run), as a send's.
+        if (watch?.tripped) this._stopBackgroundWork(name, managed);
         if (hold) this._releaseWhenIdle(managed, hold);
       }
     };
