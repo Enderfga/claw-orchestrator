@@ -7,6 +7,8 @@
 //   REFUSE      end the turn with stopReason "refusal"
 //   SLOW        wait 3 s before answering
 //   CRASH       exit the process mid-turn
+//   HOLD        write "held", then wait for session/cancel and end the turn with stopReason "cancelled";
+//               with ASK_AFTER_CANCEL it asks for a permission after the cancel, the answer's kind in the reply
 // FIXTURE_LOAD=0 removes the loadSession capability; FIXTURE_NO_USAGE=1 drops usage.
 import process from 'node:process';
 import { Readable, Writable } from 'node:stream';
@@ -14,6 +16,8 @@ import { setTimeout } from 'node:timers';
 import * as acp from '@agentclientprotocol/sdk';
 
 const sessions = new Map();
+// The prompt a session holds open until it is cancelled (HOLD), by session id.
+const held = new Map();
 let next = 0;
 // FIXTURE_STDERR: a line the agent writes to stderr on start, as a failing CLI might.
 if (process.env.FIXTURE_STDERR) process.stderr.write(`${process.env.FIXTURE_STDERR}\n`);
@@ -54,6 +58,24 @@ const app = acp
 
     if (text.includes('CRASH')) process.exit(3);
     if (text.includes('SLOW')) await new Promise((r) => setTimeout(r, 3000));
+    if (text.includes('HOLD')) {
+      const cancelled = new Promise((r) => held.set(id, r));
+      await emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'held' } });
+      await cancelled;
+      held.delete(id);
+      if (text.includes('ASK_AFTER_CANCEL')) {
+        const r = await ctx.client.request('session/request_permission', {
+          sessionId: id,
+          toolCall: { toolCallId: 'perm-after-cancel', title: 'write file' },
+          options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }],
+        });
+        await emit({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: ` permission=${r.outcome.outcome}` },
+        });
+      }
+      return { stopReason: 'cancelled' };
+    }
 
     let answer = '';
     if (text.includes('PERMISSION')) {
@@ -111,6 +133,9 @@ const app = acp
             },
           }),
     };
+  })
+  .onNotification('session/cancel', (ctx) => {
+    held.get(ctx.params.sessionId)?.();
   });
 
 app.connect(acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));

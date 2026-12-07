@@ -463,6 +463,19 @@ describe('acp engine model and effort', () => {
     expect(s.getStats().turns).toBe(2);
   });
 
+  it('stops a send interrupted while its settings are applied, before its prompt is sent, and puts them back', async () => {
+    const log = logFile();
+    const s = await open({}, { FIXTURE_LOG: log });
+    const running = turn(s, 'hi', { model: 'beta' });
+    expect(s.interruptRun()).toBe(true);
+    await expect(running).rejects.toThrow(/interrupted before its prompt was sent/);
+    // Not a turn: no prompt reached the agent.
+    expect(s.getStats().turns).toBe(0);
+    expect(settingsLog(log).map((e) => `${e.configId}=${e.value}`)).toEqual(['model=beta', 'model=alpha']);
+    expect(s.interruptRun()).toBe(false);
+    expect((await turn(s, 'again')).text).toContain('model=alpha');
+  });
+
   it('puts back the thought level a model id moved, on an agent whose ids carry one', async () => {
     const s = await open();
     expect((await turn(s, 'hi', { model: 'alpha-low' })).text).toContain('model=alpha effort=low');

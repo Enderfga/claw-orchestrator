@@ -9,7 +9,7 @@
 import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
-import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -23,6 +23,7 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
 }));
 
 const { PersistentCodexSession } = await import('../persistent-codex-session.js');
+const { getModelPricing } = await import('../models.js');
 
 function createMockProcess() {
   const proc = new EventEmitter() as EventEmitter & {
@@ -63,11 +64,44 @@ function runTurn(proc: ReturnType<typeof createMockProcess>, threadId: string) {
 const codexHome = mkdtempSync(join(tmpdir(), 'clawo-codexhome-'));
 const originalCodexHome = process.env.CODEX_HOME;
 
+/** Where `writeRollout` puts a thread's rollout. */
+function rolloutPath(threadId: string): string {
+  return join(codexHome, 'sessions', '2026', '08', '15', `rollout-2026-08-15T20-10-40-${threadId}.jsonl`);
+}
+
 /** Write a rollout file where the session's lookup will find it. */
 function writeRollout(threadId: string, lines: string[]): void {
-  const dir = join(codexHome, 'sessions', '2026', '08', '15');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, `rollout-2026-08-15T20-10-40-${threadId}.jsonl`), lines.join('\n'));
+  mkdirSync(join(codexHome, 'sessions', '2026', '08', '15'), { recursive: true });
+  writeFileSync(rolloutPath(threadId), lines.join('\n'));
+}
+
+/** Rollout lines as codex 0.172.0 writes them: a thread's running total, a sub-agent it started, the model of a turn. */
+const rolloutTotal = (input: number, cached: number, output: number) =>
+  JSON.stringify({
+    type: 'event_msg',
+    payload: {
+      type: 'token_count',
+      info: {
+        total_token_usage: {
+          input_tokens: input,
+          cached_input_tokens: cached,
+          output_tokens: output,
+          reasoning_output_tokens: 0,
+        },
+      },
+    },
+  });
+const subAgentStarted = (threadId: string) =>
+  JSON.stringify({
+    type: 'event_msg',
+    payload: { type: 'item_completed', item: { type: 'SubAgentActivity', kind: 'started', agent_thread_id: threadId } },
+  });
+const turnModel = (model: string) => JSON.stringify({ type: 'turn_context', payload: { model } });
+
+/** USD at a model's registry rates; Codex's `input` holds the cached reads. */
+function usd(model: string, input: number, cached: number, output: number): number {
+  const p = getModelPricing(model, 'gpt-5.5');
+  return ((input - cached) * p.input + cached * (p.cached ?? 0) + output * p.output) / 1_000_000;
 }
 
 afterAll(() => {
@@ -827,6 +861,53 @@ describe('PersistentCodexSession', () => {
     session.stop();
   });
 
+  // The same cumulative report is what the turn is billed from, and an earlier sub-agent's
+  // rollout holds its whole total: priced from nothing, a resumed session's first turn billed
+  // the thread's history and every sub-agent it had ever started.
+  it("bills a resumed thread's own turns only: its history and its earlier sub-agents are the baseline", async () => {
+    const thread = '019af0bb-0000-7000-8000-0000000000a1';
+    const oldSub = '019af0bb-0000-7000-8000-0000000000b2';
+    const newSub = '019af0bb-0000-7000-8000-0000000000c3';
+    writeRollout(thread, [turnModel('gpt-5.5'), subAgentStarted(oldSub), rolloutTotal(200_000, 50_000, 4_000)]);
+    writeRollout(oldSub, [turnModel('gpt-5.4-mini'), rolloutTotal(900_000, 0, 9_000)]);
+    const session = new PersistentCodexSession({
+      name: 'test',
+      cwd: '/tmp',
+      model: 'gpt-5.5',
+      resumeSessionId: thread,
+    });
+    await session.start();
+    expect(session.getStats()).toMatchObject({ tokensIn: 0, tokensOut: 0, costUsd: 0 });
+
+    const p = session.send('continue', { waitForComplete: true });
+    setTimeout(() => {
+      // The turn as codex records it: the main thread goes on, starts a sub-agent and takes the earlier one up again.
+      appendFileSync(
+        rolloutPath(thread),
+        `\n${[subAgentStarted(newSub), subAgentStarted(oldSub), rolloutTotal(250_000, 60_000, 5_000)].join('\n')}`,
+      );
+      writeRollout(newSub, [turnModel('gpt-5.4-mini'), rolloutTotal(100_000, 0, 1_000)]);
+      writeRollout(oldSub, [turnModel('gpt-5.4-mini'), rolloutTotal(950_000, 0, 9_500)]);
+      mockProc.stdout.push(
+        JSON.stringify({
+          type: 'turn.completed',
+          usage: { input_tokens: 250_000, cached_input_tokens: 60_000, output_tokens: 5_000 },
+        }) + '\n',
+      );
+      mockProc.stdout.push(null);
+      mockProc.emit('close', 0);
+    }, 10);
+    await p;
+
+    const own =
+      usd('gpt-5.5', 50_000, 10_000, 1_000) +
+      usd('gpt-5.4-mini', 100_000, 0, 1_000) +
+      usd('gpt-5.4-mini', 50_000, 0, 500);
+    expect(session.getCost().totalUsd).toBeCloseTo(own, 10);
+    expect(session.getStats()).toMatchObject({ tokensIn: 200_000, cachedTokens: 10_000, tokensOut: 2_500 });
+    session.stop();
+  });
+
   // Compaction runs on a short-lived app-server that loads the thread; before
   // the first turn there is no thread, and an ephemeral one cannot be loaded.
   // Either is said in the outcome, with no process started.
@@ -1169,6 +1250,34 @@ describe('PersistentCodexSession — codex 0.171 flags', () => {
     await p;
     // 89,436 - 59,445 = 29,991 → 12% of 258,400, not 35% from the whole total.
     expect(session.getStats().contextPercent).toBe(12);
+    session.stop();
+  });
+
+  it("bills a fork's first turn beyond the source thread's total, not the history it carries", async () => {
+    writeRollout('fork-src-bill', [turnModel('gpt-5.5'), rolloutTotal(59_445, 40_000, 1_000)]);
+    const session = new PersistentCodexSession({
+      name: 'test',
+      cwd: '/tmp',
+      model: 'gpt-5.5',
+      resumeSessionId: 'fork-src-bill',
+      forkSession: true,
+    });
+    await session.start();
+    const p = session.send('what number?', { waitForComplete: true });
+    setTimeout(() => {
+      mockProc.stdout.push(JSON.stringify({ type: 'thread.started', thread_id: 'fork-new-bill' }) + '\n');
+      mockProc.stdout.push(
+        JSON.stringify({
+          type: 'turn.completed',
+          usage: { input_tokens: 89_436, cached_input_tokens: 59_000, output_tokens: 1_200 },
+        }) + '\n',
+      );
+      mockProc.stdout.push(null);
+      mockProc.emit('close', 0);
+    }, 10);
+    await p;
+    expect(session.getCost().totalUsd).toBeCloseTo(usd('gpt-5.5', 29_991, 19_000, 200), 10);
+    expect(session.getStats()).toMatchObject({ tokensIn: 29_991, cachedTokens: 19_000, tokensOut: 200 });
     session.stop();
   });
 });

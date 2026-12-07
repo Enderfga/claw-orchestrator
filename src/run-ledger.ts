@@ -27,6 +27,10 @@ import { clawoVersion } from './provenance.js';
 
 // ─── Row shape ──────────────────────────────────────────────────────────────
 
+/** What limited a turn (`RunLedgerRow.limited`): an engine's usage or rate limit, or a spend cap. */
+export type RunLimit = 'usage' | 'rate' | 'budget';
+export const RUN_LIMITS: readonly RunLimit[] = ['usage', 'rate', 'budget'];
+
 export interface RunLedgerRow {
   /** ISO timestamp of turn completion. */
   ts: string;
@@ -63,9 +67,10 @@ export interface RunLedgerRow {
   /**
    * The engine refused this turn on a usage (`usage`) or rate (`rate`) limit and
    * the session moved to its next engine (`fallbackEngines`): the turn sent there
-   * is the session's next row, under that engine.
+   * is the session's next row, under that engine. `budget`: the turn was stopped
+   * while it ran, its session tree past a `maxBudgetUsd` (`LiveBudgetWatch`).
    */
-  limited?: 'usage' | 'rate';
+  limited?: RunLimit;
   /**
    * `engine`: a turn the engine started itself (a `/loop` tick, a scheduled
    * wakeup, a background workflow reporting back), not a send. Absent on sends.
@@ -124,6 +129,8 @@ export interface RunLedgerQuery {
   parent?: string;
   /** `true` keeps only verified rows, `false` keeps only refuted ones. Unset keeps all. */
   verified?: boolean;
+  /** Only rows a limit stopped this way (`RunLedgerRow.limited`). */
+  limited?: RunLimit;
   /** Most recent N rows (applied after filtering). Default 200. */
   limit?: number;
 }
@@ -260,6 +267,7 @@ export function readRunLedger(query: RunLedgerQuery = {}, logger?: Logger): RunL
       if (query.session && row.session !== query.session) continue;
       if (query.engine && row.engine !== query.engine) continue;
       if (query.parent && row.parent !== query.parent) continue;
+      if (query.limited && row.limited !== query.limited) continue;
       if (query.verified !== undefined && row.verified !== query.verified) continue;
       out.push(row);
       if (out.length >= limit) return out.reverse();
@@ -369,7 +377,15 @@ export function formatRunTable(rows: RunLedgerRow[]): string {
       // `ok: false` does not imply error text: a turn the engine declined to count as
       // succeeded (codex-app `interrupted`, agy's non-SUCCESS status) resolves without
       // throwing, so there is nothing to quote. Say so rather than print a bare label.
-      r.ok ? 'ok' : r.error ? `error: ${r.error.slice(0, 60)}` : 'not counted as succeeded',
+      r.limited === 'budget'
+        ? 'stopped at spend cap'
+        : r.limited
+          ? `${r.limited} limit, moved to the next engine`
+          : r.ok
+            ? 'ok'
+            : r.error
+              ? `error: ${r.error.slice(0, 60)}`
+              : 'not counted as succeeded',
     ].join(' ');
   });
   const s = summarizeRuns(rows);

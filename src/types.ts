@@ -1103,6 +1103,14 @@ export interface SendResult {
    * message was sent again on each, and `output` is the last one's answer.
    */
   failovers?: FailoverRecord[];
+  /**
+   * The turn was stopped while it ran because its session tree passed a
+   * `maxBudgetUsd` (`LiveBudgetWatch`): `output` is what it had written,
+   * `error` the cap's message, and its run-ledger row has `limited: 'budget'`.
+   * A send whose engine failed the stopped turn instead of answering throws a
+   * `BudgetExceededError` with `stoppedTurnOf` set.
+   */
+  budgetLimited?: true;
 }
 
 export interface GeneratedImage {
@@ -1230,6 +1238,8 @@ export interface CommandOutcome {
   /** Whether an agent turn ran (and was billed and recorded as a turn). */
   startedTurn: boolean;
   error?: string;
+  /** The command's turn was stopped at a spend cap while it ran (`SendResult.budgetLimited`). */
+  budgetLimited?: true;
 }
 
 /** One usage window of an engine account: a 5-hour window, a week, a credit balance. */

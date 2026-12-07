@@ -464,6 +464,10 @@ program
   .option('--parent <id>', 'Filter by council / fanout / autoloop / workflow run id')
   .option('--verified', 'Only turns whose acceptance contract passed')
   .option('--refuted', 'Only turns whose acceptance contract failed')
+  .option(
+    '--limited <kind>',
+    'Only turns a limit stopped: usage or rate (the engine refused it), budget (stopped at a maxBudgetUsd)',
+  )
   .option('--json', 'Emit raw JSON instead of a table')
   .action(async (opts) => {
     if (opts.by) {
@@ -501,6 +505,7 @@ program
     if (opts.parent) params.set('parent', opts.parent);
     if (opts.verified) params.set('verified', 'true');
     if (opts.refuted) params.set('verified', 'false');
+    if (opts.limited) params.set('limited', opts.limited);
     const r = await api(`/runs?${params.toString()}`);
     if (!r.ok) {
       fail(r.error);

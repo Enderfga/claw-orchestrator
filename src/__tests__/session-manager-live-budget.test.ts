@@ -21,7 +21,7 @@ import type {
   TurnResult,
 } from '../types.js';
 import { readRunLedger } from '../run-ledger.js';
-import { LIVE_BUDGET_KILL_GRACE_MS, LIVE_BUDGET_POLL_MS } from '../budget.js';
+import { BudgetExceededError, LIVE_BUDGET_KILL_GRACE_MS, LIVE_BUDGET_POLL_MS } from '../budget.js';
 
 // The process tree a stopped turn is killed by; what the kill does is the fake engine's.
 const kills: number[] = [];
@@ -253,12 +253,15 @@ describe('spend cap on a turn in flight', () => {
       /^Budget exceeded for session "capped" \(codex\): spent \$1\.0500 of \$1\.0000 cap\./,
     );
     expect(result!.error).toContain('The turn in flight was stopped.');
+    // Marked as such, for a caller that has to tell a stopped turn from a failed one.
+    expect(result!.budgetLimited).toBe(true);
 
     // The ledger row carries the same error, and the session says why it takes no more turns.
     const rows = readRunLedger({ session: 'capped' });
     expect(rows).toHaveLength(1);
     expect(rows[0].ok).toBe(false);
     expect(rows[0].error).toMatch(/^Budget exceeded for session "capped"/);
+    expect(rows[0].limited).toBe('budget');
     expect(mgr.getStatus('capped').budgetExhausted).toBe(true);
     await expect(mgr.sendMessage('capped', 'again')).rejects.toThrow(/^Budget exceeded for session "capped"/);
 
@@ -289,12 +292,15 @@ describe('spend cap on a turn in flight', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(kills).toEqual([4242]);
 
-    // The engine's own error is replaced by the cap's.
+    // The engine's own error is replaced by the cap's, which names the stopped turn.
     const { error } = await outcome;
     expect(error?.message).toMatch(/^Budget exceeded for session "stubborn" \(codex\)/);
     expect(error?.message).not.toContain('exited');
+    expect(error).toBeInstanceOf(BudgetExceededError);
+    expect((error as BudgetExceededError).stoppedTurnOf).toBe('stubborn');
     const rows = readRunLedger({ session: 'stubborn' });
     expect(rows[0].error).toMatch(/^Budget exceeded for session "stubborn"/);
+    expect(rows[0].limited).toBe('budget');
     await mgr.shutdown();
   });
 
@@ -345,6 +351,8 @@ describe('spend cap on a turn in flight', () => {
     zero.end('ok', 100);
     expect((await a).result!.error).toBeUndefined();
     expect((await b).result!.error).toBeUndefined();
+    expect((await a).result!.budgetLimited).toBeUndefined();
+    expect(readRunLedger({ session: 'free' })[0].limited).toBeUndefined();
     await mgr.shutdown();
   });
 
@@ -391,7 +399,39 @@ describe('spend cap on a turn in flight', () => {
     expect(result!.ok).toBe(false);
     expect(result!.text).toBe('partial work');
     expect(result!.error).toMatch(/^Budget exceeded for session "boost"/);
-    expect(readRunLedger({ session: 'boost' })[0].error).toMatch(/^Budget exceeded for session "boost"/);
+    expect(result!.budgetLimited).toBe(true);
+    const [row] = readRunLedger({ session: 'boost' });
+    expect(row.error).toMatch(/^Budget exceeded for session "boost"/);
+    expect(row.limited).toBe('budget');
+    await mgr.shutdown();
+  });
+
+  it('records the row of a command turn the cap stopped whose engine then failed it', async () => {
+    const mgr = makeManager();
+    await start(mgr, 'teamwork', { maxBudgetUsd: 1 });
+    const engine = engines.get('teamwork')!;
+    // An engine that fails a stopped command instead of answering with what it had.
+    Object.assign(engine, {
+      commandStyle: 'text',
+      runCommand: async (name: string) => {
+        const r = await engine.send(`/${name}`);
+        if (r.event.is_error) throw new Error(`/${name} ended: interrupted`);
+        return { name, ok: true, text: r.text, startedTurn: true };
+      },
+    });
+    const run = mgr.runSessionCommand('teamwork', 'teamwork', 'the task').then(
+      (r) => ({ result: r, error: undefined as Error | undefined }),
+      (e: Error) => ({ result: undefined, error: e }),
+    );
+    await until(() => engine.running);
+    engine.live = 1.5;
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_POLL_MS);
+    const { error } = await run;
+    expect(error?.message).toMatch(/^Budget exceeded for session "teamwork"/);
+    const rows = readRunLedger({ session: 'teamwork' });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ ok: false, limited: 'budget' });
+    expect(rows[0].error).toMatch(/^Budget exceeded for session "teamwork"/);
     await mgr.shutdown();
   });
 });

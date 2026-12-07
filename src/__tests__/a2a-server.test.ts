@@ -72,7 +72,7 @@ function fakeManager() {
     },
     async interruptSession(name: string) {
       m.interrupts.push(name);
-      if (m.interruptThrows) throw new Error("An acp session can't be interrupted");
+      if (m.interruptThrows) throw new Error("A custom session can't be interrupted");
       m.release?.();
       return { interrupted: true };
     },

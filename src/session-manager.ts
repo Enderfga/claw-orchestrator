@@ -220,6 +220,7 @@ import {
   type RunLedgerQuery,
   type RunLedgerRow,
   type RunLedgerSummary,
+  type RunLimit,
 } from './run-ledger.js';
 import {
   BudgetExceededError,
@@ -1554,7 +1555,8 @@ function readClosedLedgerRestore(ledgerDir: string): ClosedLedgerRestore | null 
  * Stop a session's running turn by the means its engine has: the Claude CLI's `interrupt` control request
  * (`interruptTurn`), codex app-server's turn/interrupt (`interrupt`), or, for an engine that runs a process
  * per turn (agy and the other one-shot engines), that process ended (`interruptRun`; the conversation id is
- * kept, so the next send carries on). `interrupted: false`: no turn was running.
+ * kept, so the next send carries on), and an ACP or A2A agent's own cancel (`interruptRun` too: `session/cancel`,
+ * `CancelTask`). `interrupted: false`: no turn was running.
  */
 export async function interruptRunning(session: unknown, engine: string): Promise<{ interrupted: boolean }> {
   const s = session as {
@@ -2156,6 +2158,7 @@ export class SessionManager {
       events: [],
       ...(outcome.ok ? {} : { error: outcome.error || `/${checked.word} failed` }),
       ...(outcome.startedTurn ? {} : { localCommand: true as const }),
+      ...(outcome.budgetLimited ? { budgetLimited: true as const } : {}),
     };
   }
 
@@ -2668,6 +2671,7 @@ export class SessionManager {
             ...(value !== undefined ? { structuredOutput: value } : {}),
             ...(structured?.structuredOutputError ? { structuredOutputError: structured.structuredOutputError } : {}),
             ...(moves.records.length ? { failovers: moves.records } : {}),
+            ...(budgetWatch?.tripped ? { budgetLimited: true as const } : {}),
             ...waited,
           };
         } else {
@@ -2696,6 +2700,7 @@ export class SessionManager {
         if (versionRead) await versionRead;
         if (localCommand) managed.ledgerMark = this._statsSnapshot(managed);
         else {
+          const rowDims = moves.records.length ? { nodeKind: options.nodeKind, taskKind: options.taskKind } : dims;
           this._recordRunTurn(
             name,
             managed,
@@ -2703,7 +2708,8 @@ export class SessionManager {
             startedAt,
             turnError,
             options.parentRunId,
-            moves.records.length ? { nodeKind: options.nodeKind, taskKind: options.taskKind } : dims,
+            // A turn stopped at a spend cap says so on its row, whatever error it ended with.
+            budgetWatch?.tripped ? { ...rowDims, limited: 'budget' } : rowDims,
           );
         }
       }
@@ -4032,7 +4038,7 @@ export class SessionManager {
       origin?: 'engine';
       ok?: boolean;
       model?: string;
-      limited?: 'usage' | 'rate';
+      limited?: RunLimit;
     } = {},
   ): void {
     const after = this._statsSnapshot(managed);
@@ -4913,11 +4919,28 @@ export class SessionManager {
       const before = this._statsSnapshot(managed);
       if (held) managed.ledgerMark = before;
       const startedAt = Date.now();
-      const outcome = await runInLineage(this._lineage(name), () =>
-        runWithSessionEnv(managed.memberEnv, () => runCommand(cmd, argText, { timeout })),
-      );
+      let outcome: CommandOutcome;
+      try {
+        outcome = await runInLineage(this._lineage(name), () =>
+          runWithSessionEnv(managed.memberEnv, () => runCommand(cmd, argText, { timeout })),
+        );
+      } catch (err) {
+        // A turn stopped at a spend cap has its row whatever the engine made of the stop, as a send's does.
+        if (watch?.tripped) {
+          this._recordRunTurn(
+            name,
+            managed,
+            managed.ledgerMark ?? before,
+            startedAt,
+            watch.tripped.message,
+            opts.parentRunId,
+            { limited: 'budget' },
+          );
+        }
+        throw err;
+      }
       // Stopped at a spend cap: the partial reply stays, the cap is the error, on the ledger row too.
-      if (watch?.tripped) Object.assign(outcome, { ok: false, error: watch.tripped.message });
+      if (watch?.tripped) Object.assign(outcome, { ok: false, error: watch.tripped.message, budgetLimited: true });
       if (outcome.startedTurn) {
         this._recordRunTurn(
           name,
@@ -4926,6 +4949,7 @@ export class SessionManager {
           startedAt,
           outcome.ok ? undefined : outcome.error || `/${cmd} failed`,
           opts.parentRunId,
+          watch?.tripped ? { limited: 'budget' } : {},
         );
       } else if (held) managed.ledgerMark = this._statsSnapshot(managed);
       return outcome;
