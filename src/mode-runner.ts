@@ -681,6 +681,9 @@ async function runOnSession(
     awaitBackground: true,
   };
   const baseSha = opts.contract ? await captureBaseline(view.cwd) : undefined;
+  // What the session had spent before the mode, for a native turn that ends with no result to read
+  // its spend from (stopped at a cap, failed mid-way): the difference is the mode's.
+  const before = decision.kind === 'native' ? host.spend(name) : undefined;
   let child: string | undefined;
   let release: (() => void) | undefined;
   let undoInterrupt: (() => void) | undefined;
@@ -753,11 +756,16 @@ async function runOnSession(
       .filter(Boolean)
       .join('; ') || undefined;
   const engine = decision.kind === 'native' ? view.target : decision.engine;
+  const after = before ? host.spend(name) : undefined;
   const usage =
     decision.kind === 'native'
-      ? (result?.usage ?? { tokensIn: 0, tokensOut: 0, costUsd: 0 })
+      ? (result?.usage ?? {
+          tokensIn: Math.max(0, (after?.tokensIn ?? 0) - (before?.tokensIn ?? 0)),
+          tokensOut: Math.max(0, (after?.tokensOut ?? 0) - (before?.tokensOut ?? 0)),
+          costUsd: Math.max(0, (after?.costUsd ?? 0) - (before?.costUsd ?? 0)),
+        })
       : { tokensIn: spent?.tokensIn ?? 0, tokensOut: spent?.tokensOut ?? 0, costUsd: spent?.costUsd ?? 0 };
-  const model = (decision.kind === 'native' ? host.spend(name) : spent)?.model;
+  const model = (decision.kind === 'native' ? after : spent)?.model;
   const members: ModeMember[] = [];
   const agents = send?.memberUsage;
   members.push({
@@ -955,7 +963,9 @@ export async function runAsWorkflow(
       if (id) host.cancelRun(id);
     });
     const started = await host.startRun(spec, {
-      cwd: view.cwd,
+      // A declarative spec's own directory (a subdirectory, say), else the session's; an agent's is held
+      // inside the session's when the run starts.
+      cwd: typeof spec.cwd === 'string' && spec.cwd.trim() ? path.resolve(view.cwd, spec.cwd) : view.cwd,
       parentSession: name,
       ...(callerContract ? { contract: callerContract } : {}),
     });

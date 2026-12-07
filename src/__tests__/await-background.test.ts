@@ -96,6 +96,16 @@ class BackgroundSession extends EventEmitter implements ISession {
   pendingBackground(): number {
     return this.pending;
   }
+  expired = 0;
+  expiredBackground(): number {
+    return this.expired;
+  }
+  /** One piece of work stops counting unreported, as an ACP run out of time does. */
+  expire(): void {
+    this.expired++;
+    this.pending = Math.max(0, this.pending - 1);
+    if (this.pending === 0) this.emit(SESSION_EVENT.BACKGROUND_DONE);
+  }
   report(text: string, opts: { costUsd?: number; failed?: boolean } = {}): void {
     this.turns++;
     this.costUsd += opts.costUsd ?? 1;
@@ -363,6 +373,18 @@ describe('a send with awaitBackground', () => {
     // The rest is written where the error said.
     live('s').report('second');
     expect(fs.readdirSync(turnsDir('s'))).toHaveLength(2);
+  });
+
+  it('does not take work that stopped counting unreported for work that is done', async () => {
+    await start('s', { awaitBackground: true });
+    live('s').launches = 2;
+    const sent = mgr.sendMessage('s', 'LAUNCH', { timeout: 10_000 });
+    await until(() => live('s').pending === 2);
+    live('s').report('first');
+    live('s').expire();
+    const r = await sent;
+    expect(r.output).toBe('launched: LAUNCH\n\nfirst');
+    expect(r.error).toMatch(/background work did not report back in time \(1 piece\) and may still be running/);
   });
 
   it('says so when a report turn failed', async () => {

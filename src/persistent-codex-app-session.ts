@@ -302,7 +302,10 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   /** `thread/revert` drops turns; the files stay as they are. */
   readonly rewindTargets = ['turns'] as const;
   readonly readOnlyMode = "Codex sandbox (thread sandbox 'read-only')";
-  readonly nativeModes = CODEX_APP_NATIVE_MODES;
+  /** Its review and goal, unless the thread is ephemeral (`noSessionPersistence`), which refuses both. */
+  get nativeModes(): NativeModes {
+    return this.options.noSessionPersistence ? {} : CODEX_APP_NATIVE_MODES;
+  }
   readonly mediaGeneration = {
     images:
       "Codex's built-in image generation (the image_generation feature, on by default; the $imagegen skill); an animated GIF with codexFeatures enable image_generation_animation (under development)",
@@ -2065,6 +2068,11 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     callbacks: StreamCallbacks | undefined,
   ): Promise<CommandOutcome> {
     if (this.currentTurnId) throw new Error('review: a turn is in flight on the thread; wait for it or interrupt it');
+    if (this.options.noSessionPersistence) {
+      throw new Error(
+        "/review is billed from its reviewer's rollout, and an ephemeral thread (noSessionPersistence) writes none",
+      );
+    }
     const since = Date.now();
     const unforward = this._forwardStream(callbacks);
     this._isBusy = true;

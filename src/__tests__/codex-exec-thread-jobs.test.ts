@@ -290,6 +290,9 @@ describe('codex exec — a review before the first message', () => {
     await session.start();
     await expect(session.runCommand('review')).rejects.toThrow(/ephemeral session \(noSessionPersistence\)/);
     expect(mockSpawn).not.toHaveBeenCalled();
+    // So it offers no native review to a mode, which then takes another route.
+    expect(session.nativeModes).toEqual({});
+    expect(new PersistentCodexSession(config()).nativeModes.review?.verified).toBe(true);
   });
 });
 

@@ -156,6 +156,20 @@ describe('acp engine', () => {
     expect((await turn(planning, 'PERMISSION')).text).toContain('permission=no');
   });
 
+  it('answers by the kind of call: acceptEdits edits but runs no command, dontAsk only reads', async () => {
+    const edits = await open({ permissionMode: 'acceptEdits' });
+    expect((await turn(edits, 'PERMISSION')).text).toContain('permission=yes');
+    expect((await turn(edits, 'PERMISSION:read')).text).toContain('permission=yes');
+    expect((await turn(edits, 'PERMISSION:execute')).text).toContain('permission=no');
+    expect((await turn(edits, 'PERMISSION:fetch')).text).toContain('permission=no');
+    expect((await turn(edits, 'PERMISSION:other')).text).toContain('permission=no');
+    const asksNot = await open({ permissionMode: 'dontAsk' });
+    expect((await turn(asksNot, 'PERMISSION:search')).text).toContain('permission=yes');
+    expect((await turn(asksNot, 'PERMISSION')).text).toContain('permission=no');
+    const bypass = await open({ permissionMode: 'bypassPermissions' });
+    expect((await turn(bypass, 'PERMISSION:execute')).text).toContain('permission=yes');
+  });
+
   it('fails a turn the agent did not end normally, and counts it', async () => {
     const s = await open();
     await expect(turn(s, 'REFUSE')).rejects.toThrow(/stopped the turn: refusal/);

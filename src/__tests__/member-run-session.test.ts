@@ -241,6 +241,20 @@ describe('a swarm worker', () => {
     expect(byName.has('c-v')).toBe(false);
   });
 
+  it('is not added with a command that runs in a paid cloud or posts outside this machine', async () => {
+    script.set('c', [
+      `${ADD('w', ' command="/code-review ultra"')}\n${ADD('v', ' command="/code-review high --comment"')}`,
+      'noted',
+      'noted',
+    ]);
+    await mgr.startSession({ name: 'c', cwd: tmpDir, engine: 'claude', swarm: { engines: ['claude'] } });
+    await mgr.sendMessage('c', 'go');
+    const told = () => live('c').sends.join('\n');
+    await until(() => told().includes('paid cloud') && told().includes('posts outside this machine'));
+    expect(byName.has('c-w')).toBe(false);
+    expect(byName.has('c-v')).toBe(false);
+  });
+
   it("hands its mode only to the swarm's engines, as a run's member hands its to its session's", async () => {
     script.set('c', [ADD('w')]);
     await mgr.startSession({ name: 'c', cwd: tmpDir, engine: 'claude', swarm: { engines: ['claude', 'codex'] } });

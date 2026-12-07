@@ -1453,6 +1453,12 @@ export interface ISession {
    * it). Absent: the engine reports no such work.
    */
   pendingBackground?(): number;
+  /**
+   * Background work that stopped counting in `pendingBackground` because it did
+   * not report back in time, since the engine process started: it may still be
+   * running in that process. Absent: the engine expires none.
+   */
+  expiredBackground?(): number;
   /** The MCP server transports this live session's engine takes, where they are its own (an ACP agent's). */
   readonly mcpTransports?: ReadonlyArray<McpTransport>;
   /** The executable the session runs, as the wrapper resolved it (its `--version` is the ledger's `engineVersion`). */

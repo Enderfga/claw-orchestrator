@@ -204,6 +204,14 @@ describe('codex-app — sub-agent threads', () => {
     expect(cost.totalUsd).toBeGreaterThan(0);
   });
 
+  it('refuses a review on an ephemeral thread, whose reviewer writes no rollout to bill, and offers none', async () => {
+    const proc = createMockProc(responder());
+    const session = await start(proc, { noSessionPersistence: true });
+    await expect(session.runCommand('review')).rejects.toThrow(/ephemeral thread \(noSessionPersistence\)/);
+    expect(proc.written.some((m) => m.method === 'review/start')).toBe(false);
+    expect(session.nativeModes).toEqual({});
+  });
+
   it("takes a review's reviewer turn as part of the review and answers with the review", async () => {
     const proc = createMockProc(
       responder((msg) => (msg.method === 'review/start' ? { turn: { id: 'rev', rootTurnId: null } } : undefined)),

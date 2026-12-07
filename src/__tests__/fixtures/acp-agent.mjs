@@ -3,7 +3,8 @@
 //
 // Each prompt answers "echo:<text> turn=<n> session=<id>" after one tool call.
 // Words in the prompt change the turn:
-//   PERMISSION  ask the client for permission first; the answer's kind is in the reply
+//   PERMISSION  ask the client for permission first (to write a file; PERMISSION:<kind> for a call of
+//               that ACP tool kind); the answer's kind is in the reply
 //   REFUSE      end the turn with stopReason "refusal"
 //   SLOW        wait 3 s before answering
 //   CRASH       exit the process mid-turn
@@ -79,9 +80,11 @@ const app = acp
 
     let answer = '';
     if (text.includes('PERMISSION')) {
+      // PERMISSION asks to write a file (kind edit); PERMISSION:<kind> asks for a call of that kind.
+      const kind = /PERMISSION:(\w+)/.exec(text)?.[1] ?? 'edit';
       const r = await ctx.client.request('session/request_permission', {
         sessionId: id,
-        toolCall: { toolCallId: 'perm-1', title: 'write file' },
+        toolCall: { toolCallId: 'perm-1', title: kind === 'edit' ? 'write file' : `a ${kind} call`, kind },
         options: [
           { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
           { optionId: 'no', name: 'Reject', kind: 'reject_once' },

@@ -216,7 +216,10 @@ export class PersistentCodexSession extends BaseOneShotSession {
   /** `thread/revert` drops turns; the files stay as they are. */
   readonly rewindTargets = ['turns'] as const;
   readonly readOnlyMode = 'Codex sandbox (--sandbox read-only)';
-  readonly nativeModes = CODEX_NATIVE_MODES;
+  /** Its review, unless the session is ephemeral (`noSessionPersistence`), which refuses one. */
+  get nativeModes(): NativeModes {
+    return this.options.noSessionPersistence ? {} : CODEX_NATIVE_MODES;
+  }
   readonly mediaGeneration = {
     images:
       "Codex's built-in image generation (the image_generation feature, on by default; the $imagegen skill); an animated GIF with codexFeatures enable image_generation_animation (under development)",

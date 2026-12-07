@@ -225,8 +225,26 @@ function errorText(err: unknown): string {
   return detail && !message.includes(detail) ? `${message} (${detail})` : message;
 }
 
-/** Permission modes under which the agent may act without asking. */
-const ALLOWING_MODES = new Set(['bypassPermissions', 'acceptEdits', 'auto', 'dontAsk']);
+/** Tool-call kinds (ACP `ToolKind`) that only read. */
+const READ_KINDS: ReadonlySet<string> = new Set(['read', 'search', 'think']);
+/** Tool-call kinds that change files in the workspace. */
+const EDIT_KINDS: ReadonlySet<string> = new Set(['edit', 'delete', 'move']);
+
+/**
+ * Whether the session's permission mode lets the agent make a tool call of
+ * `kind` without asking, as Claude Code's modes do: `bypassPermissions` and
+ * `auto` allow every call; `acceptEdits` reads and edits files but runs no
+ * command and fetches nothing; `dontAsk` only reads; any other mode (`plan`,
+ * `default`) allows nothing. A call of no kind, or of `execute`, `fetch`,
+ * `switch_mode` or `other`, counts as one the mode would ask about.
+ */
+export function acpPermits(mode: string | undefined, kind: string | undefined): boolean {
+  if (mode === 'bypassPermissions' || mode === 'auto') return true;
+  if (!kind) return false;
+  if (mode === 'acceptEdits') return READ_KINDS.has(kind) || EDIT_KINDS.has(kind);
+  if (mode === 'dontAsk') return READ_KINDS.has(kind);
+  return false;
+}
 
 export class PersistentAcpSession extends EventEmitter implements ISession {
   private readonly options: SessionConfig;
@@ -294,6 +312,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
    * it once the agent has named it, and the time it stops counting.
    */
   private runs: Array<{ name: string; id?: string; until: number }> = [];
+  /** Runs that stopped counting unreported (`_expireRuns`) since the agent process started. */
+  private expiredRuns = 0;
   /** Runs the agent named that are not the session's to count (another's, or one whose time was up). */
   private runsElsewhere = new Set<string>();
   /** Runs first named while the prompt in flight ran: the ones its reply may say it started. */
@@ -1012,7 +1032,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   // ── Agent → client ─────────────────────────────────────────────────────
 
   private _answerPermission(params: acp.RequestPermissionRequest): acp.RequestPermissionResponse {
-    const allow = ALLOWING_MODES.has(this.options.permissionMode ?? '');
+    const allow = acpPermits(this.options.permissionMode, params.toolCall.kind ?? undefined);
     const kinds = allow ? ['allow_once', 'allow_always'] : ['reject_once', 'reject_always'];
     // A prompt this client cancelled has every permission request of its answered `cancelled`, as ACP requires.
     const cancelled = this.cancelAsked && this.promptPending && params.sessionId === this.acpSessionId;
@@ -1255,6 +1275,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     const now = Date.now();
     const expired = this.runs.filter((r) => r.until <= now);
     this.runs = this.runs.filter((r) => r.until > now);
+    this.expiredRuns += expired.length;
     for (const r of expired) {
       if (r.id) this.runsElsewhere.add(r.id);
       this.emit(
@@ -1285,9 +1306,15 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     this.emit(SESSION_EVENT.BACKGROUND_DONE);
   }
 
+  /** Runs that stopped counting unreported since the agent process started; they may still be running in it. */
+  expiredBackground(): number {
+    return this.expiredRuns;
+  }
+
   /** The agent process ended, and the runs in it with it. */
   private _endRuns(): void {
     this.turnRuns = [];
+    this.expiredRuns = 0;
     if (this.runs.length === 0) return;
     this.runs = [];
     this._runsSettled();

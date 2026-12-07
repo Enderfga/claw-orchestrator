@@ -3094,11 +3094,14 @@ export class SessionManager {
   ): Promise<SendResult> {
     const session = managed.session;
     const pending = (): number => session.pendingBackground?.() ?? 0;
+    // Work that stopped counting unreported is not done: it may still be running in the engine.
+    const expired0 = session.expiredBackground?.() ?? 0;
+    const expired = (): number => (session.expiredBackground?.() ?? 0) - expired0;
     if (pending() === 0) return launched;
     const interrupts = managed.interrupts ?? 0;
     const startedAt = Date.now();
     const watch = (waiter.budgetWatch = this._watchBackgroundBudget(name, managed, waiter));
-    let outcome: 'done' | 'timeout' | 'interrupted' | 'stopped' | 'budget';
+    let outcome: 'done' | 'expired' | 'timeout' | 'interrupted' | 'stopped' | 'budget';
     try {
       outcome = await new Promise((resolve) => {
         const check = (): void => {
@@ -3107,7 +3110,9 @@ export class SessionManager {
             : this.sessions.get(name) !== managed || managed.session !== session || !session.isReady
               ? 'stopped'
               : pending() === 0
-                ? 'done'
+                ? expired() > 0
+                  ? 'expired'
+                  : 'done'
                 : (managed.interrupts ?? 0) !== interrupts
                   ? 'interrupted'
                   : Date.now() >= deadline
@@ -3140,6 +3145,12 @@ export class SessionManager {
     if (outcome === 'budget') {
       // The cap's own words: which session's cap, what was spent, and that the work was stopped.
       notes.push((watch?.tripped as BudgetExceededError).message);
+    } else if (outcome === 'expired') {
+      notes.push(
+        `background work did not report back in time (${expired()} piece${expired() === 1 ? '' : 's'}) and may ` +
+          `still be running; the full text of any turn that reports it is written to ${engineTurnsDir(name)}`,
+      );
+      this.logger.warn(`[SessionManager] ${name}: ${notes[notes.length - 1]}`);
     } else if (outcome !== 'done') {
       const left = pending();
       const why =
@@ -3710,10 +3721,12 @@ export class SessionManager {
       engine: target.engine,
       target: key,
       // The child that runs the mode is a new session, started with ultracode where the mode needs it.
+      // Its effort is the target's: the session's is a word of its own engine's.
       config: {
         ...own.config,
         engine: target.engine,
         model: target.model,
+        effort: target.effort as SessionConfig['effort'],
         ultracode: target.engine === 'claude' ? true : undefined,
       },
       ...(native ? { nativeModes: native } : { nativeModes: undefined }),
@@ -4560,6 +4573,8 @@ export class SessionManager {
    * its engine process stopped, as at a spend cap. How many pieces were pending; 0 for none.
    */
   private async _stopModeBackground(name: string, managed: ManagedSession): Promise<number> {
+    // A mode's own work counts past its deadline (an ACP run until the send's timeout and more), so
+    // work that has stopped counting by now is earlier work, which the mode leaves alone.
     const pending = managed.session.pendingBackground?.() ?? 0;
     if (pending === 0) return 0;
     const resumeId = this._managedResumeId(managed);
@@ -4964,6 +4979,11 @@ export class SessionManager {
     const denied = cfg.disallowedTools?.length ? cfg.disallowedTools : undefined;
     const refused = toolLimitsProblem(engine, denied ? { disallowedTools: denied } : undefined);
     if (refused) throw new Error(`worker '${member.name}' cannot start: ${refused}`);
+    // A command the coordinator gives a worker runs for an agent: not in a paid cloud, posting nothing outside.
+    const commandRefused = member.command
+      ? agentCommandProblem(member.command, Object.values(SOURCE_NATIVE_MODES))
+      : undefined;
+    if (commandRefused) throw new Error(`worker '${member.name}' cannot start: ${commandRefused}`);
     const lists = TOOL_LIST_ENGINES.has(engine);
     const allowed =
       !member.readOnly && !readsOnly(cfg) && lists && cfg.allowedTools?.length ? cfg.allowedTools : undefined;

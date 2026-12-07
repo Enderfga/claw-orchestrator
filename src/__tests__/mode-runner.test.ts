@@ -99,7 +99,10 @@ class FakeHost implements Host {
   async sendOwn(name: string, message: string, options: SendOptions, onDispatch?: () => void) {
     this.note('sendOwn', name, message, options);
     onDispatch?.();
-    if (this.sendThrows) throw this.sendThrows;
+    if (this.sendThrows) {
+      this.ownSpent += this.spentOnThrow;
+      throw this.sendThrows;
+    }
     return { result: this.reply, ...(this.agents ? { memberUsage: this.agents } : {}) };
   }
   async startChild(parent: string, spec: unknown) {
@@ -111,8 +114,13 @@ class FakeHost implements Host {
     if (this.sendThrows) throw this.sendThrows;
     return { result: this.reply, ...(this.agents ? { memberUsage: this.agents } : {}) };
   }
+  /** What the session itself has spent so far; a send that throws may have spent before it did. */
+  ownSpent = 0;
+  spentOnThrow = 0;
   spend(name: string) {
-    return this.views.has(name) ? { model: 'own-model', tokensIn: 0, tokensOut: 0, costUsd: 0 } : this.childSpend;
+    return this.views.has(name)
+      ? { model: 'own-model', tokensIn: 0, tokensOut: 0, costUsd: this.ownSpent }
+      : this.childSpend;
   }
   async stopChild(name: string) {
     this.note('stopChild', name);
@@ -311,9 +319,14 @@ describe('the native route', () => {
     host.sendThrows = new Error('Timeout waiting for Antigravity response');
     expect((await runMode(host, 'a', 'x', {}, 'boost')).mode).toMatchObject({ status: 'timedOut' });
     host.sendThrows = new Error('Budget exceeded for session "a" (agy): spent $2.0000 of $1.0000 cap.');
+    host.ownSpent = 0.5;
+    host.spentOnThrow = 1.5;
     const capped = await runMode(host, 'a', 'x', {}, 'boost');
     expect(capped.mode).toMatchObject({ status: 'budgetLimited' });
     expect(capped.error).toMatch(/Budget exceeded/);
+    // The turn stopped at the cap has no result to read its spend from: the session's spend since the mode began.
+    expect(capped.mode!.costUsd).toBeCloseTo(1.5, 9);
+    expect(capped.usage?.costUsd).toBeCloseTo(1.5, 9);
   });
 });
 
