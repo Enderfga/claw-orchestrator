@@ -282,6 +282,23 @@ export function grokCommandIsLocal(name: string, args: string): boolean {
   }
 }
 
+/**
+ * Whether `message` launches a workflow run, which goes on in the background
+ * after the turn and reports back later: `/deep-research <query>`,
+ * `/workflow <name> …` (not one of its verbs that answer at once), or a workflow
+ * by its own slash name (`workflows`).
+ */
+export function grokLaunchesWorkflow(message: string, workflows: ReadonlySet<string> = new Set()): boolean {
+  const cmd = parseGrokCommand(message);
+  if (!cmd) return false;
+  const { name, args } = cmd;
+  return (
+    (name === 'deep-research' && !!args) ||
+    (name === 'workflow' && !!args && !WORKFLOW_LOCAL_VERBS.test(args)) ||
+    workflows.has(name)
+  );
+}
+
 /** Where a background command goes instead of a one-shot session. */
 const ACP_ROUTE = "grok's long-lived ACP route (engine 'acp', acpAgent 'grok')";
 
@@ -316,11 +333,7 @@ export function grokCommandRefusal(message: string, workflows: ReadonlySet<strin
   if (name === 'context') {
     return '/context renders its breakdown only in the TUI; headless grok answers it with an empty reply. Use /session-info.';
   }
-  const workflowLaunch =
-    (name === 'deep-research' && !!args) ||
-    (name === 'workflow' && !!args && !WORKFLOW_LOCAL_VERBS.test(args)) ||
-    workflows.has(name);
-  if (workflowLaunch) {
+  if (grokLaunchesWorkflow(message, workflows)) {
     return (
       `/${name}${name === 'workflow' ? ` ${args.split(/\s+/)[0]}` : ''} runs a workflow in the background, which cannot ` +
       `finish in a one-shot grok session: the process exits after the launch reply and stops the run. Run it on ${ACP_ROUTE}, ` +

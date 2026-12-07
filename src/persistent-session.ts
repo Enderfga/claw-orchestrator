@@ -111,6 +111,27 @@ const PLAN_REPLY_MAX_CHARS = 200_000;
 const PLAN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
 
 /**
+ * How long background work that reported back while a turn was running may take
+ * to be reported by a turn of its own. A notification the CLI folded into the
+ * running turn starts none, and the work counts as reported once this has passed
+ * after that turn's result with no turn started meanwhile.
+ */
+const BACKGROUND_REPORT_GRACE_MS = 15_000;
+
+/** Task ids from `task_started` kept for calls whose result has not come yet. */
+const STARTED_TASKS_KEPT = 32;
+
+/** A piece of background work a turn of the session launched (see `PersistentClaudeSession._background`). */
+interface BackgroundTask {
+  /** The id the CLI tracks it by: from `system/task_started`, else the launch result's `taskId` or `agentId`. */
+  taskId?: string;
+  /** A `system/background_tasks_changed` has listed it as live. */
+  seenLive?: boolean;
+  /** Its task ended: how many turns the CLI had started by then, and whether a result has come since. */
+  reported?: { turnStarts: number; resultSince: boolean };
+}
+
+/**
  * An effort as the CLI's `effortLevel` setting takes it: Claude Code's ladder
  * tops out at `max`, so `ultra` (Codex's) clamps to it; `auto` and no effort
  * are `null`, which clears the setting so the CLI's own default applies
@@ -267,6 +288,20 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    * no turn of this session is open, cleared by the next result and when the process ends.
    */
   private _engineTurnOpen = false;
+  /** Turns the CLI started itself, counted: the turn that reports background work starts after its task ended. */
+  private _engineTurnStarts = 0;
+  /**
+   * Background work this session's turns launched, by the id of the tool call that launched it: a
+   * Workflow run or an Agent whose call answered `async_launched` (its `tool_use_result`, 2.1.337). It
+   * counts until the turn the CLI starts for its `system/task_notification` has ended. Only calls of
+   * the main conversation count: a sub-agent's own background work reports to that sub-agent. A
+   * background shell or monitor is not counted: it may run as long as the process does.
+   */
+  private _background = new Map<string, BackgroundTask>();
+  /** Task ids `task_started` named for tool calls whose result had not come yet, by call id. */
+  private _startedTasks = new Map<string, string>();
+  /** Settles work that reported back during a turn and started no turn of its own (`BACKGROUND_REPORT_GRACE_MS`). */
+  private _reportGrace: ReturnType<typeof setTimeout> | undefined;
   /** `user` events since the last result; taken back out of `turns` when the result was not a turn. */
   private _userEventsSinceResult = 0;
   /**
@@ -373,6 +408,17 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    */
   private _startsEngineTurn(): boolean {
     return !this._turnOpen && !this._isBusy && this._resultCount > 0;
+  }
+
+  /** A turn the CLI started itself runs from here. */
+  private _openEngineTurn(): void {
+    if (!this._engineTurnOpen) this._engineTurnStarts++;
+    this._engineTurnOpen = true;
+  }
+
+  /** Background work this session's turns launched that has not reported back (see `_background`). */
+  pendingBackground(): number {
+    return this._background.size;
   }
 
   /**
@@ -842,6 +888,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       this._turnOpen = false;
       this._engineCommand = undefined;
       this._engineTurnOpen = false;
+      this._endBackground();
       this._failControls(`the Claude process exited (code ${code})`);
       this.removeAccountSettings();
       this._removeMcpConfigFile();
@@ -932,7 +979,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     switch (type) {
       case 'system':
         if (event.subtype === 'init') {
-          if (this._startsEngineTurn()) this._engineTurnOpen = true;
+          if (this._startsEngineTurn()) this._openEngineTurn();
           this.sessionId = event.session_id;
           // The CLI sends an init ahead of every command, local ones included, so
           // only the first one is the session's start.
@@ -964,6 +1011,12 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
           this.stats.lastRetryError =
             ((event as Record<string, unknown>).error_category as string) ||
             String((event as Record<string, unknown>).error_status || 'unknown');
+        } else if (
+          event.subtype === 'task_started' ||
+          event.subtype === 'task_notification' ||
+          event.subtype === 'background_tasks_changed'
+        ) {
+          this._noteTaskEvent(event as Record<string, unknown>);
         }
         this.emit(SESSION_EVENT.SYSTEM, event);
         break;
@@ -1034,11 +1087,12 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
             this.emit(SESSION_EVENT.TOOL_RESULT, resultEvent);
           }
         }
+        this._noteLaunch(event as Record<string, unknown>);
         this.emit(SESSION_EVENT.USER_ECHO, event);
         break;
 
       case 'assistant':
-        if (this._startsEngineTurn()) this._engineTurnOpen = true;
+        if (this._startsEngineTurn()) this._openEngineTurn();
         if (this._ownModelMessage(event as Record<string, unknown>)) this._modelRanSinceResult = true;
         this.emit(SESSION_EVENT.ASSISTANT, event);
         this._noteRequestPrompt(event as Record<string, unknown>);
@@ -1138,6 +1192,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       case 'result': {
         const e = event as Record<string, unknown>;
         this._resultCount++;
+        const endsEngineTurn = this._engineTurnOpen;
         this._engineTurnOpen = false;
         // A command the CLI answered itself (`local_command`, `num_turns: 0`, all-zero
         // usage) is not a model turn, and neither is a compaction: the context keeps
@@ -1190,6 +1245,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         this.emit(SESSION_EVENT.RESULT, event);
         if (unsolicited || injectedOnly) this.emit(SESSION_EVENT.UNSOLICITED_RESULT, event);
         else this.emit(SESSION_EVENT.TURN_COMPLETE, event);
+        // After the turn is out: whoever waits for the work it reported has its text first.
+        this._settleBackground(endsEngineTurn);
         this._fireHook('onTurnComplete', {
           text: event.result,
           usage,
@@ -1843,6 +1900,132 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     return usage === undefined ? undefined : quotaFromUsage(usage, new Date().toISOString());
   }
 
+  // ─── Background work ─────────────────────────────────────────────────────
+
+  /**
+   * A tool call of the main conversation that answered `async_launched`: a
+   * Workflow run, or an Agent run in the background (asked to, or moved there).
+   * Read from the message's structured `tool_use_result`; a message carries the
+   * result of one call. A Workflow script that failed to compile answers
+   * `async_launched` too, with an `error` and an error result: nothing runs.
+   */
+  private _noteLaunch(event: Record<string, unknown>): void {
+    if (event.parent_tool_use_id) return;
+    const launch = event.tool_use_result as Record<string, unknown> | null | undefined;
+    if (!launch || typeof launch !== 'object' || launch.status !== 'async_launched' || launch.error !== undefined) {
+      return;
+    }
+    const content = (event.message as { content?: unknown } | undefined)?.content;
+    const results = Array.isArray(content)
+      ? (content as Array<Record<string, unknown>>).filter((b) => b?.type === 'tool_result')
+      : [];
+    if (results.length !== 1 || results[0].is_error === true || typeof results[0].tool_use_id !== 'string') return;
+    const callId = results[0].tool_use_id;
+    const named =
+      typeof launch.taskId === 'string'
+        ? launch.taskId
+        : typeof launch.agentId === 'string'
+          ? launch.agentId
+          : undefined;
+    this._background.set(callId, { taskId: this._startedTasks.get(callId) ?? named });
+    this._startedTasks.delete(callId);
+  }
+
+  /**
+   * The CLI's task events (2.1.337): `task_started` names the task a call
+   * started, `task_notification` says a task ended (completed, failed or
+   * stopped), and `background_tasks_changed` lists every live background task —
+   * a task it listed and lists no more has ended too, which covers a lost
+   * notification.
+   */
+  private _noteTaskEvent(e: Record<string, unknown>): void {
+    const taskId = typeof e.task_id === 'string' ? e.task_id : undefined;
+    const callId = typeof e.tool_use_id === 'string' ? e.tool_use_id : undefined;
+    if (e.subtype === 'task_started') {
+      if (!taskId || !callId) return;
+      const task = this._background.get(callId);
+      if (task) {
+        task.taskId = taskId;
+        return;
+      }
+      // Registered before the call's result came: kept for that result.
+      this._startedTasks.set(callId, taskId);
+      for (const id of this._startedTasks.keys()) {
+        if (this._startedTasks.size <= STARTED_TASKS_KEPT) break;
+        this._startedTasks.delete(id);
+      }
+      return;
+    }
+    if (e.subtype === 'task_notification') {
+      const task =
+        (callId ? this._background.get(callId) : undefined) ??
+        [...this._background.values()].find((t) => taskId !== undefined && t.taskId === taskId);
+      if (task) this._taskEnded(task);
+      return;
+    }
+    const listed = Array.isArray(e.tasks) ? (e.tasks as Array<Record<string, unknown> | null>) : [];
+    const live = new Set(listed.map((t) => t?.task_id).filter((id): id is string => typeof id === 'string'));
+    for (const task of this._background.values()) {
+      if (!task.taskId) continue;
+      if (live.has(task.taskId)) task.seenLive = true;
+      else if (task.seenLive) this._taskEnded(task);
+    }
+  }
+
+  /** A task ended: it counts until the turn that reports it has ended. */
+  private _taskEnded(task: BackgroundTask): void {
+    task.reported ??= { turnStarts: this._engineTurnStarts, resultSince: false };
+  }
+
+  /**
+   * A result came. Work whose task ended leaves the count when this result ends
+   * a turn the CLI started after that: the turn that reported it. Otherwise the
+   * notification came while a turn ran, which may have taken it in; if no turn
+   * starts within `BACKGROUND_REPORT_GRACE_MS`, that turn was its report.
+   */
+  private _settleBackground(endsEngineTurn: boolean): void {
+    const before = this._background.size;
+    let folded = false;
+    for (const [id, task] of this._background) {
+      if (!task.reported) continue;
+      if (endsEngineTurn && this._engineTurnStarts > task.reported.turnStarts) this._background.delete(id);
+      else {
+        task.reported.resultSince = true;
+        folded = true;
+      }
+    }
+    if (folded) {
+      if (this._reportGrace) clearTimeout(this._reportGrace);
+      this._reportGrace = setTimeout(() => {
+        this._reportGrace = undefined;
+        const pending = this._background.size;
+        for (const [id, task] of this._background) {
+          if (task.reported?.resultSince && this._engineTurnStarts === task.reported.turnStarts) {
+            this._background.delete(id);
+          }
+        }
+        this._backgroundSettled(pending);
+      }, BACKGROUND_REPORT_GRACE_MS);
+      this._reportGrace.unref?.();
+    }
+    this._backgroundSettled(before);
+  }
+
+  /** The process ended, and the background work in it with it. */
+  private _endBackground(): void {
+    if (this._reportGrace) clearTimeout(this._reportGrace);
+    this._reportGrace = undefined;
+    this._startedTasks.clear();
+    const before = this._background.size;
+    this._background.clear();
+    this._backgroundSettled(before);
+  }
+
+  /** Say so when the count, `before` some change, has fallen to 0. */
+  private _backgroundSettled(before: number): void {
+    if (before > 0 && this._background.size === 0) this.emit(SESSION_EVENT.BACKGROUND_DONE);
+  }
+
   // ─── Wait for Turn Complete ──────────────────────────────────────────────
 
   /**
@@ -2234,6 +2417,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     this._turnOpen = false;
     this._engineCommand = undefined;
     this._engineTurnOpen = false;
+    // Background work runs inside the CLI process and ends with it.
+    this._endBackground();
     this._failControls('the Claude process was stopped');
     this._afterTurn.clear();
     this._commands = undefined;

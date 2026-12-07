@@ -112,6 +112,11 @@ export const SESSION_EVENT = {
   RESULT: 'result',
   /** A result for a turn the session did not send (see PersistentClaudeSession). */
   UNSOLICITED_RESULT: 'unsolicited_result',
+  /**
+   * The background work the session's turns launched has all reported back
+   * (`ISession.pendingBackground` fell to 0), or ended with the engine process.
+   */
+  BACKGROUND_DONE: 'background_done',
   TURN_COMPLETE: 'turn_complete',
   ERROR: 'error',
   LOG: 'log',
