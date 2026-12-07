@@ -175,6 +175,10 @@ describe('auto, against the session’s delegation engines and the source’s qu
     // The session's own native entry is not held to a quota reading.
     expect(route('agy', { verb: 'boost' }, { quotaExhausted: () => true })).toBe('native agy');
   });
+  it('does not call a source that cannot be held to the tools the session denies', () => {
+    expect(route('claude', { verb: 'boost' }, { deniesTools: true })).toBe('clawo claude');
+    expect(route('claude', { verb: 'boost' })).toBe('source agy');
+  });
   it('calls a source once a live check verified it', () => {
     const sources = {
       ...SOURCE_NATIVE_MODES,

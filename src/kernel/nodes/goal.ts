@@ -71,6 +71,7 @@ import {
 import { classifyUsageLimit, isUsageLimitCode } from '../../usage-limit.js';
 import { fenceAgentText } from '../forum/grammar.js';
 import { judgeTarget, runJudge, targetLabel } from '../judges.js';
+import { heldPermissions, limitsReadOnly, toolLimitsProblem } from '../limits.js';
 
 export type GoalStatus = 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete';
 
@@ -293,7 +294,12 @@ const PUBLISH_EVERY_MS = 10_000;
 const POLL_EVERY_MS = 60_000;
 
 export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise<NodeResult> {
-  const spec = node as GoalNode;
+  // Held to what the session the run is for may do (`RunRecord.permissionLimits`): a goal for a
+  // session that only reads only reads, and its agent is held below as every agent of a run is.
+  const limits = ctx.record.permissionLimits;
+  const spec: GoalNode = limitsReadOnly(limits)
+    ? { ...(node as GoalNode), sandboxMode: 'read-only' }
+    : (node as GoalNode);
   const manager = ctx.manager;
   if (!manager?.goalSession && !manager?.codexGoalSession) {
     return { ok: false, error: 'goal node requires a session manager' };
@@ -772,6 +778,18 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     // Claude reports its session id only with a turn's `init`, so a new session
     // is given one up front: the thread is known before the goal is set.
     const claudeId = claude && !threadId ? randomUUID() : undefined;
+    // No further than the session the run is for: its permission mode, sandbox and denied tools,
+    // on this engine; refused where the engine cannot be held to the tools it denies.
+    const refused = toolLimitsProblem(engineName, limits);
+    if (refused) return `could not start the ${engineName} session: ${refused}`;
+    const held = heldPermissions(
+      {
+        ...(spec.sandboxMode ? { sandboxMode: spec.sandboxMode } : {}),
+        ...(spec.disallowedTools?.length ? { disallowedTools: spec.disallowedTools } : {}),
+      },
+      engineName,
+      limits,
+    );
     try {
       await manager.startSession({
         name: sessionName,
@@ -783,8 +801,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
           ? spec.claudeAccount
             ? { claudeAccount: spec.claudeAccount }
             : {}
-          : { sandboxMode: spec.sandboxMode }),
-        ...(spec.disallowedTools?.length ? { disallowedTools: spec.disallowedTools } : {}),
+          : { sandboxMode: held.sandboxMode }),
+        ...(held.disallowedTools?.length ? { disallowedTools: held.disallowedTools } : {}),
         ...(engineName === 'acp' && current.acpAgent ? { acpAgent: current.acpAgent } : {}),
         ...(engineName === 'a2a' && (current.a2aAgent ?? spec.a2aAgent)
           ? { a2aAgent: current.a2aAgent ?? spec.a2aAgent }
@@ -794,7 +812,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         ...(spec.command !== undefined && at === 0 && turns ? { turnCommand: spec.command } : {}),
         ...(spec.workspaceLock ? { workspaceLock: spec.workspaceLock } : {}),
         ...(spec.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: spec.workspaceLockTimeoutMs } : {}),
-        permissionMode: 'bypassPermissions',
+        permissionMode: held.permissionMode as never,
         // The run's session: its messages go through the run's forum.
         ownerRunId: ctx.runId,
         // The node checkpoints the thread id itself; a registry entry would only

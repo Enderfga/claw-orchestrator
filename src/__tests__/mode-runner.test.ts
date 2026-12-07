@@ -627,30 +627,50 @@ describe("the session's limits", () => {
     });
   });
 
-  it('hold an agent on another engine as far, never further: bypass only for a session that bypasses', () => {
-    const acceptEdits = limitsOf('claude', { permissionMode: 'acceptEdits' });
-    expect(childLimits(acceptEdits, 'agy')).toEqual({ permissionMode: 'acceptEdits' });
-    expect(childLimits(acceptEdits, 'codex')).toEqual({
+  it("count a sandbox and tool lists only where the session's own engine holds it to them", () => {
+    // Claude Code has no OS sandbox: a workspace-write session of its runs unsandboxed.
+    expect(limitsOf('claude', { permissionMode: 'bypassPermissions', sandboxMode: 'workspace-write' })).toEqual({
+      engine: 'claude',
+      permissionMode: 'bypassPermissions',
+      givenSandbox: 'workspace-write',
+    });
+    // Codex takes no tool lists: its session runs with those tools all the same.
+    expect(limitsOf('codex', { permissionMode: 'acceptEdits', disallowedTools: ['shell'] })).toEqual({
+      engine: 'codex',
       permissionMode: 'acceptEdits',
       sandboxMode: 'workspace-write',
     });
-    expect(childLimits(acceptEdits, 'grok')).toMatchObject({ sandboxMode: 'workspace-write' });
-    expect(childLimits(acceptEdits, 'cursor')).toMatchObject({ sandboxMode: 'workspace-write' });
-    // A stricter mode of the session's own engine stays as it is there.
-    expect(childLimits(limitsOf('claude', { permissionMode: 'default' }), 'claude')).toEqual({
+    expect(limitsOf('agy', { sandboxMode: 'read-only' })).toMatchObject({ sandboxMode: 'read-only' });
+  });
+
+  it('hold an agent on another engine as far, never further: bypass only for a session that bypasses', () => {
+    const acceptEdits = limitsOf('claude', { permissionMode: 'acceptEdits' });
+    const held = { permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' };
+    expect(childLimits(acceptEdits, 'agy')).toEqual(held);
+    expect(childLimits(acceptEdits, 'codex')).toEqual(held);
+    expect(childLimits(acceptEdits, 'grok')).toEqual(held);
+    expect(childLimits(acceptEdits, 'cursor')).toEqual(held);
+    // An A2A agent works on a machine of its own: no sandbox of this one is added for it.
+    expect(childLimits(acceptEdits, 'a2a')).toEqual({ permissionMode: 'acceptEdits' });
+    // A stricter mode of the session's stays as it is.
+    expect(childLimits(limitsOf('claude', { permissionMode: 'default' }), 'claude')).toMatchObject({
       permissionMode: 'default',
     });
     // A Codex session in its sandbox does not bypass on Claude Code.
-    expect(childLimits(limitsOf('codex', { permissionMode: 'bypassPermissions' }), 'claude')).toEqual({
-      permissionMode: 'acceptEdits',
-    });
+    expect(childLimits(limitsOf('codex', { permissionMode: 'bypassPermissions' }), 'claude')).toEqual(held);
     const bypass = limitsOf('claude', { permissionMode: 'bypassPermissions' });
     expect(childLimits(bypass, 'agy')).toEqual({ permissionMode: 'bypassPermissions' });
-    // Tool limits go to an engine that reads them; one that cannot does not bypass.
+    // A session that bypasses passes on the sandbox it was given.
+    const codexFull = limitsOf('codex', { sandboxMode: 'danger-full-access' });
+    expect(childLimits(codexFull, 'codex')).toEqual({
+      permissionMode: 'bypassPermissions',
+      sandboxMode: 'danger-full-access',
+    });
+    // Tool limits go to an engine that takes them; one that cannot is refused, not handed the tools.
     const noBash = limitsOf('claude', { permissionMode: 'bypassPermissions', disallowedTools: ['Bash'] });
     expect(childLimits(noBash, 'grok')).toEqual({ permissionMode: 'bypassPermissions', disallowedTools: ['Bash'] });
-    expect(childLimits(noBash, 'agy')).toEqual({ permissionMode: 'acceptEdits' });
     expect(childLimits(noBash, 'claude')).toEqual({ permissionMode: 'bypassPermissions', disallowedTools: ['Bash'] });
+    expect(() => childLimits(noBash, 'agy')).toThrow(/denies tools \(Bash\), and an agent on engine 'agy' cannot/);
   });
 
   it("reach clawo's templates and a goal's agent, so no agent of the run goes further", async () => {
@@ -661,14 +681,13 @@ describe("the session's limits", () => {
       seen = input;
       return real(input);
     };
-    const limits = limitsOf('codex', { permissionMode: 'acceptEdits', disallowedTools: ['shell'] });
-    view('cx', 'codex', { limits });
+    view('cx', 'codex', { limits: limitsOf('codex', { permissionMode: 'acceptEdits' }) });
     await runMode(host, 'cx', 'task', {}, { verb: 'best-of-n', route: 'clawo' });
-    expect(seen).toMatchObject({
-      permissionMode: 'acceptEdits',
-      sandboxMode: 'workspace-write',
-      disallowedTools: ['shell'],
-    });
+    expect(seen).toMatchObject({ permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' });
+    const noBash = limitsOf('claude', { permissionMode: 'acceptEdits', disallowedTools: ['Bash'] });
+    view('cl', 'claude', { limits: noBash });
+    await runMode(host, 'cl', 'task', {}, { verb: 'best-of-n', route: 'clawo' });
+    expect(seen).toMatchObject({ permissionMode: 'acceptEdits', disallowedTools: ['Bash'] });
     (MODE_TEMPLATES as Record<string, unknown>)['best-of-n'] = real;
 
     view('c', 'claude', { limits: limitsOf('claude', { permissionMode: 'acceptEdits', disallowedTools: ['Bash'] }) });

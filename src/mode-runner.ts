@@ -28,6 +28,15 @@ import { defaultEngine } from './clawo-config.js';
 import { delegateTarget, engineAllowed } from './delegation.js';
 import type { FallbackTarget } from './failover.js';
 import { exec } from './kernel/exec.js';
+import {
+  heldPermissions,
+  limitsBypass,
+  sandboxedHere,
+  TOOL_LIST_ENGINES,
+  toolLimitsProblem,
+  WORKSPACE_SANDBOX_ENGINES,
+  type PermissionLimits,
+} from './kernel/limits.js';
 import { goalWorkflow } from './kernel/templates/index.js';
 import { MODE_TEMPLATES, modeTemplateDefaults, type ModeTemplateInput } from './kernel/templates/modes.js';
 import { GOAL_ENGINES, type NodeSpec, type RunRecord, type SwarmNode, type WorkflowSpec } from './kernel/types.js';
@@ -70,82 +79,65 @@ const ACP_PRESET_QUOTA: Readonly<Record<string, string>> = { grok: 'grok', 'agy-
 /**
  * How far a session's agent may go, as the agents it starts are held to it: its permission mode
  * and the sandbox its turns run in (its engine's default included), and the tools it allows or
- * removes, on `engine`, the session's own.
+ * removes where its engine holds it to them, on `engine`, the session's own. The kernel's
+ * `PermissionLimits`, which a run started for the session carries.
  */
-export interface SessionLimits {
+export interface SessionLimits extends PermissionLimits {
   engine: EngineType;
-  /** `bypassPermissions` for a session that skips permission checks however it was told to. */
-  permissionMode?: PermissionMode;
-  sandboxMode?: SessionConfig['sandboxMode'];
-  /** The sandbox the session was given, apart from its engine's default: what a remote agent takes. */
+  /** The sandbox the session was given, apart from its engine's default. */
   givenSandbox?: SessionConfig['sandboxMode'];
-  allowedTools?: string[];
-  disallowedTools?: string[];
 }
 
 /** Engines whose turns run in a sandbox of their own by default. */
 const SANDBOXED_BY_DEFAULT: ReadonlySet<string> = new Set(['codex', 'codex-app']);
-/** Engines that hold an agent's commands in an OS sandbox when given `workspace-write`. */
-const WORKSPACE_SANDBOX_ENGINES: ReadonlySet<string> = new Set(['codex', 'codex-app', 'grok', 'cursor']);
-/** Engines that read `allowedTools` / `disallowedTools` as Claude Code's permission rules. */
-const TOOL_RULE_ENGINES: ReadonlySet<string> = new Set(['claude', 'grok']);
 
-/** The limits of a session on `engine` so configured. */
+/**
+ * The limits of a session on `engine` so configured: what holds the session itself. Its sandbox
+ * counts where its engine has one (`WORKSPACE_SANDBOX_ENGINES`; read-only on every engine), its
+ * tool lists where its engine takes them (`TOOL_LIST_ENGINES`): elsewhere the session runs
+ * without them all the same, and an agent it starts goes no further for doing so too.
+ */
 export function sessionLimits(config: Partial<SessionConfig>, engine: EngineType): SessionLimits {
   const given = config.sandboxMode;
-  const sandboxMode = given ?? (SANDBOXED_BY_DEFAULT.has(engine) ? 'workspace-write' : undefined);
+  const own = given ?? (SANDBOXED_BY_DEFAULT.has(engine) ? 'workspace-write' : undefined);
+  const sandboxMode = own === 'read-only' || (own && WORKSPACE_SANDBOX_ENGINES.has(engine)) ? own : undefined;
   // Codex runs every command its sandbox allows: with none, it bypasses whatever the permission mode says.
   const bypasses =
     sandboxMode !== 'read-only' &&
     (config.dangerouslySkipPermissions === true ||
       (SANDBOXED_BY_DEFAULT.has(engine) && given === 'danger-full-access'));
   const permissionMode = bypasses ? 'bypassPermissions' : config.permissionMode;
+  const tools = TOOL_LIST_ENGINES.has(engine);
   return {
     engine,
     ...(permissionMode ? { permissionMode } : {}),
     ...(sandboxMode ? { sandboxMode } : {}),
     ...(given ? { givenSandbox: given } : {}),
-    ...(config.allowedTools?.length ? { allowedTools: [...config.allowedTools] } : {}),
-    ...(config.disallowedTools?.length ? { disallowedTools: [...config.disallowedTools] } : {}),
+    ...(tools && config.allowedTools?.length ? { allowedTools: [...config.allowedTools] } : {}),
+    ...(tools && config.disallowedTools?.length ? { disallowedTools: [...config.disallowedTools] } : {}),
   };
-}
-
-/** Whether a session with these limits runs anything unsandboxed with no permission asked. */
-export function limitsBypass(limits: SessionLimits): boolean {
-  return (
-    limits.permissionMode === 'bypassPermissions' &&
-    (limits.sandboxMode === undefined || limits.sandboxMode === 'danger-full-access')
-  );
 }
 
 /**
  * What a writing agent the session starts on `target` is held to (a mode's child, a delegate, a
- * goal's or a swarm's agent). On the session's own engine, the session's limits as they are; on
- * another, the same reach in that engine's words: a session that bypasses gives `bypassPermissions`;
- * any other gives `acceptEdits`, with its commands in a `workspace-write` sandbox on an engine that
- * has one (Codex, grok, Cursor), so no agent goes past the session. Tool limits go to an engine
- * that reads them (Claude Code, grok); on one that cannot, they keep the agent short of
- * bypassing. An engine with no such sandbox (an A2A agent among them, which works on its own
- * machine) takes the sandbox the session was given, if any.
+ * goal's or a swarm's agent): the kernel's `heldPermissions`, the one rule every agent of a run
+ * is held to as well. No agent bypasses permissions unless the session does; any other gets the
+ * session's own permission mode (accepting edits at most where the session is sandboxed) with
+ * its commands in a `workspace-write` sandbox on an engine that has one; the session's tool
+ * lists go to an engine that takes them. A session that bypasses passes on the sandbox it was
+ * given. Throws when the session denies tools and `target` cannot be held to that.
  */
 export function childLimits(limits: SessionLimits, target: EngineType): ChildLimits {
-  const same = target === limits.engine;
-  const tools: ChildLimits =
-    same || TOOL_RULE_ENGINES.has(target)
-      ? {
-          ...(limits.allowedTools ? { allowedTools: [...limits.allowedTools] } : {}),
-          ...(limits.disallowedTools ? { disallowedTools: [...limits.disallowedTools] } : {}),
-        }
-      : {};
-  const given: ChildLimits = limits.givenSandbox ? { sandboxMode: limits.givenSandbox } : {};
-  if (same) return { ...(limits.permissionMode ? { permissionMode: limits.permissionMode } : {}), ...given, ...tools };
-  if (limitsBypass(limits) && (TOOL_RULE_ENGINES.has(target) || !limits.disallowedTools?.length)) {
-    return { permissionMode: 'bypassPermissions', ...given, ...tools };
-  }
+  const problem = toolLimitsProblem(target, limits);
+  if (problem) throw new Error(problem);
+  const held = heldPermissions({}, target, limits);
+  const sandboxMode =
+    held.sandboxMode ?? (limitsBypass(limits) && sandboxedHere(target) ? limits.givenSandbox : undefined);
   return {
-    permissionMode: 'acceptEdits',
-    ...(WORKSPACE_SANDBOX_ENGINES.has(target) ? { sandboxMode: 'workspace-write' } : given),
-    ...tools,
+    permissionMode: held.permissionMode as PermissionMode,
+    ...(sandboxMode ? { sandboxMode } : {}),
+    ...(held.allowedTools ? { allowedTools: held.allowedTools } : {}),
+    ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
   };
 }
 
@@ -468,6 +460,7 @@ export async function decideModeRoute(
     nativeModes: view.nativeModes,
     readOnly: view.readOnly,
     ...(view.allowedEngines ? { allowedEngines: view.allowedEngines } : {}),
+    ...(view.limits?.disallowedTools?.length ? { deniesTools: true } : {}),
     defaults: host.defaults(),
   };
   let decision = resolveModeRoute(opts, ctx);

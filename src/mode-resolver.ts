@@ -30,6 +30,7 @@
 
 import { delegateTarget, engineAllowed } from './delegation.js';
 import type { FallbackTarget } from './failover.js';
+import { TOOL_LIST_ENGINES } from './kernel/limits.js';
 import { MODE_TEMPLATES } from './kernel/templates/modes.js';
 import {
   modeLandsOnBranch,
@@ -89,6 +90,11 @@ export interface ModeRouteContext {
   defaults?: ModeDefaults;
   /** True for an engine whose quota is used up: `auto` does not call it. */
   quotaExhausted?: (engine: string) => boolean;
+  /**
+   * The session denies tools on an engine that holds it to that: `auto` calls no engine that
+   * cannot be held to it (`TOOL_LIST_ENGINES`), where its agent would be refused.
+   */
+  deniesTools?: boolean;
   /** What the engines a mode can be sent to run natively; `SOURCE_NATIVE_MODES` when absent. */
   sources?: Readonly<Record<string, NativeModes>>;
 }
@@ -193,6 +199,7 @@ function autoRoute(opts: ModeOptions, ctx: ModeRouteContext): ModeRouteDecision 
       !!entry?.verified &&
       (!ctx.readOnly || entry.readOnlyOk) &&
       engineAllowed(target, ctx.allowedEngines) &&
+      (!ctx.deniesTools || TOOL_LIST_ENGINES.has(target.engine)) &&
       !ctx.quotaExhausted?.(source);
     if (entry && usable) {
       return {

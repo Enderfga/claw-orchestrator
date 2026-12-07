@@ -400,15 +400,16 @@ describe('a delegating session', () => {
     });
     expect(result.reply).toBe('two findings');
     expect(live('p-d1').sends).toEqual(['Review src/a.ts']);
-    // In the session's directory, with its sandbox; a permission mode only on its own engine.
+    // In the session's directory, with the sandbox it was given. Claude Code has no OS sandbox, so
+    // the session bypasses permissions unsandboxed, and a child may go as far: no further.
     expect(live('p-d1').config).toMatchObject({
       cwd: tmpDir,
       addDir: ['/extra'],
       sandboxMode: 'workspace-write',
+      permissionMode: 'bypassPermissions',
       delegatedBy: 'p',
       noSessionPersistence: true,
     });
-    expect(live('p-d1').config.permissionMode).not.toBe('bypassPermissions');
     expect(mgr.getStatus('p-d1').delegatedBy).toBe('p');
     expect(mgr.getStatus('p').delegates).toEqual([
       { agent: 'd1', session: 'p-d1', engine: 'codex', model: 'gpt-5.5', running: false, costUsd: 0.25 },
@@ -979,25 +980,42 @@ describe('modes held to the session that asks for them', () => {
       cwd: tmpDir,
       engine: 'claude',
       permissionMode: 'acceptEdits',
-      disallowedTools: ['Bash'],
       noSessionPersistence: true,
       delegation: true,
     });
     await mgr.sendMessage('m', 'make it fast', { mode: 'boost@agy' });
-    expect(live('m-boost-1').config.permissionMode).toBe('acceptEdits');
-    // On its own engine, its tool limits too (Claude Code's workflow, in a child with ultracode).
-    live('m').nativeModes = CLAUDE_NATIVE_MODES;
-    await mgr.sendMessage('m', 'migrate', { mode: 'workflow' });
-    expect(live('m-workflow-2').config).toMatchObject({
-      permissionMode: 'acceptEdits',
-      disallowedTools: ['Bash'],
-      ultracode: true,
-    });
+    expect(live('m-boost-1').config).toMatchObject({ permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' });
     // A delegate on another engine likewise.
     await call('m', 'delegate', { engine: 'agy', task: 'x' });
     expect(live('m-d1').config.permissionMode).toBe('acceptEdits');
     await call('m', 'delegate', { engine: 'codex', task: 'y' });
     expect(live('m-d2').config).toMatchObject({ permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' });
+
+    // Tools the session denies: on its own engine they go with the child (Claude Code's workflow, in a
+    // child with ultracode); an engine that cannot be held to them is refused, not handed the tools.
+    await mgr.startSession({
+      name: 't',
+      cwd: tmpDir,
+      engine: 'claude',
+      permissionMode: 'acceptEdits',
+      disallowedTools: ['Bash'],
+      noSessionPersistence: true,
+      delegation: true,
+    });
+    live('t').nativeModes = CLAUDE_NATIVE_MODES;
+    await mgr.sendMessage('t', 'migrate', { mode: 'workflow' });
+    expect(live('t-workflow-1').config).toMatchObject({
+      permissionMode: 'acceptEdits',
+      disallowedTools: ['Bash'],
+      ultracode: true,
+    });
+    await expect(mgr.sendMessage('t', 'make it fast', { mode: 'boost@agy' })).rejects.toThrow(
+      /denies tools \(Bash\), and an agent on engine 'agy' cannot be held to that/,
+    );
+    expect(await call('t', 'delegate', { engine: 'codex', task: 'y' })).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/engine 'codex' cannot be held to that/),
+    });
   });
 
   it("gives a mode's child no task when the session is interrupted while the child starts, and stops it", async () => {

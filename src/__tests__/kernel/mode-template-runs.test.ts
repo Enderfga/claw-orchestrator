@@ -278,6 +278,53 @@ describe('teamwork: the integrator and its branches', () => {
   });
 });
 
+describe('teamwork with a contract', () => {
+  it("commits the verifier's repairs, so the fix round's items start from them", async () => {
+    initRepo(tmp);
+    const spec = teamworkWorkflow(
+      input({ contract: { checks: [{ type: 'file', path: 'fixed.txt' }], fixOnFailureRounds: 1 } as never }),
+    );
+    expect(spec.nodes.find((n) => n.id === 'test')).toMatchObject({ kind: 'verifier', commitFixes: true });
+    const m = fakeManager((t, visit) => {
+      const cwd = String(t.config.cwd);
+      // The verifier's fixer: it makes the check pass.
+      if (/-test-v\d+a\d+-fix-\d+$/.test(t.session)) {
+        fs.writeFileSync(path.join(cwd, 'fixed.txt'), 'repaired\n');
+        return { output: 'fixed' };
+      }
+      switch (t.role) {
+        case 'plan':
+          return json({ summary: '1 part', items: [{ title: 'part 1', description: 'do part 1' }] });
+        case 'implement':
+        case 'fix':
+          if (t.role === 'fix') expect(fs.existsSync(path.join(cwd, 'fixed.txt')), "the fixer's repair").toBe(true);
+          fs.writeFileSync(path.join(cwd, `${t.role}.txt`), `${t.role}\n`);
+          return { output: `${t.role} done` };
+        case 'integrate':
+          for (const b of branchesIn(t.prompt)) {
+            try {
+              git(cwd, 'merge-base', '--is-ancestor', b, 'HEAD');
+            } catch {
+              git(cwd, 'merge', '--no-ff', '--no-edit', '-q', b);
+            }
+          }
+          return { output: 'merged' };
+        case 'audit':
+          return visit === 1
+            ? json({ verdict: 'continue', findings: [{ title: 'docs', detail: 'document it' }], summary: 'gap' })
+            : json({ verdict: 'victory', findings: [], summary: 'done' });
+        default:
+          return { output: 'FINAL' };
+      }
+    });
+    const done = await run(spec, m);
+    expect(done.error).toBeUndefined();
+    expect(done.state).toBe('completed');
+    expect(m.of('fix')).toHaveLength(1);
+    expect(git(tmp, 'ls-files')).toContain('fixed.txt');
+  });
+});
+
 describe('commitTreeChanges', () => {
   it('commits what changed since the snapshot and leaves what was uncommitted before, as it was', async () => {
     initRepo(tmp);

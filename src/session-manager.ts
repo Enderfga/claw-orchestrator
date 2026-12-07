@@ -179,6 +179,7 @@ import {
   ULTRAREVIEW_FORUM_NORMS,
 } from './kernel/templates/index.js';
 import type { KernelEvent, RunRecord, RunState, WorkflowSpec } from './kernel/types.js';
+import type { PermissionLimits } from './kernel/limits.js';
 import { normalizeAgentSpec, type AgentSpecParent } from './kernel/agent-spec.js';
 import { councilInjectPost, councilNodeId, councilReviewsOf } from './kernel/nodes/council.js';
 import { isTerminalRunState } from './kernel/types.js';
@@ -5891,10 +5892,24 @@ export class SessionManager {
    */
   async workflowStart(
     spec: WorkflowSpec,
-    opts: { runId?: string; cwd?: string; contract?: unknown; parentSession?: string; fromSession?: string } = {},
+    opts: {
+      runId?: string;
+      cwd?: string;
+      contract?: unknown;
+      parentSession?: string;
+      fromSession?: string;
+      permissionLimits?: PermissionLimits;
+    } = {},
   ): Promise<RunRecord> {
     refuseInternalNodes(spec);
-    const { fromSession, ...start } = opts;
+    const { fromSession, ...given } = opts;
+    // A run for a session goes no further than the session may: every agent of it is held to the
+    // session's permission mode, sandbox and tool lists (`RunRecord.permissionLimits`).
+    const owner = this.sessions.get(fromSession ?? given.parentSession ?? '');
+    const start =
+      owner && given.permissionLimits === undefined
+        ? { ...given, permissionLimits: sessionLimits(owner.config, this._engineOf(owner)) }
+        : given;
     if (fromSession === undefined && spec?.authoredBy !== 'agent') {
       const record = await this.kernel.start(spec, start);
       // Started for a session (a mode, a delegated job): the run is in that session's tree.

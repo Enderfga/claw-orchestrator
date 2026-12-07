@@ -18,7 +18,8 @@
  *    word, so the session's mode caps an agent's, and where the session is
  *    sandboxed an agent is held to accepting edits, which is as far as an engine
  *    without an OS sandbox (Claude Code, Antigravity) goes; every agent runs in
- *    `workspace-write`, the OS sandbox of Codex, Grok and Cursor;
+ *    `workspace-write`, the OS sandbox of Codex, Grok and Cursor (an A2A agent,
+ *    which works on a machine of its own, gets none);
  *  - a session that bypasses permissions unsandboxed, or names no limits: the
  *    agents run as they say, `bypassPermissions` when they say nothing;
  *  - the session's tool lists go to every agent on an engine that takes them
@@ -51,6 +52,22 @@ export interface AgentPermissions {
 
 /** The engines whose sessions take tool lists (`allowedTools`, `disallowedTools`). */
 export const TOOL_LIST_ENGINES: ReadonlySet<string> = new Set(['claude', 'grok']);
+
+/** The engines that hold a session's commands in an OS sandbox when it is given `workspace-write`. */
+export const WORKSPACE_SANDBOX_ENGINES: ReadonlySet<string> = new Set(['codex', 'codex-app', 'grok', 'cursor']);
+
+/**
+ * Engines whose agent works on a machine of its own (an A2A agent): nothing it runs
+ * touches this one, so no sandbox is added for it where the session's limits only
+ * keep writers to their workspace. Read-only still goes to it, and it is refused
+ * when the agent cannot be held to that.
+ */
+const REMOTE_ENGINES: ReadonlySet<string> = new Set(['a2a']);
+
+/** Whether a sandbox on `engine` is one of this machine (every engine but a remote agent). */
+export function sandboxedHere(engine: string | undefined): boolean {
+  return !REMOTE_ENGINES.has(engine ?? '');
+}
 
 const PERMISSION_RANK: Readonly<Record<string, number>> = {
   plan: 0,
@@ -120,7 +137,7 @@ export function heldPermissions(
   } else if (!ownReadOnly && !limitsBypass(limits)) {
     const cap = writerCap(limits);
     if (permissionRank(out.permissionMode) > permissionRank(cap)) out.permissionMode = cap;
-    out.sandboxMode = 'workspace-write';
+    if (sandboxedHere(engine)) out.sandboxMode = 'workspace-write';
   }
   // Allowed tools only widen what runs without asking. Where the session bypasses nothing asks anyway;
   // otherwise an agent's own are held to the session's, and one that only reads gets none of the session's.

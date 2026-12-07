@@ -700,7 +700,8 @@ export function teamworkWorkflow(input: ModeTemplateInput): WorkflowSpec {
   );
 
   if (p.contract) {
-    nodes.push(verifierNode(p, 'test', integrator));
+    // Its repairs committed, so a fix round's items, which start from HEAD, have them.
+    nodes.push({ ...verifierNode(p, 'test', integrator), ...(ro ? {} : { commitFixes: true }) });
   } else {
     nodes.push(
       agentNode(

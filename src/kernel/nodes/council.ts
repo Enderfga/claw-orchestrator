@@ -40,6 +40,7 @@ import {
 } from '../forum.js';
 import { councilSeatsAreForumNames } from '../forum/roster.js';
 import { councilNodeId, type CouncilForumLedger, type CouncilNodeData } from '../projections.js';
+import { limitsReadOnly } from '../limits.js';
 
 export async function executeCouncilNode(node: NodeSpec, ctx: NodeContext): Promise<NodeResult> {
   const spec = node as CouncilNode;
@@ -299,7 +300,12 @@ export function councilForumHooks(
   const exposed = forum.exposed && named;
   const readOnly = (agent: string): boolean => {
     const seat = opts.seats.find((s) => s.name === agent);
-    return seat?.sandboxMode === 'read-only' || (seat?.permissionMode ?? opts.defaultPermissionMode) === 'plan';
+    // A seat of a run for a session that only reads only reads too (`heldPermissions`).
+    return (
+      limitsReadOnly(ctx.record.permissionLimits) ||
+      seat?.sandboxMode === 'read-only' ||
+      (seat?.permissionMode ?? opts.defaultPermissionMode) === 'plan'
+    );
   };
   const warn = (msg: string) => ctx.logger.warn?.(`[council ${ctx.runId}] ${msg}`);
 

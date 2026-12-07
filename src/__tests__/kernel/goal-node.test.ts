@@ -1075,6 +1075,30 @@ describe('goal node on claude', () => {
     expect((done!.nodes.goal.data as GoalNodeData).threadId).toBe(start.customSessionId);
   });
 
+  it("holds the goal's session to the run's permissionLimits, and refuses tools its engine cannot hold", async () => {
+    const m = fakeManager(() => {
+      const s = new FakeGoalSession('thread-L');
+      s.onSet = (_p, self) => self.move('complete');
+      return s;
+    });
+    const kernel = kernelWith(m);
+    const held = await kernel.start(oneGoal(), { permissionLimits: { permissionMode: 'acceptEdits' } });
+    expect((await kernel.wait(held.runId))!.nodes.goal.state).toBe('succeeded');
+    expect(m.starts[0]).toMatchObject({ permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' });
+
+    // A session that only reads: so does its goal.
+    const reads = await kernel.start(oneGoal(), { permissionLimits: { sandboxMode: 'read-only' } });
+    expect((await kernel.wait(reads.runId))!.nodes.goal.state).toBe('succeeded');
+    expect(m.starts[1]).toMatchObject({ permissionMode: 'plan', sandboxMode: 'read-only' });
+
+    // Codex takes no tool lists: a goal for a session that denies tools does not start there.
+    const tools = await kernel.start(oneGoal(), { permissionLimits: { disallowedTools: ['WebFetch'] } });
+    const refused = (await kernel.wait(tools.runId))!;
+    expect(refused.nodes.goal.state).toBe('failed');
+    expect(refused.nodes.goal.error).toMatch(/denies tools \(WebFetch\).*engine 'codex-app'/);
+    expect(m.starts).toHaveLength(2);
+  });
+
   it('resumes the same claude session after the process exits, handing over what it spent', async () => {
     const m = claudeManager((s, n) => {
       if (n === 1) {

@@ -301,6 +301,12 @@ export interface VerifierNode extends NodeBase {
     disallowedTools?: string[];
   };
   /**
+   * Commit what each fix round changed on the branch the directory is on, as an
+   * agent node's `commitTurn` does, so a later node's worktrees, which start
+   * from HEAD, have the repair.
+   */
+  commitFixes?: boolean;
+  /**
    * A fan-out node whose agents worked in worktrees of their own
    * (`workspace: 'worktree'`): the verifier picks one of their branches and
    * lands it in its directory before it checks the tree. The contract decides
