@@ -1511,7 +1511,8 @@ const plugin = {
 
     registerTool({
       name: 'fanout_abort',
-      description: 'Abort a running fan-out by id (already-started agents finish; synthesis is skipped).',
+      description:
+        'Abort a running fan-out by id: agents not yet started are not started, those mid-turn are stopped, and the synthesis is skipped.',
       parameters: {
         type: 'object',
         properties: { id: { type: 'string', description: 'Fan-out id from fanout_start.' } },
