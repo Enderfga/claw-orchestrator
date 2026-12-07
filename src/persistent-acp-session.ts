@@ -1151,10 +1151,15 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     if (run) this._runReported(run);
   }
 
-  /** Background runs the session's prompts started that have not reported back, while they count. */
+  /**
+   * Background runs the session's prompts started that have not reported back, while they count.
+   * A run out of time is expired here too, not only by the timer: the count and BACKGROUND_DONE then
+   * agree even when the timer fires late on a busy event loop.
+   */
   pendingBackground(): number {
     const now = Date.now();
-    return this.runs.filter((r) => r.until > now).length;
+    if (this.runs.some((r) => r.until <= now)) this._expireRuns();
+    return this.runs.length;
   }
 
   /** A prompt started a run, which the agent may have named already (`id`); one that has reported is over. */
