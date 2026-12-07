@@ -1,7 +1,8 @@
 /**
  * The pure half of the weekly sweep's surface checks: parsing what an engine
  * declares (options, slash commands, RPC methods) and matching it against the
- * decisions recorded in scripts/sweep-reviewed.json. No process spawning and no
+ * decisions recorded in scripts/sweep-reviewed.json, and the native modes the
+ * wrappers declare against what the engine lists. No process spawning and no
  * file access here, so every rule can be tested on captured text.
  */
 
@@ -301,6 +302,92 @@ export function reviewListing(
     contradicted: contradictedDecisions(all, referenced),
     malformed: [...new Set(malformed)].sort(),
   };
+}
+
+// ─── Native modes ───────────────────────────────────────────────────────────
+
+/** A native-mode entry as a wrapper declares it (`NativeModeEntry`, src/modes.ts): what the sweep reads of it. */
+export interface DeclaredMode {
+  command?: string;
+  setting?: string;
+  rpc?: string;
+  verified: boolean;
+}
+
+/** One wrapper's `nativeModes`, under the name the report gives it. */
+export interface DeclaredModes {
+  wrapper: string;
+  modes: Readonly<Partial<Record<string, DeclaredMode>>> | undefined;
+}
+
+/** The app-server method an entry's `rpc` runs as, where the listing names RPC methods (codex). */
+export const MODE_RPC_METHODS: Readonly<Record<string, string>> = { review: 'review/start' };
+
+export interface NativeModeReview {
+  /** Verified entries whose command (or RPC method) the listing shows. */
+  present: string[];
+  /** Verified entries whose command the listing does not show: `auto` would route a mode to a command that is gone. */
+  missing: string[];
+  /** Verified entries run as a call the sweep cannot name in the listing (an RPC with no known method). */
+  unchecked: string[];
+  /** Verified entries no listing can show: a session setting (Claude's `ultracode`). */
+  settings: string[];
+  /** Entries not measured live, which only an explicit `route: 'native'` takes; each says whether it is listed. */
+  unverified: string[];
+}
+
+/**
+ * Each wrapper's native modes against the engine's command listing. An entry
+ * is checked by the name it runs as: its `rpc` method where the listing names
+ * RPC methods (`rpcMethods`, codex's app-server), else its command. With more
+ * than one wrapper (codex and codex-app) each entry is named with its wrapper.
+ */
+export function reviewNativeModes(
+  wrappers: readonly DeclaredModes[],
+  listed: Iterable<string>,
+  opts: { rpcMethods: boolean },
+): NativeModeReview {
+  const bare = (n: string) => n.trim().replace(/^\//, '');
+  const names = new Set([...listed].map(bare));
+  const out: NativeModeReview = { present: [], missing: [], unchecked: [], settings: [], unverified: [] };
+  for (const { wrapper, modes } of wrappers) {
+    const who = wrappers.length > 1 ? `${wrapper} ` : '';
+    for (const [verb, entry] of Object.entries(modes ?? {})) {
+      if (!entry) continue;
+      const method = opts.rpcMethods && entry.rpc !== undefined ? MODE_RPC_METHODS[entry.rpc] : undefined;
+      const runsAs = method ?? (entry.command ? bare(entry.command) : undefined);
+      const shown = method ?? (runsAs ? `/${runsAs}` : undefined);
+      if (!entry.verified) {
+        const what = shown
+          ? `${shown}, ${names.has(runsAs!) ? 'listed' : 'not listed'}`
+          : entry.setting
+            ? `setting ${entry.setting}`
+            : 'nothing to list';
+        out.unverified.push(`${who}${verb} (${what})`);
+      } else if (opts.rpcMethods && entry.rpc !== undefined && !method) {
+        out.unchecked.push(`${who}${verb} (rpc ${entry.rpc}: no app-server method known for it)`);
+      } else if (runsAs) {
+        (names.has(runsAs) ? out.present : out.missing).push(`${who}${verb} (${shown})`);
+      } else if (entry.setting) {
+        out.settings.push(`${who}${verb} (setting ${entry.setting})`);
+      } else {
+        out.unchecked.push(`${who}${verb} (${entry.rpc !== undefined ? `rpc ${entry.rpc}` : 'no command'})`);
+      }
+    }
+  }
+  return out;
+}
+
+/** The regressions a native-mode review is: a verified mode whose command is gone, or one the sweep cannot check. */
+export function nativeModeRegressions(engine: string, review: NativeModeReview): string[] {
+  const out: string[] = [];
+  if (review.missing.length)
+    out.push(
+      `${engine}: verified native mode(s) whose command the listing no longer shows: ${review.missing.join(', ')}`,
+    );
+  if (review.unchecked.length)
+    out.push(`${engine}: verified native mode(s) NOT checked against the listing: ${review.unchecked.join(', ')}`);
+  return out;
 }
 
 // ─── Global config writes ───────────────────────────────────────────────────

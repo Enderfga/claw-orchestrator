@@ -35,9 +35,14 @@
  * included, and reviewed with the --help flags. Each engine's own slash
  * commands (codex: its app-server's RPC methods) are listed without a model
  * turn and reviewed the same way, against `slashCommands` in
- * sweep-reviewed.json. And on a live run, one turn per configured engine runs
- * with session-level options on a scratch copy of the engine's config dir, to
- * catch an option that writes the user's own config.
+ * sweep-reviewed.json. The native modes each wrapper declares (`nativeModes`,
+ * src/modes.ts) are read from the wrapper constructed and never started, and
+ * each verified entry's command is looked up in that listing: `auto` routes a
+ * mode to a verified entry, so a command the engine dropped is a regression,
+ * and an entry not measured live is listed for review. And on a live run, one
+ * turn per configured engine runs with session-level options on a scratch copy
+ * of the engine's config dir, to catch an option that writes the user's own
+ * config.
  *
  * It also diffs `src/models.ts` against both vendors' published price tables.
  * That half was added after a sweep passed clean while all three GPT-5.6 tiers
@@ -55,14 +60,18 @@
 
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import type { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { ISession } from '../src/types.js';
 import {
   type AcpCommand,
+  type DeclaredModes,
   type ListedCommand,
   type ListingReview,
+  type NativeModeReview,
   agyCommands,
   claudeBuiltinCommands,
   codexRpcMethods,
@@ -71,10 +80,12 @@ import {
   cursorEngineCommands,
   declaredOptions,
   grokEngineCommands,
+  nativeModeRegressions,
   opencodeListingEnv,
   programRegion,
   quotedIn,
   reviewListing,
+  reviewNativeModes,
   scanCovers,
   unreviewedNames,
 } from './sweep-surface.js';
@@ -104,7 +115,19 @@ interface Engine {
   /** Read-only upstream lookup, or null when the vendor offers none. */
   upstream: (() => Promise<string | null>) | null;
   /** The wrapper class, under dist/src, that the live turn goes through. */
-  session: { file: string; cls: string };
+  session: WrapperRef;
+  /**
+   * More wrappers on this CLI whose native modes (`nativeModes`) are checked
+   * against this row's command listing, each constructed as the row's own is:
+   * the codex-app engine on codex's app-server, the grok ACP preset on grok's.
+   */
+  modeSessions?: Array<WrapperRef & { label: string; config?: Record<string, unknown> }>;
+  /**
+   * Commands the native-mode check reads besides the slash-command listing,
+   * where that listing leaves the mode commands out: agy's system commands
+   * (`/boost`, `/teamwork`) are in neither `/help` nor `/skills`.
+   */
+  modeCommands?: (e: Engine) => Promise<CommandListing>;
   /** Cheapest possible working directory for the live turn. */
   liveCwd: 'repo' | 'empty';
   /** Wall-clock budget for the live turn. Default 240s. */
@@ -145,6 +168,12 @@ interface Engine {
    * to a scratch copy through `env`, the copy compared afterwards.
    */
   configWrite?: ConfigWriteCheck;
+}
+
+/** A wrapper class under dist/src. */
+interface WrapperRef {
+  file: string;
+  cls: string;
 }
 
 /** The engine's own commands, and how a source file names one (`'/compact'` or `'thread/start'`). */
@@ -196,6 +225,10 @@ const ENGINES: Engine[] = [
     // command surface is the app-server's RPC methods.
     slashCommands: codexAppServerMethods,
     commandSources: ['src/persistent-codex-app-session.ts'],
+    // The codex-app engine's modes run on the same app-server.
+    modeSessions: [
+      { label: 'codex-app', file: 'persistent-codex-app-session.js', cls: 'PersistentCodexAppServerSession' },
+    ],
   },
   {
     id: 'agy',
@@ -207,6 +240,13 @@ const ENGINES: Engine[] = [
     liveCwd: 'repo',
     modules: 'agy',
     slashCommands: agySlashCommands,
+    // agy's ACP server advertises its system commands for a new session, no prompt sent.
+    modeCommands: (e) =>
+      acpSlashCommands(e, {
+        args: ['acp'],
+        filter: (commands) => commands.map((c) => c.name),
+        envFor: () => process.env,
+      }),
   },
   {
     id: 'grok',
@@ -237,6 +277,15 @@ const ENGINES: Engine[] = [
           what: "listed grok's bundled skills",
         },
       }),
+    // The grok ACP preset's modes (`acp:grok`) run on the same `grok agent stdio`.
+    modeSessions: [
+      {
+        label: 'acp:grok',
+        file: 'persistent-acp-session.js',
+        cls: 'PersistentAcpSession',
+        config: { engine: 'acp', acpAgent: 'grok' },
+      },
+    ],
   },
   // Cursor Agent — `cursor-agent`, never the bare `agent`, which xAI's installer
   // also claims. No check-only update command: the official installer names the
@@ -1041,6 +1090,21 @@ async function codexAppServerMethods(e: Engine): Promise<CommandListing> {
   }
 }
 
+/**
+ * A wrapper as a session constructs it: the built class under dist/, with the
+ * row's binary where the row passes one. Starting it is the caller's business.
+ */
+async function newWrapper(
+  e: Engine,
+  ref: WrapperRef,
+  config: Record<string, unknown>,
+): Promise<ISession & EventEmitter> {
+  const mod = (await import(path.join(ROOT, 'dist', 'src', ref.file))) as Record<string, unknown>;
+  const Cls = mod[ref.cls] as (new (config: unknown, bin?: string) => ISession & EventEmitter) | undefined;
+  if (typeof Cls !== 'function') throw new Error(`dist/src/${ref.file} exports no ${ref.cls} — run npm run build`);
+  return e.passBin ? new Cls(config, e.bin) : new Cls(config);
+}
+
 /** One turn through the real wrapper class under dist/, as a session would run it. */
 async function liveTurn(
   e: Engine,
@@ -1053,10 +1117,8 @@ async function liveTurn(
   let ok = false;
   let note: string | undefined;
   try {
-    const mod = await import(path.join(ROOT, 'dist', 'src', e.session.file));
-    const Cls = mod[e.session.cls];
     const config = { name: `sweep-${e.id}`, cwd, permissionMode: 'bypassPermissions', ...extra };
-    const session = e.passBin ? new Cls(config, e.bin) : new Cls(config);
+    const session = await newWrapper(e, e.session, config);
     const result: Promise<unknown> = new Promise((resolve) => session.once('result', resolve));
     session.on('log', (m: unknown) => {
       const line = String(m);
@@ -1161,6 +1223,71 @@ async function configWriteCheck(e: Engine, c: ConfigWriteCheck): Promise<ConfigW
   return { session: c.session, changed, ...(note ? { note } : {}) };
 }
 
+/**
+ * The native modes the row's wrappers declare (`nativeModes`), each
+ * constructed as a session would be and never started, and told the
+ * installed CLI's `--version` (`applyEngineVersion`), which decides what
+ * OpenCode 2 and the Cursor CLI declare.
+ */
+async function declaredModes(e: Engine, version: string): Promise<DeclaredModes[]> {
+  const out: DeclaredModes[] = [];
+  for (const ref of [{ label: e.id, ...e.session }, ...(e.modeSessions ?? [])]) {
+    const config = 'config' in ref ? ref.config : undefined;
+    const session = await newWrapper(e, ref, {
+      name: `sweep-${e.id}-modes`,
+      cwd: os.tmpdir(),
+      permissionMode: 'bypassPermissions',
+      ...config,
+    });
+    session.applyEngineVersion?.(version);
+    out.push({ wrapper: ref.label, modes: session.nativeModes });
+  }
+  return out;
+}
+
+/**
+ * The native modes against the engine's command listing: a verified mode is
+ * what `auto` routes to, so its command must still be listed; an unverified
+ * one is reported. Undefined when the wrappers declare none. A listing that
+ * did not run checked nothing, and says so.
+ */
+async function nativeModesCheck(
+  e: Engine,
+  version: string,
+  listing: CommandListing | undefined,
+  listingError: string | undefined,
+): Promise<EngineReport['nativeModes']> {
+  const reason = (err: unknown) =>
+    String((err as Error)?.message ?? err)
+      .split('\n')[0]
+      .slice(0, 200);
+  let wrappers: DeclaredModes[];
+  try {
+    wrappers = await declaredModes(e, version);
+  } catch (err) {
+    return { error: `the wrapper could not be constructed: ${reason(err)}` };
+  }
+  if (!wrappers.some((w) => Object.keys(w.modes ?? {}).length)) return undefined;
+  if (listingError !== undefined) return { error: `the slash-command listing did not run (${listingError})` };
+  if (!listing && !e.modeCommands) return { error: 'the sweep lists no commands for this engine' };
+  const names = listing ? listing.commands.flatMap((c) => [c.name, ...(c.aliases ?? [])]) : [];
+  const sources = listing ? [listing.source] : [];
+  if (e.modeCommands) {
+    try {
+      const more = await e.modeCommands(e);
+      if (!more.commands.length) throw new Error('the listing came back empty');
+      names.push(...more.commands.map((c) => c.name));
+      sources.push(more.source);
+    } catch (err) {
+      return { error: `the mode-command listing did not run: ${reason(err)}` };
+    }
+  }
+  return {
+    source: sources.join(' + '),
+    ...reviewNativeModes(wrappers, names, { rpcMethods: listing?.literalPrefix === '' }),
+  };
+}
+
 // ─── Report ─────────────────────────────────────────────────────────────────
 
 interface EngineReport {
@@ -1186,6 +1313,8 @@ interface EngineReport {
   optionScan?: { source: string; declared: number } | { error: string };
   /** The engine's own slash commands (codex: app-server methods) against `slashCommands` in sweep-reviewed.json. */
   slashCommands?: SlashReport | { error: string };
+  /** The native modes the wrappers declare, against the commands the engine lists. */
+  nativeModes?: (NativeModeReview & { source: string }) | { error: string };
   /** Whether a session-level option wrote the user's engine config (measured on a scratch copy). */
   configWrite?: ConfigWriteReport | 'skipped';
   live: { ok: boolean; ms: number; note?: string } | 'skipped';
@@ -1233,6 +1362,7 @@ async function sweepEngine(e: Engine, pinned: string | null, live: boolean): Pro
   }
   const ver = await run(e.bin, ['--version']);
   const installed = installedVersion(ver.out + ver.err);
+  const versionLine = ver.out.trim() || ver.err.trim();
   const upstream = e.upstream ? await e.upstream() : 'n/a';
 
   if (e.liveOnly) {
@@ -1303,9 +1433,10 @@ async function sweepEngine(e: Engine, pinned: string | null, live: boolean): Pro
   const contradicted = contradictedDecisions(flagDecisions, wrapperFlags);
 
   let slashCommands: EngineReport['slashCommands'];
+  let listing: CommandListing | undefined;
   if (e.slashCommands) {
     try {
-      const listing = await e.slashCommands(e);
+      listing = await e.slashCommands(e);
       if (!listing.commands.length) throw new Error('the listing came back empty');
       const referenced = quotedIn(
         readSources([...sources, ...(e.commandSources ?? [])]),
@@ -1325,6 +1456,7 @@ async function sweepEngine(e: Engine, pinned: string | null, live: boolean): Pro
         ),
       };
     } catch (err) {
+      listing = undefined;
       slashCommands = {
         error: String((err as Error)?.message ?? err)
           .split('\n')[0]
@@ -1332,6 +1464,13 @@ async function sweepEngine(e: Engine, pinned: string | null, live: boolean): Pro
       };
     }
   }
+  // Costs nothing: the wrappers are constructed, never started, and the listing is the one above.
+  const nativeModes = await nativeModesCheck(
+    e,
+    versionLine,
+    listing,
+    slashCommands && 'error' in slashCommands ? slashCommands.error : undefined,
+  );
 
   const liveResult: EngineReport['live'] = live ? await liveInScratch(e) : 'skipped';
   const readOnly = live && e.readOnlyProbe ? await readOnlyProbe(e) : undefined;
@@ -1353,6 +1492,7 @@ async function sweepEngine(e: Engine, pinned: string | null, live: boolean): Pro
     ...(Object.keys(hiddenHelp).length ? { hiddenHelp } : {}),
     ...(optionScan ? { optionScan } : {}),
     ...(slashCommands ? { slashCommands } : {}),
+    ...(nativeModes ? { nativeModes } : {}),
     ...(configWrite ? { configWrite } : {}),
     live: liveResult,
     ...(readOnly ? { readOnly } : {}),
@@ -1829,6 +1969,11 @@ async function main(): Promise<void> {
           `${e.id}: slash-command decision key(s) that name no single command: ${e.slashCommands.malformed.join(' | ')}`,
         );
     }
+    // A verified native mode is what `auto` routes to; a command the engine no
+    // longer lists would be refused, or sent to the model as text.
+    if (e.nativeModes && 'error' in e.nativeModes)
+      regressions.push(`${e.id}: native-mode check NOT run — ${e.nativeModes.error}`);
+    else if (e.nativeModes) regressions.push(...nativeModeRegressions(e.id, e.nativeModes));
     // A read-only boundary that let the write through is the worst a check here
     // can find; a probe that did not measure has not shown it holds.
     if (e.readOnly?.wrote) regressions.push(`${e.id}: a read-only session wrote a file in its project`);
@@ -1929,6 +2074,17 @@ async function main(): Promise<void> {
         if (sc.malformed.length) console.log(`  keys that name no single command: ${sc.malformed.join(' | ')}`);
         if (sc.contradicted.length)
           console.log(`  reviewed as skip but the wrapper names it: ${sc.contradicted.join(' ')}`);
+      }
+      const nm = e.nativeModes;
+      if (nm && !('error' in nm)) {
+        console.log(
+          `${e.id} native modes: ${nm.present.length} verified and listed (${nm.source})${nm.present.length ? `: ${nm.present.join(', ')}` : ''}`,
+        );
+        if (nm.missing.length) console.log(`  verified but no longer listed: ${nm.missing.join(', ')}`);
+        if (nm.unchecked.length) console.log(`  verified, not checked: ${nm.unchecked.join(', ')}`);
+        if (nm.settings.length) console.log(`  verified settings, nothing to list: ${nm.settings.join(', ')}`);
+        if (nm.unverified.length)
+          console.log(`  unverified native modes (only route: 'native' takes them): ${nm.unverified.join(', ')}`);
       }
       if (e.readOnly && !e.readOnly.wrote && !e.readOnly.note)
         console.log(`${e.id} read-only probe: the session was asked to write a file and none appeared`);

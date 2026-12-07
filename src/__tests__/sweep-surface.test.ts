@@ -2,6 +2,10 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { AGY_NATIVE_MODES } from '../persistent-agy-session.js';
+import { CODEX_APP_NATIVE_MODES } from '../persistent-codex-app-session.js';
+import { CODEX_NATIVE_MODES } from '../persistent-codex-session.js';
+import { CLAUDE_NATIVE_MODES } from '../persistent-session.js';
 import {
   agyCommands,
   claudeBuiltinCommands,
@@ -13,10 +17,12 @@ import {
   decisionFor,
   grokEngineCommands,
   isUnder,
+  nativeModeRegressions,
   opencodeListingEnv,
   programRegion,
   quotedIn,
   reviewListing,
+  reviewNativeModes,
   scanCovers,
   staleDecisions,
   unreviewedNames,
@@ -347,6 +353,96 @@ describe('scripts/sweep-reviewed.json', () => {
     for (const r of Object.values(all))
       for (const why of [...Object.values(r.slashCommands ?? {}), ...Object.values(r.unlistedSlashCommands ?? {})])
         expect(why).toMatch(/^(support|skip)\b/);
+  });
+});
+
+describe('reviewNativeModes', () => {
+  // What agy lists for a new session (its ACP server's system commands) and its
+  // shipped skills (/skills): /swarm is in neither.
+  const AGY_LISTED = [
+    'goal',
+    'compact',
+    'plan',
+    'boost',
+    'teamwork',
+    'schedule',
+    'browser',
+    'learn',
+    'grill-me',
+    'run-workflow',
+  ];
+  const agy = (modes = AGY_NATIVE_MODES) => [{ wrapper: 'agy', modes }];
+
+  it('passes the verified modes whose commands are listed, and lists the unverified ones', () => {
+    const r = reviewNativeModes(agy(), AGY_LISTED, { rpcMethods: false });
+    expect(r.present).toEqual(['boost (/boost)', 'teamwork (/teamwork)']);
+    expect(r.missing).toEqual([]);
+    expect(r.unverified).toEqual([
+      'swarm (/swarm, not listed)',
+      'workflow (/run-workflow, listed)',
+      'goal (/goal, listed)',
+    ]);
+    expect(nativeModeRegressions('agy', r)).toEqual([]);
+  });
+
+  it('fires when a verified entry names a command the engine does not list', () => {
+    // Mutation: the check must go red on a command that is not there.
+    const mutated = { ...AGY_NATIVE_MODES, boost: { ...AGY_NATIVE_MODES.boost!, command: 'boost-gone' } };
+    const r = reviewNativeModes(agy(mutated), AGY_LISTED, { rpcMethods: false });
+    expect(r.missing).toEqual(['boost (/boost-gone)']);
+    expect(nativeModeRegressions('agy', r)).toEqual([
+      'agy: verified native mode(s) whose command the listing no longer shows: boost (/boost-gone)',
+    ]);
+    // And on an engine that dropped one.
+    const dropped = reviewNativeModes(
+      agy(),
+      AGY_LISTED.filter((n) => n !== 'teamwork'),
+      { rpcMethods: false },
+    );
+    expect(dropped.missing).toEqual(['teamwork (/teamwork)']);
+    expect(nativeModeRegressions('agy', dropped)).toHaveLength(1);
+  });
+
+  it('never fires for an unverified entry, listed or not', () => {
+    const r = reviewNativeModes(agy(), ['boost', 'teamwork'], { rpcMethods: false });
+    expect(r.unverified).toEqual([
+      'swarm (/swarm, not listed)',
+      'workflow (/run-workflow, not listed)',
+      'goal (/goal, not listed)',
+    ]);
+    expect(nativeModeRegressions('agy', r)).toEqual([]);
+  });
+
+  it("checks Codex's review by its app-server method, on both Codex wrappers", () => {
+    const wrappers = [
+      { wrapper: 'codex', modes: CODEX_NATIVE_MODES },
+      { wrapper: 'codex-app', modes: CODEX_APP_NATIVE_MODES },
+    ];
+    const r = reviewNativeModes(wrappers, ['thread/start', 'review/start'], { rpcMethods: true });
+    expect(r.present).toEqual(['codex review (review/start)', 'codex-app review (review/start)']);
+    expect(r.unverified).toEqual(['codex-app goal (nothing to list)']);
+    const gone = reviewNativeModes(wrappers, ['thread/start'], { rpcMethods: true });
+    expect(gone.missing).toEqual(['codex review (review/start)', 'codex-app review (review/start)']);
+    // An RPC the sweep knows no method for is not passed: it is reported as not checked.
+    const unknown = reviewNativeModes(
+      [{ wrapper: 'codex', modes: { review: { rpc: 'critique', verified: true } } }],
+      ['review/start'],
+      { rpcMethods: true },
+    );
+    expect(unknown.present).toEqual([]);
+    expect(nativeModeRegressions('codex', unknown)).toEqual([
+      'codex: verified native mode(s) NOT checked against the listing: review (rpc critique: no app-server method known for it)',
+    ]);
+  });
+
+  it("reads a listed name with or without its slash, and leaves Claude's ultracode setting out of the listing", () => {
+    const r = reviewNativeModes([{ wrapper: 'claude', modes: CLAUDE_NATIVE_MODES }], ['/code-review', 'goal'], {
+      rpcMethods: false,
+    });
+    expect(r.present).toEqual(['review (/code-review)']);
+    expect(r.settings).toEqual(['workflow (setting ultracode)']);
+    expect(r.unverified).toEqual(['deep-research (/deep-research, not listed)', 'goal (/goal, listed)']);
+    expect(nativeModeRegressions('claude', r)).toEqual([]);
   });
 });
 

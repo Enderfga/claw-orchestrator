@@ -10,7 +10,8 @@
  *    need an executor the server injects (`autoloop`, UltraApp's), a subflow by
  *    name (a saved workflow is the caller's, not held to this session), and
  *    anything that carries or reaches credentials or the host directly:
- *    `launcher`, `customEngine`, a custom engine, `secrets`;
+ *    `launcher`, `customEngine`, a custom engine, `secrets`, an ACP or A2A
+ *    agent given inline rather than by preset;
  *  - clamped to the session: every agent's permissions and sandbox (a read-only
  *    session's agents read only), its engines (`delegation.engines`, when the
  *    session has the list), the node count, the loop bound, the budget, and
@@ -95,6 +96,13 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
   'dangerouslyskippermissions',
 ]);
 
+/**
+ * Keys that name an ACP or A2A agent (`acpAgent`, `synthesisA2aAgent`, …): an
+ * agent's workflow names a preset or a URL, never an inline config, which
+ * carries a command to run or a server variable to send as a token.
+ */
+const AGENT_REF_KEY = /(?:acp|a2a)agent$/i;
+
 /** Contract checks that run a command on the host or reach out from it. */
 const HOST_CHECKS: ReadonlySet<string> = new Set(['command', 'metric', 'http', 'screenshot']);
 
@@ -117,7 +125,7 @@ function eachNode(spec: WorkflowSpec, where = '', depth = 0): Array<{ node: Node
   return out;
 }
 
-/** Every key path whose key is forbidden, at most `limit` of them. */
+/** Every key path whose key is forbidden, or names an agent inline, at most `limit` of them. */
 function forbiddenKeys(value: unknown, at: string, out: string[], depth = 0, limit = 10): void {
   if (out.length >= limit || depth > 32) return;
   if (Array.isArray(value)) {
@@ -128,6 +136,8 @@ function forbiddenKeys(value: unknown, at: string, out: string[], depth = 0, lim
   for (const [key, v] of Object.entries(value)) {
     const here = at ? `${at}.${key}` : key;
     if (FORBIDDEN_KEYS.has(key.toLowerCase())) out.push(here);
+    else if (AGENT_REF_KEY.test(key) && v !== undefined && typeof v !== 'string')
+      out.push(`${here} as an inline config`);
     else forbiddenKeys(v, here, out, depth + 1, limit);
   }
 }
