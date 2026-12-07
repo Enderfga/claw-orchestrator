@@ -26,12 +26,11 @@ import { delegateTarget } from './delegation.js';
 import type { FallbackTarget } from './failover.js';
 import { exec } from './kernel/exec.js';
 import { goalWorkflow } from './kernel/templates/index.js';
-import { MODE_TEMPLATES, type ModeTemplateInput } from './kernel/templates/modes.js';
+import { MODE_TEMPLATES, modeTemplateDefaults, type ModeTemplateInput } from './kernel/templates/modes.js';
 import { GOAL_ENGINES, type NodeSpec, type RunRecord, type WorkflowSpec } from './kernel/types.js';
 import { resolveModeRoute, type ModeDefaults } from './mode-resolver.js';
 import {
   MODE_DEFAULT_TIMEOUT_MIN,
-  MODE_LIMITS,
   parseModeSpec,
   type ModeMember,
   type ModeOptions,
@@ -443,14 +442,16 @@ async function runAsWorkflow(
     : defaults[opts.verb]?.engines?.length
       ? defaults[opts.verb]!.engines!
       : [ownEngine(view)];
+  const templateDefaults = modeTemplateDefaults(opts.verb);
   const input: ModeTemplateInput = {
     task: message,
     cwd: view.cwd,
     ...(view.config.addDir?.length ? { addDir: view.config.addDir } : {}),
     engines,
-    n: opts.n ?? MODE_LIMITS.n.default,
-    rounds: opts.rounds ?? MODE_LIMITS.rounds.default,
-    judges: opts.judges ?? MODE_LIMITS.judges.default,
+    // Each template has its own defaults (deep-research: 4 sub-questions, not the generic 3).
+    n: opts.n ?? templateDefaults.n,
+    rounds: opts.rounds ?? templateDefaults.rounds,
+    judges: opts.judges ?? templateDefaults.judges,
     ...(opts.contract ? { contract: opts.contract } : {}),
     worktree: opts.worktree === true,
     readOnly: view.readOnly,
