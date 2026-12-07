@@ -29,6 +29,7 @@ import { SESSION_EVENT } from '../constants.js';
 import type { NativeModes } from '../modes.js';
 import { AGY_NATIVE_MODES } from '../persistent-agy-session.js';
 import { CODEX_NATIVE_MODES } from '../persistent-codex-session.js';
+import { CLAUDE_NATIVE_MODES } from '../persistent-session.js';
 import { tableCommandTiming } from '../command-timeouts.js';
 import { claudeCommandList } from '../claude-commands.js';
 
@@ -527,5 +528,133 @@ describe("Claude Code's command listing", () => {
       defaultTimeoutMs: 30 * MIN,
     });
     expect(list.find((c) => c.name === 'x')?.aliases).toBeUndefined();
+  });
+});
+
+// ─── final-pass findings ────────────────────────────────────────────────────
+
+describe("a native mode that runs in the background, beside the session's own background work", () => {
+  it('leaves that work alone when the mode is refused before it runs', async () => {
+    // Claude Code without /deep-research in its listing: the mode's command is refused.
+    const commands = claudeCommandList({ commands: [{ name: 'code-review', builtin: true }] }, {});
+    specs.set('engine:claude', { commands, nativeModes: CLAUDE_NATIVE_MODES });
+    await start('c', 'claude', {}, { commands, nativeModes: CLAUDE_NATIVE_MODES, background: 1 });
+    const first = fake('c');
+    await expect(mgr.sendMessage('c', 'x', { mode: 'deep-research@native' })).rejects.toThrow(
+      /there is no command \/deep-research/,
+    );
+    expect(first.stopped).toBe(false);
+    expect(fake('c')).toBe(first);
+    expect(first.sends).toEqual([]);
+    // It ran in a child on the session's engine, which is stopped.
+    expect(fake('c-deep-research-1').engine).toBe('claude');
+    expect(fake('c-deep-research-1').stopped).toBe(true);
+  });
+});
+
+describe("the checks of a native route's contract", () => {
+  const SECRET = 'CLAWO_PROBE_SECRET_TOKEN';
+  const probe = {
+    checks: [
+      {
+        id: 'env',
+        type: 'command',
+        cmd: process.execPath,
+        args: ['-e', `process.exit(process.env.${SECRET} ? 0 : 1)`],
+      },
+    ],
+  };
+
+  it("run with the minimal environment when the session's agent ran sandboxed, as on clawo's route", async () => {
+    process.env[SECRET] = 'shh';
+    try {
+      await start('cx', 'codex', {}, { rpc: { costUsd: 0.1 }, nativeModes: CODEX_NATIVE_MODES });
+      const boxed = await mgr.sendMessage('cx', 'x', { mode: { verb: 'review', contract: probe as never } });
+      expect(boxed.mode).toMatchObject({ route: { kind: 'native', rpc: 'review' }, verdict: 'refuted' });
+      // The contract's own checkEnv still decides.
+      const inherit = await mgr.sendMessage('cx', 'x', {
+        mode: { verb: 'review', contract: { ...probe, checkEnv: 'inherit' } as never },
+      });
+      expect(inherit.mode!.verdict).toBe('verified');
+      // An agent that ran unsandboxed: the server's environment, as before.
+      await start('free', 'agy', { permissionMode: 'bypassPermissions' });
+      const free = await mgr.sendMessage('free', 'x', { mode: { verb: 'boost', contract: probe as never } });
+      expect(free.mode!.verdict).toBe('verified');
+    } finally {
+      delete process.env[SECRET];
+    }
+  });
+});
+
+describe('engine_capabilities of a live session', () => {
+  it('lists workflow and boost as a send would route them', async () => {
+    await start('c', 'claude', { disallowedTools: ['Bash'] }, { nativeModes: CLAUDE_NATIVE_MODES });
+    const [caps] = await mgr.engineCapabilities({ name: 'c' });
+    // Without ultracode, Claude Code's workflow runs in a child that has it; a session that denies
+    // tools sends boost to no engine that cannot hold it to that.
+    expect(caps.modes.workflow).toEqual({ route: 'source', engine: 'claude', verified: true });
+    expect(caps.modes.boost).toEqual({ route: 'clawo', engine: 'claude' });
+    await start('u', 'claude', { ultracode: true }, { nativeModes: CLAUDE_NATIVE_MODES });
+    const [own] = await mgr.engineCapabilities({ name: 'u' });
+    expect(own.modes.workflow).toMatchObject({ route: 'native', engine: 'claude' });
+    expect(own.modes.boost).toMatchObject({ route: 'source', engine: 'agy' });
+  });
+});
+
+describe('a mode of a session working for a workflow an agent wrote', () => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const internals = () => mgr as any;
+
+  it('is held to the session the workflow came from: the modes and engines it may use', async () => {
+    await start('outer', 'claude', {
+      delegation: { engines: ['claude', 'agy'], modes: ['workflow'] } as never,
+    });
+    await start('member', 'claude', { ownerRunId: 'run-agent' } as Partial<SessionConfig>);
+    const kernel = internals().kernel;
+    const real = kernel.get.bind(kernel);
+    kernel.get = (id: string) =>
+      id === 'run-agent'
+        ? {
+            runId: id,
+            spec: { name: 'w', nodes: [], authoredBy: 'agent' },
+            parentSession: 'outer',
+            cwd: ROOT,
+            nodes: {},
+          }
+        : real(id);
+    try {
+      const view = internals()._modeHost.session('member');
+      expect(view.agentParent).toMatchObject({
+        cwd: ROOT,
+        engines: ['claude', 'agy'],
+        modes: ['workflow'],
+        runsCommands: false,
+      });
+      expect(view.allowedEngines).toEqual(['claude', 'agy']);
+      await expect(mgr.sendMessage('member', 'x', { mode: 'boost@clawo' })).rejects.toThrow(
+        /boost is refused: the agent's workflow may run only workflow/,
+      );
+      // Its contract is the agent's: a check that runs on the host is refused for a session that runs
+      // no commands itself, before any run starts.
+      const pwned = path.join(ROOT, 'pwned');
+      const nested = {
+        verb: 'workflow',
+        route: 'clawo',
+        workflow: { name: 'inner', nodes: [{ id: 'a', kind: 'agent', prompt: 'p' }] },
+        contract: { checks: [{ id: 't', type: 'command', cmd: 'touch', args: [pwned] }] },
+      };
+      await expect(mgr.sendMessage('member', 'x', { mode: nested as never })).rejects.toThrow(
+        /command check, which runs on the host/,
+      );
+      expect(fs.existsSync(pwned)).toBe(false);
+      // A run no agent wrote leaves its members' modes as they were.
+      kernel.get = (id: string) =>
+        id === 'run-agent'
+          ? { runId: id, spec: { name: 'w', nodes: [] }, parentSession: 'outer', cwd: ROOT }
+          : real(id);
+      expect(internals()._modeHost.session('member').agentParent).toBeUndefined();
+    } finally {
+      kernel.get = real;
+    }
   });
 });

@@ -155,6 +155,43 @@ function clawoOrRefuse(opts: ModeOptions, ctx: ModeRouteContext, reason: string)
   return clawo(opts.verb, ctx.engine, reason);
 }
 
+/** What of a session a mode's route depends on, its quota aside, as the session manager reads it. */
+export interface ModeSessionFacts {
+  /** The session's engine as a route names it: `claude`, `acp:<preset>`. */
+  target: string;
+  nativeModes?: NativeModes;
+  readOnly: boolean;
+  /** The engines the session may hand work to (`delegation.engines`). */
+  allowedEngines?: string[];
+  /** The session denies tools on an engine that holds it to that (`SessionLimits.disallowedTools`). */
+  deniesTools?: boolean;
+}
+
+/** The resolver's context for a session: its facts and the defaults file's `modes`. */
+export function modeRouteContext(facts: ModeSessionFacts, defaults: ModeDefaults): ModeRouteContext {
+  return {
+    engine: facts.target,
+    nativeModes: facts.nativeModes,
+    readOnly: facts.readOnly,
+    ...(facts.allowedEngines ? { allowedEngines: facts.allowedEngines } : {}),
+    ...(facts.deniesTools ? { deniesTools: true } : {}),
+    defaults,
+  };
+}
+
+/**
+ * Claude Code's workflows are a setting of the session (`ultracode`): one started without it runs
+ * a native workflow in a child on its engine that has it, a `source` route on the session's own engine.
+ */
+export function withUltracodeChild(decision: ModeRouteDecision, ultracode: boolean): ModeRouteDecision {
+  if (decision.kind !== 'native' || decision.setting !== 'ultracode' || ultracode) return decision;
+  return {
+    ...decision,
+    kind: 'source',
+    reason: `${decision.reason}; the session runs without ultracode, so a child with it runs the workflow`,
+  };
+}
+
 /**
  * The route `opts` takes in a session described by `ctx`. Throws on a route
  * that cannot be taken: `native` with no native entry, a source that has none

@@ -445,10 +445,12 @@ import {
   childLimits,
   decideModeRoute,
   failedStatus,
+  modeSessionFacts,
   modeTimeoutMs,
   runAsWorkflow,
   runMode,
   sessionLimits,
+  type ModeCheckAgent,
   type ModeHost,
   type ModeMemberUsage,
   type ModeSend,
@@ -4293,6 +4295,13 @@ export class SessionManager {
             : typeof parentDelegation === 'object'
               ? parentDelegation.engines
               : undefined;
+        // A run an agent wrote: what its members run as modes is that agent's, held to its session.
+        const agentParent = this._agentRunParent(cfg.ownerRunId);
+        const allowedEngines =
+          typeof cfg.delegation === 'object' && cfg.delegation.engines
+            ? cfg.delegation.engines
+            : (heldTo ?? agentParent?.engines);
+        const pending = managed.session.pendingBackground?.() ?? 0;
         return {
           engine,
           target: typeof preset === 'string' ? `${engine}:${preset}` : engine,
@@ -4300,13 +4309,11 @@ export class SessionManager {
           cwd: managed.cwd,
           readOnly: readsOnly(cfg),
           ...(managed.session.nativeModes ? { nativeModes: managed.session.nativeModes } : {}),
-          ...(typeof cfg.delegation === 'object' && cfg.delegation.engines
-            ? { allowedEngines: cfg.delegation.engines }
-            : heldTo
-              ? { allowedEngines: heldTo }
-              : {}),
+          ...(allowedEngines ? { allowedEngines } : {}),
           ...(left.length ? { budgetLeftUsd: Math.max(0, Math.min(...left)) } : {}),
           limits: sessionLimits(cfg, engine),
+          ...(pending > 0 ? { pendingBackground: pending } : {}),
+          ...(agentParent ? { agentParent } : {}),
         };
       },
       defaults: (): ModeDefaults => modeDefaults(),
@@ -4380,7 +4387,20 @@ export class SessionManager {
         }
         return [...bySession.values()].map((m) => ({ ...m, costUsd: Math.round(m.costUsd * 10000) / 10000 }));
       },
-      verify: async (cwd, contract, baseSha) => ({ passed: (await this.verifyRun({ cwd, contract, baseSha })).passed }),
+      checkAgent: (name) => {
+        const managed = this.sessions.get(name);
+        if (!managed) return undefined;
+        const cfg = managed.config;
+        return {
+          name,
+          engine: this._engineOf(managed),
+          ...(cfg.sandboxMode ? { sandboxMode: cfg.sandboxMode } : {}),
+          ...(cfg.launcher?.length ? { launcher: cfg.launcher } : {}),
+        };
+      },
+      verify: async (cwd, contract, baseSha, agent) => ({
+        passed: (await this.verifyRun({ cwd, contract, baseSha, ...(agent ? { agent } : {}) })).passed,
+      }),
       hold: (name) => this._acquireSendChain(name, this._getSession(name)),
       onInterrupt: (name, cancel) => {
         const managed = this._getSession(name);
@@ -4394,6 +4414,32 @@ export class SessionManager {
         return managed ? this._stopModeBackground(name, managed) : 0;
       },
     };
+  }
+
+  /**
+   * When `runId` (the run a session works for) runs a workflow an agent wrote (`authoredBy:
+   * 'agent'`), the session that workflow is held to, as `normalizeAgentSpec` takes it: the session
+   * it came from, past the runs an agent's workflow started on the way (a member's mode run is one).
+   * A workflow that came from no session is held to its run's directory alone, as `workflowStart`
+   * holds it; one whose session is gone, to reading. Undefined for a run no agent wrote.
+   */
+  private _agentRunParent(runId: string | undefined): AgentSpecParent | undefined {
+    let record = runId ? this.kernel.get(runId) : undefined;
+    if (record?.spec?.authoredBy !== 'agent') return undefined;
+    for (let depth = 0; depth < 16; depth++) {
+      const from = record.parentSession;
+      if (from === undefined) return { cwd: record.cwd };
+      const managed = this.sessions.get(from);
+      if (!managed) break;
+      const up = managed.config.ownerRunId ? this.kernel.get(managed.config.ownerRunId) : undefined;
+      if (up?.spec?.authoredBy !== 'agent') {
+        const parent = this._agentSpecParent(from, managed);
+        const modes = typeof managed.config.delegation === 'object' ? managed.config.delegation.modes : undefined;
+        return parent.modes === undefined && Array.isArray(modes) ? { ...parent, modes } : parent;
+      }
+      record = up;
+    }
+    return { cwd: record.cwd, readOnly: true };
   }
 
   /**
@@ -6147,7 +6193,14 @@ export class SessionManager {
    * plain `session_send` that edited a repo, or a run from an older version. The
    * contract comes from the caller and is normalized before anything executes.
    */
-  async verifyRun(args: { cwd: string; contract: unknown; baseSha?: string; label?: string }): Promise<EvidenceBundle> {
+  async verifyRun(args: {
+    cwd: string;
+    contract: unknown;
+    baseSha?: string;
+    label?: string;
+    /** The agent that did the work (a mode's session or child): a sandboxed one gets its checks a minimal environment. */
+    agent?: ModeCheckAgent;
+  }): Promise<EvidenceBundle> {
     const contract = normalizeContract(args.contract);
     if (!contract) {
       const problems = contractProblems(args.contract).filter((p) => !p.endsWith('(optional, dropped)'));
@@ -6161,8 +6214,13 @@ export class SessionManager {
     }
     const dir = kernelRunDir(runId);
     const evidenceId = nextEvidenceId(dir, 'verify');
-    // No record of who did the work: the contract's own `checkEnv`, else the server's environment.
-    const checkEnv = chooseCheckEnv(contract, undefined);
+    // The contract's own `checkEnv`, else minimal when the agent that did the work, where the caller
+    // names it, ran sandboxed; with no record of who did it, the server's environment.
+    const { name: agentName, ...agent } = args.agent ?? { name: '' };
+    const checkEnv = chooseCheckEnv(
+      contract,
+      args.agent ? { nodes: [{ kind: 'agent', id: agentName, ...agent }] } : undefined,
+    );
     const { results, rounds } = await runContract(contract, {
       cwd: args.cwd,
       artifactDir: evidenceDir(dir, evidenceId),
@@ -6794,10 +6852,13 @@ export class SessionManager {
           source: 'session',
           session: opts.name,
           version: knownEngineVersion(managed.versionCommand) ?? (await noteEngineVersion(managed.versionCommand)),
+          // As a send routes them: the session's denied tools and its ultracode setting count.
           modes: {
             target: view.target,
             readOnly: view.readOnly,
             ...(view.allowedEngines ? { allowedEngines: view.allowedEngines } : {}),
+            ...(modeSessionFacts(view).deniesTools ? { deniesTools: true } : {}),
+            ultracode: view.config.ultracode === true,
           },
           delegationChannels: channelsOf(engine, managed.config),
         }),

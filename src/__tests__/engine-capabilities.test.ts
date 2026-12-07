@@ -160,6 +160,21 @@ describe('engine_capabilities', () => {
     expect(autoModeRoutes('codex', CODEX_NATIVE_MODES).swarm).toEqual({ route: 'clawo', engine: 'codex' });
   });
 
+  it("routes a live session's modes as a send does: its denied tools and its ultracode count", async () => {
+    const { autoModeRoutes } = await import('../engine-capabilities.js');
+    const { CLAUDE_NATIVE_MODES } = await import('../persistent-session.js');
+    // An engine described without a session: as it was.
+    expect(autoModeRoutes('claude', CLAUDE_NATIVE_MODES).workflow).toMatchObject({ route: 'native' });
+    expect(autoModeRoutes('claude', CLAUDE_NATIVE_MODES).boost).toMatchObject({ route: 'source', engine: 'agy' });
+    const live = autoModeRoutes('claude', CLAUDE_NATIVE_MODES, { deniesTools: true, ultracode: false });
+    expect(live.workflow).toEqual({ route: 'source', engine: 'claude', verified: true });
+    expect(live.boost).toEqual({ route: 'clawo', engine: 'claude' });
+    expect(autoModeRoutes('claude', CLAUDE_NATIVE_MODES, { ultracode: true }).workflow).toMatchObject({
+      route: 'native',
+      engine: 'claude',
+    });
+  });
+
   it('reads the two Codex engines', () => {
     expect(of('codex')).toMatchObject({
       version: '0.172.0',

@@ -35,7 +35,8 @@ vi.mock('../kernel/templates/modes.js', async (importOriginal) => {
   };
 });
 
-const { runMode, MODE_TEXT_CHARS, childLimits, sessionLimits } = await import('../mode-runner.js');
+const { runMode, MODE_TEXT_CHARS, childLimits, sessionLimits, modeTimeoutMs } = await import('../mode-runner.js');
+const { parseModeSpec } = await import('../modes.js');
 type Host = import('../mode-runner.js').ModeHost;
 type View = import('../mode-runner.js').ModeSessionView;
 import { AGY_NATIVE_MODES } from '../persistent-agy-session.js';
@@ -153,8 +154,13 @@ class FakeHost implements Host {
       { name: 'run-1-answer', engine: 'claude', tokensIn: 5, tokensOut: 1, costUsd: 0.25 },
     ];
   }
-  async verify(cwd: string, contract: unknown, baseSha: string | undefined) {
-    this.note('verify', cwd, contract, baseSha);
+  /** How each live child's agent runs, by name, as `checkAgent` reads it. */
+  agentsOf = new Map<string, import('../mode-runner.js').ModeCheckAgent>();
+  checkAgent(name: string) {
+    return this.agentsOf.get(name);
+  }
+  async verify(cwd: string, contract: unknown, baseSha: string | undefined, agent?: unknown) {
+    this.note('verify', cwd, contract, baseSha, agent);
     return { passed: true };
   }
   async hold(name: string) {
@@ -1005,5 +1011,295 @@ describe('the verdict', () => {
       verdict: 'self-assessed',
       status: 'done',
     });
+  });
+});
+
+// ─── final-pass findings ────────────────────────────────────────────────────
+
+describe("clawo's swarm under a session that denies tools", () => {
+  const noBash = () =>
+    sessionLimits(
+      { permissionMode: 'acceptEdits', disallowedTools: ['Bash'], allowedTools: ['Read'] } as SessionConfig,
+      'claude',
+    );
+  const swarmNode = () => host.started.at(-1)!.nodes[0] as unknown as Record<string, Record<string, unknown>>;
+
+  it("carries the session's tool lists onto the coordinator, for it and its workers", async () => {
+    view('c', 'claude', { limits: noBash() });
+    await runMode(host, 'c', 'x', {}, 'swarm');
+    expect(swarmNode().coordinator).toMatchObject({
+      engine: 'claude',
+      disallowedTools: ['Bash'],
+      allowedTools: ['Read'],
+    });
+  });
+
+  it('keeps its workers to engines that hold them to it, and is refused where none is left', async () => {
+    view('c', 'claude', { limits: noBash() });
+    await runMode(host, 'c', 'x', {}, 'swarm');
+    // No engine list: every engine, so only those that take tool lists.
+    expect(swarmNode().swarm.engines).toEqual(['claude', 'grok']);
+    view('d', 'claude', { limits: noBash(), allowedEngines: ['claude:opus', 'codex', 'agy'] });
+    await runMode(host, 'd', 'x', {}, 'swarm');
+    expect(swarmNode().swarm.engines).toEqual(['claude:opus']);
+    await runMode(host, 'c', 'x', {}, { verb: 'swarm', engines: ['grok', 'codex'] });
+    expect(swarmNode()).toMatchObject({ coordinator: { engine: 'grok' }, swarm: { engines: ['grok'] } });
+    view('e', 'claude', { limits: noBash(), allowedEngines: ['codex', 'agy'] });
+    const before = host.started.length;
+    await expect(runMode(host, 'e', 'x', {}, 'swarm')).rejects.toThrow(/swarm is refused: the session denies tools/);
+    expect(host.started).toHaveLength(before);
+  });
+});
+
+describe("a goal's judge: true", () => {
+  const goalOf = () => host.started.at(-1)!.nodes.find((n) => n.kind === 'goal') as unknown as Record<string, unknown>;
+
+  it('is picked among the engines the session may hand work to, not on one it may not', async () => {
+    view('c', 'claude', { allowedEngines: ['claude', 'agy'] });
+    await runMode(host, 'c', 'x', {}, { verb: 'goal', judge: true });
+    expect(goalOf().judge).toEqual(['agy']);
+    // An entry that pins a model is taken as it is.
+    view('m', 'agy', { allowedEngines: ['agy', 'claude:opus'] });
+    await runMode(host, 'm', 'x', {}, { verb: 'goal', judge: true });
+    expect(goalOf().judge).toEqual(['claude:opus']);
+    // With no other engine allowed, refused before anything starts.
+    view('o', 'claude', { allowedEngines: ['claude'] });
+    const before = host.started.length;
+    await expect(runMode(host, 'o', 'x', {}, { verb: 'goal', judge: true })).rejects.toThrow(
+      /judge needs an engine other than the goal's \(claude\) among those the session delegates to \(claude\)/,
+    );
+    expect(host.started).toHaveLength(before);
+    // A session with no such limits leaves the pick to the kernel.
+    view('free', 'claude');
+    await runMode(host, 'free', 'x', {}, { verb: 'goal', judge: true });
+    expect(goalOf().judge).toBe(true);
+  });
+
+  it('is picked on an engine that holds a judge to the tools the session denies, and a named one is checked', async () => {
+    const limits = sessionLimits(
+      { permissionMode: 'acceptEdits', disallowedTools: ['WebFetch'] } as SessionConfig,
+      'claude',
+    );
+    view('g', 'claude', { limits });
+    // The goal on grok: Claude Code judges it, held to the denied tools.
+    await runMode(host, 'g', 'x', {}, { verb: 'goal', judge: true, engines: ['grok'] });
+    expect(goalOf()).toMatchObject({ engine: 'grok', judge: ['claude'], disallowedTools: ['WebFetch'] });
+    // The goal on claude: no default judge engine other than claude takes tool lists.
+    await expect(runMode(host, 'g', 'x', {}, { verb: 'goal', judge: true })).rejects.toThrow(
+      /holds it to the tools the session denies/,
+    );
+    await expect(runMode(host, 'g', 'x', {}, { verb: 'goal', judge: ['codex'] })).rejects.toThrow(
+      /the goal's judge on codex is refused: the session denies tools \(WebFetch\)/,
+    );
+  });
+});
+
+describe("a native mode that runs in the background, and the session's own background work", () => {
+  it('stops nothing when the turn never reached the engine', async () => {
+    view('c', 'claude', {}, { ultracode: true });
+    host.background = 1;
+    host.sendOwn = async (name, message, options) => {
+      host.calls.push({ op: 'sendOwn', args: [name, message, options] });
+      throw new Error("there is no command /deep-research in claude's listing");
+    };
+    await expect(runMode(host, 'c', 'x', {}, 'deep-research@native')).rejects.toThrow(/no command \/deep-research/);
+    expect(host.ops()).not.toContain('stopBackground');
+    expect(host.background).toBe(1);
+  });
+
+  it("runs in a child on the session's engine and model when the session has work of its own running", async () => {
+    view('c', 'claude', { pendingBackground: 2 }, { ultracode: true, model: 'sonnet' });
+    host.background = 2;
+    const out = await runMode(host, 'c', 'migrate', {}, 'workflow');
+    expect(host.ops()).not.toContain('sendOwn');
+    expect(host.ops()).not.toContain('stopBackground');
+    expect(host.call('startChild')[1]).toEqual({
+      name: 'c-workflow-1',
+      target: { engine: 'claude', model: 'sonnet' },
+      ultracode: true,
+    });
+    expect(out.mode!.route).toMatchObject({ kind: 'source', engine: 'claude', session: 'c-workflow-1' });
+    expect(out.mode!.route.reason).toMatch(/background work of its own/);
+    expect(host.background).toBe(2);
+    // A model named on the send is the child's.
+    host.calls = [];
+    await runMode(host, 'c', 'x', { model: 'opus' }, 'workflow');
+    expect(host.call('startChild')[1]).toMatchObject({ target: { engine: 'claude', model: 'opus' } });
+    // A mode that ends with its turn runs on the session as before.
+    view('a', 'agy', { pendingBackground: 1 });
+    host.calls = [];
+    await runMode(host, 'a', 'x', {}, 'boost');
+    expect(host.ops()).toContain('sendOwn');
+  });
+});
+
+describe("the session's model and effort on its own engine outside the session", () => {
+  it("reach Claude Code's workflow in a child, and a goal on the engine's own loop", async () => {
+    view('c', 'claude', {}, { model: 'sonnet', effort: 'high' });
+    await runMode(host, 'c', 'x', {}, 'workflow');
+    expect(host.call('startChild')[1]).toMatchObject({
+      target: { engine: 'claude', model: 'sonnet', effort: 'high' },
+      ultracode: true,
+    });
+    view('a', 'agy', {}, { model: 'gemini-x', effort: 'low' });
+    await runMode(host, 'a', 'x', {}, 'goal@native');
+    const goal = host.started.at(-1)!.nodes.find((n) => n.kind === 'goal') as unknown as Record<string, unknown>;
+    expect(goal).toMatchObject({ engine: 'agy', model: 'gemini-x', effort: 'low', nativeGoal: true });
+    // clawo's loop on the session's own engine too.
+    await runMode(host, 'a', 'x', {}, 'goal');
+    expect(host.started.at(-1)!.nodes[0]).toMatchObject({ engine: 'agy', model: 'gemini-x', effort: 'low' });
+  });
+
+  it("leave a delegate's view of another engine without the session's effort", async () => {
+    // A delegate's view: another engine and model, the session's config and limits otherwise.
+    const limits = sessionLimits({ permissionMode: 'acceptEdits' } as SessionConfig, 'claude');
+    view('d', 'agy', { limits }, { model: 'gemini-x', effort: 'max' });
+    await runMode(host, 'd', 'x', {}, 'goal@native');
+    const goal = host.started.at(-1)!.nodes.find((n) => n.kind === 'goal') as unknown as Record<string, unknown>;
+    expect(goal).toMatchObject({ engine: 'agy', model: 'gemini-x' });
+    expect(goal.effort).toBeUndefined();
+  });
+});
+
+describe("a custom engine session's mode and the engines it may hand work to", () => {
+  it('runs its agents on the first engine it may hand work to, and is refused where it may hand work to none', async () => {
+    let seen: ModeTemplateInput | undefined;
+    const { MODE_TEMPLATES } = await import('../kernel/templates/modes.js');
+    const real = MODE_TEMPLATES.review!;
+    (MODE_TEMPLATES as Record<string, unknown>).review = (input: ModeTemplateInput) => {
+      seen = input;
+      return real(input);
+    };
+    try {
+      view('u', 'custom:my-cli', { allowedEngines: ['codex'] });
+      await runMode(host, 'u', 'x', {}, 'review');
+      expect(seen?.engines).toEqual(['codex']);
+      view('v', 'custom:my-cli', { allowedEngines: ['custom:other'] });
+      await expect(runMode(host, 'v', 'x', {}, 'review')).rejects.toThrow(
+        /review on \S+ is refused: the session delegates only to custom:other/,
+      );
+    } finally {
+      (MODE_TEMPLATES as Record<string, unknown>).review = real;
+    }
+  });
+});
+
+describe("the agent whose work a native or source route's contract judges", () => {
+  const contract = { checks: [{ id: 't', type: 'command', cmd: 'true' }] } as never;
+
+  it('is the session itself on the native route, and its child, read before it stops, on a source route', async () => {
+    view('cx', 'codex', {}, { sandboxMode: 'workspace-write' });
+    await runMode(host, 'cx', 'x', {}, { verb: 'review', contract });
+    expect(host.call('verify')[3]).toEqual({ name: 'cx', engine: 'codex', sandboxMode: 'workspace-write' });
+    host.calls = [];
+    host.agentsOf.set('cx-boost-1', { name: 'cx-boost-1', engine: 'agy', sandboxMode: 'workspace-write' });
+    await runMode(host, 'cx', 'x', {}, { verb: 'boost', contract });
+    expect(host.call('verify')[3]).toEqual({ name: 'cx-boost-1', engine: 'agy', sandboxMode: 'workspace-write' });
+    // A child that can no longer be read counts as sandboxed.
+    host.calls = [];
+    host.agentsOf.clear();
+    await runMode(host, 'cx', 'x', {}, { verb: 'boost', contract });
+    expect(host.call('verify')[3]).toMatchObject({
+      name: 'cx-boost-1',
+      engine: 'agy',
+      sandboxMode: 'workspace-write',
+    });
+  });
+
+  it("counts the session as clawo's route counts an agent held to its limits: sandboxed unless it bypasses", async () => {
+    const limitsOf = (config: Partial<SessionConfig>) => sessionLimits(config as SessionConfig, 'claude');
+    view('c', 'claude', { limits: limitsOf({ permissionMode: 'acceptEdits' }) });
+    await runMode(host, 'c', 'x', {}, { verb: 'review', contract });
+    expect(host.call('verify')[3]).toEqual({ name: 'c', engine: 'claude', sandboxMode: 'workspace-write' });
+    host.calls = [];
+    view('b', 'claude', { limits: limitsOf({ permissionMode: 'bypassPermissions' }) });
+    await runMode(host, 'b', 'x', {}, { verb: 'review', contract });
+    expect(host.call('verify')[3]).toEqual({ name: 'b', engine: 'claude' });
+  });
+});
+
+describe("a mode's numbers given as strings", () => {
+  it('are read as numbers and clamped, and refused when they are none', () => {
+    expect(parseModeSpec({ verb: 'teamwork', timeoutMinutes: '10000' as never })).toMatchObject({
+      timeoutMinutes: 480,
+    });
+    expect(parseModeSpec({ verb: 'best-of-n', n: ' 4 ' as never, judges: '9' as never })).toMatchObject({
+      n: 4,
+      judges: 5,
+    });
+    expect(() => parseModeSpec({ verb: 'workflow', timeoutMinutes: 'x' as never })).toThrow(
+      /timeoutMinutes must be a number, not "x"/,
+    );
+    expect(() => parseModeSpec({ verb: 'boost', rounds: true as never })).toThrow(/rounds must be a number/);
+    expect(() => parseModeSpec({ verb: 'boost', engines: 'codex' as never })).toThrow(/engines must be a list/);
+    expect(parseModeSpec({ verb: 'boost', n: null as never }).n).toBeUndefined();
+  });
+
+  it('never give a mode longer than the longest a mode may run', () => {
+    expect(modeTimeoutMs({ verb: 'boost', timeoutMinutes: 10_000 }, {})).toBe(480 * MIN);
+    expect(modeTimeoutMs({ verb: 'boost' }, { timeout: 1_000 * 60 * MIN })).toBe(480 * MIN);
+    expect(modeTimeoutMs({ verb: 'boost', timeoutMinutes: Number.NaN }, {})).toBe(60 * MIN);
+  });
+});
+
+describe('a mode of a session working for a workflow an agent wrote', () => {
+  const parent = { cwd: ROOT, permissionMode: 'acceptEdits', runsCommands: false };
+  const hostCheck = { checks: [{ id: 't', type: 'command', cmd: 'touch', args: ['pwned'] }] } as never;
+  const fileCheck = { checks: [{ id: 'f', type: 'file_exists', path: 'out.txt' }] } as never;
+
+  it('has a contract that runs on the host refused, before anything starts', async () => {
+    view('m', 'claude', { agentParent: parent });
+    await expect(runMode(host, 'm', 'x', {}, { verb: 'boost', route: 'clawo', contract: hostCheck })).rejects.toThrow(
+      /command check, which runs on the host/,
+    );
+    await expect(runMode(host, 'm', 'x', {}, { verb: 'review', contract: hostCheck })).rejects.toThrow(
+      /command check, which runs on the host/,
+    );
+    expect(host.ops()).not.toContain('startRun');
+    expect(host.ops()).not.toContain('sendOwn');
+  });
+
+  it("has the run held as the agent's workflow, its contract counting only as self-assessed", async () => {
+    host.run = { state: 'completed', outcome: 'verified', costUsd: 0 };
+    view('m', 'claude', { agentParent: parent });
+    const out = await runMode(host, 'm', 'x', {}, { verb: 'boost', route: 'clawo', contract: fileCheck });
+    const [spec, opts] = host.call('startRun') as [WorkflowSpec, { contract?: unknown }];
+    expect(spec.authoredBy).toBe('agent');
+    expect(spec.contract).toBeDefined();
+    // Not the caller's: the agent's own, in the spec.
+    expect(opts.contract).toBeUndefined();
+    expect(out.mode!.verdict).toBe('self-assessed');
+    // On the native route too.
+    const native = await runMode(host, 'm', 'x', {}, { verb: 'review', contract: fileCheck });
+    expect(native.mode!.verdict).toBe('self-assessed');
+  });
+
+  it('has a workflow whose directories leave the session refused, and a mode the agent may not run', async () => {
+    view('m', 'claude', { agentParent: parent });
+    const outside: WorkflowSpec = {
+      name: 'out',
+      nodes: [{ id: 'a', kind: 'agent', prompt: 'p', cwd: os.tmpdir() } as never],
+    };
+    await expect(
+      runMode(host, 'm', 'x', {}, { verb: 'workflow', route: 'clawo', workflow: outside as never }),
+    ).rejects.toThrow(/outside the session's directory/);
+    view('n', 'claude', { agentParent: { ...parent, modes: ['workflow'] } });
+    await expect(runMode(host, 'n', 'x', {}, 'boost@clawo')).rejects.toThrow(
+      /boost is refused: the agent's workflow may run only workflow/,
+    );
+    expect(host.ops()).not.toContain('startRun');
+  });
+
+  it('runs a template under a session that allows tools: the kernel gives its writers those, not the spec', async () => {
+    const limits = sessionLimits(
+      { permissionMode: 'acceptEdits', allowedTools: ['Read'], disallowedTools: ['Bash'] } as SessionConfig,
+      'claude',
+    );
+    view('m', 'claude', { agentParent: parent, limits });
+    await runMode(host, 'm', 'x', {}, 'swarm');
+    const coordinator = (host.started.at(-1)!.nodes[0] as unknown as { coordinator: Record<string, unknown> })
+      .coordinator;
+    expect(coordinator.allowedTools).toBeUndefined();
+    expect(coordinator.disallowedTools).toEqual(['Bash']);
   });
 });
