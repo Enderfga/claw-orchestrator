@@ -868,8 +868,10 @@ describe('PersistentCodexSession', () => {
     const thread = '019af0bb-0000-7000-8000-0000000000a1';
     const oldSub = '019af0bb-0000-7000-8000-0000000000b2';
     const newSub = '019af0bb-0000-7000-8000-0000000000c3';
-    writeRollout(thread, [turnModel('gpt-5.5'), subAgentStarted(oldSub), rolloutTotal(200_000, 50_000, 4_000)]);
-    writeRollout(oldSub, [turnModel('gpt-5.4-mini'), rolloutTotal(900_000, 0, 9_000)]);
+    // As codex writes a rollout: every line ends with a newline (the trailing ''), and a thread
+    // that goes on appends to it. A sub-agent's rollout is read from where the last reading stopped.
+    writeRollout(thread, [turnModel('gpt-5.5'), subAgentStarted(oldSub), rolloutTotal(200_000, 50_000, 4_000), '']);
+    writeRollout(oldSub, [turnModel('gpt-5.4-mini'), rolloutTotal(900_000, 0, 9_000), '']);
     const session = new PersistentCodexSession({
       name: 'test',
       cwd: '/tmp',
@@ -884,10 +886,10 @@ describe('PersistentCodexSession', () => {
       // The turn as codex records it: the main thread goes on, starts a sub-agent and takes the earlier one up again.
       appendFileSync(
         rolloutPath(thread),
-        `\n${[subAgentStarted(newSub), subAgentStarted(oldSub), rolloutTotal(250_000, 60_000, 5_000)].join('\n')}`,
+        `${[subAgentStarted(newSub), subAgentStarted(oldSub), rolloutTotal(250_000, 60_000, 5_000)].join('\n')}\n`,
       );
-      writeRollout(newSub, [turnModel('gpt-5.4-mini'), rolloutTotal(100_000, 0, 1_000)]);
-      writeRollout(oldSub, [turnModel('gpt-5.4-mini'), rolloutTotal(950_000, 0, 9_500)]);
+      writeRollout(newSub, [turnModel('gpt-5.4-mini'), rolloutTotal(100_000, 0, 1_000), '']);
+      appendFileSync(rolloutPath(oldSub), `${rolloutTotal(950_000, 0, 9_500)}\n`);
       mockProc.stdout.push(
         JSON.stringify({
           type: 'turn.completed',

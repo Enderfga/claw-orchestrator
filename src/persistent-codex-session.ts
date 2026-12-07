@@ -81,6 +81,7 @@ import {
   type CodexSkill,
 } from './codex-commands.js';
 import {
+  CodexRolloutTail,
   codexCostParts,
   codexSessionsRoot,
   codexTotalsSince,
@@ -89,7 +90,6 @@ import {
   readFileSlice,
   reviewRolloutUsage,
   subAgentThreadIds,
-  subAgentUsage,
   type CodexTokenTotals,
 } from './codex-rollout.js';
 
@@ -275,6 +275,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
   private _subAgents = new Map<string, { totals: CodexTokenTotals; model?: string }>();
   /** How far the main rollout has been read for sub-agent ids. */
   private _rolloutScanOffset = 0;
+  /** The rollouts `liveSpend` and the sub-agent reads read, each from where the last reading stopped. */
+  private readonly _rolloutTail = new CodexRolloutTail();
   /** Usage no `turn.completed` reports: side questions, reviewers. */
   private _extraTotals: CodexTokenTotals = { ...ZERO };
   /** What has been priced so far, per bucket (`main`, a sub-agent's thread id). */
@@ -363,7 +365,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
         this._priced.set('main', { ...main });
         this._mainTotals = { ...main };
       }
-      for (const u of subAgentUsage(subAgentThreadIds(text), codexSessionsRoot())) {
+      for (const u of this._rolloutTail.subAgentUsage(subAgentThreadIds(text), codexSessionsRoot())) {
         this._priorTotals.set(u.threadId, u.totals);
         this._priced.set(u.threadId, { ...u.totals });
         // Kept, so a sub-agent this session's turns take up again bills what it adds.
@@ -1033,7 +1035,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
         if (!this._subAgents.has(id)) this._subAgents.set(id, { totals: { ...ZERO } });
       }
       if (!this._subAgents.size) return;
-      for (const u of subAgentUsage([...this._subAgents.keys()], codexSessionsRoot())) {
+      for (const u of this._rolloutTail.subAgentUsage([...this._subAgents.keys()], codexSessionsRoot())) {
         this._subAgents.set(u.threadId, { totals: u.totals, model: u.model });
       }
       this._updateCost();
@@ -1063,15 +1065,13 @@ export class PersistentCodexSession extends BaseOneShotSession {
       if (start?.file && start.size > 0 && !start.main) {
         start.main = lastTotals(readFileSlice(start.file, { head: start.size }).text) ?? { ...ZERO };
       }
-      // What the rollout gained since the turn began.
-      const { text } = readFileSlice(file, { from: start?.file === file ? start.size : 0 });
+      // What the rollout gained since the turn began, read on from where the last reading stopped.
+      const turn = this._rolloutTail.read(file, start?.file === file ? start.size : 0) ?? { subAgents: [] };
       const model = this._turnModel ?? this._billedModel();
-      const main = lastTotals(text);
-      let spent = main ? usd(model, codexTotalsSince(main, start?.main)) : 0;
+      let spent = turn.totals ? usd(model, codexTotalsSince(turn.totals, start?.main)) : 0;
       // A sub-agent is a thread of the codex process, so only those this turn named can be running.
-      const started = subAgentThreadIds(text);
-      if (started.length) {
-        for (const u of subAgentUsage(started, codexSessionsRoot())) {
+      if (turn.subAgents.length) {
+        for (const u of this._rolloutTail.subAgentUsage(turn.subAgents, codexSessionsRoot())) {
           spent += usd(u.model ?? model, codexTotalsSince(u.totals, this._priced.get(u.threadId)));
         }
       }

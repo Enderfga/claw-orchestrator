@@ -170,12 +170,29 @@ export interface SubAgentUsage {
   model?: string;
 }
 
+/** What a rollout's lines held: its last total, the model of its last `turn_context`, the sub-agents it names. */
+export interface CodexRolloutLines {
+  totals?: CodexTokenTotals;
+  model?: string;
+  /** In order, once each. */
+  subAgents: string[];
+}
+
+/** What `text`, whole lines of a rollout, holds. */
+function rolloutLines(text: string): CodexRolloutLines {
+  const totals = lastTotals(text);
+  const model = lastTurnModel(text);
+  return { ...(totals ? { totals } : {}), ...(model ? { model } : {}), subAgents: subAgentThreadIds(text) };
+}
+
 /**
- * The spend of the sub-agents of `threadIds`' threads and of their own
- * sub-agents, each thread once. A sub-agent whose rollout is not found yet is
- * left out, to be read on a later call.
+ * The spend of the sub-agents of `threadIds`' threads and of their own, each
+ * thread once, its rollout's lines read by `linesOf`; at most 256 threads.
  */
-export function subAgentUsage(threadIds: readonly string[], root = codexSessionsRoot()): SubAgentUsage[] {
+function walkSubAgents(
+  threadIds: readonly string[],
+  linesOf: (threadId: string) => CodexRolloutLines | undefined,
+): SubAgentUsage[] {
   const out: SubAgentUsage[] = [];
   const seen = new Set<string>();
   const queue = [...threadIds];
@@ -183,14 +200,96 @@ export function subAgentUsage(threadIds: readonly string[], root = codexSessions
     const id = queue.shift()!;
     if (seen.has(id)) continue;
     seen.add(id);
-    const file = findCodexRollout(id, root);
-    if (!file) continue;
-    const { text } = readFileSlice(file, {});
-    const totals = lastTotals(text);
-    if (totals) out.push({ threadId: id, totals, model: lastTurnModel(text) });
-    queue.push(...subAgentThreadIds(text));
+    const lines = linesOf(id);
+    if (!lines) continue;
+    if (lines.totals) out.push({ threadId: id, totals: lines.totals, model: lines.model });
+    queue.push(...lines.subAgents);
   }
   return out;
+}
+
+/**
+ * The spend of the sub-agents of `threadIds`' threads and of their own
+ * sub-agents, each thread once. A sub-agent whose rollout is not found yet is
+ * left out, to be read on a later call.
+ */
+export function subAgentUsage(threadIds: readonly string[], root = codexSessionsRoot()): SubAgentUsage[] {
+  return walkSubAgents(threadIds, (id) => {
+    const file = findCodexRollout(id, root);
+    return file ? rolloutLines(readFileSlice(file, {}).text) : undefined;
+  });
+}
+
+/**
+ * Rollouts read as codex writes them, for readings taken again and again while
+ * a turn runs (`liveSpend`, every 15 s, on the server's event loop): each file
+ * from where the last reading of it stopped, up to its last complete line, what
+ * its lines held so far kept; and each thread's rollout found once. A reading
+ * then costs what codex wrote since the last one, where reading the turn's whole
+ * growth of the main rollout and every sub-agent's rollout again, each found
+ * afresh, cost more with every poll of a long turn.
+ */
+export class CodexRolloutTail {
+  private readonly files = new Map<string, { from: number; offset: number; lines: CodexRolloutLines }>();
+  private readonly paths = new Map<string, string>();
+
+  /**
+   * What the lines of `file` from byte `from` on have held; undefined when it
+   * cannot be read. A reading from another byte (a later turn's), or of a file
+   * smaller than what was read (a new one in its place), starts over.
+   */
+  read(file: string, from = 0): CodexRolloutLines | undefined {
+    let fd: number | undefined;
+    try {
+      fd = openSync(file, 'r');
+      const size = fstatSync(fd).size;
+      let seen = this.files.get(file);
+      if (!seen || seen.from !== from) {
+        seen = { from, offset: from, lines: { subAgents: [] } };
+        this.files.set(file, seen);
+      }
+      if (size < seen.offset) {
+        seen.offset = 0;
+        seen.lines = { subAgents: [] };
+      }
+      if (size > seen.offset) {
+        const buf = Buffer.alloc(size - seen.offset);
+        const got = readSync(fd, buf, 0, buf.length, seen.offset);
+        // Up to the last complete line: a torn one is read whole next time.
+        const end = buf.subarray(0, got).lastIndexOf(0x0a);
+        if (end >= 0) {
+          const added = rolloutLines(buf.subarray(0, end + 1).toString('utf8'));
+          if (added.totals) seen.lines.totals = added.totals;
+          if (added.model) seen.lines.model = added.model;
+          for (const id of added.subAgents) if (!seen.lines.subAgents.includes(id)) seen.lines.subAgents.push(id);
+          seen.offset += end + 1;
+        }
+      }
+      return { ...seen.lines, subAgents: [...seen.lines.subAgents] };
+    } catch {
+      return undefined;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+
+  /** The rollout `threadId` writes to, found once; undefined while there is none. */
+  rollout(threadId: string, root = codexSessionsRoot()): string | undefined {
+    let file = this.paths.get(threadId);
+    if (!file) {
+      file = findCodexRollout(threadId, root);
+      if (file) this.paths.set(threadId, file);
+    }
+    return file;
+  }
+
+  /** `subAgentUsage`, each rollout read from where the last reading of it stopped. */
+  subAgentUsage(threadIds: readonly string[], root = codexSessionsRoot()): SubAgentUsage[] {
+    return walkSubAgents(threadIds, (id) => {
+      const file = this.rollout(id, root);
+      return file ? this.read(file) : undefined;
+    });
+  }
 }
 
 /**
