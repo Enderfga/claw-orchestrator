@@ -13,8 +13,12 @@
  */
 
 import * as os from 'node:os';
+import { modeDefaults } from './clawo-config.js';
 import { quotaEngines } from './engine-quota.js';
 import { mcpTransports } from './mcp-servers.js';
+import { resolveModeRoute, SOURCE_NATIVE_MODES, sourceKey } from './mode-resolver.js';
+import { MODE_VERBS, type ModeVerb, type NativeModes } from './modes.js';
+import { delegateTarget } from './delegation.js';
 import { PersistentClaudeSession } from './persistent-session.js';
 import { PersistentCodexAppServerSession } from './persistent-codex-app-session.js';
 import { noteEngineVersion, versionCommandOf } from './provenance.js';
@@ -107,6 +111,58 @@ export interface EngineCapabilities {
    * session, is listed with stdio only: what it adds is in its `mcpCapabilities`.
    */
   mcpServers: McpTransport[];
+  /**
+   * Where each mode (`src/modes.ts`) runs with `route: 'auto'`, quota aside: the
+   * engine's own (`native`), a child on an engine that has it (`source`), or
+   * clawo's version (`clawo`); `verified` says whether the native entry taken was
+   * measured live.
+   */
+  modes: Partial<Record<ModeVerb, ModeCapability>>;
+}
+
+/** One mode's `auto` route, as `engine_capabilities` reports it. */
+export interface ModeCapability {
+  route: 'native' | 'source' | 'clawo';
+  engine: string;
+  verified?: boolean;
+}
+
+/**
+ * The route `auto` takes for each verb on an engine with these native modes:
+ * the resolver's decision without a quota reading. A verb the resolver refuses
+ * (a route in the defaults file that cannot be taken) is left out.
+ */
+export function autoModeRoutes(
+  target: string,
+  nativeModes: NativeModes | undefined,
+  opts: { readOnly?: boolean; allowedEngines?: string[] } = {},
+): Partial<Record<ModeVerb, ModeCapability>> {
+  const out: Partial<Record<ModeVerb, ModeCapability>> = {};
+  const defaults = modeDefaults();
+  for (const verb of MODE_VERBS) {
+    try {
+      const d = resolveModeRoute(
+        { verb },
+        {
+          engine: target,
+          nativeModes,
+          readOnly: opts.readOnly === true,
+          ...(opts.allowedEngines ? { allowedEngines: opts.allowedEngines } : {}),
+          defaults,
+        },
+      );
+      const entry =
+        d.kind === 'native'
+          ? nativeModes?.[verb]
+          : d.kind === 'source'
+            ? SOURCE_NATIVE_MODES[sourceKey(delegateTarget(d.engine))]?.[verb]
+            : undefined;
+      out[verb] = { route: d.kind, engine: d.engine, ...(entry ? { verified: entry.verified } : {}) };
+    } catch {
+      // A route that cannot be taken is not listed as one.
+    }
+  }
+  return out;
 }
 
 export interface DescribeContext {
@@ -119,6 +175,11 @@ export interface DescribeContext {
   session?: string;
   version?: string;
   variant?: string;
+  /**
+   * What a live session's modes are resolved for: its engine as a route names it
+   * (`acp:<preset>`), whether it only reads, the engines it may hand work to.
+   */
+  modes?: { target: string; readOnly?: boolean; allowedEngines?: string[] };
 }
 
 /** The capabilities of `session`, as its wrapper and clawo's fallbacks give them. */
@@ -171,6 +232,10 @@ export function describeCapabilities(session: ISession, ctx: DescribeContext): E
       : {}),
     contextBreakdown: typeof session.contextBreakdown === 'function',
     mcpServers: [...(session.mcpTransports ?? mcpTransports(engine))],
+    modes: autoModeRoutes(ctx.modes?.target ?? engine, session.nativeModes, {
+      readOnly: ctx.modes?.readOnly,
+      ...(ctx.modes?.allowedEngines ? { allowedEngines: ctx.modes.allowedEngines } : {}),
+    }),
   };
 }
 

@@ -103,6 +103,7 @@ import {
 import { OpencodeGoalSession, type OpencodeGoalState } from './opencode-goal-session.js';
 import type { ClaudeGoalOpen } from './claude-goal-session.js';
 import type { GoalSession } from './kernel/nodes/goal.js';
+import type { NativeModes } from './modes.js';
 import { parseUsageLimits, readUsageLimitsStandalone, type OpencodeUsageLimits } from './opencode-quota.js';
 import { opencodeMcpConfig, refuseConfiguredMcpNames } from './mcp-servers.js';
 
@@ -365,6 +366,16 @@ export function isOpencodeV2Prerelease(version: string | undefined): boolean {
   return !!version && (/\b0\.0\.0-(beta|next|dev)/.test(version) || /\bopencode2\b/.test(version));
 }
 
+/**
+ * The modes OpenCode 2 runs itself, through its held server: its built-in
+ * `/review` command, and its own `/goal` (`nativeGoal`). Neither is measured
+ * end to end. OpenCode 1 has neither.
+ */
+export const OPENCODE_NATIVE_MODES: NativeModes = {
+  review: { command: 'review', completes: 'turn', readOnlyOk: true, verified: false, note: 'not measured' },
+  goal: { command: 'goal', completes: 'turn', readOnlyOk: false, verified: false, note: "OpenCode 2's own /goal" },
+};
+
 // ─── PersistentOpencodeSession ──────────────────────────────────────────────
 
 export class PersistentOpencodeSession extends BaseOneShotSession {
@@ -470,6 +481,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
   listCommands?: () => Promise<EngineCommand[]>;
   nativeGoalSession?: (open?: ClaudeGoalOpen) => GoalSession | undefined;
   deliverMidTurn?: (text: string) => Promise<boolean>;
+  nativeModes?: NativeModes;
 
   protected override _continuesConversation(): boolean {
     return !!this.opencodeSessionId;
@@ -533,6 +545,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
     this.listCommands = () => this._listCommands();
     this.nativeGoalSession = (open) => new OpencodeGoalSession(this, open);
     this.deliverMidTurn = (text) => this._deliverMidTurn(text);
+    this.nativeModes = OPENCODE_NATIVE_MODES;
   }
 
   /** The OpenCode session id this session continues, once there is one. */

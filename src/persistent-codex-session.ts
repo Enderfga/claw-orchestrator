@@ -57,6 +57,7 @@ import type {
 } from './types.js';
 import { SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
+import type { NativeModes } from './modes.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { withPlanInstruction } from './capability-fallbacks.js';
 import { codexConfigArgs, codexFeatureArgs } from './codex-config.js';
@@ -163,6 +164,23 @@ const ZERO: CodexTokenTotals = { input: 0, cached: 0, output: 0 };
  */
 export const CODEX_EXEC_NO_APPROVALS: readonly string[] = ['-c', 'approval_policy="never"'];
 
+/**
+ * The modes Codex runs itself (`src/modes.ts`): a review is the app-server's
+ * `review/start` (the `review` command), a reviewer agent of its own over the
+ * change, which only reads; the task goes in as its instructions. Its review
+ * turns were measured on 0.172.0.
+ */
+export const CODEX_NATIVE_MODES: NativeModes = {
+  review: {
+    command: 'review',
+    rpc: 'review',
+    completes: 'turn',
+    readOnlyOk: true,
+    verified: true,
+    note: 'review/start; its review turns measured on 0.172.0',
+  },
+};
+
 export class PersistentCodexSession extends BaseOneShotSession {
   /** Commands are app-server RPCs, run on a short-lived app-server: slash text reaches the model as text. */
   readonly commandStyle = 'rpc' as const;
@@ -179,6 +197,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
   /** `thread/revert` drops turns; the files stay as they are. */
   readonly rewindTargets = ['turns'] as const;
   readonly readOnlyMode = 'Codex sandbox (--sandbox read-only)';
+  readonly nativeModes = CODEX_NATIVE_MODES;
   readonly mediaGeneration = {
     images:
       "Codex's built-in image generation (the image_generation feature, on by default; the $imagegen skill); an animated GIF with codexFeatures enable image_generation_animation (under development)",

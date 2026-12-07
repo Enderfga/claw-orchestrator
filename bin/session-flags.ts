@@ -59,6 +59,7 @@ const OVERRIDES: Record<string, Partial<SessionFlag>> = {
   launcher: { kind: 'argv' },
   codexConfig: { kind: 'kv' },
   executor: { kind: 'jsonOrString', spec: '--executor <engine[:model]|json>' },
+  mode: { kind: 'jsonOrString', spec: '--mode <verb[@route]|json>' },
   orchestratorRoles: { kind: 'kv' },
   delegation: { kind: 'jsonOrBool', spec: '--delegation [json]' },
 };

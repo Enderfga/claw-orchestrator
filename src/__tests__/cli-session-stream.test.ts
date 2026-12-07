@@ -125,7 +125,9 @@ describe('clawo session-send --stream', () => {
     ]);
     const sent = requests.at(-1)!;
     expect(sent.accept).toBe('text/event-stream');
-    expect(sent.body).toMatchObject({ name: 's', message: 'ok', stream: true, timeout: 300000 });
+    expect(sent.body).toMatchObject({ name: 's', message: 'ok', stream: true });
+    // No timeout unless given: the server's default applies, or a command's or a mode's own.
+    expect(sent.body).not.toHaveProperty('timeout');
   }, 30_000);
 
   it('prints one JSON line per event with --json, the result last', async () => {

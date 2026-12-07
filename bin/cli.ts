@@ -19,6 +19,7 @@ import {
 import { printSendResult, processOutput, streamSessionSend } from './session-send-output.js';
 import { Command } from 'commander';
 import type { GoalArgs } from '../src/kernel/templates/index.js';
+import { MODE_VERBS, modeVerbOf } from '../src/modes.js';
 import { createRequire } from 'node:module';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
@@ -275,7 +276,16 @@ program
     collect,
     [],
   )
-  .option('-t, --timeout <ms>', 'Timeout', '300000')
+  .option(
+    '-t, --timeout <ms>',
+    "Timeout (default 300000; a command that starts long work, such as agy's /boost, and a mode default to their own)",
+  )
+  .option(
+    '--mode <verb[@route]|json>',
+    'Run the message as a mode: boost, teamwork, swarm, workflow, best-of-n, deep-research, review, goal; verb@route picks the route (boost@agy, review@clawo), or JSON with its options',
+  )
+  .option('--command <command>', 'An engine command for this message only, e.g. /boost or /teamwork')
+  .option('--await-background', "Return once the background work the message's turn leaves running has reported back")
   .option(
     '-s, --stream',
     'Print the reply as it is written: text on stdout, tool activity and the executor on stderr (with --json, one JSON line per event)',
@@ -287,6 +297,13 @@ program
       fail('give a message, or --message-file');
       return;
     }
+    let mode: unknown;
+    try {
+      mode = opts.mode === undefined ? undefined : modeFlag(opts.mode as string);
+    } catch (err) {
+      fail((err as Error).message);
+      return;
+    }
     const body = {
       name,
       message,
@@ -294,7 +311,10 @@ program
       plan: opts.plan,
       ...(opts.model ? { model: opts.model } : {}),
       ...(opts.image.length ? { images: (opts.image as string[]).map((p) => path.resolve(p)) } : {}),
-      timeout: parseInt(opts.timeout),
+      ...(opts.timeout ? { timeout: parseInt(opts.timeout, 10) } : {}),
+      ...(mode !== undefined ? { mode } : {}),
+      ...(opts.command ? { command: opts.command } : {}),
+      ...(opts.awaitBackground ? { awaitBackground: true } : {}),
     };
     if (opts.stream) {
       const token = getAuthToken();
@@ -310,6 +330,136 @@ program
     // An orchestrated session's work goes on stderr, so stdout stays the answer.
     process.exitCode = printSendResult(await api('/session/send', 'POST', body), { json: opts.json }, processOutput());
   });
+
+/** A `--mode` value: JSON options, or a verb with its route (`boost@agy`). */
+function modeFlag(raw: string): unknown {
+  const text = raw.trim();
+  if (!text.startsWith('{')) return text;
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    throw new Error(`--mode takes a verb, verb@route or JSON: ${(err as Error).message}`);
+  }
+}
+
+addEngineFlags(
+  program
+    .command('mode')
+    .description(
+      "Run a task as a mode on any engine — boost, teamwork, swarm, workflow, best-of-n, deep-research, review or goal: natively where the engine has it, on an engine that has it, or as clawo's own version. Starts a session, runs the task, prints the answer on stdout and the route, agents and cost on stderr, and stops the session",
+    )
+    .argument('<verb>', `The mode: ${MODE_VERBS.join(', ')}; verb@route picks the route (boost@agy)`)
+    .argument('<task>', 'What to do')
+    .option(
+      '-e, --engine <engine[:model]>',
+      'The session engine, optionally with a model; acp:<preset> for an ACP agent (default: the configured default engine)',
+    )
+    .option(
+      '--route <route>',
+      'auto (default), native, clawo, <engine>[:<model>] (another engine that has the mode natively) or acp:<preset>',
+    )
+    .option(
+      '--engines <list>',
+      "Engines for clawo's route, engine[:model] each, comma-separated; roles take them in turn",
+    )
+    .option('--n <n>', 'best-of-n candidates, swarm workers, deep-research breadth (2-8)')
+    .option('--rounds <n>', 'boost improver rounds, teamwork audit rounds (1-5)')
+    .option('--judges <n>', 'review refuters, best-of-n judges (1-5)')
+    .option('--level <level>', 'review level (low, medium, high, xhigh, max)')
+    .option('-c, --check <command>', 'Acceptance check clawo runs itself, e.g. "npm test" (repeatable)', collect, [])
+    .option('--max-budget <usd>', 'Spend cap for the session and everything the mode starts, in USD')
+    .option(
+      '--worktree',
+      "Land the work on a branch of its own (clawo/<runId>) instead of the working tree (clawo's route)",
+    )
+    .option('--timeout-minutes <n>', 'Wall-clock budget (default per mode: boost 60, teamwork 240, review 30, …)')
+    .option('-d, --cwd <dir>', 'Project directory', process.cwd())
+    .option('--json', 'Print the whole result as JSON'),
+  'Start the session on',
+).action(async (verbArg: string, task: string, opts) => {
+  const [verbName, routeInVerb] = verbArg.split('@', 2);
+  const verb = modeVerbOf(verbName ?? '');
+  if (!verb) return usage(`unknown mode '${verbName}': one of ${MODE_VERBS.join(', ')}`);
+  const fromE = opts.engine ? parseAgentList(opts.engine)[0] : undefined;
+  let picked: ReturnType<typeof engineFromFlags>;
+  try {
+    picked = engineFromFlags({ ...opts, engine: fromE?.engine });
+  } catch (err) {
+    return usage((err as Error).message);
+  }
+  const num = (v: unknown): number | undefined => (v === undefined ? undefined : Number(v));
+  const contract = buildContract(opts.check as string[], undefined);
+  const mode = {
+    verb,
+    ...((opts.route ?? routeInVerb) ? { route: opts.route ?? routeInVerb } : {}),
+    ...(opts.engines
+      ? {
+          engines: String(opts.engines)
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+        }
+      : {}),
+    ...(opts.n !== undefined ? { n: num(opts.n) } : {}),
+    ...(opts.rounds !== undefined ? { rounds: num(opts.rounds) } : {}),
+    ...(opts.judges !== undefined ? { judges: num(opts.judges) } : {}),
+    ...(opts.level ? { level: opts.level } : {}),
+    ...(contract ? { contract } : {}),
+    ...(opts.worktree ? { worktree: true } : {}),
+    ...(opts.timeoutMinutes !== undefined ? { timeoutMinutes: num(opts.timeoutMinutes) } : {}),
+  };
+  const name = `mode-${verb}-${Date.now().toString(36)}`;
+  const started = await api('/session/start', 'POST', {
+    name,
+    cwd: path.resolve(opts.cwd),
+    ...picked,
+    ...(fromE?.model ? { model: fromE.model } : {}),
+    ...(fromE?.acpAgent && !picked.acpAgent ? { acpAgent: fromE.acpAgent } : {}),
+    ...(fromE?.a2aAgent && !picked.a2aAgent ? { a2aAgent: fromE.a2aAgent } : {}),
+    ...(opts.maxBudget ? { maxBudgetUsd: parseFloat(opts.maxBudget) } : {}),
+    noSessionPersistence: true,
+  });
+  if (!started.ok) return fail(started.error);
+  try {
+    const r = await api('/session/send', 'POST', { name, message: task, mode });
+    if (opts.json) {
+      console.log(JSON.stringify(r));
+    } else {
+      const m = r.mode as
+        | {
+            route?: { kind?: string; engine?: string; session?: string; runId?: string; reason?: string };
+            members?: Array<{ name: string; engine: string; model?: string; costUsd: number }>;
+            costUsd?: number;
+            status?: string;
+            verdict?: string;
+            branch?: string;
+            changedFiles?: string[];
+            textPath?: string;
+          }
+        | undefined;
+      if (typeof r.output === 'string' && r.output)
+        process.stdout.write(r.output.endsWith('\n') ? r.output : `${r.output}\n`);
+      if (m) {
+        const where = m.route?.runId ? ` run ${m.route.runId}` : m.route?.session ? ` session ${m.route.session}` : '';
+        console.error(
+          `[${verb}] ${m.route?.kind ?? '?'} on ${m.route?.engine ?? '?'}${where}: ${m.route?.reason ?? ''}`,
+        );
+        for (const a of m.members ?? []) {
+          console.error(`  ${a.name} (${a.engine}${a.model ? `:${a.model}` : ''}) $${a.costUsd.toFixed(4)}`);
+        }
+        console.error(
+          `  ${m.status ?? '?'}, $${(m.costUsd ?? 0).toFixed(4)}${m.verdict ? `, ${m.verdict}` : ''}` +
+            `${m.branch ? `, branch ${m.branch}` : ''}${m.changedFiles?.length ? ` (${m.changedFiles.length} files)` : ''}`,
+        );
+        if (m.textPath) console.error(`  the whole text: ${m.textPath}`);
+      }
+      if (r.ok === false || r.error) console.error(`Failed: ${String(r.error ?? 'the mode did not finish')}`);
+    }
+    if (r.ok === false || r.error) process.exitCode = 1;
+  } finally {
+    await api('/session/stop', 'POST', { name });
+  }
+});
 
 program
   .command('session-stop <name>')
@@ -657,6 +807,18 @@ program
       const kinds = [...(m?.images ? ['images'] : []), ...(m?.videos ? ['videos'] : [])];
       return kinds.length ? kinds.join(', ') : 'none';
     };
+    // Where each mode runs with route auto: natively, on another engine that has it, or clawo's version.
+    const modesLine = (c: Record<string, unknown>): string => {
+      const modes = (c.modes ?? {}) as Record<string, { route: string; engine: string; verified?: boolean }>;
+      const parts = Object.entries(modes).map(([verb, r]) =>
+        r.route === 'native'
+          ? `${verb} native${r.verified === false ? ' (not verified)' : ''}`
+          : r.route === 'source'
+            ? `${verb} → ${r.engine}`
+            : `${verb} clawo`,
+      );
+      return parts.length ? parts.join(', ') : 'none';
+    };
     const mcpLine = (c: Record<string, unknown>): string => {
       const t = (c.mcpServers as string[] | undefined) ?? [];
       if (!t.length) return 'no';
@@ -693,6 +855,7 @@ program
         ['read-only', c.readOnly ? String(c.readOnly) : 'refused or not enforced'],
         ['context breakdown', yes(c.contextBreakdown)],
         ['MCP servers', mcpLine(c)],
+        ['modes', modesLine(c)],
       ];
       console.log(title);
       for (const [k, v] of rows) console.log(`  ${k.padEnd(18)} ${v}`);

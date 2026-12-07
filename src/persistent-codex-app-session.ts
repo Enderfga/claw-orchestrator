@@ -67,7 +67,8 @@ import type {
 import { getModelPricing, resolveAlias, getContextWindow } from './models.js';
 import { SESSION_EVENT, MAX_HISTORY_ITEMS, DEFAULT_HISTORY_LIMIT, TURN_TIMEOUT_MS } from './constants.js';
 import { sanitizeSecrets } from './sanitize.js';
-import { codexReasoningEffort } from './persistent-codex-session.js';
+import { CODEX_NATIVE_MODES, codexReasoningEffort } from './persistent-codex-session.js';
+import type { NativeModes } from './modes.js';
 import { codexConfigObject, codexFeatureArgs } from './codex-config.js';
 import { McpSecretFiles, codexMcp, refuseConfiguredMcpNames } from './mcp-servers.js';
 import { codexInitializeParams, type CodexRpc } from './codex-app-client.js';
@@ -279,6 +280,12 @@ interface PendingRequest {
   method: string;
 }
 
+/** The modes codex-app runs itself: Codex's review, and the thread's own goal (`thread/goal/*`). */
+export const CODEX_APP_NATIVE_MODES: NativeModes = {
+  ...CODEX_NATIVE_MODES,
+  goal: { completes: 'turn', readOnlyOk: false, verified: false, note: "the thread's own goal (thread/goal/set)" },
+};
+
 export class PersistentCodexAppServerSession extends EventEmitter implements ISession {
   /** Commands are app-server RPCs: slash text in a message reaches the model as text. */
   readonly commandStyle = 'rpc' as const;
@@ -295,6 +302,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   /** `thread/revert` drops turns; the files stay as they are. */
   readonly rewindTargets = ['turns'] as const;
   readonly readOnlyMode = "Codex sandbox (thread sandbox 'read-only')";
+  readonly nativeModes = CODEX_APP_NATIVE_MODES;
   readonly mediaGeneration = {
     images:
       "Codex's built-in image generation (the image_generation feature, on by default; the $imagegen skill); an animated GIF with codexFeatures enable image_generation_animation (under development)",

@@ -123,6 +123,8 @@ export const GROK_SHELL_COMMANDS: readonly EngineCommand[] = [
     source: 'builtin',
     args: '<objective> [--budget <tokens>] | status | pause | resume | clear',
     startsTurn: true,
+    // An objective runs grok's goal loop for as long as it takes.
+    defaultTimeoutMs: 240 * MIN,
   },
   {
     name: 'loop',

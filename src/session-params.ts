@@ -283,6 +283,22 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
     description:
       'Claude engine only. Enable "ultracode" / dynamic workflows: Claude plans a JS orchestration script per substantive task and fans out to subagents. Injected as the ultracode:true settings key (not a --effort value). A workflow runs in the background: session_send returns the launch reply, and the completion arrives later in a turn that no send returns — unless awaitBackground is on.',
   },
+  mode: {
+    type: ['string', 'object'],
+    description:
+      'Run every message of the session as a mode: boost, teamwork, swarm, workflow (ultracode), best-of-n, deep-research, review or goal; "verb@route" picks the route ("boost@agy", "review@clawo"); or the options {verb, route, engines, n, rounds, judges, level, judge, contract, worktree, timeoutMinutes}. route: auto (the session\'s own engine where it has the mode natively, else an engine that has it, else clawo\'s own), native, clawo, "<engine>[:<model>]" or "acp:<preset>". A message that is itself a command, a plan and a command per send run as they are. Refused with executor, swarm or jsonSchema. Never taken from the defaults file.',
+    properties: {
+      verb: { type: 'string' },
+      route: { type: 'string' },
+      engines: { type: 'array', items: { type: 'string' } },
+      n: { type: 'number' },
+      rounds: { type: 'number' },
+      judges: { type: 'number' },
+      level: { type: 'string' },
+      worktree: { type: 'boolean' },
+      timeoutMinutes: { type: 'number' },
+    },
+  },
   awaitBackground: {
     type: 'boolean',
     description:

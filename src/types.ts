@@ -1199,6 +1199,8 @@ export interface CostBreakdown {
 export interface EngineCommand {
   /** Without the leading `/`, e.g. `boost`, `review`, `my-skill`, `plugin:skill`. */
   name: string;
+  /** Other names the engine runs the command by (`review` for Claude Code's `code-review`). */
+  aliases?: string[];
   description?: string;
   source: 'builtin' | 'skill' | 'custom' | 'plugin' | 'rpc';
   /** Usage hint for the arguments. */
@@ -1432,8 +1434,11 @@ export interface ISession {
    * `start()` applies it; the capability listing applies it to a session it never starts.
    */
   applyEngineVersion?(version: string | undefined): void;
-  /** The commands this session can run. Called per `session_command list`, so cache it when it is costly. */
-  listCommands?(): Promise<EngineCommand[]>;
+  /**
+   * The commands this session can run. Called per `session_command list`, so cache it when it is
+   * costly; `fresh` reads it again past any cache (agy's `/skills` can come back partial).
+   */
+  listCommands?(opts?: { fresh?: boolean }): Promise<EngineCommand[]>;
   /** Run one command (`name` without the `/`). */
   runCommand?(
     name: string,

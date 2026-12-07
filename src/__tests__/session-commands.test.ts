@@ -449,16 +449,15 @@ describe('the messages waiting for a session, and a command turn', () => {
     expect(fake('b').sends[1].message.startsWith('/')).toBe(false);
   });
 
-  it("are kept out of a task the session's turnCommand runs, and handed over in a turn of their own", async () => {
+  it("go after the task the session's turnCommand runs, inside its turn, the command first", async () => {
     await waiting({ commandStyle: 'text' }, { turnCommand: '/teamwork' });
     await mgr.sendMessage('b', 'build it');
-    expect(fake('b').sends[0].message).toBe('/teamwork build it');
-    expect(await until(() => fake('b').sends.length === 2)).toBe(true);
-    // The turn started for them runs as every turn of the session does, with them as its message.
-    const handed = fake('b').sends[1].message;
-    expect(handed.startsWith('/teamwork ')).toBe(true);
-    expect(handed).toContain('fyi: tests are red');
-    expect(handed).not.toContain('build it');
+    const sent = fake('b').sends[0].message;
+    expect(sent.startsWith('/teamwork build it\n\n')).toBe(true);
+    expect(sent).toContain('fyi: tests are red');
+    await settle(80);
+    // Handed over with the task: no turn of their own.
+    expect(fake('b').sends).toHaveLength(1);
   });
 
   it("are kept out of a send's own command that has no message, which still runs", async () => {

@@ -19,21 +19,27 @@ import os from 'node:os';
 import path from 'node:path';
 import { ENGINE_TYPES, type EngineType, type SessionConfig } from './types.js';
 import { SESSION_START_PROPERTIES } from './session-params.js';
+import { MODE_VERBS, modeVerbOf, type ModeVerb } from './modes.js';
 
 export const FACTORY_DEFAULT_ENGINE: EngineType = 'claude';
 
 /** Fields that name one session and so have no default. */
 // `swarm` is not a default: every session the defaults reach (a worker, a seat, an executor) would coordinate one.
-const NOT_DEFAULTS = new Set(['name', 'cwd', 'resumeSessionId', 'engine', 'swarm']);
+// Nor is `mode`: every child a mode starts would run its messages as a mode again.
+const NOT_DEFAULTS = new Set(['name', 'cwd', 'resumeSessionId', 'engine', 'swarm', 'mode']);
 
 /** The `session_start` fields a default may set. */
 export const CONFIG_FIELDS: readonly string[] = Object.keys(SESSION_START_PROPERTIES).filter(
   (k) => !NOT_DEFAULTS.has(k),
 );
 
+/** Where a mode runs when its caller says `auto`, per verb (`modes.<verb>`; see mode-resolver.ts). */
+export type ModesConfig = Partial<Record<ModeVerb, { route?: string; engines?: string[] }>>;
+
 export interface ClawoConfig {
   defaults?: Record<string, unknown>;
   engines?: Partial<Record<EngineType, Record<string, unknown>>>;
+  modes?: ModesConfig;
 }
 
 export function configPath(): string {
@@ -111,7 +117,45 @@ function sanitize(raw: unknown, warnings: string[]): ClawoConfig {
       }
     }
   }
+  if (raw.modes !== undefined) {
+    if (!isObject(raw.modes)) warnings.push('modes must be an object');
+    else out.modes = sanitizeModes(raw.modes, warnings);
+  }
   return out;
+}
+
+/** `modes`: per verb (or one of its other names), a route and the engines of clawo's route. */
+function sanitizeModes(raw: Record<string, unknown>, warnings: string[]): ModesConfig {
+  const out: ModesConfig = {};
+  for (const [name, entry] of Object.entries(raw)) {
+    const verb = modeVerbOf(name);
+    if (!verb) {
+      warnings.push(`modes.${name}: not a mode (${MODE_VERBS.join(', ')}); ignored`);
+      continue;
+    }
+    if (!isObject(entry)) {
+      warnings.push(`modes.${name} must be an object; ignored`);
+      continue;
+    }
+    const kept: { route?: string; engines?: string[] } = {};
+    for (const [k, v] of Object.entries(entry)) {
+      if (k === 'route' && typeof v === 'string' && v.trim()) kept.route = v.trim();
+      else if (k === 'engines' && Array.isArray(v) && v.every((e) => typeof e === 'string' && e.trim())) {
+        kept.engines = (v as string[]).map((e) => e.trim());
+      } else {
+        warnings.push(
+          `modes.${name}.${k}: ${k === 'route' || k === 'engines' ? 'must be a string (route) or a list of strings (engines)' : 'not a mode setting (route, engines)'}; ignored`,
+        );
+      }
+    }
+    out[verb] = kept;
+  }
+  return out;
+}
+
+/** The defaults file's `modes`: where `auto` sends each verb, and clawo's engines for it. */
+export function modeDefaults(): ModesConfig {
+  return loadConfig().config.modes ?? {};
 }
 
 function isObject(v: unknown): v is Record<string, unknown> {
