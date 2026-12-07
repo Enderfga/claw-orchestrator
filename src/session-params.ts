@@ -237,7 +237,11 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
     description:
       'Append to the system prompt. Claude Code and Grok take it natively; Codex, Antigravity and OpenCode have no such flag and receive it at the top of the first message of a conversation',
   },
-  agents: { type: 'object', description: 'Custom sub-agents JSON' },
+  agents: {
+    type: 'object',
+    description:
+      'Custom subagents, by name: {"reviewer": {"description": "…", "prompt": "…"}}. Claude Code, Grok and Cursor take them; any other engine refuses the session rather than run without them.',
+  },
   agent: { type: 'string', description: 'Default agent to use' },
   bare: { type: 'boolean', description: 'Minimal mode: skip hooks, LSP, auto-memory, CLAUDE.md' },
   worktree: { type: ['string', 'boolean'], description: 'Run in git worktree' },

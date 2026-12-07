@@ -199,6 +199,19 @@ export interface ClaudeInitLists {
   terminalCommands?: string[];
 }
 
+/**
+ * Built-in commands that run past the send default, with the send timeout each
+ * gets when the caller gives none, by every name they answer to: `/code-review`
+ * (alias `/review`) runs review agents over the change in a forked turn.
+ */
+export const CLAUDE_COMMAND_TIMINGS: ReadonlyMap<
+  string,
+  Pick<EngineCommand, 'defaultTimeoutMs' | 'completes'>
+> = new Map([
+  ['code-review', { defaultTimeoutMs: 30 * 60_000 }],
+  ['review', { defaultTimeoutMs: 30 * 60_000 }],
+]);
+
 /** The commands of an `initialize` response (or, without one, of `system/init`), and clawo's control commands. */
 export function claudeCommandList(initialize: unknown, lists: ClaudeInitLists): EngineCommand[] {
   const skills = new Set(lists.skills ?? []);
@@ -240,6 +253,7 @@ export function claudeCommandList(initialize: unknown, lists: ClaudeInitLists): 
       // turn, so even a command the CLI answers itself waits its turn.
       startsTurn: true,
       ...(needsHuman ? { needsHuman: true } : {}),
+      ...(e.builtin ? CLAUDE_COMMAND_TIMINGS.get(e.name) : {}),
     });
   }
   for (const [name, c] of Object.entries(CLAUDE_CONTROL_COMMANDS)) {

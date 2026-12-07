@@ -20,9 +20,14 @@
 
 import type { EngineCommand } from './types.js';
 
+const MIN = 60_000;
+
 /**
  * The shell built-ins of grok's print mode, with grok's own descriptions and
- * argument hints (ACP `available_commands_update`, 1.0.92).
+ * argument hints (ACP `available_commands_update`, 1.0.92). A workflow launch
+ * (`/deep-research`, `/workflow`) returns at once and its run reports back
+ * later (`completes: 'background'`); its timeout is the run's, when the caller
+ * gives none.
  */
 export const GROK_SHELL_COMMANDS: readonly EngineCommand[] = [
   {
@@ -99,6 +104,8 @@ export const GROK_SHELL_COMMANDS: readonly EngineCommand[] = [
     source: 'builtin',
     args: '<query>',
     startsTurn: true,
+    defaultTimeoutMs: 45 * MIN,
+    completes: 'background',
   },
   {
     name: 'workflow',
@@ -107,6 +114,8 @@ export const GROK_SHELL_COMMANDS: readonly EngineCommand[] = [
     source: 'builtin',
     args: '<name> [--agent-budget N] [--effort LEVEL] [args] | runs | pause|resume|stop|save [name]',
     startsTurn: true,
+    defaultTimeoutMs: 120 * MIN,
+    completes: 'background',
   },
   {
     name: 'goal',

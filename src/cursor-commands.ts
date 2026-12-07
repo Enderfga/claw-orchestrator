@@ -29,6 +29,16 @@ import type { EngineCommand } from './types.js';
 /** Commands Cursor lists that act on its TUI (the clipboard), not on the conversation. */
 const TUI_COMMANDS: ReadonlySet<string> = new Set(['copy-request-id']);
 
+/**
+ * Commands that run past the send default, with the send timeout each gets when
+ * the caller gives none: `/best-of-n` runs several agents, each in a worktree,
+ * and waits for all of them.
+ */
+export const CURSOR_COMMAND_TIMINGS: ReadonlyMap<
+  string,
+  Pick<EngineCommand, 'defaultTimeoutMs' | 'completes'>
+> = new Map([['best-of-n', { defaultTimeoutMs: 60 * 60_000 }]]);
+
 /** Read one `availableCommands` entry: Cursor puts where it comes from at the end of the description. */
 export function cursorCommandOf(entry: { name?: unknown; description?: unknown }): EngineCommand | undefined {
   if (typeof entry.name !== 'string' || !entry.name.trim()) return undefined;
@@ -52,6 +62,7 @@ export function cursorCommandOf(entry: { name?: unknown; description?: unknown }
     source,
     startsTurn: true,
     ...(TUI_COMMANDS.has(name) ? { needsHuman: true } : {}),
+    ...CURSOR_COMMAND_TIMINGS.get(name),
   };
 }
 

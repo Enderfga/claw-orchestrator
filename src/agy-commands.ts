@@ -24,7 +24,15 @@
 
 import type { EngineCommand } from './types.js';
 
-/** A command that starts a model turn, as agy's ACP server lists them (1.5.18). */
+const MIN = 60_000;
+
+/**
+ * A command that starts a model turn, as agy's ACP server lists them (1.5.18),
+ * and `/swarm`: a skill agy ships that `/skills` leaves out, since it is not
+ * model-invocable (`disable-model-invocation` in its SKILL.md). The commands
+ * that start agents of their own carry the send timeout they get when the
+ * caller gives none: a run cut at its deadline ends the whole agent tree.
+ */
 export const AGY_SYSTEM_COMMANDS: readonly EngineCommand[] = [
   {
     name: 'goal',
@@ -52,6 +60,7 @@ export const AGY_SYSTEM_COMMANDS: readonly EngineCommand[] = [
     source: 'builtin',
     startsTurn: true,
     args: '<task>',
+    defaultTimeoutMs: 60 * MIN,
     description: 'Run the task through the Boost multi-agent orchestrator.',
   },
   {
@@ -59,8 +68,18 @@ export const AGY_SYSTEM_COMMANDS: readonly EngineCommand[] = [
     source: 'builtin',
     startsTurn: true,
     args: '<task>',
+    defaultTimeoutMs: 240 * MIN,
     description:
       'Hand the task to a team of agents. clawo adds [skip-interview], since print mode cannot answer the interview.',
+  },
+  {
+    name: 'swarm',
+    source: 'builtin',
+    startsTurn: true,
+    args: '<task>',
+    defaultTimeoutMs: 120 * MIN,
+    description:
+      "(Preview & Quota Heavy) Run a swarm: several agents working in parallel on one task, each in its own conversation, collaborating through a shared message board. Use when the work splits into pieces that can be done at the same time, or when a second pair of eyes should check the first pair's work.",
   },
   {
     name: 'schedule',
@@ -74,6 +93,7 @@ export const AGY_SYSTEM_COMMANDS: readonly EngineCommand[] = [
     source: 'builtin',
     startsTurn: true,
     args: '<task>',
+    defaultTimeoutMs: 30 * MIN,
     description: 'Hand a web task to the browser agent.',
   },
   {
@@ -147,10 +167,21 @@ function readHelp(help: unknown): Array<{ name: string; description?: string }> 
   return out.length ? out : undefined;
 }
 
+/** Skills agy ships that start agents of their own, with the send timeout each gets when the caller gives none. */
+const AGY_SKILL_TIMINGS: ReadonlyMap<string, Pick<EngineCommand, 'defaultTimeoutMs' | 'completes'>> = new Map([
+  ['run-workflow', { defaultTimeoutMs: 60 * MIN }],
+]);
+
+/** What clawo's tables say of how long an agy command or skill runs, for a session whose listing lacks it. */
+export function agyCommandTiming(name: string): Pick<EngineCommand, 'defaultTimeoutMs' | 'completes'> | undefined {
+  return AGY_SYSTEM_COMMANDS.find((c) => c.name === name) ?? AGY_SKILL_TIMINGS.get(name);
+}
+
 /**
  * The skills `/skills` lists (`command.data.skills`: name, description, path,
  * builtin, model_invocable), as commands. A skill under a plugin's directory is
- * a plugin's; `swarm` is one, shipped with agy.
+ * a plugin's, and so is one of agy's native skills (`skills/native_*`). `/swarm`
+ * is not listed there (see AGY_SYSTEM_COMMANDS).
  */
 export function agySkillCommands(skills: unknown, taken: ReadonlySet<string> = new Set()): EngineCommand[] {
   const list = (skills as { skills?: unknown } | undefined)?.skills;
@@ -167,6 +198,7 @@ export function agySkillCommands(skills: unknown, taken: ReadonlySet<string> = n
       source: plugin ? 'plugin' : 'skill',
       startsTurn: true,
       ...(typeof description === 'string' ? { description } : {}),
+      ...AGY_SKILL_TIMINGS.get(name),
     });
   }
   return out;
@@ -187,6 +219,17 @@ export function agyCommandPrompt(command: string, text: string | undefined): str
   const directive = /\[[^\]]*\]/.test(head.slice(word.length)) || body.startsWith('[');
   const skip = word === 'teamwork' && !directive ? ` ${SKIP_INTERVIEW}` : '';
   return `/${head}${skip}${body ? ` ${body}` : ''}`;
+}
+
+/**
+ * A message written as `/teamwork …`, with `[skip-interview]` after the command
+ * as `agyCommandPrompt` gives it, unless a bracketed directive is already there:
+ * print mode cannot answer the interview. Any other message is returned as it is.
+ */
+export function agyWithSkipInterview(message: string): string {
+  if (agyLeadingCommand(message) !== 'teamwork') return message;
+  const rest = message.trimStart().slice('/teamwork'.length);
+  return rest.trimStart().startsWith('[') ? message : agyCommandPrompt('teamwork', rest);
 }
 
 /**
