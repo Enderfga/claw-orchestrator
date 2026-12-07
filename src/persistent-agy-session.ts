@@ -70,6 +70,7 @@ import {
 } from './agy-commands.js';
 import {
   AgyMemberSpend,
+  AgyTranscriptTail,
   agyBrainDir,
   agyBrainDirOf,
   agyTranscriptPath,
@@ -467,6 +468,23 @@ export class PersistentAgySession extends BaseOneShotSession {
 
   /** Spend of the agents the session's turns started (`/teamwork`, `/swarm`, `/run-workflow`, subagents). */
   private readonly _members: AgyMemberSpend;
+
+  /**
+   * The agy process running now, as `liveSpend` reads it: this conversation's
+   * own requests so far (from the stream's steps), the model the turn runs on,
+   * and the agents it has started. Set while its process runs.
+   */
+  private _liveTurn:
+    | {
+        own: { input: number; output: number; cache: number };
+        model: string | undefined;
+        members: ReadonlySet<string>;
+        firstStep: () => number | undefined;
+        brainDir: () => string | undefined;
+      }
+    | undefined;
+  /** The transcripts `liveSpend` reads, each as far as it has read it; made on its first call. */
+  private _liveTail: AgyTranscriptTail | undefined;
 
   /** The commands `listCommands` read, and when. */
   private _commands: { at: number; list: EngineCommand[] } | undefined;
@@ -1053,6 +1071,13 @@ export class PersistentAgySession extends BaseOneShotSession {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       this.currentProc = proc;
+      this._liveTurn = {
+        own,
+        model: turnModel,
+        members: memberIds,
+        firstStep: () => firstOwnStep,
+        brainDir: () => brainDir,
+      };
 
       const timer = setTimeout(() => {
         if (!settled) {
@@ -1223,6 +1248,8 @@ export class PersistentAgySession extends BaseOneShotSession {
       proc.on('close', (code) => {
         clearTimeout(timer);
         this.currentProc = null;
+        // What it spent is counted below, in the session's totals.
+        if (this._liveTurn?.own === own) this._liveTurn = undefined;
         if (pending) handleLine(pending, false);
 
         const text = resultText.replace(/\n$/, '');
@@ -1503,6 +1530,33 @@ export class PersistentAgySession extends BaseOneShotSession {
     };
   }
 
+  /**
+   * What the agy process running now has spent so far: this conversation's own
+   * requests as its steps reported them, priced as `_priceTurn` prices a turn,
+   * and what the agents it started have spent since their spend was last
+   * counted, read from their transcripts as they grow (`AgyMemberSpend.peek`).
+   * Undefined when no agy process is running.
+   */
+  liveSpend(): number | undefined {
+    const turn = this._liveTurn;
+    if (!turn) return undefined;
+    const tail = (this._liveTail ??= new AgyTranscriptTail());
+    const own = turn.own;
+    let usd =
+      own.input + own.output + own.cache > 0
+        ? this._priceTurn(
+            { input_tokens: own.input, output_tokens: own.output, cache_read_tokens: own.cache },
+            turn.model,
+            turn.firstStep(),
+            tail,
+          )
+        : 0;
+    if (this.agyConversationId) {
+      usd += this._members.peek(this.agyConversationId, [...turn.members], tail, turn.brainDir()).costUsd;
+    }
+    return usd;
+  }
+
   // ── Pricing ────────────────────────────────────────────────
 
   /**
@@ -1525,7 +1579,12 @@ export class PersistentAgySession extends BaseOneShotSession {
    * by request from the conversation's transcript, and whatever the transcript
    * does not account for at the orchestrator's registered rates.
    */
-  private _priceTurn(usage: AgyUsage, model: string | undefined, firstStep: number | undefined): number {
+  private _priceTurn(
+    usage: AgyUsage,
+    model: string | undefined,
+    firstStep: number | undefined,
+    live?: AgyTranscriptTail,
+  ): number {
     const input = usage.input_tokens ?? 0;
     const output = usage.output_tokens ?? 0;
     const cache = usage.cache_read_tokens ?? 0;
@@ -1534,9 +1593,11 @@ export class PersistentAgySession extends BaseOneShotSession {
     if (!ran || !AGY_ORCHESTRATOR_MODELS.test(ran) || !this.agyConversationId || firstStep === undefined) {
       return priceTokens(pricing, input, cache, output);
     }
-    const transcript = readAgyTranscript(agyTranscriptPath(this.agyConversationId, agyBrainDir()));
+    const file = agyTranscriptPath(this.agyConversationId, agyBrainDir());
+    const transcript = live ? live.read(file) : readAgyTranscript(file);
     const requests = (transcript?.requests ?? []).filter((r) => r.step >= firstStep);
-    this._noteOrchestratorRoles(requests);
+    // A turn still running has not shown both of its roles yet.
+    if (!live) this._noteOrchestratorRoles(requests);
     const seen = requests.reduce(
       (t, r) => ({
         input: t.input + r.inputTokens,

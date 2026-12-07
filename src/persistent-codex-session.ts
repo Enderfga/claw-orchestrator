@@ -33,6 +33,7 @@ import {
   fstatSync,
   readSync,
   closeSync,
+  statSync,
 } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
@@ -56,7 +57,6 @@ import type {
 } from './types.js';
 import { SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
-import { getModelPricing } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { withPlanInstruction } from './capability-fallbacks.js';
 import { codexConfigArgs, codexFeatureArgs } from './codex-config.js';
@@ -79,8 +79,11 @@ import {
   type CodexSkill,
 } from './codex-commands.js';
 import {
+  codexCostParts,
   codexSessionsRoot,
+  codexTotalsSince,
   findCodexRollout,
+  lastTotals,
   readFileSlice,
   reviewRolloutUsage,
   subAgentThreadIds,
@@ -230,6 +233,14 @@ export class PersistentCodexSession extends BaseOneShotSession {
 
   /** This thread's rollout file, once found. */
   private _rolloutPath?: string;
+  /** The rollout `liveSpend` found for a thread whose first turn is still running (`_rolloutPath` is set after it). */
+  private _liveRolloutPath?: { threadId: string; path: string };
+  /**
+   * Where the turn now running began, for `liveSpend`: the thread's rollout and
+   * its size then, and the main thread's total then (read from the rollout on
+   * a thread this session took up already, once a reading needs it).
+   */
+  private _liveStart?: { file?: string; size: number; main?: CodexTokenTotals };
 
   /**
    * The model codex reports it ran, from the rollout's `turn_context`. With no
@@ -582,6 +593,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
     // cumulative total as of the *previous* turn, and this turn is about to
     // append its own to the same file.
     this._readRollout();
+    this._liveStart = this._turnStart();
     const imagesBefore = this._generatedImages();
     const lastMessagePath = join(
       tmpdir(),
@@ -896,20 +908,16 @@ export class PersistentCodexSession extends BaseOneShotSession {
   }
 
   private _price(bucket: string, now: CodexTokenTotals, model: string | undefined): void {
-    const prev = this._priced.get(bucket) ?? ZERO;
+    const prev = this._priced.get(bucket);
     this._priced.set(bucket, { ...now });
-    this._addCost(model, {
-      input: Math.max(0, now.input - prev.input),
-      cached: Math.max(0, now.cached - prev.cached),
-      output: Math.max(0, now.output - prev.output),
-    });
+    this._addCost(model, codexTotalsSince(now, prev));
   }
 
   private _addCost(model: string | undefined, d: CodexTokenTotals): void {
-    const pricing = getModelPricing(model, 'gpt-5.5');
-    this._costParts.input += (Math.max(0, d.input - d.cached) / 1_000_000) * pricing.input;
-    this._costParts.cached += (d.cached / 1_000_000) * (pricing.cached ?? 0);
-    this._costParts.output += (d.output / 1_000_000) * pricing.output;
+    const cost = codexCostParts(model, d);
+    this._costParts.input += cost.input;
+    this._costParts.cached += cost.cached;
+    this._costParts.output += cost.output;
   }
 
   /** Add usage no `turn.completed` reports, priced at `model`. */
@@ -959,6 +967,70 @@ export class PersistentCodexSession extends BaseOneShotSession {
     } catch {
       // Best effort: the main thread's usage stands.
     }
+  }
+
+  /**
+   * What the turn running now has spent so far, from the thread's rollout,
+   * which codex writes as the turn goes (`codex exec --json` reports usage only
+   * once the turn completes): the main thread's total beyond its total when
+   * the turn began, and the sub-agents the turn has started, each at the model
+   * it ran on. Undefined when no turn is running or the thread keeps no rollout.
+   */
+  liveSpend(): number | undefined {
+    if (!this.currentProc || this.options.noSessionPersistence || !this.codexThreadId) return undefined;
+    const file = this._liveRollout(this.codexThreadId);
+    if (!file) return undefined;
+    const usd = (model: string | undefined, d: CodexTokenTotals): number => {
+      const cost = codexCostParts(model, d);
+      return cost.input + cost.cached + cost.output;
+    };
+    try {
+      const start = this._liveStart;
+      // A thread this session took up already: its total before the turn is the last its rollout had then.
+      if (start?.file && start.size > 0 && !start.main) {
+        start.main = lastTotals(readFileSlice(start.file, { head: start.size }).text) ?? { ...ZERO };
+      }
+      // What the rollout gained since the turn began.
+      const { text } = readFileSlice(file, { from: start?.file === file ? start.size : 0 });
+      const model = this._turnModel ?? this._billedModel();
+      const main = lastTotals(text);
+      let spent = main ? usd(model, codexTotalsSince(main, start?.main)) : 0;
+      // A sub-agent is a thread of the codex process, so only those this turn named can be running.
+      const started = subAgentThreadIds(text);
+      if (started.length) {
+        for (const u of subAgentUsage(started, codexSessionsRoot())) {
+          spent += usd(u.model ?? model, codexTotalsSince(u.totals, this._priced.get(u.threadId)));
+        }
+      }
+      return spent;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The thread's rollout and the main thread's total as a turn begins (`_liveStart`). */
+  private _turnStart(): { file?: string; size: number; main?: CodexTokenTotals } {
+    const main = this._priced.get('main');
+    const file = this.options.noSessionPersistence ? undefined : this._rolloutPath;
+    if (!file) return { size: 0, ...(main ? { main } : {}) };
+    let size = 0;
+    try {
+      size = statSync(file).size;
+    } catch {
+      // Gone: the turn's readings start from nothing.
+    }
+    return { file, size, ...(main ? { main } : {}) };
+  }
+
+  /** The thread's rollout, which a first turn creates as it runs (`_rolloutPath` is set once it ends). */
+  private _liveRollout(threadId: string): string | undefined {
+    if (this._rolloutPath) return this._rolloutPath;
+    if (this._liveRolloutPath?.threadId !== threadId) {
+      const found = findCodexRollout(threadId);
+      if (!found) return undefined;
+      this._liveRolloutPath = { threadId, path: found };
+    }
+    return this._liveRolloutPath.path;
   }
 
   // ── The short-lived app-server ─────────────────────────────────────────

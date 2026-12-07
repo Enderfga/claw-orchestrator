@@ -86,7 +86,13 @@ import {
   unknownCodexCommand,
   type CodexSkill,
 } from './codex-commands.js';
-import { codexSessionsRoot, findCodexRollout, reviewRolloutUsage, rolloutTotals } from './codex-rollout.js';
+import {
+  codexCostParts,
+  codexSessionsRoot,
+  findCodexRollout,
+  reviewRolloutUsage,
+  rolloutTotals,
+} from './codex-rollout.js';
 
 // ─── Hand-translated protocol types (subset we use) ────────────────────────
 //
@@ -385,6 +391,10 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   private _extraUsage: UsageTotals = { ...ZERO_USAGE };
   /** Spend so far, priced as it was reported: a per-send model is billed at that model. */
   private _cost = { input: 0, cached: 0, output: 0 };
+  /** The session's spend when the turn in flight started (`liveSpend`). */
+  private _turnCostBase = 0;
+  /** When the review in flight started: its reviewer's rollout is read from then (`liveSpend`). */
+  private _reviewSince: number | undefined;
   /** Sub-agent threads, by id: the path and model `subAgentActivity` named. */
   private _subAgents = new Map<string, { path?: string; model?: string }>();
 
@@ -883,6 +893,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
 
   /** Clear the per-turn buffers: a root turn has started. */
   private _resetTurnBuffers(): void {
+    this._turnCostBase = this._stats.costUsd;
     this.turnAssistantText = '';
     this.turnMessages = [];
     this.turnStreamedItems = new Set();
@@ -1512,10 +1523,10 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   }
 
   private _addCost(model: string | undefined, d: UsageTotals): void {
-    const pricing = getModelPricing(model, 'gpt-5.5');
-    this._cost.input += (Math.max(0, d.input - d.cached) / 1_000_000) * pricing.input;
-    this._cost.cached += (d.cached / 1_000_000) * (pricing.cached ?? 0);
-    this._cost.output += (d.output / 1_000_000) * pricing.output;
+    const cost = codexCostParts(model, d);
+    this._cost.input += cost.input;
+    this._cost.cached += cost.cached;
+    this._cost.output += cost.output;
     let input = this._extraUsage.input;
     let cached = this._extraUsage.cached;
     let output = this._extraUsage.output;
@@ -1534,6 +1545,26 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   /** The model the usage now arriving ran on. */
   private _turnPricedModel(): string | undefined {
     return this._turnModel ?? this._billedModel();
+  }
+
+  /**
+   * What the turn in flight has spent so far. The app-server reports each
+   * thread's usage as it goes (`thread/tokenUsage/updated`, sub-agents' threads
+   * included), so it is the session's spend since the turn started; a review's
+   * reviewer reports none while it runs, so its rollout is read. Undefined when
+   * no turn is in flight.
+   */
+  liveSpend(): number | undefined {
+    if (this.currentTurnId === undefined) return undefined;
+    let usd = Math.max(0, this._stats.costUsd - this._turnCostBase);
+    if (this._reviewSince !== undefined && this.threadId && !this.options.noSessionPersistence) {
+      const reviewer = reviewRolloutUsage(this.threadId, this._reviewSince);
+      if (reviewer.totals) {
+        const cost = codexCostParts(reviewer.model ?? this._turnPricedModel(), reviewer.totals);
+        usd += cost.input + cost.cached + cost.output;
+      }
+    }
+    return usd;
   }
 
   // ── ISession surface ───────────────────────────────────────────────────
@@ -2029,6 +2060,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     const since = Date.now();
     const unforward = this._forwardStream(callbacks);
     this._isBusy = true;
+    this._reviewSince = since;
     try {
       const id = await this._startTurn({ threadId: this.threadId, target: codexReviewTarget(args) }, 'review/start');
       const turn = await this._awaitTurn(id, 'review', timeout);
@@ -2042,6 +2074,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
         ...(ok ? {} : { error: turn.errorMessage ?? `the review ended ${turn.status}` }),
       };
     } finally {
+      this._reviewSince = undefined;
       this._isBusy = false;
       unforward();
     }

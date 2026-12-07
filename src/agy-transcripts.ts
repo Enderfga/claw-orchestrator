@@ -116,6 +116,48 @@ export function parseAgyTranscript(text: string): AgyTranscript {
   return { requests, members: [...members] };
 }
 
+/**
+ * Transcripts read as they grow: each `read` parses only the lines a file has
+ * gained since the last, so a turn in flight can be measured every few seconds
+ * without reading whole transcripts again. A line agy is still writing is read
+ * once it is complete.
+ */
+export class AgyTranscriptTail {
+  private readonly files = new Map<string, { offset: number; requests: AgyRequest[]; members: Set<string> }>();
+
+  /** The transcript as it is now; undefined when it is missing, unreadable or too large. */
+  read(file: string): AgyTranscript | undefined {
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(file, 'r');
+      const size = fs.fstatSync(fd).size;
+      if (size > MAX_TRANSCRIPT_BYTES) return undefined;
+      let seen = this.files.get(file);
+      // Smaller than what was read: a new file in its place, read from the start.
+      if (!seen || size < seen.offset) {
+        seen = { offset: 0, requests: [], members: new Set() };
+        this.files.set(file, seen);
+      }
+      if (size > seen.offset) {
+        const buf = Buffer.alloc(size - seen.offset);
+        const got = fs.readSync(fd, buf, 0, buf.length, seen.offset);
+        const end = buf.subarray(0, got).lastIndexOf(0x0a);
+        if (end >= 0) {
+          const t = parseAgyTranscript(buf.subarray(0, end + 1).toString('utf8'));
+          for (const r of t.requests) seen.requests.push(r);
+          for (const m of t.members) seen.members.add(m);
+          seen.offset += end + 1;
+        }
+      }
+      return { requests: seen.requests, members: [...seen.members] };
+    } catch {
+      return undefined;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  }
+}
+
 /** The workflow agents a conversation's `/run-workflow` task logs name. */
 export function agyWorkflowMembers(conversationId: string, brainDir = agyBrainDir()): string[] {
   const dir = path.join(brainDir, conversationId, '.system_generated', 'tasks');
@@ -195,37 +237,59 @@ export class AgyMemberSpend {
    * and return what they spent since the last call.
    */
   collect(parent: string, named: readonly string[], brainDir = agyBrainDir()): AgySpend {
+    return this._walk(parent, named, brainDir, readAgyTranscript, true);
+  }
+
+  /**
+   * What the members have spent since the last `collect`, found as `collect`
+   * finds them but not counted: the spend of a turn still running, which its
+   * `collect` counts once it ends. Transcripts are read through `tail`.
+   */
+  peek(parent: string, named: readonly string[], tail: AgyTranscriptTail, brainDir = agyBrainDir()): AgySpend {
+    return this._walk(parent, named, brainDir, (file) => tail.read(file), false);
+  }
+
+  private _walk(
+    parent: string,
+    named: readonly string[],
+    brainDir: string,
+    read: (file: string) => AgyTranscript | undefined,
+    count: boolean,
+  ): AgySpend {
     const spend: AgySpend = { tokensIn: 0, tokensOut: 0, cachedTokens: 0, costUsd: 0, conversations: 0 };
     const queue: string[] = [];
     const seen = new Set<string>([parent.toLowerCase()]);
+    // Members found by a `peek`, which counts nothing, held to the same limit.
+    let uncounted = 0;
     const add = (id: string) => {
       const key = id.toLowerCase();
       if (seen.has(key)) return;
       seen.add(key);
       if (!this._counted.has(key)) {
-        if (this._counted.size >= MAX_MEMBERS) {
-          if (!this._truncated) {
+        if (this._counted.size + uncounted >= MAX_MEMBERS) {
+          if (count && !this._truncated) {
             this._truncated = true;
             this.log?.(`[agy] more than ${MAX_MEMBERS} member conversations; the spend of the rest is not counted`);
           }
           return;
         }
-        this._counted.set(key, -1);
+        if (count) this._counted.set(key, -1);
+        else uncounted++;
       }
       queue.push(key);
     };
-    const own = readAgyTranscript(agyTranscriptPath(parent, brainDir));
+    const own = read(agyTranscriptPath(parent, brainDir));
     for (const id of [...named, ...(own?.members ?? []), ...agyWorkflowMembers(parent, brainDir)]) add(id);
     for (const id of this._counted.keys()) add(id);
     while (queue.length) {
       const id = queue.shift()!;
-      const t = readAgyTranscript(agyTranscriptPath(id, brainDir));
+      const t = read(agyTranscriptPath(id, brainDir));
       if (!t) continue;
       for (const m of [...t.members, ...agyWorkflowMembers(id, brainDir)]) add(m);
       const from = this._counted.get(id) ?? -1;
       const fresh = t.requests.filter((r) => r.step > from);
       if (!fresh.length) continue;
-      this._counted.set(id, Math.max(from, ...fresh.map((r) => r.step)));
+      if (count) this._counted.set(id, Math.max(from, ...fresh.map((r) => r.step)));
       spend.conversations++;
       for (const r of fresh) {
         spend.tokensIn += r.inputTokens;

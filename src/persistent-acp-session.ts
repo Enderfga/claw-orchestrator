@@ -241,6 +241,12 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private turnFail: ((e: Error) => void) | null = null;
   /** The turn in flight's usage, as the agent's extension reported it before the prompt answered. */
   private turnUsage?: AcpTurnEnd['usage'];
+  /**
+   * While a prompt is in flight, for `liveSpend`: the session's cost when it was
+   * sent, and what the turns of the agent's other sessions (its subagents') have
+   * reported spending since, through the extension.
+   */
+  private turnLive?: { costBase: number; subagentsUsd: number };
   /** What the turn in flight puts back when it ends (a model, effort or mode for that turn only). */
   private turnRestore?: AcpTurnSettings['restore'];
   /** Text that arrived while no prompt was in flight: a turn the agent started itself. */
@@ -636,6 +642,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     const sessionId = this.acpSessionId!;
     this.turnText = '';
     this.turnUsage = undefined;
+    this.turnLive = { costBase: this._stats.costUsd, subagentsUsd: 0 };
     this.turnMedia = [];
     this.toolPrompts.clear();
     const planVersion = this.state.planVersion;
@@ -716,6 +723,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     } finally {
       clearTimeout(timer);
       this.turnFail = null;
+      this.turnLive = undefined;
       this.removeListener(SESSION_EVENT.TEXT, onText);
       this.removeListener(SESSION_EVENT.TOOL_USE, onToolUse);
       this.removeListener(SESSION_EVENT.TOOL_RESULT, onToolResult);
@@ -1023,8 +1031,12 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   }
 
   private _onTurnEnd(end: AcpTurnEnd | undefined): void {
-    // Subagents' own sessions report their turns too.
-    if (!end || end.sessionId !== this.acpSessionId) return;
+    if (!end) return;
+    // Subagents' own sessions report their turns too: spend of the prompt in flight, for `liveSpend`.
+    if (end.sessionId !== this.acpSessionId) {
+      if (this.turnLive && end.usage) this.turnLive.subagentsUsd += this._usageUsd(end.usage) ?? 0;
+      return;
+    }
     const run = this.extension?.background?.reports(end);
     if (this._isBusy) {
       // A run reporting back while a prompt is in flight is a turn of its own, whose text went into that
@@ -1083,15 +1095,38 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     if (typeof usage.costUsd === 'number') {
       this._stats.costUsd += usage.costUsd;
       this._stats.costReported = true;
-    } else if (!this._stats.costReported && this.agent.pricing) {
-      const p = this.agent.pricing;
-      const cached = usage.cachedReadTokens ?? 0;
-      this._stats.costUsd +=
-        (Math.max(0, usage.inputTokens - cached) * p.input +
-          cached * (p.cached ?? p.input) +
-          usage.outputTokens * p.output) /
-        1_000_000;
+    } else if (!this._stats.costReported) {
+      this._stats.costUsd += this._usageUsd(usage) ?? 0;
     }
+  }
+
+  /** What one turn's usage cost: as the agent reported it, else at the preset's rates; undefined when neither says. */
+  private _usageUsd(usage: NonNullable<AcpTurnEnd['usage']>): number | undefined {
+    if (typeof usage.costUsd === 'number') return usage.costUsd;
+    const p = this.agent.pricing;
+    if (!p) return undefined;
+    const cached = usage.cachedReadTokens ?? 0;
+    return (
+      (Math.max(0, usage.inputTokens - cached) * p.input +
+        cached * (p.cached ?? p.input) +
+        usage.outputTokens * p.output) /
+      1_000_000
+    );
+  }
+
+  /**
+   * What the prompt in flight has spent so far: the session's cost as
+   * `usage_update` has moved it since the prompt was sent, or the turn's own
+   * usage where the extension has already reported it, whichever is more, and
+   * the turns of the agent's other sessions (its subagents) since. Undefined
+   * when no prompt is in flight.
+   */
+  liveSpend(): number | undefined {
+    const live = this.turnLive;
+    if (!live) return undefined;
+    const reported = Math.max(0, this._stats.costUsd - live.costBase);
+    const own = this.turnUsage ? (this._usageUsd(this.turnUsage) ?? 0) : 0;
+    return Math.max(reported, own) + live.subagentsUsd;
   }
 
   /** `PromptResponse.usage` holds session totals, so it replaces, never adds. */

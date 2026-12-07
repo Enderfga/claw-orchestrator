@@ -34,7 +34,15 @@ import {
   type EngineQuota,
   getModelPricing,
 } from './types.js';
-import { resolveAlias, getContextWindow, isClaudeModel, claudeGatewayMode, gatewayModelPricing } from './models.js';
+import {
+  resolveAlias,
+  getContextWindow,
+  isClaudeModel,
+  claudeGatewayMode,
+  gatewayModelPricing,
+  hasOwnPricing,
+  type ModelPricing,
+} from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { removeAccountSettings, writeAccountSettings, type AccountUsage } from './claude-accounts.js';
 import {
@@ -85,6 +93,38 @@ interface InternalStats {
   retries: number;
   lastRetryError?: string;
   pluginErrors?: Array<{ plugin: string; reason: string }>;
+}
+
+/** Tokens in the Anthropic shape: `in` counts neither the cached reads nor the cache writes. */
+interface ClaudeTokens {
+  in: number;
+  out: number;
+  cacheRead: number;
+  cacheCreate: number;
+  /** Of `cacheCreate`, the part written with the 1-hour TTL. */
+  cacheCreate1h: number;
+}
+
+/** One model request of the turn in flight, with the most it has reported using so far (`liveSpend`). */
+interface LiveRequest extends ClaudeTokens {
+  /** The model the stream says the request ran on. */
+  model?: string;
+}
+
+/**
+ * What some tokens cost at `pricing`. Anthropic bills cache writes above the
+ * input rate and the premium depends on the TTL: 1.25x for the 5-minute cache,
+ * 2x for the 1-hour one.
+ */
+function claudeTokensUsd(t: ClaudeTokens, pricing: ModelPricing): number {
+  const cacheCreate5m = Math.max(0, t.cacheCreate - t.cacheCreate1h);
+  return (
+    (t.in / 1_000_000) * pricing.input +
+    (cacheCreate5m / 1_000_000) * pricing.input * 1.25 +
+    (t.cacheCreate1h / 1_000_000) * pricing.input * 2 +
+    (t.cacheRead / 1_000_000) * (pricing.cached ?? 0) +
+    (t.out / 1_000_000) * pricing.output
+  );
 }
 
 // ─── Option checks and content blocks ────────────────────────────────────────
@@ -230,6 +270,15 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    * back out before the authoritative figure lands.
    */
   private _turnApplied = { in: 0, out: 0, cacheRead: 0, cacheCreate: 0, cacheCreate1h: 0 };
+  /**
+   * The model requests of the turn in flight, by message id: the conversation's
+   * own (`message_start`, `message_delta`, `assistant`) and its subagents'
+   * (`assistant` events with a `parent_tool_use_id`). Priced by `liveSpend`;
+   * cleared when a turn is sent and when one ends.
+   */
+  private _liveRequests = new Map<string, LiveRequest>();
+  /** The message each agent is streaming (`''`: the conversation itself), which its `message_delta` reports on. */
+  private _liveStreaming = new Map<string, string>();
   /**
    * Last `total_cost_usd` seen from the current CLI process. That field is the
    * session running total, not the turn's cost — three consecutive turns on one
@@ -400,6 +449,22 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   /** A turn is running, whoever started it (a `/loop` tick too) and whether anyone waits on it. */
   get turnRunning(): boolean {
     return this._isBusy || this._turnOpen || this._engineCommand !== undefined || this._engineTurnOpen;
+  }
+
+  /**
+   * What the turn running now has spent so far: the usage its requests have
+   * reported on the stream, its subagents' included, each priced at the model
+   * it ran on as `_updateCost` prices tokens. The CLI's own figure
+   * (`total_cost_usd`) comes only with the turn's result. Undefined when no
+   * turn is running.
+   */
+  liveSpend(): number | undefined {
+    if (!this.turnRunning) return undefined;
+    let usd = 0;
+    for (const request of this._liveRequests.values()) {
+      usd += claudeTokensUsd(request, this._pricing(this._livePricedModel(request.model)));
+    }
+    return usd;
   }
 
   /**
@@ -1025,6 +1090,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         const inner = (event as Record<string, unknown>).event as Record<string, unknown> | undefined;
         if (!inner) break;
         const innerType = inner.type as string;
+        this._noteLiveStream(event as Record<string, unknown>, inner);
 
         if (innerType === 'message_start') {
           // A turn can contain several assistant messages (one per tool round),
@@ -1096,6 +1162,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         if (this._ownModelMessage(event as Record<string, unknown>)) this._modelRanSinceResult = true;
         this.emit(SESSION_EVENT.ASSISTANT, event);
         this._noteRequestPrompt(event as Record<string, unknown>);
+        this._noteLiveUsage(event.message as Record<string, unknown> | undefined);
         if (event.message?.content && Array.isArray(event.message.content)) {
           for (const block of event.message.content) {
             if (block.type === 'tool_use') {
@@ -1194,6 +1261,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         this._resultCount++;
         const endsEngineTurn = this._engineTurnOpen;
         this._engineTurnOpen = false;
+        // The turn's spend is the result's to say now.
+        this._clearLive();
         // A command the CLI answered itself (`local_command`, `num_turns: 0`, all-zero
         // usage) is not a model turn, and neither is a compaction: the context keeps
         // the size the last turn (or the compaction) left, and `turnsSucceeded` does
@@ -1295,6 +1364,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     this._turnApplied = { in: 0, out: 0, cacheRead: 0, cacheCreate: 0, cacheCreate1h: 0 };
     this._turnRequestPromptTokens = 0;
     this._turnUsage = undefined;
+    this._clearLive();
 
     let finalMessage = typeof message === 'string' ? message : message;
     if (typeof finalMessage === 'string' && options.plan) {
@@ -2517,6 +2587,61 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   }
 
   /**
+   * The request a `stream_event` reports on, for `liveSpend`: `message_start`
+   * names it, and each `message_delta` after it carries its running usage. Per
+   * agent, as a subagent's stream may run beside the conversation's.
+   */
+  private _noteLiveStream(event: Record<string, unknown>, inner: Record<string, unknown>): void {
+    const agent = typeof event.parent_tool_use_id === 'string' ? event.parent_tool_use_id : '';
+    if (inner.type === 'message_start') {
+      const message = inner.message as Record<string, unknown> | undefined;
+      if (typeof message?.id === 'string') this._liveStreaming.set(agent, message.id);
+      this._noteLiveUsage(message);
+    } else if (inner.type === 'message_delta') {
+      const id = this._liveStreaming.get(agent);
+      if (id !== undefined) this._noteLiveUsage({ id, usage: inner.usage });
+    }
+  }
+
+  /**
+   * What a request of the turn in flight has used so far, from a message that
+   * names it (`id`, `model`, `usage`). One request's events repeat what came
+   * before them, and each figure only grows, so the largest seen stands.
+   */
+  private _noteLiveUsage(message: Record<string, unknown> | undefined): void {
+    const id = message?.id;
+    const usage = message?.usage as Record<string, unknown> | undefined;
+    if (typeof id !== 'string' || !id || !usage || typeof usage !== 'object') return;
+    const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+    const creation = (usage.cache_creation as Record<string, unknown> | undefined) ?? {};
+    const was = this._liveRequests.get(id);
+    const model = typeof message?.model === 'string' && message.model ? message.model : was?.model;
+    this._liveRequests.set(id, {
+      ...(model ? { model } : {}),
+      in: Math.max(was?.in ?? 0, num(usage.input_tokens)),
+      out: Math.max(was?.out ?? 0, num(usage.output_tokens)),
+      cacheRead: Math.max(was?.cacheRead ?? 0, num(usage.cache_read_input_tokens)),
+      cacheCreate: Math.max(was?.cacheCreate ?? 0, num(usage.cache_creation_input_tokens)),
+      cacheCreate1h: Math.max(was?.cacheCreate1h ?? 0, num(creation.ephemeral_1h_input_tokens)),
+    });
+  }
+
+  private _clearLive(): void {
+    this._liveRequests.clear();
+    this._liveStreaming.clear();
+  }
+
+  /**
+   * The model a request of the turn in flight is priced as: the one the stream
+   * names for it, when the registry has a price of its own for it. Proxied, the
+   * CLI names the model it was told it runs; the one asked for is what is billed.
+   */
+  private _livePricedModel(reported: string | undefined): string | undefined {
+    if (this._realModel || !reported || !hasOwnPricing(reported)) return this.options.model;
+    return reported;
+  }
+
+  /**
    * Read a `rate_limit_event`: whether the account refused the turn, its highest
    * window utilization, and when the window that limits it resets. The CLI emits
    * one per turn, `status: allowed` with each window's utilization, or
@@ -2642,18 +2767,19 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     // Only reached when the engine did not report its own spend — a custom CLI
     // driven through this class, or a turn that ended before `result`.
     if (this._lastReportedCost !== null) return;
-    const pricing = this._pricing(this.options.model);
-    // Anthropic bills cache writes above the input rate and the premium depends
-    // on the TTL: 1.25x for the 5-minute cache, 2x for the 1-hour one. Leaving
-    // them out entirely is what made the old estimate collapse on cached
-    // sessions, where the writes are most of what a turn pays for.
-    const cacheCreate5h = Math.max(0, this.stats.cacheCreationTokens - this.stats.cacheCreation1hTokens);
-    this.stats.costUsd =
-      (this.stats.tokensIn / 1_000_000) * pricing.input +
-      (cacheCreate5h / 1_000_000) * pricing.input * 1.25 +
-      (this.stats.cacheCreation1hTokens / 1_000_000) * pricing.input * 2 +
-      (this.stats.cachedTokens / 1_000_000) * (pricing.cached ?? 0) +
-      (this.stats.tokensOut / 1_000_000) * pricing.output;
+    // Cache writes priced too (`claudeTokensUsd`): leaving them out entirely is what
+    // made the old estimate collapse on cached sessions, where the writes are most
+    // of what a turn pays for.
+    this.stats.costUsd = claudeTokensUsd(
+      {
+        in: this.stats.tokensIn,
+        out: this.stats.tokensOut,
+        cacheRead: this.stats.cachedTokens,
+        cacheCreate: this.stats.cacheCreationTokens,
+        cacheCreate1h: this.stats.cacheCreation1hTokens,
+      },
+      this._pricing(this.options.model),
+    );
   }
 
   private _fireHook(hookName: string, data: unknown): void {
