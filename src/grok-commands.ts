@@ -179,8 +179,10 @@ export const GROK_PAGER_COMMANDS: Readonly<Record<string, string>> = {
   hooks: 'session_command hooks-list',
   marketplace: '',
   skills: 'session_command list',
-  imagine: 'session_command bundled:imagine',
-  'imagine-video': '',
+  // The bundled skills: `bundled:imagine` on the stock Grok CLI, `builtin:imagine`
+  // and `builtin:imagine-video` on the unified one (2.0.13).
+  imagine: 'session_command builtin:imagine (bundled:imagine on a stock Grok CLI)',
+  'imagine-video': 'session_command builtin:imagine-video (the unified Grok CLI)',
   workflows: 'session_command list',
   theme: '',
   t: '',
@@ -290,9 +292,11 @@ export function grokCommandRefusal(message: string, workflows: ReadonlySet<strin
       `costing a turn.${instead ? ` Use ${instead}.` : ' clawo has nothing in its place.'}`
     );
   }
-  if (name === 'loop') {
+  // The unified Grok CLI ships /loop as the bundled skill `builtin:loop` (2.0.13):
+  // its job lives in the process just the same.
+  if (name === 'loop' || name === 'builtin:loop') {
     return (
-      "/loop schedules its job inside the grok process, and a one-shot grok session's process exits after the turn, " +
+      `/${name} schedules its job inside the grok process, and a one-shot grok session's process exits after the turn, ` +
       `which ends the job. Use clawo's own scheduling (autoloop, an outer cron), or run it on ${ACP_ROUTE}, ` +
       'where each fire comes back as an engine turn.'
     );

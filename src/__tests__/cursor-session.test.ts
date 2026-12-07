@@ -446,20 +446,18 @@ describe('PersistentCursorSession', () => {
       await expect(sendPromise).rejects.toThrow('Cursor exited with code 1');
     });
 
-    it('says so when cursor-agent runs the Grok CLI, which the Cursor CLI switched it to', async () => {
+    it('refuses a turn when cursor-agent runs a stock Grok CLI, which has no Cursor harness', async () => {
       mockExec.mockReset();
+      mockSpawn.mockClear();
       mockExec.mockResolvedValue({ stdout: 'grok 1.0.97 (945b2101f8a1) [stable]\n', stderr: '' });
       const session = new PersistentCursorSession({ name: 'test', cwd: '/tmp', permissionMode: 'bypassPermissions' });
       await session.start();
 
-      const sendPromise = session.send('hello', { waitForComplete: true });
-      setTimeout(() => {
-        mockProc.stderr.emit('data', Buffer.from("error: unexpected argument '--stream-partial-output' found\n"));
-        closeProc(mockProc, 2);
-      }, 10);
-
-      await expect(sendPromise).rejects.toThrow(/runs the Grok CLI.*cursor-agent update --channel cursor/);
+      await expect(session.send('hello', { waitForComplete: true })).rejects.toThrow(
+        /runs a stock Grok CLI.*cursor-agent update --channel cursor/,
+      );
       expect(mockExec.mock.calls.at(-1)?.[1]).toEqual(['--version']);
+      expect(mockSpawn).not.toHaveBeenCalled();
     });
 
     it("keeps Cursor's own error when cursor-agent is the Cursor CLI", async () => {
@@ -487,6 +485,8 @@ describe('PersistentCursorSession', () => {
       await session.start();
 
       session.send('hello', { waitForComplete: false });
+      // The build is read before the process starts.
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalled());
 
       session.stop();
       expect(mockProc.kill).toHaveBeenCalledWith('SIGTERM');
@@ -833,8 +833,8 @@ describe('PersistentCursorSession headless features', () => {
       await turn(session, 'd', [result({ inputTokens: 1, outputTokens: 1 })], { model: 'claude-opus-5-5-fast' });
       expect(flag(argsOf(), '--model')).toBe('claude-opus-5-5-high-fast');
       // Listed once, for every turn.
-      expect(mockExec).toHaveBeenCalledTimes(1);
-      expect(mockExec.mock.calls[0][1]).toEqual(['models']);
+      const listings = mockExec.mock.calls.filter((c) => (c[1] as string[])[0] === 'models');
+      expect(listings).toHaveLength(1);
     });
   });
 

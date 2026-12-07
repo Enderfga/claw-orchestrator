@@ -12,7 +12,7 @@
  */
 
 import type { ChildProcess } from 'node:child_process';
-import { execEngine, killEngineTree, spawnEngine } from './engine-spawn.js';
+import { killEngineTree, spawnEngine } from './engine-spawn.js';
 import * as readline from 'node:readline';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -29,15 +29,26 @@ import type {
   TurnResult,
   GoalSessionOpen,
 } from './types.js';
-import { estimateTokens, getContextWindow, getModelPricing, hasOwnPricing } from './models.js';
+import { estimateTokens, getContextWindow, getModelPricing } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { SESSION_EVENT } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
 import { CursorConfigMirror } from './cursor-config-dir.js';
 import { cursorMcpAllowRules, removeMcpSecretDir, writeCursorMcpPlugin } from './mcp-servers.js';
-import { cursorModelForEffort, cursorModelIds } from './cursor-models.js';
+import { cursorModelForEffort, cursorModelIds, cursorPricingModel } from './cursor-models.js';
+
+export { cursorPricingModel };
 import { listCursorCommands } from './cursor-commands.js';
-import { CursorGoalSession } from './cursor-goal-session.js';
+import { CursorGoalSession, CursorNativeGoalUnavailable } from './cursor-goal-session.js';
+import {
+  GROK_SANDBOX_NOT_APPLIED_RE,
+  GROK_SANDBOX_PROFILES,
+  grokEffort,
+  grokSandboxRefusal,
+  readGrokCliKind,
+  resolvedBinPath,
+  type GrokCliKind,
+} from './grok-cli.js';
 // The `cursor` ACP preset's extension (its own config directory, its todo list as the plan).
 import './cursor-acp-extension.js';
 
@@ -61,35 +72,6 @@ import './cursor-acp-extension.js';
 const READ_ONLY_CLI_CONFIG = JSON.stringify({
   permissions: { allow: [], deny: ['Write(**)', 'Edit(**)', 'Shell(**)'] },
 });
-
-/**
- * The registry model a Cursor model id is priced as.
- *
- * Cursor names a model with its effort and speed in the id
- * (`claude-opus-5-5-high-fast`, `gpt-5.6-sol-xhigh`, `cursor-grok-4.6-medium`),
- * or with bracketed parameters (`gpt-5.4-mini[reasoning=low]`), and bills a
- * third-party model at its provider's list price, so the provider's entry is
- * the price. `auto` (which Cursor runs as `auto-smart`) has no per-token price
- * of its own: on individual plans it bills as a Cursor-model request, priced
- * here as Composer 2.5. A fast variant's surcharge (2x on GPT and Grok,
- * unpublished on Claude) is not modelled: it is priced at the base rate.
- */
-export function cursorPricingModel(id: string | undefined): string | undefined {
-  if (!id) return undefined;
-  let m = id
-    .toLowerCase()
-    .trim()
-    .replace(/\[[^\]]*\]$/, '');
-  if (m === 'auto' || m.startsWith('auto-')) return 'composer-2.5';
-  if (hasOwnPricing(m)) return m;
-  m = m.replace(/^cursor-/, '').replace(/-fast$/, '');
-  m = m.replace(/-thinking(?:-(?:low|medium|high|xhigh|max))?$/, '');
-  m = m.replace(/-(?:none|minimal|low|medium|high|xhigh|max|extra)$/, '');
-  // Older Claude ids put the version first: claude-4.5-opus is claude-opus-4-5.
-  const older = m.match(/^claude-(\d+)(?:\.(\d+))?-(opus|sonnet|haiku)$/);
-  if (older) m = `claude-${older[3]}-${older[1]}${older[2] ? `-${older[2]}` : ''}`;
-  return m;
-}
 
 /** A message that starts a Cursor `/loop` (an interval and a prompt; a bare `/loop` only prints its usage). */
 export function isCursorLoopCommand(message: string): boolean {
@@ -127,6 +109,97 @@ export function cursorPlanText(args: Record<string, unknown> | undefined): strin
   return parts.length ? parts.join('\n\n') : undefined;
 }
 
+/** The most of a plan file a turn's reply takes. */
+const PLAN_FILE_MAX_CHARS = 200_000;
+
+/**
+ * The `function` entry of a tool call, in the shape the unified Grok CLI writes
+ * for most tools (2.0.13): `{ function: { name, arguments: "<json>", result } }`,
+ * where the Cursor CLI writes `{ <kind>ToolCall: { args, result } }`. Its
+ * arguments parsed; undefined for any other shape.
+ */
+export function cursorFunctionCall(
+  toolCall: unknown,
+): { name: string; args: Record<string, unknown>; result?: Record<string, unknown> } | undefined {
+  const fn = (toolCall as { function?: unknown } | undefined)?.function as
+    | { name?: unknown; arguments?: unknown; result?: unknown }
+    | undefined;
+  if (!fn || typeof fn.name !== 'string' || !fn.name) return undefined;
+  let args: Record<string, unknown> = {};
+  if (typeof fn.arguments === 'string') {
+    try {
+      const parsed = JSON.parse(fn.arguments) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
+    } catch {
+      // Arguments that are not JSON carry nothing to read.
+    }
+  } else if (fn.arguments && typeof fn.arguments === 'object') {
+    args = fn.arguments as Record<string, unknown>;
+  }
+  const result = fn.result && typeof fn.result === 'object' ? (fn.result as Record<string, unknown>) : undefined;
+  return { name: fn.name, args, ...(result ? { result } : {}) };
+}
+
+/**
+ * A plan file's todos and body: `name`, `overview` and `todos` (`content`,
+ * `status`) in its front matter, the plan as markdown after it.
+ */
+export function parseCursorPlanFile(text: string): { body: string; todos: Array<Record<string, string>> } {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
+  if (!m) return { body: text.trim(), todos: [] };
+  const unquote = (v: string): string => {
+    const t = v.trim();
+    if (t.length >= 2 && ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))) {
+      try {
+        return t.startsWith('"') ? (JSON.parse(t) as string) : t.slice(1, -1).replace(/''/g, "'");
+      } catch {
+        return t.slice(1, -1);
+      }
+    }
+    return t;
+  };
+  const todos: Array<Record<string, string>> = [];
+  let inTodos = false;
+  for (const line of m[1].split(/\r?\n/)) {
+    if (/^\S/.test(line)) inTodos = /^todos:\s*$/.test(line);
+    if (!inTodos) continue;
+    const item = /^\s*-\s+(\w+):\s*(.*)$/.exec(line);
+    if (item) {
+      todos.push({ [item[1]]: unquote(item[2]) });
+      continue;
+    }
+    const field = /^\s+(\w+):\s*(.*)$/.exec(line);
+    if (field && todos.length) todos[todos.length - 1][field[1]] = unquote(field[2]);
+  }
+  return { body: m[2].trim(), todos };
+}
+
+/**
+ * The plan a unified Grok CLI turn wrote: its `CreatePlan` call carries only the
+ * plan's name and overview, and the plan itself goes to the file its result
+ * names (`planUri`, a `file:` URL under `~/.cursor/plans/`). Read from there,
+ * up to `PLAN_FILE_MAX_CHARS`; the name and overview alone when it cannot be.
+ */
+export function cursorFunctionPlanText(toolCall: unknown): string | undefined {
+  const call = cursorFunctionCall(toolCall);
+  if (!call || call.name !== 'CreatePlan') return undefined;
+  const uri = (call.result?.success as { planUri?: unknown } | undefined)?.planUri;
+  let file: { body: string; todos: Array<Record<string, string>> } | undefined;
+  if (typeof uri === 'string' && uri.startsWith('file:') && /\.md$/i.test(uri)) {
+    try {
+      const text = fs.readFileSync(new URL(uri), 'utf8');
+      file = parseCursorPlanFile(text.length > PLAN_FILE_MAX_CHARS ? text.slice(0, PLAN_FILE_MAX_CHARS) : text);
+    } catch {
+      // The file is gone or unreadable: the call's own arguments are what is left.
+    }
+  }
+  return cursorPlanText({
+    ...call.args,
+    ...(file?.body ? { plan: file.body } : {}),
+    ...(file?.todos.length ? { todos: file.todos } : {}),
+  });
+}
+
 /**
  * A Cursor plugin directory holding the session's `agents` as Cursor subagents
  * (`agents/<name>.md`: front matter with the name and description, the prompt
@@ -156,28 +229,25 @@ type CursorSendOptions = SessionSendOptions & { goalRun?: boolean };
 export const CURSOR_LOOP_SETTLE_MS = 15_000;
 
 /**
- * Whether `bin` runs the Grok CLI. Cursor is now Grok Build, and the Cursor CLI can switch its commands to the
- * unified Grok CLI, on request or in the background: `agent`, `grok`, and `cursor-agent` when it was installed beside
- * them (measured on 2026.12.01). `cursor-agent` then starts the Grok CLI, which refuses the flags a Cursor turn
- * passes. Its `--version` prints `grok <version>` where the Cursor CLI prints `<date>-<commit>`. Read only after a
- * turn failed, and read again each time, since the switch can happen while clawo runs.
+ * Whether `bin` runs a stock Grok CLI — one without Cursor's harness, which
+ * refuses what a Cursor turn passes (`--mode`: "only supported when the session
+ * runs on the daemon", 1.0.104). The unified Grok CLI, which the Cursor CLI
+ * switches its commands to, runs Cursor turns (see `grok-cli.ts`). Read only
+ * after a turn failed.
  */
 export async function cursorRunsGrok(bin: string): Promise<boolean> {
-  try {
-    const { stdout } = await execEngine(bin, ['--version'], { timeout: 10_000 });
-    return /^\s*grok\s/i.test(stdout);
-  } catch {
-    return false;
-  }
+  return (await readGrokCliKind(bin)) === 'grok';
 }
 
-/** The error a Cursor turn ends with when `bin` runs the Grok CLI. */
+/** The error a Cursor turn ends with when `bin` runs a stock Grok CLI. */
 export function cursorRunsGrokError(bin: string): Error {
   return new Error(
-    `${bin} runs the Grok CLI: Cursor is now Grok Build, and the Cursor CLI switched its commands to the Grok CLI. ` +
-      'Run `cursor-agent update --channel cursor` to switch back, or run the session on the grok engine.',
+    `${bin} runs a stock Grok CLI, which cannot run Cursor turns. ` +
+      'Point it back at the Cursor CLI (`cursor-agent update --channel cursor`) or the unified Grok CLI ' +
+      '(`cursor-agent update --channel grok`), or run the session on the grok engine.',
   );
 }
+
 /** How long `listCommands` reuses what Cursor listed. */
 const COMMANDS_TTL_MS = 5 * 60_000;
 /** How long an interrupted process gets to write its final result before it is killed. */
@@ -225,7 +295,8 @@ export class PersistentCursorSession extends BaseOneShotSession {
   readonly perSendModel = true;
   /** A `plan` send runs `--mode plan`. */
   readonly planPerSend = true;
-  readonly readOnlyMode = "Cursor's Ask mode (--mode ask) and a deny-all-writes .cursor/cli.json";
+  readonly readOnlyMode =
+    "Cursor's Ask mode (--mode ask) and a deny-all-writes .cursor/cli.json; on the unified Grok CLI, its OS sandbox (--sandbox read-only)";
 
   private _currentRl: readline.Interface | null = null;
   /** Throwaway dir holding the read-only `.cursor/cli.json`; removed on stop(). */
@@ -260,6 +331,8 @@ export class PersistentCursorSession extends BaseOneShotSession {
 
   /** The model the running process was given (`--model`), which it is billed as. */
   private _turnModel?: string;
+  /** The build `cursor-agent` ran last time it was read, and the real path it was read at. */
+  private _cliKind?: { path: string; kind: GrokCliKind };
   /** The display name Cursor's init event gives the model (`Auto Balance`, `GPT-5.4 Mini Low`). */
   private _cursorModelName?: string;
 
@@ -467,6 +540,20 @@ export class PersistentCursorSession extends BaseOneShotSession {
     super._cleanupProc();
   }
 
+  /**
+   * The build `cursor-agent` runs: read from its `--version` when its real path
+   * changed since the last read (the Cursor CLI's switch repoints the link), so
+   * a session notices a switch without reading the version every turn.
+   */
+  private async _readCliKind(): Promise<GrokCliKind> {
+    const at = resolvedBinPath(this.engineBin) ?? this.engineBin;
+    if (this._cliKind?.path === at) return this._cliKind.kind;
+    const kind = await readGrokCliKind(this.engineBin);
+    // A version that could not be read is read again next turn.
+    if (kind !== 'unknown') this._cliKind = { path: at, kind };
+    return kind;
+  }
+
   /** The id this process runs: the send's model or the session's, at the effort asked for. */
   private async _modelFor(model: string, effort: EffortLevel): Promise<string> {
     const mapped = cursorModelForEffort(model, effort, await cursorModelIds(this.engineBin));
@@ -495,9 +582,25 @@ export class PersistentCursorSession extends BaseOneShotSession {
       );
     }
     this._deltaText = '';
+    // The Cursor CLI can switch `cursor-agent` to the unified Grok CLI at any time
+    // (see grok-cli.ts), so the build is read for every process. A launcher runs
+    // the binary somewhere else; its version is not read here.
+    const kind = this.options.launcher ? 'cursor' : await this._readCliKind();
+    if (!this.isReady) throw new Error('Session not ready. Call start() first.');
+    if (kind === 'grok') throw cursorRunsGrokError(this.engineBin);
+    const unified = kind === 'grok-unified';
+    if (unified && options.goalRun) {
+      throw new CursorNativeGoalUnavailable(
+        `${this.engineBin} runs the unified Grok CLI, whose /goal is not the Cursor CLI's and reports no goal state. ` +
+          'Run the native goal on the grok engine (the same CLI and account), or without nativeGoal (clawo runs the goal loop).',
+      );
+    }
     let model = options.model ?? this.options.model ?? 'auto';
     const effort = options.effort ?? this.options.effort;
-    if (effort && effort !== 'auto') {
+    // The unified Grok CLI takes the effort as `--effort`, as grok does; the
+    // Cursor CLI has none and lists an id per effort (`cursor-models.ts`).
+    const unifiedEffort = unified ? grokEffort(effort) : undefined;
+    if (!unified && effort && effort !== 'auto') {
       model = await this._modelFor(model, effort);
       // stop() may have run while the model list was read.
       if (!this.isReady) throw new Error('Session not ready. Call start() first.');
@@ -507,19 +610,33 @@ export class PersistentCursorSession extends BaseOneShotSession {
     const plan = options.plan === true || this.options.permissionMode === 'plan';
     const readOnly = plan || this.options.sandboxMode === 'read-only';
     const workspaceWrite = this.options.sandboxMode === 'workspace-write';
+    // On the unified Grok CLI the boundary is grok's OS sandbox, as on the grok
+    // engine: it ignores `.cursor/cli.json` (2.0.13, measured: with the deny-all
+    // config as cwd and `--force`, a direct and a shell write went through, in the
+    // project and outside it), while `--sandbox read-only` refused both, `--force`
+    // or not. What the sandbox cannot hold is refused, as on the grok engine.
+    const sandboxMode = readOnly ? 'read-only' : workspaceWrite ? 'workspace-write' : undefined;
+    const grokSandbox = unified && sandboxMode ? GROK_SANDBOX_PROFILES[sandboxMode] : undefined;
+    if (grokSandbox) {
+      const refusal = grokSandboxRefusal(sandboxMode, this.options.cwd, 'Cursor (on the unified Grok CLI)');
+      if (refusal) throw refusal;
+    }
     const args: string[] = ['-p', message];
     if (readOnly) {
       // The mode steers the model toward read-only behavior; the binding
-      // guarantee comes from the deny config injected via the process cwd below.
-      // Do NOT add `--sandbox` here — it does not restrict in-workspace writes and
-      // was verified to override the mode and re-enable them.
+      // guarantee comes from the deny config injected via the process cwd below
+      // (the Cursor CLI) or grok's read-only sandbox (the unified Grok CLI).
+      // Do NOT add the Cursor CLI's `--sandbox` here — it does not restrict
+      // in-workspace writes and was verified to override the mode and re-enable them.
       args.push('--mode', plan ? 'plan' : 'ask');
+      if (grokSandbox) args.push('--sandbox', grokSandbox.profile);
     } else if (workspaceWrite) {
       // Cursor's OS sandbox (2026.11.22, measured): edits and commands in the
       // workspace run, a write outside it and the network are refused. Never with
       // `--force`, which runs commands outside the sandbox (measured: the same
-      // write outside the workspace succeeded).
-      args.push('--sandbox', 'enabled');
+      // write outside the workspace succeeded). The unified Grok CLI's
+      // `workspace` profile holds the same line (2.0.13, measured).
+      args.push('--sandbox', grokSandbox ? grokSandbox.profile : 'enabled');
     } else if (this.options.permissionMode !== 'auto') {
       args.push('--force');
     }
@@ -556,6 +673,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
     // Always named: with no `--model` Cursor runs the last model selected by any
     // Cursor run on the machine.
     args.push('--model', model);
+    if (unifiedEffort) args.push('--effort', unifiedEffort);
     // Workspace directory (prefer --workspace over cwd for explicit path)
     if (this.options.cwd) args.push('--workspace', this.options.cwd);
 
@@ -565,7 +683,8 @@ export class PersistentCursorSession extends BaseOneShotSession {
     // Read-only sessions run with an isolated temp dir as their process cwd so
     // Cursor loads our deny config (`.cursor/cli.json`) from there while still
     // operating on the real project via `--workspace`. The repo is never touched.
-    const spawnCwd = readOnly ? this._ensureReadOnlyConfigDir() : this.options.cwd;
+    // The unified Grok CLI reads no such config, and runs in the project.
+    const spawnCwd = readOnly && !unified ? this._ensureReadOnlyConfigDir() : this.options.cwd;
     // The session's MCP tools are approved in the mirror's copy of the user's config.
     this._mirror ??= new CursorConfigMirror(path.join(os.tmpdir(), `claw-cursor-cfg-${this.sessionId}`), {
       allow: cursorMcpAllowRules(this.options.mcpServers),
@@ -698,6 +817,19 @@ export class PersistentCursorSession extends BaseOneShotSession {
         const sanitized = sanitizeSecrets(data.toString());
         stderr += sanitized;
         this.emit(SESSION_EVENT.LOG, `[cursor-stderr] ${sanitized}`);
+        // grok carries on unsandboxed when a profile cannot be applied: for a
+        // sandboxed turn the one outcome that must not run (see the grok engine).
+        if (grokSandbox && !settled && GROK_SANDBOX_NOT_APPLIED_RE.test(stderr)) {
+          settled = true;
+          clearTimeout(timer);
+          if (settleTimer) clearTimeout(settleTimer);
+          killEngineTree(proc);
+          reject(
+            new Error(
+              `The unified Grok CLI could not apply its ${grokSandbox.label} sandbox, so the turn was stopped before it ran: ${stderr.trim().split('\n')[0]}`,
+            ),
+          );
+        }
       });
 
       proc.on('close', (code) => {
@@ -768,11 +900,24 @@ export class PersistentCursorSession extends BaseOneShotSession {
     });
   }
 
-  /** Detect an errored tool call across the shapes Cursor has used for it. */
+  /**
+   * Detect an errored tool call across the shapes Cursor has used for it: a flag
+   * or status on the event, or — on a `tool_call` — an `error`, `failure` or
+   * `rejected` result in its one entry (`shellToolCall`, or the unified Grok
+   * CLI's `function`).
+   */
   private _cursorToolErrored(event: Record<string, unknown>): boolean {
     if (event.is_error === true) return true;
     const status = (event.status as string) || ((event.result as Record<string, unknown>)?.status as string);
-    return status === 'error' || status === 'failed';
+    if (status === 'error' || status === 'failed') return true;
+    const call = event.tool_call;
+    if (!call || typeof call !== 'object') return false;
+    return Object.values(call as Record<string, unknown>).some((entry) => {
+      const result = (entry as { result?: unknown } | null)?.result;
+      return (
+        !!result && typeof result === 'object' && ('error' in result || 'failure' in result || 'rejected' in result)
+      );
+    });
   }
 
   // ─── Stream Event Handling ────────────────────────────────────────────
@@ -813,7 +958,12 @@ export class PersistentCursorSession extends BaseOneShotSession {
         // `timestamp_ms`, and then once more complete: without `timestamp_ms` at
         // the end of a turn, with a `model_call_id` before a tool call (2026.11.22).
         const delta = typeof event.timestamp_ms === 'number' && event.model_call_id === undefined;
-        if (!delta && this._deltaText) {
+        // The unified Grok CLI writes the complete message before a tool call with
+        // a `timestamp_ms` and no `model_call_id` (2.0.13), so it looks like one
+        // more delta; it repeats the deltas word for word, which is how it is told.
+        const whole = (contentArr ?? []).map((b) => (b.type === 'text' ? (b.text ?? '') : '')).join('');
+        const repeat = delta && whole.trim() !== '' && whole.trim() === this._deltaText.trim();
+        if ((!delta || repeat) && this._deltaText) {
           this._deltaText = '';
           break;
         }
@@ -866,8 +1016,9 @@ export class PersistentCursorSession extends BaseOneShotSession {
           if ((call?.shellToolCall?.result as { isBackground?: unknown } | undefined)?.isBackground === true) {
             run.armed = true;
           }
-          // In plan mode the plan is only here, in the tool call's arguments.
-          const planText = cursorPlanText(call?.createPlanToolCall?.args);
+          // In plan mode the plan is only here, in the tool call's arguments —
+          // or, on the unified Grok CLI, in the file its result names.
+          const planText = cursorPlanText(call?.createPlanToolCall?.args) ?? cursorFunctionPlanText(call);
           if (planText) {
             const before = run.detached ? run.tickText : run.text;
             const sep = !before || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';

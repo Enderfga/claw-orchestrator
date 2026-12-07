@@ -39,6 +39,15 @@ import {
 } from './turn-goal-session.js';
 import type { SessionSendOptions } from './types.js';
 
+/**
+ * A goal process the Cursor session refused to start: `cursor-agent` runs the
+ * unified Grok CLI, whose `/goal` is not the Cursor CLI's (2.0.13, measured: the
+ * model looks the goal tools up and calls `CreateGoal` and `UpdateGoal` with no
+ * arguments and no status in the stream, so the goal's state cannot be read).
+ * The goal ends `blocked`: starting it again cannot change that.
+ */
+export class CursorNativeGoalUnavailable extends Error {}
+
 /** After the model marks the goal complete, how long the process may take to finish its reply. */
 export const CURSOR_GOAL_COMPLETE_GRACE_MS = 30_000;
 
@@ -372,6 +381,11 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
       return;
     }
     if (this._budgetSpent()) return this._setStatus('budgetLimited');
+    if (err instanceof CursorNativeGoalUnavailable) {
+      this._fail(err.message, null);
+      this._setStatus('blocked');
+      return;
+    }
     if (err !== undefined && ending === null) {
       const message = err instanceof Error ? err.message : String(err);
       const code = classifyTurnError(message);

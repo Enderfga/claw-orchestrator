@@ -179,6 +179,8 @@ describe.runIf(posix)('a timed-out turn stops the commands its engine started', 
       `#!${process.execPath}\n` +
         `import { spawn } from 'node:child_process';\n` +
         `import { writeFileSync } from 'node:fs';\n` +
+        // The cursor engine reads the build (--version) before a turn; the Cursor CLI prints a dated build.
+        `if (process.argv.includes('--version')) { console.log('2026.12.04-0000000'); process.exit(0); }\n` +
         `const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });\n` +
         `writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));\n` +
         `setInterval(() => {}, 1000);\n`,

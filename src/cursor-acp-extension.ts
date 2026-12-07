@@ -25,6 +25,7 @@ import { randomUUID } from 'node:crypto';
 
 import { planEntries, type AcpPlanEntry } from './acp-capabilities.js';
 import { CursorConfigMirror } from './cursor-config-dir.js';
+import { grokTurnEnd } from './grok-acp-extension.js';
 import { registerAcpExtension, type AcpExtension, type AcpPlanReport } from './persistent-acp-session.js';
 
 /** The file `cursor-agent acp` writes the selected model variant into. */
@@ -58,6 +59,9 @@ export function cursorCreatedPlan(params: unknown): AcpPlanReport | undefined {
 /** The `cursor` preset's extension. */
 export const cursorAcpExtension: AcpExtension = {
   plans: { 'cursor/update_todos': cursorTodos, 'cursor/create_plan': cursorCreatedPlan },
+  // When the Cursor CLI has switched `cursor-agent` to the unified Grok CLI, its
+  // ACP is grok's: each turn's usage comes in `_x.ai/session_notification`.
+  turnEnds: { '_x.ai/session_notification': grokTurnEnd },
   environment() {
     const mirror = new CursorConfigMirror(path.join(os.tmpdir(), `claw-cursor-acp-${randomUUID()}`), {
       copy: [CURSOR_ACP_CONFIG_FILE],

@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url';
 
 import { PersistentAcpSession } from '../persistent-acp-session.js';
 import { grokTurnEnd } from '../grok-acp-extension.js';
+import { cursorAcpExtension } from '../cursor-acp-extension.js';
+import { getModelPricing } from '../models.js';
 import { resolveAcpAgent, _resetEnginePresetCache } from '../engine-presets.js';
 import { SESSION_EVENT } from '../constants.js';
 import type { SessionConfig, TurnResult } from '../types.js';
@@ -129,5 +131,22 @@ describe('grok ACP route', () => {
     ).toEqual({ sessionId: 's', stopReason: 'rate_limit', error: 'Rate limited' });
     expect(grokTurnEnd({ sessionId: 's', update: { sessionUpdate: 'workflow_updated' } })).toBeUndefined();
     expect(grokTurnEnd(undefined)).toBeUndefined();
+  });
+
+  it("prices a turn the unified Grok CLI reports no cost for from its models' tokens", () => {
+    const per = { inputTokens: 2_000_000, outputTokens: 0, cachedReadTokens: 1_000_000, cacheCreationTokens: 0 };
+    const end = grokTurnEnd({
+      sessionId: 's',
+      update: {
+        sessionUpdate: 'turn_completed',
+        stop_reason: 'end_turn',
+        usage: { ...per, modelUsage: { 'grok-4.7': per } },
+      },
+    });
+    const p = getModelPricing('grok-4.7');
+    // `inputTokens` holds the cached reads: one million fresh, one million cached.
+    expect(end?.usage?.costUsd).toBeCloseTo(p.input + (p.cached ?? 0), 9);
+    // The cursor preset reads the same notification: `cursor-agent acp` is grok's ACP once switched.
+    expect(cursorAcpExtension.turnEnds?.['_x.ai/session_notification']).toBe(grokTurnEnd);
   });
 });

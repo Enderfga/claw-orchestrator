@@ -622,6 +622,15 @@ const MODELS: ModelDef[] = [
     pricing: { input: 2, output: 6, cached: 0.5 },
     contextWindow: 500_000,
   },
+  // Selectable again on the unified Grok CLI (2.0.13), whose `grok models` lists
+  // Cursor's catalog. docs.x.ai: $2/$6 like 4.6 and 4.7, cached input $0.30.
+  {
+    id: 'grok-4.5',
+    engine: 'grok',
+    provider: 'xai',
+    pricing: { input: 2, output: 6, cached: 0.3 },
+    contextWindow: 500_000,
+  },
 
   // ── Cursor Composer ────────────────────────────────────────────────────
   // Cursor's own models, priced from cursor.com/docs/models (beyond the weekly

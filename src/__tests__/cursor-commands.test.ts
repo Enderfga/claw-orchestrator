@@ -129,9 +129,10 @@ describe('Cursor commands', () => {
     const quota = await readEngineQuota('cursor', {});
     expect(quota).toMatchObject({ engine: 'cursor', plan: 'Team', windows: [] });
     expect(JSON.stringify(quota)).not.toContain('userEmail');
-    expect(mockExec.mock.calls[0][1]).toEqual(['about', '--format', 'json']);
+    const about = mockExec.mock.calls.find((c) => (c[1] as string[])[0] === 'about')!;
+    expect(about[1]).toEqual(['about', '--format', 'json']);
     // Even `about` refreshes caches in cli-config.json: it runs on a mirror, removed after.
-    const env = (mockExec.mock.calls[0][2] as { env: Record<string, string> }).env;
+    const env = (about[2] as { env: Record<string, string> }).env;
     expect(env.CURSOR_CONFIG_DIR).toContain('claw-cursor-cfg-');
     expect(fs.existsSync(env.CURSOR_CONFIG_DIR)).toBe(false);
   });

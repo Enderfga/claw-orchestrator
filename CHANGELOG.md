@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.4.0] - 2026-12-07
+
+### Added
+
+- **The unified Grok CLI.** Cursor is now Grok Build, and the Cursor CLI can switch `agent`, `grok` and
+  `cursor-agent` to the unified Grok CLI (`grok 2.0.x … [unified]`): the Grok CLI with Cursor's agent harness
+  built in, signed in with a Cursor account. The `grok` and `cursor` engines both run on it.
+  - The `cursor` engine reads which build `cursor-agent` runs from its `--version`, again whenever the command's
+    real path changes, and adapts. A read-only session or a `plan` send runs in grok's OS sandbox
+    (`--sandbox read-only`), because the unified Grok CLI ignores the `.cursor/cli.json` permission rules that a
+    read-only session relied on; as on the `grok` engine, a project under the temp directory is refused.
+    Workspace-write runs in `--sandbox workspace`, the effort is passed as `--effort`, a plan-mode turn's plan is
+    read from the plan file the CLI writes, and the complete message it repeats after the streamed text is not
+    added twice. A native goal there ends `blocked` and points to the `grok` engine, where the same CLI runs it.
+  - A turn the unified Grok CLI reports no cost for is priced from each model's tokens, as the `cursor` engine
+    prices them, on the `grok` engine and the `grok` and `cursor` ACP presets. Such turns used to count $0, so
+    `maxBudgetUsd` never stopped them.
+  - `engine_quota` and `clawo quota` read `grok usage --json` on `grok`, and on `cursor` when `cursor-agent` runs
+    the unified build: the plan, the share of the period's allowance used, when it resets, and pay-as-you-go
+    spend.
+  - The `cursor` ACP preset reads the unified build's turn usage (`_x.ai/session_notification`).
+  - `/builtin:loop`, the unified build's `/loop`, is refused in a one-shot grok session as `/loop` is: its job
+    would end with the process.
+- `grok-4.5` in the model registry ($2 / $6, cached input $0.30), which the unified Grok CLI lists.
+
+### Fixed
+
+- A `cursor-agent` that runs a stock Grok CLI, which cannot run Cursor turns, is refused before the turn starts,
+  with how to switch back.
+- A Cursor tool call whose result is an error now counts in `toolErrors`.
+
 ## [8.3.2] - 2026-12-06
 
 ### Fixed

@@ -52,11 +52,27 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v 
 const without = (o: Obj, ...keys: string[]): Obj =>
   Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)));
 
-/** Cursor's `tool_call` holds one `<kind>ToolCall` entry: `{ shellToolCall: { args, result } }`. */
+/**
+ * Cursor's `tool_call` holds one `<kind>ToolCall` entry: `{ shellToolCall: { args, result } }`.
+ * The unified Grok CLI writes most tools as `{ function: { name, arguments: "<json>", result } }`:
+ * the kind is its name, the args its arguments parsed.
+ */
 function cursorCall(e: Obj): { kind: string; call: Obj } | undefined {
   if (!isObj(e.tool_call)) return undefined;
   for (const [key, value] of Object.entries(e.tool_call)) {
-    if (isObj(value)) return { kind: key.replace(/ToolCall$/, ''), call: value };
+    if (!isObj(value)) continue;
+    if (key === 'function' && str(value.name)) {
+      let args: unknown = value.arguments;
+      if (typeof args === 'string') {
+        try {
+          args = JSON.parse(args);
+        } catch {
+          // Not JSON: kept as the text it is.
+        }
+      }
+      return { kind: str(value.name)!, call: { ...without(value, 'name', 'arguments'), args } };
+    }
+    return { kind: key.replace(/ToolCall$/, ''), call: value };
   }
   return undefined;
 }

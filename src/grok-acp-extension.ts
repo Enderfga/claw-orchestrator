@@ -14,8 +14,14 @@
  *  - the prompt response carries no standard `usage`, only `_meta.usage`, so
  *    without this the route would bill nothing;
  *  - subagents' sessions report their own turns under their own session ids.
+ *
+ * The unified Grok CLI (2.0.13), which also answers `cursor-agent acp` once the
+ * Cursor CLI has switched to it, sends the same `turn_completed` with each
+ * model's usage (`modelUsage`) and no `costUsdTicks`; the `cursor` preset reads it
+ * too.
  */
 
+import { grokRegistryCost } from './grok-cli.js';
 import { registerAcpExtension, type AcpTurnEnd } from './persistent-acp-session.js';
 
 interface GrokAcpUsage {
@@ -23,6 +29,8 @@ interface GrokAcpUsage {
   outputTokens?: unknown;
   cachedReadTokens?: unknown;
   costUsdTicks?: unknown;
+  /** Each model's share (2.0.13), in the same shape; what the turn is priced from when no ticks come. */
+  modelUsage?: unknown;
 }
 
 interface GrokSessionNotification {
@@ -43,14 +51,17 @@ export function grokTurnEnd(params: unknown): AcpTurnEnd | undefined {
   const update = p?.update;
   if (update?.sessionUpdate !== 'turn_completed' || typeof p?.sessionId !== 'string') return undefined;
   const u = update.usage;
+  // The unified Grok CLI on a Cursor account reports no cost (2.0.13): the turn
+  // is priced from its models' tokens, as the grok engine prices it.
   const ticks = num(u?.costUsdTicks);
+  const priced = ticks !== undefined ? ticks / 1e10 : grokRegistryCost(u?.modelUsage);
   const usage =
     u && (num(u.inputTokens) !== undefined || num(u.outputTokens) !== undefined)
       ? {
           inputTokens: num(u.inputTokens) ?? 0,
           outputTokens: num(u.outputTokens) ?? 0,
           cachedReadTokens: num(u.cachedReadTokens) ?? 0,
-          ...(ticks !== undefined ? { costUsd: ticks / 1e10 } : {}),
+          ...(priced !== undefined ? { costUsd: priced } : {}),
         }
       : undefined;
   const data = update.error?.data;

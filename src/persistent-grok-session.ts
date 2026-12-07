@@ -24,7 +24,11 @@
  *    silently between releases. Grok reports what it charged, so this wrapper
  *    writes that number into `_stats.costUsd` directly and the registry is never
  *    consulted for it. The run ledger and the `maxBudgetUsd` gate both read that
- *    field, so both get the engine's own figure.
+ *    field, so both get the engine's own figure. The exception is the unified
+ *    Grok CLI signed in with a Cursor account (2.0.13), which bills through
+ *    Cursor and reports no cost at all — no `total_cost_usd` on `end`, no
+ *    `costUsdTicks` in `grok usage <id>`: its turns are priced from the models
+ *    they ran on, as the cursor engine prices them (`grokRegistryCost`).
  * 2. **The binary is `grok`, never `agent`.** xAI's installer also symlinks the
  *    generic `agent` name, which Cursor's CLI already used; whichever installer
  *    ran last wins. Both wrappers now name the vendor-specific binary so the
@@ -50,6 +54,15 @@ import * as path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { ChildProcess } from 'node:child_process';
 import { killEngineTree, spawnEngine } from './engine-spawn.js';
+import {
+  GROK_SANDBOX_NOT_APPLIED_RE,
+  GROK_SANDBOX_PROFILES,
+  grokEffort,
+  grokRegistryCost,
+  grokSandboxRefusal,
+} from './grok-cli.js';
+
+export { grokRegistryCost };
 
 import type {
   AsideOutcome,
@@ -246,16 +259,6 @@ function findGrokSessionDir(id: string): string | undefined {
  */
 const SUCCESS_STOP_REASON = 'end_turn';
 
-/** grok's warning when a sandbox profile could not be applied (1.0.50). */
-const SANDBOX_NOT_APPLIED_RE = /sandbox could not be applied/i;
-
-/** grok's sandbox profile for each sandbox mode it enforces, and how errors name it. */
-const SANDBOX_PROFILES: Partial<Record<NonNullable<SessionConfig['sandboxMode']>, { profile: string; label: string }>> =
-  {
-    'read-only': { profile: 'read-only', label: 'read-only' },
-    'workspace-write': { profile: 'workspace', label: 'workspace' },
-  };
-
 /**
  * The tools grok's permission rules (`--allow` / `--deny`) can name, bare or with
  * a pattern. A rule for any other name is refused or skipped: on 1.0.92
@@ -289,21 +292,6 @@ const IMAGE_MIME: Record<string, string> = {
   '.gif': 'image/gif',
   '.webp': 'image/webp',
 };
-
-/** True when `dir` is inside the OS temp directory, which grok's read-only profile leaves writable. */
-function underTempDir(dir: string): boolean {
-  const real = (p: string): string => {
-    try {
-      return fs.realpathSync(p);
-    } catch {
-      return path.resolve(p);
-    }
-  };
-  const target = real(dir);
-  const roots = new Set([real(os.tmpdir()), real('/tmp'), real('/var/tmp')]);
-  if (process.env.TMPDIR) roots.add(real(process.env.TMPDIR));
-  return [...roots].some((root) => target === root || target.startsWith(root + path.sep));
-}
 
 /** Call a caller's stream callback; a throwing callback must not break the turn. */
 function notify<T>(fn: ((value: T) => void) | undefined, value: T): void {
@@ -459,16 +447,14 @@ export class PersistentGrokSession extends BaseOneShotSession {
 
     // The boundary is grok's own OS sandbox (Seatbelt / Landlock), not a tool
     // allowlist — see _run for what it was measured against.
-    const sandbox = this.options.sandboxMode && SANDBOX_PROFILES[this.options.sandboxMode];
+    const sandbox = this.options.sandboxMode && GROK_SANDBOX_PROFILES[this.options.sandboxMode];
     if (sandbox) args.push('--sandbox', sandbox.profile);
 
-    const effort = options.effort ?? this.options.effort;
-    if (effort && effort !== 'auto') {
-      // grok 1.0.5 takes low|medium|high|xhigh — it names the invalid ones in
-      // its own rejection message. Only the two levels above its ceiling clamp;
-      // `xhigh` used to clamp too and was silently costing callers a tier.
-      args.push('--effort', effort === 'max' || effort === 'ultra' ? 'xhigh' : effort);
-    }
+    // grok 1.0.5 takes low|medium|high|xhigh — it names the invalid ones in
+    // its own rejection message. Only the two levels above its ceiling clamp;
+    // `xhigh` used to clamp too and was silently costing callers a tier.
+    const effort = grokEffort(options.effort ?? this.options.effort);
+    if (effort) args.push('--effort', effort);
 
     if (this.options.maxTurns) args.push('--max-turns', String(this.options.maxTurns));
     if (this.options.systemPrompt) args.push(withValue('--system-prompt-override', this.options.systemPrompt));
@@ -714,23 +700,9 @@ export class PersistentGrokSession extends BaseOneShotSession {
     // (13 ms, measured), so the turn is killed on sight of it — see the stderr
     // handler below.
     const sandboxMode = this.options.sandboxMode;
-    const sandbox = sandboxMode && SANDBOX_PROFILES[sandboxMode];
-    if (sandbox) {
-      if (process.platform !== 'darwin' && process.platform !== 'linux') {
-        return Promise.reject(
-          new Error(
-            `Grok ${sandboxMode} needs grok's OS sandbox (Seatbelt or Landlock), which ${process.platform} does not have. Use a different engine for ${sandboxMode} work.`,
-          ),
-        );
-      }
-      if (sandboxMode === 'read-only' && this.options.cwd && underTempDir(this.options.cwd)) {
-        return Promise.reject(
-          new Error(
-            "Grok read-only cannot protect a project under the temp directory: grok's read-only sandbox leaves temp writable. Move the project or use a different engine for read-only work.",
-          ),
-        );
-      }
-    }
+    const sandbox = sandboxMode && GROK_SANDBOX_PROFILES[sandboxMode];
+    const refusal = grokSandboxRefusal(sandboxMode, this.options.cwd, 'Grok');
+    if (refusal) return Promise.reject(refusal);
 
     let prompt: { dir: string; file: string } | undefined;
     if (options.images?.length) {
@@ -812,7 +784,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
         this.emit(SESSION_EVENT.LOG, `[grok-stderr] ${sanitized}`);
         // grok carries on unsandboxed when a profile cannot be applied. For a
         // sandboxed session that is the one outcome that must not run.
-        if (sandbox && !settled && SANDBOX_NOT_APPLIED_RE.test(stderr)) {
+        if (sandbox && !settled && GROK_SANDBOX_NOT_APPLIED_RE.test(stderr)) {
           settled = true;
           clearTimeout(timer);
           killEngineTree(proc);
@@ -924,9 +896,15 @@ export class PersistentGrokSession extends BaseOneShotSession {
         const reported = parsed?.modelUsage && Object.keys(parsed.modelUsage)[0];
         if (reported) this.grokModel = reported;
         // Engine-reported spend, not a registry lookup — see the file header.
-        if (typeof parsed?.total_cost_usd === 'number' && Number.isFinite(parsed.total_cost_usd)) {
-          this._stats.costUsd += parsed.total_cost_usd;
-        }
+        // With no cost on `end` at all, a grok that reports none (the unified
+        // Grok CLI on a Cursor account) is priced from its models' tokens.
+        const engineCost =
+          typeof parsed?.total_cost_usd === 'number' && Number.isFinite(parsed.total_cost_usd)
+            ? parsed.total_cost_usd
+            : undefined;
+        const registryCost = engineCost === undefined ? grokRegistryCost(parsed?.modelUsage) : undefined;
+        if (engineCost !== undefined) this._stats.costUsd += engineCost;
+        else if (registryCost !== undefined) this._stats.costUsd += registryCost;
 
         this._addHistory({ text, code });
 
@@ -947,17 +925,17 @@ export class PersistentGrokSession extends BaseOneShotSession {
         // The `end` line leaves out what grok could not cost (a cut-off
         // subagent, `cost_is_partial`) and some of a native goal's verifier
         // calls; `grok usage <id>` records the whole turn.
+        // A turn priced from the registry has no record of grok's to add to.
         const costMissing =
           (turn.requests > 0 || !!parsed?.usage) &&
-          (typeof parsed?.total_cost_usd !== 'number' ||
-            !!turn.end?.cost_is_partial ||
-            !!turn.end?.usage_is_incomplete);
+          registryCost === undefined &&
+          (engineCost === undefined || !!turn.end?.cost_is_partial || !!turn.end?.usage_is_incomplete);
         resolve({
           result: { text, event, ...(local ? { localCommand: true } : {}) },
           // A goal's planner and verifiers run as subagents whose calls the
           // stream may not show, so a goal turn is read whatever it looked like.
           reconcile: !!options.grok?.reconcileCost || (!local && costMissing),
-          endCost: typeof parsed?.total_cost_usd === 'number' ? parsed.total_cost_usd : 0,
+          endCost: engineCost ?? registryCost ?? 0,
         });
       });
     });
@@ -1337,7 +1315,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
   private async _reconcileCost(startedAt: number, endCost: number): Promise<void> {
     const id = this.grokSessionId;
     if (!id) return;
-    let record: { turns?: Array<{ endedAt?: string; costUsdTicks?: number }> };
+    let record: { turns?: Array<{ endedAt?: string; costUsdTicks?: number; modelUsage?: unknown }> };
     try {
       record = JSON.parse(await this._sideCapture(['usage', id], 15_000)) as typeof record;
     } catch (err) {
@@ -1348,14 +1326,17 @@ export class PersistentGrokSession extends BaseOneShotSession {
     const ended = last?.endedAt ? Date.parse(last.endedAt) : Number.NaN;
     // A record from before this turn is an earlier turn's, not this one's.
     if (!last || !Number.isFinite(ended) || ended < startedAt - 5_000) return;
+    // A grok that records no cost (the unified Grok CLI on a Cursor account)
+    // still records each model's tokens: the turn is priced from those.
     const ticks = Number(last.costUsdTicks);
-    if (!Number.isFinite(ticks)) return;
-    const missing = ticks / 1e10 - endCost;
+    const cost = Number.isFinite(ticks) ? ticks / 1e10 : grokRegistryCost(last.modelUsage);
+    if (cost === undefined) return;
+    const missing = cost - endCost;
     if (missing > 1e-9) {
       this._stats.costUsd += missing;
       this.emit(
         SESSION_EVENT.LOG,
-        `[grok] the turn cost $${(ticks / 1e10).toFixed(4)} by grok's record; its end line reported $${endCost.toFixed(4)}`,
+        `[grok] the turn cost $${cost.toFixed(4)} by grok's record${Number.isFinite(ticks) ? '' : ' (priced from its tokens)'}; its end line reported $${endCost.toFixed(4)}`,
       );
     }
   }

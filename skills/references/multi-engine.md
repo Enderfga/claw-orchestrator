@@ -147,7 +147,7 @@ turn and without restarting the process.
 | Commands the CLI answers itself      | `/usage`, `/context`, `/model`, a bare `/goal`, `/mcp` and the like end in a result with `local_command` set and no model turn. Such a result keeps the context size the last turn left, does not count in `turnsSucceeded` or `turns`, has no ledger row, and is not recorded for a handoff (`localCommand: true` on the send result). A forked skill such as `/code-review` is reported the same way by the CLI but runs a model: it is counted as a turn, with its spend, and leaves the context size alone. |
 | Effort                               | Per send and `POST /session/effort` set `apply_flag_settings {effortLevel}` (`ultra` → `max`; `auto` clears it, since the CLI ignores `auto` there). A per-send effort is put back after its turn. The `ultrathink` keyword is not sent: on 2.1.332 it raises nothing (`ultrathink_available: false`).                                                                                                                                                                                                          |
 | Model                                | `session_switch_model` uses `set_model` in place (`live: true`), with no restart and no MCP or plugin reload. `model` on `session_send` runs that turn on another Claude model and switches back after it; a refused model fails the send. A model of another provider (the proxy) still restarts the session.                                                                                                                                                                                                  |
-| Plan per send                        | `plan: true` runs the turn under `set_permission_mode plan` and returns to the session's mode after it, with the planning instruction ahead of the message. The CLI writes the plan to its plans directory; the reply carries it ahead of the turn's own text, and `session_command run get-plan` reads it back.                                                                                                                                                                                                  |
+| Plan per send                        | `plan: true` runs the turn under `set_permission_mode plan` and returns to the session's mode after it, with the planning instruction ahead of the message. The CLI writes the plan to its plans directory; the reply carries it ahead of the turn's own text, and `session_command run get-plan` reads it back.                                                                                                                                                                                                |
 | Compaction                           | `session_compact` sends `/compact` and returns `{ok, preTokens, postTokens, trigger}` from `system/compact_boundary`; `ok: false` with the CLI's reply when nothing was compacted. The context size becomes the size after compaction, including after a compaction the CLI runs itself inside a turn (`stats.compactions` counts both).                                                                                                                                                                        |
 | Side question                        | `session_aside` uses `side_question`: answered from the conversation's context, nothing added to it, possible while a turn runs. Its spend shows in the next result's running cost.                                                                                                                                                                                                                                                                                                                             |
 | Rewind                               | `session_rewind` uses `rewind_conversation` to the message that started the first dropped turn (`turns`, counting this session's model turns, or `messageId`); with `files`, `rewind_files` restores the files changed since. File checkpoints are on (`CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1` unless the environment sets it); a files rewind is checked with a dry run before anything changes.                                                                                                         |
@@ -784,8 +784,16 @@ await manager.startSession({
 Wraps xAI's **Grok Build** CLI. Each `send()` spawns `grok -p --output-format streaming-json` with
 the message on stdin, which prints one JSON object per line and exits: the reply as `text` pieces, a
 `usage` event per request, tool calls, and an `end` event with the rest. Tested with `grok`
-**1.0.104**. Since 2026-11-30 Grok Build is also the name of the former Cursor desktop app, and this CLI is
-its terminal product.
+**2.0.13** (the unified build) and **1.0.104** (the stock build). Since 2026-11-30 Grok Build is also the
+name of the former Cursor desktop app, and this CLI is its terminal product.
+
+- **Two builds, one wrapper.** The stock Grok CLI (`grok 1.0.x`) signs in with an xAI account. The unified
+  Grok CLI (`grok 2.0.x … [unified]` in `--version`) is the same CLI with Cursor's agent harness built in;
+  it signs in with a Cursor account (`grok login`, through cursor.com), bills through the Cursor plan, and
+  `model` takes Cursor's catalog (`grok models`: Grok, Composer, Claude, GPT, Gemini, …). The Cursor CLI
+  installs it on `cursor-agent update --channel grok` (and switches `agent`, `grok` and `cursor-agent` to
+  it); `https://x.ai/cli/unified/install.sh` installs it without the Cursor CLI. Both builds take the same
+  flags; what differs is below.
 
 - **The message is never an argument.** `-p` with no value reads the prompt from stdin, so a
   message that starts with `-` (`- item`, `-5 degrees`, `--- heading`) arrives as written, where
@@ -804,9 +812,12 @@ its terminal product.
 - **Cost comes from the engine, not from the price table.** The `end` event carries
   `total_cost_usd`, and the wrapper writes it straight into the session's spend, so the run ledger
   and the `maxBudgetUsd` gate both read what xAI charged. Other engines multiply tokens by a rate in
-  `models.ts`. `grok-4.7` (grok's default since 1.0.67) and `grok-4.6` are still registered, for
-  their context window and an indicative breakdown; with no `model` set, the session is labelled with
-  the model grok reports under `modelUsage`.
+  `models.ts`. `grok-4.7` (grok's default since 1.0.67), `grok-4.6` and `grok-4.5` are still registered,
+  for their context window and an indicative breakdown; with no `model` set, the session is labelled with
+  the model grok reports under `modelUsage`. The unified build on a Cursor account reports no cost at
+  all (no `total_cost_usd`, no `costUsdTicks` in `grok usage <id>`): its turns are priced from the tokens
+  each model in `modelUsage` used, as the cursor engine prices them (a third-party model at its API list
+  price, `auto` as Composer 2.5), so the ledger and `maxBudgetUsd` still see the spend.
 - **Real conversation continuity**: the `sessionId` from turn 1 is replayed as `--resume <id>`.
   `--continue` is not used — it means "the most recent session for this cwd", which collides
   between concurrent sessions.
@@ -948,25 +959,35 @@ How each of grok's headless features is reached, measured on 1.0.92.
   With `nativeGoal` (`clawo goal --native-goal`) grok's own `/goal` runs instead: one process plans,
   implements and has skeptic verifiers check the result, round after round, and the verdict is
   grok's goal state (`goal/state.json` in the session's folder, or `/goal status`), not the turn's
-  outcome — a goal refused at the usage limit ends `end_turn` like a finished one. `tokenBudget` is
+  outcome — a goal refused at the usage limit ends `end_turn` like a finished one. The unified build
+  keeps its sessions elsewhere (`~/.grok/agent-host/sessions/`, no `goal/state.json`), so its state is
+  read from `/goal status`, which it answers locally; its goal is a bundled skill that has the model
+  create the goal, and a first round in which the model did the work without creating it ends paused
+  ("the agent did not create the goal") and is resumed by the goal node (measured on 2.0.13: complete
+  on the second round). `tokenBudget` is
   grok's `--budget`. Trade-offs against the turn loop: grok's verifiers judge completion and grok
   enforces the budget; but steer text cannot reach a running grok process (`steer` answers
   `steered: false`), and spend is checked between processes, not between rounds.
 - **Spend beyond the `end` line.** grok's `end` leaves out what it could not cost (`cost_is_partial`,
   a cut-off subagent) and some of a native goal's verifier calls ($0.515 over 19 calls on `end`,
   $0.612 over 22 in grok's record). After a goal turn, or a turn whose `end` has no complete cost,
-  the session adds the difference from `grok usage <id>` (`costUsdTicks`, 1e10 per dollar).
-- **Quota** (`engine_quota`, `clawo quota grok`): the plan from ACP `_x.ai/billing` (no session, no
-  model call): tier, billing period, the on-demand cap and its use. No grok command reads the free
-  tier's remaining allowance; its rolling 24-hour token window appears only in a refusal, so the
-  window is reported from the last usage-limit refusal in grok's log (`~/.grok/logs/unified.jsonl`,
-  "tokens (actual/limit): 601197/600000") while no model call has succeeded since.
+  the session adds the difference from `grok usage <id>` (`costUsdTicks`, 1e10 per dollar; on the
+  unified build, which records tokens but no cost, the record's tokens priced as above).
+- **Quota** (`engine_quota`, `clawo quota grok`): `grok usage --json` first (no session, no model
+  call): the plan, its period (`monthly` on a Cursor plan), the share of the period's allowance used and
+  when it resets, and pay-as-you-go spend past it when it has a limit. When that has no answer, the plan
+  from ACP `_x.ai/billing` (a stock build on an xAI account): tier, billing period, the on-demand cap and
+  its use. The free tier's rolling 24-hour token window appears only in a refusal, so it is reported from
+  the last usage-limit refusal in grok's log (`~/.grok/logs/unified.jsonl`, "tokens (actual/limit):
+  601197/600000") while no model call has succeeded since.
 - **Long-lived route for background features**: the `grok` ACP preset (`engine: 'acp', acpAgent:
 'grok'`) runs `grok agent stdio` for the session's life. There `/deep-research <query>`,
   `/workflow <name>` and `/loop` keep running after their turn; a finished workflow run reports back,
   and a loop fires, as a turn grok starts itself, which reaches clawo as an engine turn
   (`coding_session_status.engineTurns`, a ledger row marked `origin: 'engine'`). Turn usage and cost
-  come from grok's `turn_completed` notifications (the prompt response carries no standard usage).
+  come from grok's `turn_completed` notifications (the prompt response carries no standard usage); on
+  the unified build, which sends no `costUsdTicks`, from each model's tokens in them. Its `/loop` is the
+  bundled skill `builtin:loop`, refused in the one-shot wrapper as `/loop` is.
   Measured: a deep-research run whose agents were refused at the usage limit reported back as a
   failed engine turn with grok's reason.
 - **Not reached, and why**: rewind (print mode has none; ACP `_x.ai/rewind/execute` exists but is
@@ -991,10 +1012,14 @@ Tested with `cursor-agent` **2026.12.04**.
 
 - **Cursor is now Grok Build** (2026-11-30): the desktop app was renamed, and the CLI is still
   `cursor-agent`, installed from `cursor.com/install`. The Cursor CLI can switch its commands to the unified
-  Grok CLI, on request or in the background (not in headless runs, CI or behind a proxy): `agent`, `grok`, and
-  `cursor-agent` when it was installed beside them then start `grok` (measured on 2026.12.01). A turn that
-  fails then ends with that explanation instead of grok's refusal of the Cursor flags: run
-  `cursor-agent update --channel cursor` to switch back, or run the session on the `grok` engine.
+  Grok CLI (see the Grok Build section), on request (`cursor-agent update --channel grok`) or in the
+  background when a person runs it in a terminal (not in headless runs, CI or behind a proxy): `agent`,
+  `grok` and `cursor-agent` then run it. It answers to the Cursor CLI's flags and writes Cursor's
+  `stream-json` events, signed in with the Cursor account, so the session keeps running on it; clawo reads
+  which build `cursor-agent` runs from its `--version` (`[unified]`), again whenever the command's real
+  path changes, and adapts where the two differ — marked **unified** below (measured on 2.0.13).
+  `cursor-agent update --channel cursor` switches back. A stock Grok CLI (one without Cursor's harness)
+  under `cursor-agent` cannot run Cursor turns, and a send is refused with that explanation.
 
 - **Models.** `model` takes the ids `cursor-agent models` lists — Composer (`composer-2.5`),
   Claude (`claude-opus-5-5-high`), GPT (`gpt-5.6-sol-xhigh`), Grok, Gemini — or a bracketed id
@@ -1010,7 +1035,8 @@ Tested with `cursor-agent` **2026.12.04**.
   `about` run the same way. The directory is removed when the session stops. Cursor starts a
   per-workspace helper (`cursor-agent worker-server`) that outlives the process; it is Cursor's,
   not the session's.
-- **Effort** is written into the model id: `effort` (session or send) picks the listed id
+- **Effort** (unified: `--effort <level>`, as on the grok engine, `max` and `ultra` as `xhigh`; the model
+  id is passed as given) is written into the model id: `effort` (session or send) picks the listed id
   `<model>-<effort>` (`-fast` stays last), or the nearest lower effort the model is listed with;
   `ultra` is `max`. An id that already names an effort or parameters, and `auto`, are passed as
   given, and an effort no listed id carries is logged once and not applied. The listing is read
@@ -1033,22 +1059,31 @@ Tested with `cursor-agent` **2026.12.04**.
   `--resume <chatId>`; `--continue` (the latest chat) is not used, as it collides between
   concurrent sessions.
 - Text streams as Cursor writes it (`--stream-partial-output`): the deltas go to `onText`, and the
-  complete message Cursor sends after them is not counted twice.
+  complete message Cursor sends after them is not counted twice (unified: it carries a timestamp like a
+  delta, and is told by repeating the deltas word for word).
 - Permissions:
   - default (`bypassPermissions`): `--force`.
   - `permissionMode: 'auto'`: `--auto-review` instead — Cursor's server-side classifier runs safe
     tool calls and declines the rest; headless, a declined call is skipped, not waited on.
   - `sandboxMode: 'workspace-write'`: Cursor's OS sandbox (`--sandbox enabled`) and never `--force`,
     which runs commands outside it. Edits and commands inside the workspace run; a write outside
-    it and the network are refused (measured on 2026.11.22; `/tmp` stays writable).
+    it and the network are refused (measured on 2026.11.22; `/tmp` stays writable). Unified: grok's
+    `--sandbox workspace`, the same line.
   - `sandboxMode: 'read-only'`: Ask mode (`--mode ask`), which always answers in text, plus the
     actual boundary: a `.cursor/cli.json` that denies `Write(**)`, `Edit(**)` and `Shell(**)`,
     written to a temporary directory that is the process's cwd while `--workspace` names the
     project. Deny rules hold even under `--force` and against a permissive config in the
-    repository; the modes only steer the model.
-  - `permissionMode: 'plan'`, and `plan` on one send: Plan mode (`--mode plan`) behind the same deny
-    config. Cursor writes the plan with its CreatePlan tool and no text beside it; the plan (name,
-    overview, body, todos) is put into the reply as markdown.
+    repository; the modes only steer the model. Unified: the unified Grok CLI ignores
+    `.cursor/cli.json` (measured: with it as cwd and `--force`, a direct and a shell write went
+    through, in the project and outside it), so the boundary is grok's OS sandbox,
+    `--sandbox read-only`, and the process runs in the project; as on the grok engine, a project under
+    the temp directory (which that sandbox leaves writable) is refused, and so is a platform without
+    Seatbelt or Landlock, and a turn grok says it could not sandbox is stopped before it runs.
+  - `permissionMode: 'plan'`, and `plan` on one send: Plan mode (`--mode plan`) behind the same
+    boundary. Cursor writes the plan with its CreatePlan tool and no text beside it; the plan (name,
+    overview, body, todos) is put into the reply as markdown. Unified: the CreatePlan call carries only
+    the name and overview, and the plan goes to the file its result names (`~/.cursor/plans/*.plan.md`),
+    which is read into the reply (up to 200,000 characters).
 - **Images**: `session_send` `images` are attached with `--image <path>`, one per image (a flag
   `--help` does not list).
 - **Commands and skills**: a `/name args` message runs a Cursor command (`.cursor/commands`, user
@@ -1071,7 +1106,10 @@ Tested with `cursor-agent` **2026.12.04**.
     token budget is checked after every turn.
   - `clawo goal --cursor --native-goal` (`nativeGoal`): Cursor's own loop (`CursorGoalSession`).
     clawo sends `/goal <objective>` once and reads the goal's state from Cursor's CreateGoal /
-    UpdateGoal tool calls; `GOAL_STATUS_COMPLETE` ends it. Because usage arrives only when a
+    UpdateGoal tool calls; `GOAL_STATUS_COMPLETE` ends it. Unified: its `/goal` reports no goal state
+    in the stream (the goal tools are called with no arguments and no status), so a native goal is
+    refused and ends `blocked`: run the native goal on the grok engine, the same CLI and account, or
+    without `nativeGoal`. Because usage arrives only when a
     process ends, `tokenBudget` and the run's spend cap are checked between processes, and a steer
     waits for the running process to end and opens the next one. A process that ends with the goal
     still armed is continued on the same chat (Cursor picks the goal back up), up to 30 times in a
@@ -1083,7 +1121,8 @@ Tested with `cursor-agent` **2026.12.04**.
   `session_interrupt` ends the loop between ticks, when Cursor writes its usage, which comes with the
   last tick (within a minute); `session_stop` ends it at once, without it.
 - **Quota**: `engine_quota` reports the subscription tier `cursor-agent about` prints, with no usage
-  windows: Cursor shows those only in its TUI (`/usage`).
+  windows: Cursor shows those only in its TUI (`/usage`). Unified: `cursor-agent usage --json`, the
+  plan's usage limit (the period's share used, its reset, pay-as-you-go), as on the grok engine.
 - `addDir` → `--add-dir` (repeated); `pluginDir` → `--plugin-dir` (Cursor plugin directories).
 - `mcpServers` → a plugin of the session's own, `--plugin-dir <tmp>/claw-cursor-mcp-<id>/clawo`,
   whose `mcp.json` (owner-only) holds the servers; it is removed when the session stops or the clawo

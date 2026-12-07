@@ -22,6 +22,8 @@ import { randomUUID } from 'node:crypto';
 import { CursorConfigMirror, withCursorConfigMirror } from './cursor-config-dir.js';
 import { execEngine, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { registerQuotaReader } from './engine-quota.js';
+import { readGrokCliKind } from './grok-cli.js';
+import { grokUsageQuotaFrom, readGrokUsage } from './grok-quota.js';
 import type { EngineCommand } from './types.js';
 
 /** Commands Cursor lists that act on its TUI (the clipboard), not on the conversation. */
@@ -133,7 +135,19 @@ export async function readCursorPlan(bin: string): Promise<string | undefined> {
 }
 
 registerQuotaReader('cursor', async () => {
-  const plan = await readCursorPlan(process.env.CURSOR_BIN || 'cursor-agent');
+  const bin = process.env.CURSOR_BIN || 'cursor-agent';
+  // The unified Grok CLI, which the Cursor CLI can switch `cursor-agent` to,
+  // prints the plan's usage limit (`usage --json`); the Cursor CLI has no such
+  // command, and its `about` names only the plan.
+  if ((await readGrokCliKind(bin)) === 'grok-unified') {
+    const quota = grokUsageQuotaFrom(
+      await readGrokUsage(bin),
+      'cursor',
+      'cursor-agent usage --json (the unified Grok CLI)',
+    );
+    if (quota) return quota;
+  }
+  const plan = await readCursorPlan(bin);
   if (!plan) return undefined;
   return {
     engine: 'cursor',

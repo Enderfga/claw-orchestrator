@@ -9,6 +9,7 @@
 
 import { withCursorConfigMirror } from './cursor-config-dir.js';
 import { execEngine } from './engine-spawn.js';
+import { hasOwnPricing } from './models.js';
 import type { EffortLevel } from './types.js';
 
 /** Cursor's effort suffixes, lowest first. */
@@ -82,4 +83,33 @@ export function cursorModelForEffort(
     if (ids.has(id)) return { model: id, applied: CURSOR_EFFORTS[i] };
   }
   return { model };
+}
+
+/**
+ * The registry model a Cursor model id is priced as.
+ *
+ * Cursor names a model with its effort and speed in the id
+ * (`claude-opus-5-5-high-fast`, `gpt-5.6-sol-xhigh`, `cursor-grok-4.6-medium`),
+ * or with bracketed parameters (`gpt-5.4-mini[reasoning=low]`), and bills a
+ * third-party model at its provider's list price, so the provider's entry is
+ * the price. `auto` (which Cursor runs as `auto-smart`) has no per-token price
+ * of its own: on individual plans it bills as a Cursor-model request, priced
+ * here as Composer 2.5. A fast variant's surcharge (2x on GPT and Grok,
+ * unpublished on Claude) is not modelled: it is priced at the base rate.
+ */
+export function cursorPricingModel(id: string | undefined): string | undefined {
+  if (!id) return undefined;
+  let m = id
+    .toLowerCase()
+    .trim()
+    .replace(/\[[^\]]*\]$/, '');
+  if (m === 'auto' || m.startsWith('auto-')) return 'composer-2.5';
+  if (hasOwnPricing(m)) return m;
+  m = m.replace(/^cursor-/, '').replace(/-fast$/, '');
+  m = m.replace(/-thinking(?:-(?:low|medium|high|xhigh|max))?$/, '');
+  m = m.replace(/-(?:none|minimal|low|medium|high|xhigh|max|extra)$/, '');
+  // Older Claude ids put the version first: claude-4.5-opus is claude-opus-4-5.
+  const older = m.match(/^claude-(\d+)(?:\.(\d+))?-(opus|sonnet|haiku)$/);
+  if (older) m = `claude-${older[3]}-${older[1]}${older[2] ? `-${older[2]}` : ''}`;
+  return m;
 }

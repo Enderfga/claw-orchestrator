@@ -25,6 +25,7 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
 }));
 
 const { PersistentGrokSession } = await import('../persistent-grok-session.js');
+const { getModelPricing } = await import('../models.js');
 
 function createMockProcess() {
   const proc = new EventEmitter() as EventEmitter & {
@@ -394,6 +395,28 @@ describe('PersistentGrokSession — accounting', () => {
     // to get this number is to have read total_cost_usd.
     expect(s.getStats().costUsd).toBeCloseTo(0.0125, 6);
     expect(s.getCost().totalUsd).toBeCloseTo(0.0125, 6);
+  });
+
+  it("prices a turn from its models' tokens when grok reports no cost (the unified Grok CLI on a Cursor account)", async () => {
+    const s = new PersistentGrokSession({ name: 't', cwd: '/tmp', permissionMode: 'bypassPermissions' });
+    await s.start();
+    const p = s.send('hi', { waitForComplete: true });
+    const { total_cost_usd: _omitted, ...noCost } = OK_RESULT;
+    void _omitted;
+    setTimeout(
+      () =>
+        reply({
+          ...noCost,
+          modelUsage: {
+            'composer-2.5': { inputTokens: 1_000_000, outputTokens: 0, cacheReadInputTokens: 0, modelCalls: 1 },
+          },
+        }),
+      5,
+    );
+    await p;
+    expect(s.getStats().costUsd).toBeCloseTo(getModelPricing('composer-2.5').input, 6);
+    // Nothing of grok's to reconcile with: no `grok usage <id>` process.
+    expect(mockSpawn.mock.calls.filter((c) => (c[1] as string[])[0] === 'usage')).toHaveLength(0);
   });
 
   it('accumulates per-turn usage and cost across turns', async () => {

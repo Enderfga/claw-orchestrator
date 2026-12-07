@@ -1,12 +1,17 @@
 /**
  * Grok Build's account quota, and the usage-limit refusals it leaves behind.
  *
- * No grok command reads the remaining allowance (1.0.92): `grok usage` with no
- * session id answers "can't show your plan's usage here yet", and `/usage` is
- * a TUI screen. What can be read without a model call:
+ * What can be read without a model call:
  *
- *  - the plan, from ACP `_x.ai/billing` (no session needed): the subscription
- *    tier, the billing period, the on-demand cap and what of it is used;
+ *  - the plan's usage limit, from `grok usage --json` (2.0.13; no session
+ *    needed): the plan, its period, the share of the period's allowance used
+ *    and when it resets, and pay-as-you-go spend past it. The unified Grok CLI,
+ *    signed in with a Cursor account, answers it and has no `_x.ai/billing`;
+ *    the same reader serves the cursor engine when `cursor-agent` runs that CLI;
+ *  - the plan, from ACP `_x.ai/billing` on a grok signed in with an xAI account
+ *    (no session needed): the subscription tier, the billing period, the
+ *    on-demand cap and what of it is used — read when `grok usage --json` has
+ *    no answer (1.0.92 answered "can't show your plan's usage here yet");
  *  - the free tier's rolling 24-hour token window, from the last usage-limit
  *    refusal grok logged (`~/.grok/logs/unified.jsonl`): "Usage resets over a
  *    rolling 24-hour window — tokens (actual/limit): 601197/600000". That
@@ -18,6 +23,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+import { execEngine } from './engine-spawn.js';
 import { registerQuotaReader } from './engine-quota.js';
 import { grokAcpCall } from './grok-acp-client.js';
 import type { EngineQuota, QuotaWindow } from './types.js';
@@ -219,11 +225,78 @@ export function grokQuotaFrom(billing: unknown, refusal: GrokRefusal | undefined
   };
 }
 
+/** What `grok usage --json` prints (2.0.13). */
+interface GrokUsage {
+  status?: unknown;
+  plan?: unknown;
+  period?: unknown;
+  usedPercent?: unknown;
+  resetsAt?: unknown;
+  payAsYouGo?: { mode?: unknown; usedCents?: unknown; limitCents?: unknown };
+}
+
 /**
- * Read grok's quota: the plan over ACP, and the rolling window from the last
- * refusal. Neither needs a session or makes a model call.
+ * The quota `grok usage --json` printed, or undefined when it reported no usage
+ * (`status` other than `ok`). The period's allowance is one window; pay-as-you-go
+ * spend past it is another when it has a limit.
+ */
+export function grokUsageQuotaFrom(
+  usage: unknown,
+  engine: 'grok' | 'cursor',
+  source: string,
+  readAt = new Date(),
+): EngineQuota | undefined {
+  const u = (usage ?? {}) as GrokUsage;
+  if (u.status !== 'ok') return undefined;
+  const windows: QuotaWindow[] = [];
+  const used = Number(u.usedPercent);
+  if (typeof u.usedPercent === 'number' && Number.isFinite(used)) {
+    const resets = typeof u.resetsAt === 'string' ? Date.parse(u.resetsAt) : Number.NaN;
+    windows.push({
+      name: typeof u.period === 'string' && u.period ? u.period : 'plan',
+      usedPercent: round1(used),
+      remainingPercent: round1(Math.max(0, 100 - used)),
+      ...(Number.isFinite(resets) ? { resetsAt: new Date(resets).toISOString() } : {}),
+    });
+  }
+  const payUsed = Number(u.payAsYouGo?.usedCents);
+  const payLimit = Number(u.payAsYouGo?.limitCents);
+  if (Number.isFinite(payUsed) && Number.isFinite(payLimit) && payLimit > 0) {
+    windows.push({
+      name: 'pay-as-you-go',
+      usedPercent: round1((payUsed / payLimit) * 100),
+      remainingPercent: round1(Math.max(0, 100 - (payUsed / payLimit) * 100)),
+    });
+  }
+  return {
+    engine,
+    ...(typeof u.plan === 'string' && u.plan ? { plan: u.plan } : {}),
+    windows,
+    source,
+    readAt: readAt.toISOString(),
+    raw: { usage },
+  };
+}
+
+/** What `<bin> usage --json` prints, parsed; undefined when it fails or prints no JSON. */
+export async function readGrokUsage(bin: string, cwd?: string): Promise<unknown> {
+  try {
+    const { stdout } = await execEngine(bin, ['usage', '--json'], { timeout: 30_000, ...(cwd ? { cwd } : {}) });
+    return JSON.parse(stdout) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Read grok's quota: the plan's usage limit from `grok usage --json`, else the
+ * plan over ACP and the rolling window from the last refusal. None needs a
+ * session or makes a model call.
  */
 export async function readGrokQuota(opts: { cwd?: string; bin?: string } = {}): Promise<EngineQuota | undefined> {
+  const bin = opts.bin ?? (process.env.GROK_BIN || 'grok');
+  const fromUsage = grokUsageQuotaFrom(await readGrokUsage(bin, opts.cwd), 'grok', 'grok usage --json');
+  if (fromUsage) return fromUsage;
   let billing: unknown;
   let billingError: Error | undefined;
   try {

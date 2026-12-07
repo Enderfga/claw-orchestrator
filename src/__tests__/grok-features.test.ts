@@ -1130,6 +1130,8 @@ describe('grok quota', () => {
 
   it('reads the plan over ACP with no session', async () => {
     vi.stubEnv('GROK_HOME', dir);
+    // No `grok usage --json` to answer: the plan comes from ACP.
+    vi.stubEnv('GROK_BIN', path.join(dir, 'no-such-grok'));
     const procs: FakeProc[] = [];
     mockSpawn.mockImplementation((_b: string, args: string[]) => {
       const p = fakeProc(args);
@@ -1147,6 +1149,7 @@ describe('grok quota', () => {
 
   it('fails when neither the plan nor a refusal can be read', async () => {
     vi.stubEnv('GROK_HOME', dir);
+    vi.stubEnv('GROK_BIN', path.join(dir, 'no-such-grok'));
     mockSpawn.mockImplementation((_b: string, args: string[]) => {
       const p = fakeProc(args);
       setTimeout(() => p.emit('close', 1), 1);
