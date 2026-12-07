@@ -23,7 +23,7 @@ import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { normalizeFallbackTarget, type FallbackTarget } from './failover.js';
 import { mcpServersUnsupported } from './mcp-servers.js';
-import { MODE_VERBS, modeVerbOf, type ModeVerb } from './modes.js';
+import { MODE_VERBS, modeVerbOf, type ModeVerb, type NativeModes } from './modes.js';
 import type { EngineType, SessionConfig } from './types.js';
 import { contractProblems, normalizeContract, type AcceptanceContract } from './verify/contract.js';
 
@@ -134,6 +134,56 @@ export function modeAllowed(spec: DelegationSpec, verb: ModeVerb): boolean {
 /** The verbs `delegation` lets the session's agent run. */
 export function allowedModes(spec: DelegationSpec): ModeVerb[] {
   return MODE_VERBS.filter((v) => modeAllowed(spec, v));
+}
+
+/** Commands that run in a paid cloud: an agent never has them run, whatever it may do. */
+const CLOUD_COMMANDS: ReadonlySet<string> = new Set(['ultrareview', 'ultraplan']);
+
+/**
+ * The mode an engine command runs, by its word: a verb's own name or alias (`/boost`,
+ * `/run-workflow`), or the command an engine's native mode runs as (`/code-review`,
+ * `/multi-model-review`), in any of `tables` (`SOURCE_NATIVE_MODES`). Undefined for a command
+ * that is no mode.
+ */
+export function commandModeVerb(word: string, tables: Iterable<NativeModes>): ModeVerb | undefined {
+  const name = word.trim().replace(/^\//, '').toLowerCase();
+  const verb = modeVerbOf(name);
+  if (verb) return verb;
+  for (const modes of tables) {
+    for (const v of MODE_VERBS) if (modes[v]?.command === name) return v;
+  }
+  return undefined;
+}
+
+/**
+ * Why a command an agent asks to have run — `text`, the command and then what it goes with — is
+ * refused: it runs a mode `spec.modes` does not let the agent run (a command is a mode as much as
+ * `mode` is); or, whoever lets it, it runs in a paid cloud (`/ultrareview`, a review at level
+ * `ultra`, which `parseModeSpec` refuses as a mode) or posts outside this machine (a review's
+ * `--comment`, `--post`). Undefined when it is none of these.
+ */
+export function agentCommandProblem(
+  text: string,
+  tables: Iterable<NativeModes>,
+  spec?: DelegationSpec,
+): string | undefined {
+  const [first = '', ...args] = text.trim().replace(/^\//, '').split(/\s+/);
+  const word = first.toLowerCase();
+  if (!word) return undefined;
+  if (CLOUD_COMMANDS.has(word)) return `/${word} runs in a paid cloud and is not run for an agent`;
+  const verb = commandModeVerb(word, tables);
+  if (!verb) return undefined;
+  if (spec && !modeAllowed(spec, verb)) {
+    return `/${word} runs ${verb}, which this session may not run (delegation.modes)`;
+  }
+  // A review's variants: the cloud review, and posting its findings to a pull request.
+  if (verb !== 'review') return undefined;
+  if (args.some((a) => /^-{0,2}(?:[\w-]+[=:])?ultra$/i.test(a))) {
+    return `/${word} at level 'ultra' runs in a paid cloud and is not run for an agent; use high or max`;
+  }
+  const outward = args.find((a) => /^--?(comment|post)(=|$)/i.test(a));
+  if (outward) return `/${word} ${outward} posts outside this machine and is not run for an agent`;
+  return undefined;
 }
 
 /**

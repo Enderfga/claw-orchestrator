@@ -167,6 +167,16 @@ export function executorPlacement(
   return { key: fallbackLabel(target).replace(/[^A-Za-z0-9_-]+/g, '-'), target };
 }
 
+/**
+ * The engines the executor's work may run on, as `delegation.engines` names them: its own (with
+ * the model, preset or agent it pins) and `engines`. A mode a task runs is held to them, so a
+ * source or clawo's workers go nowhere `executorPlacement` would not send the task itself.
+ */
+export function executorEngines(spec: ExecutorSpec): string[] {
+  const pinned = spec.acpAgent ?? spec.a2aAgent ?? spec.customEngine ?? spec.model;
+  return [pinned ? `${spec.engine}:${pinned}` : spec.engine, ...(spec.engines ?? [])];
+}
+
 /** How the executor is named to the planner: `codex (gpt-5.5)`. */
 export function executorLabel(spec: ExecutorSpec): string {
   const what = spec.model ?? spec.acpAgent ?? spec.a2aAgent ?? spec.customEngine;
