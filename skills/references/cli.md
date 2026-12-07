@@ -661,7 +661,7 @@ clawo mode teamwork@agy "Add an export page" --max-budget 20
 | `--judges <n>`                       | review refuters, best-of-n judges, deep-research critics (1-5)                                                                   |
 | `--level <level>`                    | review level: `low`, `medium`, `high`, `xhigh`, `max`                                                                            |
 | `-c, --check <command>`              | An acceptance check clawo runs itself, e.g. `"npm test"` (repeatable); the result's `verdict`                                    |
-| `--max-budget <usd>`                 | Spend cap for the session and everything the mode starts                                                                         |
+| `--max-budget <usd>`                 | Spend cap for the session and everything the mode starts (`auto` then skips grok's ACP `/deep-research`)                         |
 | `--permission-mode <mode>`           | The session's permission mode (default `bypassPermissions` when no `--sandbox` is given either); the mode's agents go no further |
 | `--sandbox <mode>`, `--sandbox-mode` | The session's sandbox mode; `read-only` makes every agent of the mode read only                                                  |
 | `--effort <level>`                   | The session's effort                                                                                                             |

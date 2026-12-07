@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [8.6.0] - 2026-12-07
+## [8.6.0] - 2026-12-08
 
 ### Added
 
@@ -21,15 +21,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `/code-review`, Codex's review RPC, grok's `/goal`, …), `source` (a child session on an engine that has the
     mode, held to the session) and `clawo` (clawo's own version on the workflow kernel, its agents on any engines).
     `auto` takes the session's engine where its entry is verified, then the defaults file's `modes.<verb>.route`,
-    then a verified source engine the session may use whose quota is not used up, then clawo's route. A native mode
+    then a verified source engine the session may use whose quota is not used up (agy for `boost` and `teamwork`,
+    Claude Code for `workflow`, grok's ACP route for `deep-research`), then clawo's route. For a session with a spend
+    cap over it, `auto` takes no entry whose agents' spend is seen only when it reports back (`spendAtEnd`: grok's ACP
+    `/deep-research` and `/workflow`) and runs clawo's version, which the cap holds as it spends. A native mode
     that runs in the background (Claude Code's workflow or `/deep-research`, grok's ACP runs) on a session whose own
     background work is still running runs in a child on the session's engine and model instead (`source`, saying
     why).
   - Each engine wrapper declares what it runs natively (`nativeModes`), with whether the entry was measured live;
     `auto` takes only measured entries, an explicit `route: 'native'` the others. Measured: Claude Code's workflows
     and `/code-review`, Codex's review, agy's `/boost`, `/teamwork`, `/swarm` and `/run-workflow` (agy 1.5.25: print
-    mode returns once every worker, and the workflow it starts, has finished), grok's `/goal`, and OpenCode 2's
-    `/review` in a session that may write (2.4.5). An ephemeral Codex session or `codex-app` thread
+    mode returns once every worker, and the workflow it starts, has finished), grok's `/goal`, grok's ACP
+    `/deep-research` (2.0.13: launch, report, the report's file and the record of its spend), and OpenCode 2's
+    `/review`, read-only sessions included (2.4.5). An ephemeral Codex session or `codex-app` thread
     (`noSessionPersistence`) declares no native review, nor `codex-app` its goal.
   - A mode's agents go no further than the session. A swarm's coordinator carries the session's tool lists, and a
     session that denies tools has its workers only on engines that take tool lists (Claude Code, Grok), the swarm
@@ -39,7 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     child or goal on the session's own engine keeps its model and effort. A custom engine session's mode runs its agents
     on the configured default engine, or on the first engine of `delegation.engines` when that one is not allowed. A
     contract's checks on the native and source routes get the minimal environment when the agent that did the work ran
-    sandboxed or does not bypass permissions, as on clawo's route.
+    sandboxed or does not bypass permissions, and run the protected-tests check against the tests as the mode found
+    them, as on clawo's route. A mode that writes under a contract tells its agents what the contract checks and
+    what it protects (the tests and configuration that exist at the start, and `protectPaths`), on every route. A
+    source route's child, and a delegated agent, start with what is left under the caps over the session as their own
+    `maxBudgetUsd`, so an engine's own cap (Claude Code's `--max-budget-usd`, which counts a workflow's agents) stops
+    there too.
   - `clawo mode` runs unattended, as `solve`, `fanout`, `swarm` and `goal` do: given neither `--permission-mode` nor
     `--sandbox`, its session starts with `bypassPermissions`, which the mode's agents go no further than. It takes
     `--effort` and `--append-system-prompt` too.
@@ -48,11 +57,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `modeOptions`): implementer, improvers and an independent check for boost; planner, implementers in worktrees,
     integrator, tester and an auditor on another engine for teamwork; candidates in worktrees with the winner
     landed, or structured answers and judges, for best-of-n; sub-questions, a cited report and critics for deep
-    research; lensed reviewers whose findings must survive refuters on other engines for review.
+    research; lensed reviewers whose findings must survive refuters on other engines for review. A role that only
+    reads runs on an engine that can be held to reading in the run's directory: grok's read-only sandbox (grok, and
+    Cursor on the unified Grok CLI) cannot hold a project under the temp directory and runs only on macOS and Linux,
+    so there such a role on grok or Cursor moves to the next of the mode's engines.
   - The result carries `mode`: the route taken and why, each agent and its spend, the cost, a `verdict`
     (`verified`, `refuted`, `self-assessed`, `unconfirmed`, `not-run`), the text (whole in `textPath` past 20,000
-    characters), the structured answer, and the branch and changed files of a `worktree` run. A native route
-    stopped at a spend cap reports what the session spent since the mode began.
+    characters), the structured answer, and the branch and changed files of a `worktree` run. A native route's cost
+    is the larger of what its turns reported and what the session spent while it ran, which holds its background
+    work and Claude Code's running total when its own cap stopped a workflow. A clawo-route mode stopped before its
+    final answer returns the output of its newest step that holds the work (deep research's draft, boost's last
+    improver, teamwork's integrator, review's findings, best-of-n's candidates), marked as partial.
   - `engine_capabilities` lists where each mode runs with route `auto` (`modes`), for a live session as its sends
     route them (its denied tools and its `ultracode` setting count: a Claude Code session without `ultracode` lists
     `workflow` as a `source` on `claude`), and `clawo capabilities` prints it. The defaults file takes a top-level
@@ -92,21 +107,22 @@ command>` for swarm workers, and `executor.engines` with `<executor-task engine 
   own call.
 - **Background work**: `awaitBackground` (a session field, and per send) makes a send whose turn launched a Claude
   workflow, a background sub-agent or a grok `/deep-research` or `/workflow` run (ACP route) return once that work
-  has reported back, with the full text of the reporting turns and their spend. Each reporting turn's text is
-  written to `~/.claw-orchestrator/runs/engine-turns/<session>/`, named on `engineTurns` as `textPath`. A grok run
-  counts at least a minute past the timeout of the send that launched it, so a wait to that timeout times out rather
-  than reading the run's expiry as its report; work that stopped counting without reporting back ends the wait with
-  a note that it may still be running. A Claude Code task that ended with no report turn leaves the count after a
-  minute.
+  has reported back, with the full text of the reporting turns and their spend (a grok run is matched by its id in
+  the reporting turn's prompt id: `workflow-completed-…` on 1.0.92, `task-completed-execute-…` on 2.0.13). Each
+  reporting turn's text is written to `~/.claw-orchestrator/runs/engine-turns/<session>/`, named on `engineTurns`
+  as `textPath`. A grok run counts at least a minute past the timeout of the send that launched it, so a wait to
+  that timeout times out rather than reading the run's expiry as its report; work that stopped counting without
+  reporting back ends the wait with a note that it may still be running. A Claude Code task that ended with no
+  report turn leaves the count after a minute.
 - **`maxBudgetUsd` stops a turn while it runs.** A turn under a cap, its own session's or that of a session it works
   for, is measured every 15 seconds from what its engine reports mid-turn (Claude Code, Antigravity, Codex,
   `codex-app`, ACP agents), and stopped once its session tree passes the cap, together with the background work it
   launched. The result has `budgetLimited: true`, the ledger row `limited: 'budget'`; `clawo runs --limited <kind>`
   and `/runs?limited=` filter on it. Between prompts an ACP agent's background runs are measured by what their
-  workers spend (kept out of the session's totals), and a Codex review on a short-lived app-server by its reviewer's
-  rollout. Claude Code stops a workflow's agents at its own `--max-budget-usd` (the session's cap), which counts
-  them, and prints its running total: the session takes that total as its spend, and a wait for the stopped work
-  returns budget-limited.
+  workers spend (kept out of the session's totals; grok 2.0.13's workers report nothing until the run reports back),
+  and a Codex review on a short-lived app-server by its reviewer's rollout. Claude Code stops a workflow's agents at
+  its own `--max-budget-usd` (the session's cap), which counts them, and prints its running total: the session takes
+  that total as its spend, and a wait for the stopped work returns budget-limited.
 - `session_command list` entries carry `defaultTimeoutMs` (the send timeout a command that starts long work gets
   when the caller gives none: agy `/boost` 60 minutes, `/teamwork` 240, `/swarm` 120, Cursor `/best-of-n` 60, grok
   `/deep-research` 45, Claude Code `/code-review` and Codex review 30, at most 8 hours), `completes` and `aliases`.
@@ -220,6 +236,10 @@ command>` for swarm workers, and `executor.engines` with `<executor-task engine 
 - ACP sessions can be interrupted with `session_interrupt`: the prompt in flight gets `session/cancel`, and the
   agent process and its conversation are kept for the next send.
 - An ACP `turnCommand` or command given with arguments (`/workflow nightly-audit`) is looked up by its name.
+- On the `grok` ACP preset, the engine turn that reports a `/deep-research` or `/workflow` run carries the run's
+  whole report, read from the file grok's notice of the finished run names (2.0.13), instead of the agent's reply
+  pointing at it. When a run reports back, the session's spend adds what grok's own record of the session
+  (`grok usage <id>`) counts for the run's workers beyond what the stream reported, which on 2.0.13 is nothing.
 - A workflow fan-out node passes `ultracode` on to its agents.
 - Parallel fan-out agents and goal agents in a run each get an even share of what is left of the run's budget,
   rather than each being capped at all of it.

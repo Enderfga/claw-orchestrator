@@ -156,7 +156,7 @@ turn and without restarting the process.
 | Turns the CLI starts itself          | A `/loop` tick or scheduled wakeup is recognised from its `command_lifecycle` start (`wakeup_source`, or an id no message of the session has), a finished background workflow or task from its `origin`. Neither answers a waiting send nor counts as its success; each is an engine turn (`coding_session_status.engineTurns`, a ledger row with `origin: engine`). `/loop` runs until it is cancelled or the session stops.                                                                                                                                                                                               |
 | ultracode                            | `ultracode: true` adds `Workflow` to `--allowed-tools` (unless `disallowedTools` names it, or in plan mode), since the default spawn denies a tool nobody can approve. `session_command run ultracode on` (or `off`) toggles it in a live session, allowing `Workflow` when on.                                                                                                                                                                                                                                                                                                                                             |
 | Background work                      | A Workflow run or an Agent of the main conversation whose `tool_use_result` has `status: 'async_launched'` counts as background work (`pendingBackground`), tracked by the task ids of `system/task_started` and `system/background_tasks_changed`, until the turn the CLI starts for its `system/task_notification` has ended (measured on 2.1.337). Background shells and monitors do not count. The session stays busy and its workspace held meanwhile, and `awaitBackground` waits for it ([sessions.md](./sessions.md#background-work)). Its sub-agents' requests count toward a live spend cap between turns as well |
-| Modes                                | `workflow` runs natively as a turn of a session with `ultracode` (a child with it, when the session has none), `review` as `/code-review <level>` (`/review` is its alias), declared `deep-research` and `goal` entries are not verified ([sessions.md](./sessions.md#modes))                                                                                                                                                                                                                                                                                                                                               |
+| Modes                                | `workflow` runs natively as a turn of a session with `ultracode` (a child with it, when the session has none), `review` as `/code-review <level>` (`/review` is its alias), declared `deep-research` (its launch and a stop at the CLI's own spend cap measured on 2.1.337, a full run not) and `goal` entries are not verified ([sessions.md](./sessions.md#modes))                                                                                                                                                                                                                                                        |
 | `fastMode`, `advisor`, `outputStyle` | Session options: `fastMode` and `outputStyle` go in `--settings` (a headless session is refused fast mode without the opt-in; the account and model must allow it, `stats.fastModeState` says what the CLI made of it), `advisor` is `--advisor <model>`, which the CLI ignores when the advisor is less capable than the main model. None writes a settings file.                                                                                                                                                                                                                                                          |
 
 Control requests offered as commands (`source: rpc`, run beside a turn): `mcp-status` (servers,
@@ -704,8 +704,8 @@ The list is read once (`/help` and `/skills`, both free) and again after ten min
 `"/boost"`, `"/teamwork"` (with `[skip-interview]`), `"/swarm"`, `"/run-workflow"`,
 `"/plan"`, or a skill. A message that is itself a command is sent as it is.
 
-agy's own `/swarm` runs its workers inside one agy conversation, on agy's models (a declared native
-mode, not measured end to end: whether print mode waits for every worker is not known). clawo's `swarm` session field is another thing: any engine coordinates, workers run on any
+agy's own `/swarm` runs its workers inside one agy conversation, on agy's models (a native mode, measured
+on 1.5.25: print mode returns once every worker has finished). clawo's `swarm` session field is another thing: any engine coordinates, workers run on any
 engines, and clawo carries the board between them ([sessions.md](./sessions.md#swarm)).
 
 **`session_send plan: true`** sends `/plan <message>`: agy writes a plan into its own
@@ -891,7 +891,9 @@ name of the former Cursor desktop app, and this CLI is its terminal product.
     kills the process on that warning, which grok prints at startup before any model call.
 
   Child-process network access is not blocked on macOS (grok enforces that part on Linux only). A
-  session keeps the profile it was created with; grok refuses a resume under a different one.
+  session keeps the profile it was created with; grok refuses a resume under a different one. A mode
+  on clawo's route moves a role that only reads off grok in the first two cases, to the next of its
+  engines that can read there ([sessions.md](./sessions.md#modes)).
 
 - **Images** (`session_send` `images`) go with the message as ACP content blocks in a private
   `.json` file passed as `--prompt-file`, removed when the turn ends. `--prompt-json` takes the same
@@ -1017,15 +1019,24 @@ How each of grok's headless features is reached, measured on 1.0.92.
   (`awaitBackground`, a busy session, its workspace held) once grok's reply says it started (`Started
   /<name> in the background.` on 2.0.13, `Workflow '<name>' started in the background.` and `Deep research
   '<name>' started in the background.` on 1.0.x). Runs are matched by grok's run id (`workflow_updated`'s
-  `run_id`, the report's `turn_completed` `prompt_id` `workflow-completed-<run>-<rev>`), so another run's
-  report releases nothing; a run that never reports (one stopped with `/workflow stop`) stops counting after
-  its command's timeout (deep research 45 minutes, workflow 120), and never before a minute past the timeout of
-  the send that launched it, with a log line; a send waiting for it is told it may still be running. Between
-  prompts, while a run counts, the turns grok's other sessions (the run's workers) report are what a spend cap
-  reads, so a run can be stopped mid-way; that spend is not added to the session's totals. A command given with
-  arguments (`turnCommand: '/workflow nightly-audit'`) is looked up by its name. These two are grok's native
-  `deep-research` and `workflow` modes on the `acp:grok` route, declared and not measured end to end
-  ([sessions.md](./sessions.md#modes)).
+  `run_id`, and the `turn_completed` `prompt_id` of the turn that reports it: `workflow-completed-<run>-<rev>`
+  on 1.0.92, `task-completed-execute-<run>-<n>#<uuid>` on 2.0.13), so another run's report releases nothing; a
+  run that never reports (one stopped with `/workflow stop`) stops counting after its command's timeout (deep
+  research 45 minutes, workflow 120), and never before a minute past the timeout of the send that launched it,
+  with a log line; a send waiting for it is told it may still be running. On 2.0.13 the reporting turn opens
+  with grok's notice of the finished run as the user's message, naming the file the whole report is in
+  (`output_path`, a JSON `{"report": …}`), and the agent's reply only points at it: the engine turn's text is
+  the report read from that file (an absolute path, at most 8 MB), else the report the notice carries, else the
+  agent's reply. Between prompts, while a run counts, the turns grok's other sessions (the run's workers) report
+  are what a spend cap reads, and that spend stays out of the session's totals; on 2.0.13 the workers report zeros
+  on the stream (`response_completed` and `workflow_updated` too), so a cap sees nothing of them while the run
+  works. When a run reports back the session reads grok's record of the session (`grok usage <session id>`,
+  which counts the workers in the turn that launched the run), waiting at most 20 seconds before the reporting
+  turn is delivered, and adds what the record counts since that turn began beyond what the stream reported,
+  with a log line. A command given with arguments (`turnCommand: '/workflow nightly-audit'`) is looked up by its
+  name. These two are grok's native `deep-research` and `workflow` modes on the `acp:grok` route:
+  `/deep-research` measured end to end on 2.0.13 (launch, report, the report's file, the record of its spend),
+  `/workflow` declared and not measured end to end; both marked `spendAtEnd` ([sessions.md](./sessions.md#modes)).
 - **Not reached, and why**: rewind (print mode has none; ACP `_x.ai/rewind/execute` exists but is
   not driven), the `/context` breakdown (TUI only; ACP `_x.ai/session/info` has it), mid-turn
   interjection (ACP `_x.ai/interject`), cross-session memory (`/memory`, `/flush`, `/dream`: TUI
@@ -1114,7 +1125,9 @@ Tested with `cursor-agent` **2026.12.04**.
     through, in the project and outside it), so the boundary is grok's OS sandbox,
     `--sandbox read-only`, and the process runs in the project; as on the grok engine, a project under
     the temp directory (which that sandbox leaves writable) is refused, and so is a platform without
-    Seatbelt or Landlock, and a turn grok says it could not sandbox is stopped before it runs.
+    Seatbelt or Landlock, and a turn grok says it could not sandbox is stopped before it runs. A mode
+    on clawo's route moves a role that only reads off Cursor in those two cases, whichever build
+    `cursor-agent` runs, to the next of its engines that can read there ([sessions.md](./sessions.md#modes)).
   - `permissionMode: 'plan'`, and `plan` on one send: Plan mode (`--mode plan`) behind the same
     boundary. Cursor writes the plan with its CreatePlan tool and no text beside it; the plan (name,
     overview, body, todos) is put into the reply as markdown. Unified: the CreatePlan call carries only
@@ -1294,7 +1307,7 @@ OpenCode 1 has no server API clawo drives: a command runs as `run --command <nam
 Drives any agent that serves the [Agent Client Protocol](https://agentclientprotocol.com) on stdio, with no per-agent code. Run through it so far: Kimi Code 2.3.1 (`kimi acp`), DeepSeek's dsh 0.2.1-rc.2 (`dsh --profile acp`), OpenCode 1.19.4 and 2.4.2 (`opencode acp`), Cursor Agent 2026.11.22 (`cursor-agent acp`), Antigravity 1.5.19 (`agy acp`) and Grok Build 1.0.92 (`grok agent stdio`). This is the client side of the protocol; [acp.md](./acp.md) is the other side, where the orchestrator is the agent.
 
 - `acpAgent` names the agent: a bundled preset id (`agy-acp`, `cursor`, `grok`, `kimi-code`, `dsh`; `clawo engines` lists them), or, from a local caller only, an inline `{ name, command, commandEnv?, args?, env?, contextWindow?, pricing?, extension? }`. Over HTTP, which includes the `clawo` CLI, only a preset id is accepted, as for `customEngine`.
-- `extension` names an agent's own protocol extensions the client reads (registered in code; `grok` and `cursor` today). An extension can also declare the modes the agent runs natively (`AcpExtension.nativeModes`: `grok`'s `/deep-research` and `/workflow`) and count the runs it launches as background work until they report back (`AcpExtension.background`). An extension can report every turn's end and usage by a notification, including a turn the agent started itself — a background run reporting back, a scheduled prompt — which is delivered as an engine turn, with the text that arrived while no prompt was in flight (`grok`). It can read the agent's plan from the agent's own methods, read as requests or notifications and answered "method not found", so the agent goes on as with a client that does not implement them (`cursor`: `cursor/update_todos`, `cursor/create_plan`). And it can start the agent process with an environment of the session's own, removed once the process exits or the server does (`cursor`: a config directory, below). The `grok` preset is Grok Build's long-lived route; see [Grok headless features through clawo](#grok-headless-features-through-clawo).
+- `extension` names an agent's own protocol extensions the client reads (registered in code; `grok` and `cursor` today). An extension can also declare the modes the agent runs natively (`AcpExtension.nativeModes`: `grok`'s `/deep-research` and `/workflow`) and count the runs it launches as background work until they report back (`AcpExtension.background`), take a finished run's whole report from the notice the agent opens the reporting turn with (`background.notice`), and, when a run reports back, add what the agent's own record of the session counts beyond what its stream reported (`background.spent`; `grok`: `grok usage <session id>`). An extension can report every turn's end and usage by a notification, including a turn the agent started itself — a background run reporting back, a scheduled prompt — which is delivered as an engine turn, with the text that arrived while no prompt was in flight (`grok`). It can read the agent's plan from the agent's own methods, read as requests or notifications and answered "method not found", so the agent goes on as with a client that does not implement them (`cursor`: `cursor/update_todos`, `cursor/create_plan`). And it can start the agent process with an environment of the session's own, removed once the process exits or the server does (`cursor`: a config directory, below). The `grok` preset is Grok Build's long-lived route; see [Grok headless features through clawo](#grok-headless-features-through-clawo).
 - One agent process per session; each send is one `session/prompt` on one ACP session, so the conversation carries over between sends. `initialize` advertises no `fs` or `terminal` capability: the agent reads, writes and runs commands with its own tools.
 - A turn succeeds when the agent ends it with `stopReason: "end_turn"`; any other stop reason (`refusal`, `max_tokens`, `cancelled`, …) fails it. A turn that runs past its timeout is cancelled with `session/cancel`. An agent that exits mid-turn fails the turn and the session.
 - `session_interrupt`, and a spend cap a turn passes while it runs, send `session/cancel` for the prompt in flight: the agent ends the turn with stop reason `cancelled`, and the send fails with `stopped the turn: cancelled`. The agent process and its session are kept, and the next send goes on in the same conversation. A turn interrupted while clawo is still setting its model, effort or mode sends no prompt and is not a turn; a permission request the agent sends after the cancel is answered `cancelled`. A turn the agent started itself cannot be interrupted.
@@ -1405,32 +1418,33 @@ real executable.
 A mode ([sessions.md](./sessions.md#modes)) runs natively where the session's engine has it, on a child on an
 engine that has it, or as clawo's own version on the workflow kernel. What each engine runs natively, and how:
 
-| Engine                       | Verb            | How it runs                                                                                                                                                                                         | Verified     |
-| ---------------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
-| Claude Code                  | `workflow`      | A setting, not a command: a turn of a session with `ultracode`; the Workflow tool's run reports back in a turn the CLI starts, which the send waits for                                             | yes, 2.1.337 |
-| Claude Code                  | `review`        | `/code-review <level>` (`high` by default), a forked command whose agents only read; 30 minutes by default                                                                                          | yes, 2.1.332 |
-| Claude Code                  | `deep-research` | `/deep-research`, a named workflow, in the background                                                                                                                                               | no           |
-| Claude Code                  | `goal`          | `/goal` (`nativeGoal`)                                                                                                                                                                              | no           |
-| Codex (`codex`, `codex-app`) | `review`        | An RPC: the app-server's `review/start`, a reviewer agent of Codex's own over the change, the task as its instructions; 30 minutes by default. Not on an ephemeral session (`noSessionPersistence`) | yes, 0.172.0 |
-| `codex-app`                  | `goal`          | The thread's own goal (`thread/goal/set`); not on an ephemeral thread                                                                                                                               | no           |
-| Antigravity                  | `boost`         | `/boost` as the turn's command; 60 minutes by default. A `/boost` review ran 12 minutes in a read-only session                                                                                      | yes, 1.5.19  |
-| Antigravity                  | `teamwork`      | `/teamwork [skip-interview]`; 240 minutes by default. The team keeps state in agy's app data, outside clawo's sandbox                                                                               | yes, 1.5.19  |
-| Antigravity                  | `swarm`         | `/swarm`; 120 minutes by default. Print mode returns once every worker has finished                                                                                                                 | yes, 1.5.25  |
-| Antigravity                  | `workflow`      | `/run-workflow <name>`; 60 minutes by default. Print mode returns once the workflow it starts in the background has ended                                                                           | yes, 1.5.25  |
-| Antigravity                  | `goal`          | `/goal` (`nativeGoal`); 240 minutes by default                                                                                                                                                      | no           |
-| Grok (print)                 | `goal`          | `/goal` (`nativeGoal`); 240 minutes by default                                                                                                                                                      | yes, 2.0.13  |
-| Grok (`acp:grok`)            | `deep-research` | `/deep-research <query>`, a run that reports back in a turn grok starts (background); 45 minutes by default                                                                                         | no           |
-| Grok (`acp:grok`)            | `workflow`      | `/workflow <name>`, the same way; 120 minutes by default                                                                                                                                            | no           |
-| Cursor (its own build)       | `best-of-n`     | `/best-of-n`, in worktrees under `~/.cursor`, outside clawo's sandbox; 60 minutes by default                                                                                                        | no           |
-| Cursor (its own build)       | `review`        | `/multi-model-review`                                                                                                                                                                               | no           |
-| Cursor (its own build)       | `goal`          | `/goal`                                                                                                                                                                                             | no           |
-| OpenCode 2                   | `review`        | `/review`, through the held server. Measured in a session that may write, and not taken in one that only reads (`auto` runs clawo's review there)                                                   | yes, 2.4.5   |
-| OpenCode 2                   | `goal`          | `/goal` (`nativeGoal`)                                                                                                                                                                              | no           |
+| Engine                       | Verb            | How it runs                                                                                                                                                                                                                                    | Verified     |
+| ---------------------------- | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| Claude Code                  | `workflow`      | A setting, not a command: a turn of a session with `ultracode`; the Workflow tool's run reports back in a turn the CLI starts, which the send waits for                                                                                        | yes, 2.1.337 |
+| Claude Code                  | `review`        | `/code-review <level>` (`high` by default), a forked command whose agents only read; 30 minutes by default                                                                                                                                     | yes, 2.1.332 |
+| Claude Code                  | `deep-research` | `/deep-research`, a named workflow of parallel web agents, in the background. Its launch, and a stop at the CLI's own spend cap, measured on 2.1.337; a full run not                                                                           | no           |
+| Claude Code                  | `goal`          | `/goal` (`nativeGoal`)                                                                                                                                                                                                                         | no           |
+| Codex (`codex`, `codex-app`) | `review`        | An RPC: the app-server's `review/start`, a reviewer agent of Codex's own over the change, the task as its instructions; 30 minutes by default. Not on an ephemeral session (`noSessionPersistence`)                                            | yes, 0.172.0 |
+| `codex-app`                  | `goal`          | The thread's own goal (`thread/goal/set`); not on an ephemeral thread                                                                                                                                                                          | no           |
+| Antigravity                  | `boost`         | `/boost` as the turn's command; 60 minutes by default. A `/boost` review ran 12 minutes in a read-only session                                                                                                                                 | yes, 1.5.19  |
+| Antigravity                  | `teamwork`      | `/teamwork [skip-interview]`; 240 minutes by default. The team keeps state in agy's app data, outside clawo's sandbox                                                                                                                          | yes, 1.5.19  |
+| Antigravity                  | `swarm`         | `/swarm`; 120 minutes by default. Print mode returns once every worker has finished                                                                                                                                                            | yes, 1.5.25  |
+| Antigravity                  | `workflow`      | `/run-workflow <name>`; 60 minutes by default. Print mode returns once the workflow it starts in the background has ended                                                                                                                      | yes, 1.5.25  |
+| Antigravity                  | `goal`          | `/goal` (`nativeGoal`); 240 minutes by default                                                                                                                                                                                                 | no           |
+| Grok (print)                 | `goal`          | `/goal` (`nativeGoal`); 240 minutes by default                                                                                                                                                                                                 | yes, 2.0.13  |
+| Grok (`acp:grok`)            | `deep-research` | `/deep-research <query>`, a run that reports back in a turn grok starts (background); 45 minutes by default. Its workers' spend is seen when it reports back (`spendAtEnd`), so `auto` does not take it for a session with a spend cap over it | yes, 2.0.13  |
+| Grok (`acp:grok`)            | `workflow`      | `/workflow <name>`, the same way, also `spendAtEnd`; 120 minutes by default                                                                                                                                                                    | no           |
+| Cursor (its own build)       | `best-of-n`     | `/best-of-n`, in worktrees under `~/.cursor`, outside clawo's sandbox; 60 minutes by default                                                                                                                                                   | no           |
+| Cursor (its own build)       | `review`        | `/multi-model-review`                                                                                                                                                                                                                          | no           |
+| Cursor (its own build)       | `goal`          | `/goal`                                                                                                                                                                                                                                        | no           |
+| OpenCode 2                   | `review`        | `/review`, through the held server. Measured in a session that may write, and in one that only reads, where it runs under clawo's read-only agent (no shell: it reads the files)                                                               | yes, 2.4.5   |
+| OpenCode 2                   | `goal`          | `/goal` (`nativeGoal`)                                                                                                                                                                                                                         | no           |
 
 The modes are read from each wrapper (`nativeModes`), as `engine_capabilities` reports them. Cursor's entries hold
 only while `cursor-agent` runs the Cursor CLI's own build: on the unified Grok CLI it declares none. Grok's
 `/deep-research` and `/workflow` run in the background and finish only on the ACP route (`acp:grok`), so those two
-modes are that route's.
+modes are that route's. `auto` calls `acp:grok` for deep research from a session whose engine has no verified deep
+research of its own, though not from one that only reads or has a spend cap over it ([sessions.md](./sessions.md#modes)).
 OpenCode 1, custom engines, A2A agents and the other ACP agents run no mode natively. A command a mode runs is checked
 against the session's listing first, so a build that lacks it is refused before anything runs. The weekly sweep
 checks each verified entry's command against the engine's listing (`npx tsx scripts/sweep.ts --no-live`).
@@ -1528,9 +1542,10 @@ is not the answer on every engine. See [Stats & Monitoring](./sessions.md#stats-
 Optional members a wrapper implements where its engine can:
 
 - `nativeModes` — the modes the engine runs itself, each `{ command? | setting? | rpc?, completes: 'turn' |
-'background', readOnlyOk, verified, note? }` ([Modes on each engine](#modes-on-each-engine)). Declare an entry
+'background', readOnlyOk, verified, spendAtEnd?, note? }` ([Modes on each engine](#modes-on-each-engine)). Declare an entry
   `verified: false` until it has been run end to end; `auto` takes only verified ones, and the weekly sweep checks
-  each verified entry's command against the engine's listing.
+  each verified entry's command against the engine's listing. Mark it `spendAtEnd` when the spend of the agents it
+  starts is seen only when it reports back: `auto` does not take it for a session with a spend cap over it.
 - `pendingBackground()` — how many pieces of background work the session's turns launched have not reported
   back. The session emits `SESSION_EVENT.BACKGROUND_DONE` when it falls to 0, and when the engine process ends with
   work still counted. An ACP agent's extension does this through `AcpExtension.background`.

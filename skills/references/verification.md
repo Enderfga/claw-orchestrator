@@ -213,8 +213,8 @@ the Coder's engine. The checks of a mode's contract on its native and source rou
 ([sessions.md](./sessions.md#modes)) get theirs from the agent that did the work — the session, or the child that ran
 the mode — as a run's get theirs from its agents: minimal when it ran sandboxed, as an agent held to a session that
 does not bypass permissions does, and the server's environment when it bypassed permissions unsandboxed. The SDK's
-`verifyRun` takes that agent as `agent`. The base-commit run of a `metric` check, and every fix-on-red re-run, use the same
-environment.
+`verifyRun` takes that agent as `agent`, and the tests as the mode found them as `baseTests`. The base-commit run
+of a `metric` check, and every fix-on-red re-run, use the same environment.
 
 ## Fix-on-red
 
@@ -282,9 +282,16 @@ whether it passed or not and runs again before every fixer round.
   refuted, since it changes what they do.
 - **Not considered:** installed dependencies (`node_modules/`, `vendor/`,
   `site-packages/`, `.venv/`), which ship their own tests and configs.
+- **Told to the agents:** in a mode that writes under a contract, on every route, the
+  agents are told what the contract checks and what this check protects: the tests and
+  configuration that exist when the work starts, and `protectPaths`, may not be changed or
+  deleted, while a new test file of their own is fine.
 - **Opting out:** set `"protectTests": false` when changing existing tests is the task.
 - **Where it applies:** kernel runs in a git repository with a `command` check that
-  protects tests, including a subflow's verifier, which uses its parent run's record.
+  protects tests, including a subflow's verifier, which uses its parent run's record,
+  and a mode's contract on the native and source routes ([sessions.md](./sessions.md#modes)),
+  whose tests are recorded before the mode's send and compared when the contract is
+  checked; outside a git repository such a mode reports the check as not checked.
   The record is taken only for such runs and for runs with a `subflow` node. A record
   git could not take in a repository fails the check, rather than letting the run pass
   unchecked. A run with no record (created before this check existed) reports it as not

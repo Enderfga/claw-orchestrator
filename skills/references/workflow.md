@@ -639,15 +639,28 @@ Shared rules:
 - A read-only input makes every agent read only (`plan`, sandbox `read-only`) with nothing in a worktree;
   `mode-deep-research` and `mode-review` always only read, and checkers, judges, critics, refuters and auditors only
   read whatever the input.
+- A role that only reads (teamwork's planner, a checker, judge, critic, auditor, refuter or reporter, and every agent
+  of a run that only reads) runs on an engine that can be held to reading in the run's directory. grok and Cursor
+  hold a read-only agent in grok's OS sandbox (Cursor once `cursor-agent` runs the unified Grok CLI), which cannot
+  hold a project under the temp directory and runs only on macOS and Linux; there the role moves to the next of the
+  run's engines that can read in that directory, and a run that only reads takes only those engines, where any can.
+  With none, the role stays on its engine, whose start is refused with the reason.
 - No agent goes further than the session the mode runs for: its permission mode, sandbox and tool lists hold every
   agent, map item, fan-out candidate and fixer ([Runs started for a session](#runs-started-for-a-session)), and a
   session that denies tools refuses an engine that cannot be held to that. A custom engine cannot be one of the
   engines.
 - `maxBudgetUsd` is the run's cap; best-of-n's judges share what is left of it evenly. `timeoutMinutes` bounds every
   node and turn, and the mode runner bounds the whole run by it.
-- A contract runs in a verifier the template places before its last node, so the kernel appends none after it.
+- A contract runs in a verifier the template places before its last node, so the kernel appends none after it. In a
+  run that writes, every agent's task carries what the contract checks, each check listed, and, unless it sets
+  `protectTests: false`, that the tests and test and check configuration that exist when the run starts, and its
+  `protectPaths`, may not be changed or deleted, since the run is refuted when one is; a new test file of the agent's
+  own is fine ([Protected tests](./verification.md#protected-tests)).
 - The last node writes the answer as its output, and its structured output where it has one (`mode-review`, and
-  `mode-best-of-n` when it only reads).
+  `mode-best-of-n` when it only reads). Run as a mode, a run that stopped before its last node answered (at its cap,
+  at its time, on an interrupt) returns the output of the newest step that holds its work — `draft`, the last
+  `improve-<n>` or `implement`, `integrate`, `review`, `candidates` — marked as partial
+  ([sessions.md](./sessions.md#modes)).
 - Judges, synthesizers and reports read each fan-out or map answer apart, with an excerpt of its own (`inputs`).
 
 `modeOptions` (`workflow_start`): `engines` (default: the engines of `agents`, else the configured default engine),
