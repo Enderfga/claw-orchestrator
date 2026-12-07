@@ -495,6 +495,14 @@ export interface MapAgentSpec extends AgentBinding {
   cwd?: string;
   /** One item's turn. Default: a fan-out agent's (30 minutes). */
   timeoutMs?: number;
+  /**
+   * `worktree` runs each item in a git worktree of its own, on a branch of its
+   * own from the node directory's HEAD, as a fan-out agent's (`FanoutAgentSpec.workspace`):
+   * what the item leaves is committed to its branch when it ends and the
+   * worktree is removed. The branch is on the item's result. A revisit of the
+   * node starts new branches, from the HEAD as it is then.
+   */
+  workspace?: 'worktree';
 }
 
 /**

@@ -974,6 +974,12 @@ function primitiveProblem(node: NodeSpec): string | undefined {
         return 'agent.prompt must be a non-empty prompt template';
       }
       if (node.agent.engine === 'custom') return 'a map agent cannot run on a custom engine';
+      if (node.agent.workspace !== undefined && node.agent.workspace !== 'worktree') {
+        return "agent.workspace is 'worktree' or absent";
+      }
+      if (node.agent.workspace === 'worktree' && node.agent.cwd) {
+        return 'each item works in its own worktree; drop agent.cwd';
+      }
       if (node.maxItems !== undefined && !positiveInt(node.maxItems, MAP_MAX_ITEMS)) {
         return `maxItems must be a whole number from 1 to ${MAP_MAX_ITEMS}`;
       }
