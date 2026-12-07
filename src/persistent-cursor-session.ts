@@ -47,13 +47,27 @@ import {
   grokEffort,
   grokGeneratedMedia,
   grokSandboxRefusal,
+  grokCliKindOf,
   readGrokCliKind,
   resolvedBinPath,
   type GrokCliKind,
   type GrokMedia,
 } from './grok-cli.js';
+import type { NativeModes } from './modes.js';
 // The `cursor` ACP preset's extension (its own config directory, its todo list as the plan).
 import './cursor-acp-extension.js';
+
+/**
+ * The modes the Cursor CLI runs itself, on its own build only: the unified Grok
+ * CLI that `cursor-agent` may run instead has none of these commands, and
+ * refuses a native goal. `/best-of-n` works in worktrees under `~/.cursor`,
+ * outside clawo's sandbox. None is measured end to end.
+ */
+export const CURSOR_NATIVE_MODES: NativeModes = {
+  'best-of-n': { command: 'best-of-n', completes: 'turn', readOnlyOk: false, verified: false, note: 'not measured' },
+  review: { command: 'multi-model-review', completes: 'turn', readOnlyOk: true, verified: false, note: 'not measured' },
+  goal: { command: 'goal', completes: 'turn', readOnlyOk: false, verified: false, note: "the Cursor CLI's own /goal" },
+};
 
 /**
  * Enforced read-only for Cursor Agent.
@@ -335,6 +349,25 @@ export class PersistentCursorSession extends BaseOneShotSession {
     videos:
       "Cursor's video tool (GenerateVideo; the unified Grok CLI's video tools), when the account has video generation",
   } as const;
+
+  /**
+   * The Cursor CLI's own modes, while `cursor-agent` runs that build (or its build is
+   * not known yet: a command it lacks is refused against its listing before it runs);
+   * none on the unified Grok CLI.
+   */
+  get nativeModes(): NativeModes {
+    const kind = this._cliKind?.kind ?? this._versionKind;
+    return kind === undefined || kind === 'cursor' ? CURSOR_NATIVE_MODES : {};
+  }
+
+  /** The build a `--version` line names, for a session described before its first turn reads it. */
+  applyEngineVersion(version: string | undefined): void {
+    const kind = version ? grokCliKindOf(version) : 'unknown';
+    this._versionKind = kind === 'unknown' ? undefined : kind;
+  }
+
+  /** The build `applyEngineVersion` was given. */
+  private _versionKind?: GrokCliKind;
 
   private _currentRl: readline.Interface | null = null;
   /** Throwaway dir holding the read-only `.cursor/cli.json`; removed on stop(). */

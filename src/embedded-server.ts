@@ -32,6 +32,7 @@ import { isUnconfirmedChatNotice } from './autoloop/dispatcher.js';
 import { followForumPosts } from './autoloop/forum-bridge.js';
 import { boundedErrorReason } from './sanitize.js';
 import type { EffortLevel, EngineType } from './types.js';
+import type { ModeSpec } from './modes.js';
 import { handleChatCompletion } from './openai-compat.js';
 import { getModelList } from './models.js';
 import { RUN_LIMITS, groupRunOutcomes, readRunOutcomes, type RunLimit, type RunOutcomeGrouping } from './run-ledger.js';
@@ -925,6 +926,9 @@ export class EmbeddedServer {
           images: body.images as string[] | undefined,
           model: body.model as string | undefined,
           timeout: body.timeout as number | undefined,
+          ...(body.mode !== undefined ? { mode: body.mode as ModeSpec } : {}),
+          ...(body.command !== undefined ? { command: body.command as string } : {}),
+          ...(body.awaitBackground !== undefined ? { awaitBackground: body.awaitBackground as boolean } : {}),
         };
         // Streamed: Server-Sent Events as the turn runs, ending with the `result` the
         // plain form answers with (or `error`). A client that disconnects does not stop

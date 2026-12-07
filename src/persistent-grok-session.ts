@@ -102,6 +102,17 @@ import { grokHome, grokTurnRefusal } from './grok-quota.js';
 // Registers grok's ACP extensions, read by the `acp` engine under the `grok` preset.
 import './grok-acp-extension.js';
 import type { GoalSession } from './kernel/nodes/goal.js';
+import type { NativeModes } from './modes.js';
+
+/**
+ * The modes grok's print route runs itself: its own `/goal` (`nativeGoal`),
+ * which ran live through this wrapper on the unified Grok CLI 2.0.13. Its
+ * workflows (`/deep-research`, `/workflow`) run in the background and finish
+ * only on the ACP route (`acp:grok`).
+ */
+export const GROK_NATIVE_MODES: NativeModes = {
+  goal: { command: 'goal', completes: 'turn', readOnlyOk: false, verified: true, note: 'run live on 2.0.13' },
+};
 
 interface GrokUsage {
   input_tokens?: number;
@@ -337,6 +348,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
   readonly forksConversation = true;
   readonly readOnlyMode = "grok's OS sandbox (--sandbox read-only)";
   readonly mediaGeneration = GROK_MEDIA_GENERATION;
+  readonly nativeModes = GROK_NATIVE_MODES;
 
   /** What the last run's `available_commands` line offered. */
   private advertisedCommands?: string[];

@@ -23,7 +23,31 @@
 
 import { grokGeneratedMedia, grokRegistryCost } from './grok-cli.js';
 import { grokLaunchesWorkflow } from './grok-commands.js';
+import type { NativeModes } from './modes.js';
 import { registerAcpExtension, type AcpTurnEnd } from './persistent-acp-session.js';
+
+/**
+ * The modes grok's ACP route runs itself: `/deep-research <query>` and
+ * `/workflow <name>` launch a run that reports back as a turn grok starts
+ * (`background`). The report's shape was measured on 1.0.92; the modes
+ * themselves are not measured end to end, on the unified build least of all.
+ */
+export const GROK_ACP_NATIVE_MODES: NativeModes = {
+  'deep-research': {
+    command: 'deep-research',
+    completes: 'background',
+    readOnlyOk: false,
+    verified: false,
+    note: 'not measured end to end',
+  },
+  workflow: {
+    command: 'workflow',
+    completes: 'background',
+    readOnlyOk: false,
+    verified: false,
+    note: 'a saved workflow by name; not measured end to end',
+  },
+};
 
 interface GrokAcpUsage {
   inputTokens?: unknown;
@@ -97,4 +121,5 @@ registerAcpExtension('grok', {
   mcpCapabilities: { http: true },
   // A `/deep-research` or `/workflow` run goes on after its launch reply, and reports back as a turn grok starts.
   background: { launches: (prompt) => grokLaunchesWorkflow(prompt), reports: grokReportedRun },
+  nativeModes: GROK_ACP_NATIVE_MODES,
 });

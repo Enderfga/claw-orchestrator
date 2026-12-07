@@ -1,0 +1,207 @@
+/**
+ * The route a mode takes (`src/modes.ts`): the session's own engine's native
+ * feature, another engine's native feature run in a child session (`source`),
+ * or clawo's own version on the workflow kernel.
+ *
+ * `auto` decides in this order:
+ *
+ *  1. The caller gave `engines`: clawo's route, whose agents run on them.
+ *  2. The session's engine has the verb natively, measured (`verified`), and,
+ *     in a read-only session, fit to run read-only (`readOnlyOk`): native.
+ *  3. The defaults file names a route for the verb (`modes.<verb>.route`): that one.
+ *  4. The verb has a source engine (`AUTO_SOURCE`: boost and teamwork on agy,
+ *     workflow on Claude Code, deep-research on grok's ACP route) whose entry is
+ *     verified, which the session may delegate to, and whose quota is not used
+ *     up: a child on that engine. A read-only session takes it only where the
+ *     entry runs read-only, since the child is held to reading as it is.
+ *  5. Otherwise clawo's route.
+ *
+ * `goal` keeps its own meaning: clawo's goal loop unless `route: 'native'`,
+ * which is the engine's own loop (`nativeGoal`). A writing mode asked to land on
+ * a branch of its own (`worktree`) takes clawo's route, the one that can.
+ *
+ * Nothing here runs anything; `mode-runner.ts` takes the decision.
+ */
+
+import { delegateTarget, engineAllowed } from './delegation.js';
+import type { FallbackTarget } from './failover.js';
+import type { ModeOptions, ModeRouteDecision, ModeVerb, NativeModeEntry, NativeModes } from './modes.js';
+import { CLAUDE_NATIVE_MODES } from './persistent-session.js';
+import { CODEX_NATIVE_MODES } from './persistent-codex-session.js';
+import { CODEX_APP_NATIVE_MODES } from './persistent-codex-app-session.js';
+import { AGY_NATIVE_MODES } from './persistent-agy-session.js';
+import { GROK_NATIVE_MODES } from './persistent-grok-session.js';
+import { CURSOR_NATIVE_MODES } from './persistent-cursor-session.js';
+import { OPENCODE_NATIVE_MODES } from './persistent-opencode-session.js';
+import { GROK_ACP_NATIVE_MODES } from './grok-acp-extension.js';
+
+/** The engine `auto` calls for a verb the session's own engine lacks natively. */
+export const AUTO_SOURCE: Readonly<Partial<Record<ModeVerb, string>>> = {
+  boost: 'agy',
+  teamwork: 'agy',
+  workflow: 'claude',
+  'deep-research': 'acp:grok',
+};
+
+/**
+ * What each engine a mode can be sent to runs natively, as its wrapper declares
+ * it: by engine, and an ACP agent by its preset (`acp:grok`). Cursor's is its
+ * own build's, and OpenCode's OpenCode 2's: a child on another build refuses a
+ * command it lacks against its listing before anything runs.
+ */
+export const SOURCE_NATIVE_MODES: Readonly<Record<string, NativeModes>> = {
+  claude: CLAUDE_NATIVE_MODES,
+  codex: CODEX_NATIVE_MODES,
+  'codex-app': CODEX_APP_NATIVE_MODES,
+  agy: AGY_NATIVE_MODES,
+  grok: GROK_NATIVE_MODES,
+  cursor: CURSOR_NATIVE_MODES,
+  opencode: OPENCODE_NATIVE_MODES,
+  'acp:grok': GROK_ACP_NATIVE_MODES,
+};
+
+/** The defaults file's `modes` key: a route, and clawo's engines, per verb. */
+export type ModeDefaults = Partial<Record<ModeVerb, { route?: string; engines?: string[] }>>;
+
+export interface ModeRouteContext {
+  /** The session's engine: `claude`, `agy`, …; an ACP session as `acp:<preset>` when it runs a preset. */
+  engine: string;
+  /** What the session's engine runs natively (`ISession.nativeModes`). */
+  nativeModes?: NativeModes;
+  /** The session only reads: a native entry must be `readOnlyOk`, and a child is held to reading. */
+  readOnly: boolean;
+  /** The engines the session may hand work to (`delegation.engines`); every engine when absent. */
+  allowedEngines?: string[];
+  /** The defaults file's `modes`. */
+  defaults?: ModeDefaults;
+  /** True for an engine whose quota is used up: `auto` does not call it. */
+  quotaExhausted?: (engine: string) => boolean;
+  /** What the engines a mode can be sent to run natively; `SOURCE_NATIVE_MODES` when absent. */
+  sources?: Readonly<Record<string, NativeModes>>;
+}
+
+/** A source a route names: `'<engine>[:<model>]'` or `'acp:<preset>'`, read as a delegate target. */
+function readTarget(route: string): FallbackTarget {
+  try {
+    return delegateTarget(route);
+  } catch {
+    throw new Error(`route must be auto, native, clawo, '<engine>[:<model>]' or 'acp:<preset>', not '${route}'`);
+  }
+}
+
+/** The key a target's native modes are found under: its engine, an ACP agent by its preset. */
+export function sourceKey(target: FallbackTarget): string {
+  return target.engine === 'acp' && target.acpAgent ? `acp:${target.acpAgent}` : target.engine;
+}
+
+function routeFields(entry: NativeModeEntry): Pick<ModeRouteDecision, 'command' | 'setting' | 'rpc'> {
+  return {
+    ...(entry.command ? { command: entry.command } : {}),
+    ...(entry.setting ? { setting: entry.setting } : {}),
+    ...(entry.rpc ? { rpc: entry.rpc } : {}),
+  };
+}
+
+function clawo(verb: ModeVerb, engine: string, reason: string): ModeRouteDecision {
+  return { kind: 'clawo', engine, template: verb, reason };
+}
+
+/**
+ * The route `opts` takes in a session described by `ctx`. Throws on a route
+ * that cannot be taken: `native` with no native entry, a source that has none
+ * for the verb or that the session may not delegate to, a writing entry in a
+ * read-only session, a branch of its own on a route that works in the
+ * session's directory.
+ */
+export function resolveModeRoute(opts: ModeOptions, ctx: ModeRouteContext): ModeRouteDecision {
+  const route = typeof opts.route === 'string' && opts.route.trim() ? opts.route.trim() : 'auto';
+  if (route === 'auto') return autoRoute(opts, ctx);
+  return explicitRoute(opts, ctx, route, `route '${route}'`);
+}
+
+function autoRoute(opts: ModeOptions, ctx: ModeRouteContext): ModeRouteDecision {
+  const verb = opts.verb;
+  if (opts.engines?.length) return clawo(verb, ctx.engine, `engines given (${opts.engines.join(', ')})`);
+  if (opts.worktree) {
+    return clawo(verb, ctx.engine, "worktree: only clawo's route lands on a branch of its own");
+  }
+  // A goal is clawo's loop unless the caller or the defaults file asks for the engine's own.
+  if (verb !== 'goal') {
+    const own = ctx.nativeModes?.[verb];
+    if (own?.verified && (!ctx.readOnly || own.readOnlyOk)) {
+      return {
+        kind: 'native',
+        engine: ctx.engine,
+        ...routeFields(own),
+        reason: `${ctx.engine} runs ${verb} natively (verified)`,
+      };
+    }
+  }
+  const configured = ctx.defaults?.[verb]?.route?.trim();
+  if (configured && configured !== 'auto') {
+    return explicitRoute(opts, ctx, configured, `the defaults file's modes.${verb}.route '${configured}'`);
+  }
+  const source = AUTO_SOURCE[verb];
+  if (source && source !== ctx.engine) {
+    const entry = (ctx.sources ?? SOURCE_NATIVE_MODES)[source]?.[verb];
+    const target = readTarget(source);
+    const usable =
+      !!entry?.verified &&
+      (!ctx.readOnly || entry.readOnlyOk) &&
+      engineAllowed(target, ctx.allowedEngines) &&
+      !ctx.quotaExhausted?.(source);
+    if (entry && usable) {
+      return {
+        kind: 'source',
+        engine: source,
+        ...routeFields(entry),
+        reason: `${ctx.engine} has no verified native ${verb}; ${source} runs it natively`,
+      };
+    }
+  }
+  return clawo(verb, ctx.engine, `no verified native ${verb} on ${ctx.engine}${source ? ` or ${source}` : ''}`);
+}
+
+function explicitRoute(opts: ModeOptions, ctx: ModeRouteContext, route: string, said: string): ModeRouteDecision {
+  const verb = opts.verb;
+  if (route === 'clawo') return clawo(verb, ctx.engine, said);
+  const onBranch = (kind: string): void => {
+    if (opts.worktree) {
+      throw new Error(`${verb} with worktree runs on clawo's route: a ${kind} route works in the session's directory`);
+    }
+  };
+  const fitFor = (entry: NativeModeEntry, where: string): void => {
+    if (ctx.readOnly && !entry.readOnlyOk) {
+      throw new Error(`${where}'s native ${verb} writes outside the sandbox of a read-only session`);
+    }
+  };
+  if (route === 'native') {
+    const own = ctx.nativeModes?.[verb];
+    if (!own) throw new Error(`${ctx.engine} has no native ${verb}; route 'clawo' runs clawo's own`);
+    onBranch('native');
+    fitFor(own, ctx.engine);
+    return {
+      kind: 'native',
+      engine: ctx.engine,
+      ...routeFields(own),
+      reason: `${said}${own.verified ? '' : ' (not verified live)'}`,
+    };
+  }
+  const target = readTarget(route);
+  const key = sourceKey(target);
+  // The session's own engine, named without a model, is its native route.
+  if (key === ctx.engine && !target.model) return explicitRoute(opts, ctx, 'native', said);
+  const entry = (ctx.sources ?? SOURCE_NATIVE_MODES)[key]?.[verb];
+  if (!entry) throw new Error(`${key} has no native ${verb} to call; route 'clawo' runs clawo's own`);
+  if (!engineAllowed(target, ctx.allowedEngines)) {
+    throw new Error(`${verb} on ${route} is refused: the session delegates only to ${ctx.allowedEngines!.join(', ')}`);
+  }
+  onBranch('source');
+  fitFor(entry, key);
+  return {
+    kind: 'source',
+    engine: route,
+    ...routeFields(entry),
+    reason: `${said}${entry.verified ? '' : ' (not verified live)'}`,
+  };
+}

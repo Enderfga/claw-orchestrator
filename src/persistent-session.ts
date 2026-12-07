@@ -58,6 +58,7 @@ import {
 import { registerQuotaReader } from './engine-quota.js';
 import { claudeMcpAllowRules, removeMcpConfigFile, writeClaudeMcpConfigFile } from './mcp-servers.js';
 import { DELEGATE_SERVER } from './delegation.js';
+import type { NativeModes } from './modes.js';
 import { TextJoiner } from './turn-stream.js';
 
 import {
@@ -232,6 +233,39 @@ function imageBlock(file: string): ImageBlock {
   return { type: 'image', source: { type: 'base64', media_type: mediaType, data: data.toString('base64') } };
 }
 
+/**
+ * The modes Claude Code runs itself (`src/modes.ts`). A workflow is the
+ * session's `ultracode` setting: the Workflow tool's launch (`async_launched`)
+ * and its report were measured on 2.1.337, and the turn returns at once while
+ * the workflow runs in the background. `/code-review <level>` runs its review
+ * agents in a forked command (measured on 2.1.332) and only reads. A named
+ * deep-research workflow is declared, not measured.
+ */
+export const CLAUDE_NATIVE_MODES: NativeModes = {
+  workflow: {
+    setting: 'ultracode',
+    completes: 'background',
+    readOnlyOk: false,
+    verified: true,
+    note: 'ultracode; Workflow launch and report measured on 2.1.337',
+  },
+  review: {
+    command: 'code-review',
+    completes: 'turn',
+    readOnlyOk: true,
+    verified: true,
+    note: '/code-review <level>, a forked command measured on 2.1.332',
+  },
+  'deep-research': {
+    command: 'deep-research',
+    completes: 'background',
+    readOnlyOk: false,
+    verified: false,
+    note: 'a named workflow; not measured',
+  },
+  goal: { command: 'goal', completes: 'turn', readOnlyOk: false, verified: false, note: "Claude Code's own /goal" },
+};
+
 // ─── PersistentClaudeSession ─────────────────────────────────────────────────
 
 export class PersistentClaudeSession extends EventEmitter implements ISession {
@@ -395,6 +429,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   /** `rewind_conversation` by turns or message id; `rewind_files` from the session's file checkpoints. */
   readonly rewindTargets = ['turns', 'messageId', 'files'] as const;
   readonly readOnlyMode = 'plan mode (--permission-mode plan)';
+  readonly nativeModes = CLAUDE_NATIVE_MODES;
 
   /** The `claude` executable this session runs. */
   get engineBinary(): string {

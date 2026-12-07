@@ -98,7 +98,32 @@ describe('engine_capabilities', () => {
       readOnly: 'plan mode (--permission-mode plan)',
       contextBreakdown: true,
       mcpServers: ['stdio', 'http', 'sse'],
+      modes: {
+        boost: { route: 'source', engine: 'agy', verified: true },
+        teamwork: { route: 'source', engine: 'agy', verified: true },
+        swarm: { route: 'clawo', engine: 'claude' },
+        workflow: { route: 'native', engine: 'claude', verified: true },
+        'best-of-n': { route: 'clawo', engine: 'claude' },
+        'deep-research': { route: 'clawo', engine: 'claude' },
+        review: { route: 'native', engine: 'claude', verified: true },
+        goal: { route: 'clawo', engine: 'claude' },
+      },
     });
+  });
+
+  it('says where each mode runs with route auto, from what each wrapper runs natively', () => {
+    const routes = (engine: string) =>
+      Object.fromEntries(Object.entries(of(engine).modes).map(([verb, r]) => [verb, `${r.route} ${r.engine}`]));
+    expect(routes('agy')).toMatchObject({
+      boost: 'native agy',
+      teamwork: 'native agy',
+      swarm: 'clawo agy',
+      workflow: 'source claude',
+    });
+    expect(routes('codex')).toMatchObject({ boost: 'source agy', review: 'native codex', workflow: 'source claude' });
+    // The Cursor CLI's own build declares its modes, none of them measured.
+    expect(routes('cursor')).toMatchObject({ 'best-of-n': 'clawo cursor', review: 'clawo cursor' });
+    expect(routes('acp')).toMatchObject({ boost: 'source agy', 'deep-research': 'clawo acp' });
   });
 
   it('reads the two Codex engines', () => {

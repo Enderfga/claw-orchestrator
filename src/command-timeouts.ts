@@ -46,6 +46,11 @@ export function leadingCommandWord(message: string): string | undefined {
   return /^\s*\/([A-Za-z0-9][\w:.-]*)(?=\s|$)/.exec(message)?.[1];
 }
 
+/** The listed command `name` names: by its own name, or by one of its aliases. */
+export function listedCommand(list: readonly EngineCommand[] | undefined, name: string): EngineCommand | undefined {
+  return list?.find((c) => c.name === name) ?? list?.find((c) => c.aliases?.includes(name));
+}
+
 /** What clawo's tables say of `name` on `engine`. An ACP agent is read as the engine its preset runs. */
 export function tableCommandTiming(
   engine: EngineType,

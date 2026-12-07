@@ -52,6 +52,7 @@ import type {
   TurnResult,
 } from './types.js';
 import { AGY_ALIAS_CHAINS, estimateTokens, getModelPricing } from './models.js';
+import type { NativeModes } from './modes.js';
 import { sanitizeSecrets } from './sanitize.js';
 import {
   extractCreatedAgyConversationId,
@@ -442,6 +443,40 @@ export function agyPrefixPrompt(message: string, text: string, commands: boolean
   return `${m[1]} ${text}\n\n${m[2]}`;
 }
 
+/**
+ * The modes agy runs itself (`src/modes.ts`), each as the command of its turn.
+ * `/boost` and `/teamwork` were measured on 1.5.19: a `/boost` review ran 12
+ * minutes in a read-only session, and a `/teamwork` turn's members were
+ * followed and priced. The others are declared, not measured end to end, so
+ * only an explicit `route: 'native'` takes them. `/teamwork` and `/swarm` keep
+ * state in agy's own folders, outside clawo's sandbox.
+ */
+export const AGY_NATIVE_MODES: NativeModes = {
+  boost: { command: 'boost', completes: 'turn', readOnlyOk: true, verified: true, note: 'measured on agy 1.5.19' },
+  teamwork: {
+    command: 'teamwork',
+    completes: 'turn',
+    readOnlyOk: false,
+    verified: true,
+    note: "measured on agy 1.5.19; the team keeps state in agy's app data",
+  },
+  swarm: {
+    command: 'swarm',
+    completes: 'turn',
+    readOnlyOk: false,
+    verified: false,
+    note: 'not measured: whether print mode waits for every worker is not known',
+  },
+  workflow: { command: 'run-workflow', completes: 'turn', readOnlyOk: false, verified: false, note: 'not measured' },
+  goal: {
+    command: 'goal',
+    completes: 'turn',
+    readOnlyOk: false,
+    verified: false,
+    note: "agy's own /goal (nativeGoal)",
+  },
+};
+
 export class PersistentAgySession extends BaseOneShotSession {
   /** A message starting with `/word` is a command on agy (unless `disableSlashCommands`). */
   readonly commandStyle = 'text' as const;
@@ -453,6 +488,7 @@ export class PersistentAgySession extends BaseOneShotSession {
   /** `--json-schema`: the result carries the value as `structured_output`. */
   readonly nativeJsonSchema = true;
   readonly readOnlyMode = 'agy plan mode (--mode plan)';
+  readonly nativeModes = AGY_NATIVE_MODES;
 
   /** The model agy reported on the last turn's `init` event. */
   private _reportedModel: string | undefined;
@@ -1708,8 +1744,8 @@ export class PersistentAgySession extends BaseOneShotSession {
    * (agy's own, the user's, the workspace's and plugins'). Read once, again after
    * `COMMANDS_TTL_MS`.
    */
-  async listCommands(): Promise<EngineCommand[]> {
-    if (this._commands && Date.now() - this._commands.at < COMMANDS_TTL_MS) return this._commands.list;
+  async listCommands(opts: { fresh?: boolean } = {}): Promise<EngineCommand[]> {
+    if (!opts.fresh && this._commands && Date.now() - this._commands.at < COMMANDS_TTL_MS) return this._commands.list;
     const [help, skills] = await Promise.all([
       this._infoCommand('help').catch(() => undefined),
       this._infoCommand('skills').catch(() => undefined),

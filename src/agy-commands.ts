@@ -39,6 +39,7 @@ export const AGY_SYSTEM_COMMANDS: readonly EngineCommand[] = [
     source: 'builtin',
     startsTurn: true,
     args: '<objective>',
+    defaultTimeoutMs: 240 * MIN,
     description:
       'Run until the objective is completely finished: agy re-prompts the agent itself until it ends a reply with <!-- GOAL_COMPLETE -->.',
   },

@@ -13,6 +13,7 @@ import {
   defaultEngine,
   getConfigValue,
   loadConfig,
+  modeDefaults,
   sessionDefaults,
   setConfigValue,
   unsetConfigValue,
@@ -108,5 +109,38 @@ describe('the defaults file', () => {
     expect(defaultEngine()).toBe('grok');
     fs.writeFileSync(configPath(), '{not json');
     expect(defaultEngine()).toBe('claude');
+  });
+
+  it('never gives a session a mode, which would make every child it starts run as one again', () => {
+    expect(() => setConfigValue('defaults.mode', 'boost')).toThrow(/not a session field/);
+    fs.writeFileSync(configPath(), JSON.stringify({ defaults: { mode: 'boost', effort: 'high' } }));
+    const { config, warnings } = loadConfig();
+    expect(config.defaults).toEqual({ effort: 'high' });
+    expect(warnings.join('\n')).toMatch(/defaults\.mode: not a session field/);
+  });
+
+  it("reads where each mode runs from modes, by any of a verb's names, and drops what it cannot use", () => {
+    fs.writeFileSync(
+      configPath(),
+      JSON.stringify({
+        modes: {
+          boost: { route: 'clawo', engines: ['codex', 'claude:opus'] },
+          research: { route: 'acp:grok' },
+          dance: { route: 'native' },
+          review: { route: 7, depth: 2 },
+          goal: 'native',
+        },
+      }),
+    );
+    expect(modeDefaults()).toEqual({
+      boost: { route: 'clawo', engines: ['codex', 'claude:opus'] },
+      'deep-research': { route: 'acp:grok' },
+      review: {},
+    });
+    const warnings = loadConfig().warnings.join('\n');
+    expect(warnings).toMatch(/modes\.dance: not a mode/);
+    expect(warnings).toMatch(/modes\.review\.route: must be a string/);
+    expect(warnings).toMatch(/modes\.review\.depth: not a mode setting/);
+    expect(warnings).toMatch(/modes\.goal must be an object/);
   });
 });

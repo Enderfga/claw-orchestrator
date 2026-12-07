@@ -69,6 +69,7 @@ import type {
 import { sanitizeSecrets } from './sanitize.js';
 import { acpMcpServers, type AcpMcpCapabilities } from './mcp-servers.js';
 import { generatedMediaFields, type GrokMedia } from './grok-cli.js';
+import type { NativeModes } from './modes.js';
 
 const DEFAULT_TURN_TIMEOUT_MS = 600_000;
 /** How long a mode, model or effort change may take the agent. */
@@ -132,6 +133,8 @@ export interface AcpExtension {
     launches(prompt: string): boolean;
     reports(end: AcpTurnEnd): string | undefined;
   };
+  /** The modes the agent runs itself (`src/modes.ts`), as the session's `nativeModes`. */
+  nativeModes?: NativeModes;
 }
 
 const ACP_EXTENSIONS = new Map<string, AcpExtension>();
@@ -283,6 +286,10 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   }
   /** A send can run on another model the agent offers, put back after the turn. */
   readonly perSendModel = true;
+  /** The modes the agent runs itself, as its preset's extension declares them. */
+  get nativeModes(): NativeModes | undefined {
+    return this.extension?.nativeModes;
+  }
 
   public sessionId?: string;
   private _stats = {

@@ -52,6 +52,7 @@ import { GOAL_ENGINES, type RunState, type WorkflowSpec } from './kernel/types.j
 import { AUTOLOOP_TIMEOUT_SCHEMA, validateAutoloopTimeoutConfig } from './autoloop/types.js';
 import type { ForumConfig } from './kernel/forum.js';
 import { MSG_TOOLS } from './messaging/tools.js';
+import type { ModeSpec } from './modes.js';
 import { partialResults, type ToolUpdate } from './turn-stream.js';
 
 // ─── Standalone Export ───────────────────────────────────────────────────────
@@ -433,7 +434,37 @@ const plugin = {
             description:
               "The model for this message only; the session's own model is unchanged. Refused before the turn on an engine that cannot take a model per send (use session_switch_model there).",
           },
-          timeout: { type: 'number', description: 'Timeout in ms (default 300000)' },
+          timeout: {
+            type: 'number',
+            description:
+              "Timeout in ms (default 300000; a command that starts long work, such as agy's /boost, and a mode default to their own)",
+          },
+          mode: {
+            type: ['string', 'object'],
+            description:
+              'Run this message as a mode: boost, teamwork, swarm, workflow (ultracode), best-of-n, deep-research, review or goal. "verb@route" picks the route ("boost@agy", "review@clawo"), or give the options {verb, route, engines, n, rounds, judges, level, judge, contract, worktree, timeoutMinutes}. route auto (default) takes the session\'s own engine where it has the mode natively and verified, else the defaults file\'s modes.<verb>.route, else a child session on an engine that has it (boost and teamwork on agy, workflow on Claude Code), else clawo\'s own version on the workflow kernel, whose agents run on engines (any engines; given, clawo\'s route is taken). native, clawo, "<engine>[:<model>]" or "acp:<preset>" force one. The result carries mode: the route taken and why, the agents and their spend, a contract\'s verdict, the branch of a worktree run; output is its text (the whole text in mode.textPath past 20,000 characters). Default timeout per verb (boost 60 min, teamwork 240, review 30, …). Refused with plan or command, on a session with executor, swarm or jsonSchema.',
+            properties: {
+              verb: { type: 'string' },
+              route: { type: 'string' },
+              engines: { type: 'array', items: { type: 'string' } },
+              n: { type: 'number' },
+              rounds: { type: 'number' },
+              judges: { type: 'number' },
+              level: { type: 'string' },
+              worktree: { type: 'boolean' },
+              timeoutMinutes: { type: 'number' },
+            },
+          },
+          command: {
+            type: 'string',
+            description:
+              'An engine command for this message only ("/boost", "/teamwork", "/best-of-n", "review" on Codex): the message goes through it as through a turnCommand, or, where commands are calls of the engine\'s own (Codex, OpenCode), is its arguments. Checked against the session\'s command list before anything runs; one that needs a person or answers without a turn is refused. The messages waiting for the session wait for the next turn.',
+          },
+          awaitBackground: {
+            type: 'boolean',
+            description:
+              "Return once the background work this message's turn leaves running (a Claude workflow, a grok /deep-research run on acp:grok) has reported back, with the full text of the turns that report it, instead of with the launch reply. Default: the session's awaitBackground.",
+          },
           stream: {
             type: 'boolean',
             description:
@@ -452,6 +483,9 @@ const plugin = {
           images: args.images as string[] | undefined,
           model: args.model as string | undefined,
           timeout: args.timeout as number | undefined,
+          ...(args.mode !== undefined ? { mode: args.mode as ModeSpec } : {}),
+          ...(args.command !== undefined ? { command: args.command as string } : {}),
+          ...(args.awaitBackground !== undefined ? { awaitBackground: args.awaitBackground as boolean } : {}),
           onChunk: wantChunks
             ? (chunk: string) => {
                 chunks.push(chunk);

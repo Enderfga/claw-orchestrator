@@ -217,18 +217,29 @@ export function claudeCommandList(initialize: unknown, lists: ClaudeInitLists): 
   const skills = new Set(lists.skills ?? []);
   const terminal = new Set(lists.terminalCommands ?? []);
   const fromInit = asRecord(initialize).commands;
-  const entries: Array<{ name: string; description?: string; argumentHint?: string; builtin?: boolean }> =
-    Array.isArray(fromInit)
-      ? fromInit
-          .map((c) => asRecord(c))
-          .filter((c) => typeof c.name === 'string' && c.name)
-          .map((c) => ({
+  const entries: Array<{
+    name: string;
+    aliases?: string[];
+    description?: string;
+    argumentHint?: string;
+    builtin?: boolean;
+  }> = Array.isArray(fromInit)
+    ? fromInit
+        .map((c) => asRecord(c))
+        .filter((c) => typeof c.name === 'string' && c.name)
+        .map((c) => {
+          const aliases = Array.isArray(c.aliases)
+            ? c.aliases.filter((a): a is string => typeof a === 'string' && !!a && a !== c.name)
+            : [];
+          return {
             name: c.name as string,
+            ...(aliases.length ? { aliases } : {}),
             ...(typeof c.description === 'string' && c.description ? { description: c.description } : {}),
             ...(typeof c.argumentHint === 'string' && c.argumentHint ? { argumentHint: c.argumentHint } : {}),
             builtin: c.builtin === true,
-          }))
-      : (lists.slashCommands ?? []).map((name) => ({ name, builtin: !skills.has(name) && !name.includes(':') }));
+          };
+        })
+    : (lists.slashCommands ?? []).map((name) => ({ name, builtin: !skills.has(name) && !name.includes(':') }));
 
   const out: EngineCommand[] = [];
   const seen = new Set<string>();
@@ -246,6 +257,7 @@ export function claudeCommandList(initialize: unknown, lists: ClaudeInitLists): 
     const needsHuman = CLAUDE_NEEDS_HUMAN.has(e.name) || (terminal.has(e.name) && e.name !== 'reload-plugins');
     out.push({
       name: e.name,
+      ...(e.aliases ? { aliases: e.aliases } : {}),
       ...(e.description ? { description: e.description } : {}),
       source,
       ...(e.argumentHint ? { args: e.argumentHint } : {}),
