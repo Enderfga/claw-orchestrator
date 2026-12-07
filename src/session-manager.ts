@@ -3600,6 +3600,7 @@ export class SessionManager {
       ...(cfg.ownerRunId ? { ownerRunId: cfg.ownerRunId } : {}),
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
       ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),
+      ...this._childCap(parent),
       awaitBackground: true,
       // Kept out of the registry only: the engine keeps its conversation (a Codex rollout, a
       // persisted thread), which is what its live spend, sub-agents and reviewers are read from.
@@ -4660,11 +4661,23 @@ export class SessionManager {
       ...(cfg.ownerRunId ? { ownerRunId: cfg.ownerRunId } : {}),
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
       ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),
+      ...this._childCap(parent),
       awaitBackground: true,
       // Out of the registry only: the engine keeps the conversation its spend is read from.
       skipPersistence: true,
       delegatedBy: parent,
     });
+  }
+
+  /**
+   * The spend cap a child of `parent` starts with: what is left of the caps over the session, as
+   * its own `maxBudgetUsd`. The tree's caps hold the child from here as they hold the session, from
+   * what clawo reads; an engine that enforces a cap of its own also stops there with spend clawo
+   * cannot read while it runs — Claude Code counts a workflow's agents against `--max-budget-usd`.
+   */
+  private _childCap(parent: string): { maxBudgetUsd?: number } {
+    const left = this._modeHost.session(parent).budgetLeftUsd;
+    return left !== undefined && left > 0 ? { maxBudgetUsd: left } : {};
   }
 
   /**

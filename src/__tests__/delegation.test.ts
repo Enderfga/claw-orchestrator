@@ -1052,6 +1052,27 @@ describe('modes held to the session that asks for them', () => {
     ).rejects.toThrow(/Budget exceeded/);
     expect(internals().kernel.liveRecords().length).toBe(runs);
   });
+
+  it("starts a mode's child and a delegate with what is left of the caps as their own", async () => {
+    await mgr.startSession({
+      name: 'k',
+      cwd: tmpDir,
+      engine: 'claude',
+      maxBudgetUsd: 5,
+      delegation: true,
+      noSessionPersistence: true,
+    });
+    await mgr.sendMessage('k', 'x', { mode: 'boost@agy' });
+    // An engine with a cap of its own (Claude Code's --max-budget-usd) stops there too.
+    expect(live('k-boost-1').config.maxBudgetUsd).toBeGreaterThan(0);
+    expect(live('k-boost-1').config.maxBudgetUsd).toBeLessThanOrEqual(5);
+    await call('k', 'delegate', { engine: 'codex', task: 'y' });
+    expect(live('k-d1').config.maxBudgetUsd).toBeLessThanOrEqual(5);
+    // With no cap over the session, none.
+    await mgr.startSession({ name: 'u', cwd: tmpDir, engine: 'claude', delegation: true, noSessionPersistence: true });
+    await mgr.sendMessage('u', 'x', { mode: 'boost@agy' });
+    expect(live('u-boost-1').config.maxBudgetUsd).toBeUndefined();
+  });
 });
 
 describe('delegating by reply blocks', () => {
