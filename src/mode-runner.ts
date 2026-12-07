@@ -757,13 +757,19 @@ async function runOnSession(
       .join('; ') || undefined;
   const engine = decision.kind === 'native' ? view.target : decision.engine;
   const after = before ? host.spend(name) : undefined;
+  // A native mode's spend: what its turns reported, or, where more, what the session spent since it
+  // began — the background work the turn left, and spend the engine reported with no turn (Claude
+  // Code's running total when its own cap stopped a workflow), are in that and in no turn's usage.
+  const delta = {
+    tokensIn: Math.max(0, (after?.tokensIn ?? 0) - (before?.tokensIn ?? 0)),
+    tokensOut: Math.max(0, (after?.tokensOut ?? 0) - (before?.tokensOut ?? 0)),
+    costUsd: Math.max(0, (after?.costUsd ?? 0) - (before?.costUsd ?? 0)),
+  };
   const usage =
     decision.kind === 'native'
-      ? (result?.usage ?? {
-          tokensIn: Math.max(0, (after?.tokensIn ?? 0) - (before?.tokensIn ?? 0)),
-          tokensOut: Math.max(0, (after?.tokensOut ?? 0) - (before?.tokensOut ?? 0)),
-          costUsd: Math.max(0, (after?.costUsd ?? 0) - (before?.costUsd ?? 0)),
-        })
+      ? result?.usage && result.usage.costUsd >= delta.costUsd
+        ? result.usage
+        : delta
       : { tokensIn: spent?.tokensIn ?? 0, tokensOut: spent?.tokensOut ?? 0, costUsd: spent?.costUsd ?? 0 };
   const model = (decision.kind === 'native' ? after : spent)?.model;
   const members: ModeMember[] = [];

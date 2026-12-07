@@ -327,6 +327,19 @@ describe('the native route', () => {
     // The turn stopped at the cap has no result to read its spend from: the session's spend since the mode began.
     expect(capped.mode!.costUsd).toBeCloseTo(1.5, 9);
     expect(capped.usage?.costUsd).toBeCloseTo(1.5, 9);
+    // A turn that returned, its background work then stopped at the engine's own cap: the session's spend,
+    // which is more than the launch turn reported.
+    host.sendThrows = undefined;
+    host.reply = { ...host.reply, usage: { tokensIn: 1, tokensOut: 1, costUsd: 0.15 }, budgetLimited: true };
+    host.ownSpent = 0;
+    const launched = host.sendOwn.bind(host);
+    host.sendOwn = async (...a: Parameters<typeof launched>) => {
+      const r = await launched(...a);
+      host.ownSpent = 3.04;
+      return r;
+    };
+    const stopped = await runMode(host, 'a', 'x', {}, 'boost');
+    expect(stopped.mode!.costUsd).toBeCloseTo(3.04, 9);
   });
 });
 

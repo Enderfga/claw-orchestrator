@@ -278,7 +278,7 @@ export const CLAUDE_NATIVE_MODES: NativeModes = {
     completes: 'background',
     readOnlyOk: false,
     verified: false,
-    note: 'a named workflow; not measured',
+    note: 'a named workflow of parallel web agents; its launch and a stop at the CLI own spend cap measured on 2.1.337, a full run not',
   },
   goal: { command: 'goal', completes: 'turn', readOnlyOk: false, verified: false, note: "Claude Code's own /goal" },
 };
