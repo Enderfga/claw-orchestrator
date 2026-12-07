@@ -83,10 +83,13 @@ async function runFanout(node: NodeSpec, ctx: NodeContext, kernel: RunKernel | u
       if (s.commit) r.commit = s.commit;
     }
   }
-  // The node's structured output: each agent's value, in the spec's order, where agents have a schema.
+  // The node's structured output: each agent's value, in the spec's order, where agents have a schema;
+  // null where it failed, whose value, if its turn left one, was never checked.
   if (schemas.size > 0) {
     const results = (result.data as { results?: FanoutAgentResult[] } | undefined)?.results ?? [];
-    result.structured = results.map((r) => r.structured ?? null);
+    result.structured = results.map((r) => (r.ok ? (r.structured ?? null) : null));
+    // Kept there only, in the results' order: the record holds each value once.
+    for (const r of results) delete r.structured;
   }
   return result;
 }
@@ -213,15 +216,17 @@ async function runAgents(
     });
   }
   const results = spec.agents.map((a) => byName.get(a.name)).filter((r): r is FanoutAgentResult => !!r);
-  // An agent with a schema whose answer carries no value that conforms has not answered.
+  // An agent with a schema whose answer carries no value that conforms has not answered. Each value
+  // is held to its share, so the node's values together stay within what a node keeps.
+  const share = { values: results.filter((r) => schemas.has(r.agent)).length, entries: results.length };
   for (const r of results) {
     const schema = schemas.get(r.agent);
     if (!schema || !r.ok) continue;
-    const settled = settleStructured(schema, {
-      output: r.output,
-      structuredOutput: r.structured,
-      structuredOutputError: r.structuredError,
-    });
+    const settled = settleStructured(
+      schema,
+      { output: r.output, structuredOutput: r.structured, structuredOutputError: r.structuredError },
+      share,
+    );
     if (settled.ok) {
       r.structured = settled.value;
       delete r.structuredError;
