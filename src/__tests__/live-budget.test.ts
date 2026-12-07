@@ -58,11 +58,29 @@ describe('LiveBudgetWatch', () => {
     expect(h.kill).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
     expect(h.kill).toHaveBeenCalledTimes(1);
+    // Still running a grace period later (a SIGTERM it handles): killed once more, and no more after that.
+    expect(watch.active).toBe(true);
+    vi.advanceTimersByTime(LIVE_BUDGET_KILL_GRACE_MS);
+    expect(h.kill).toHaveBeenCalledTimes(2);
     expect(watch.active).toBe(false);
+    vi.advanceTimersByTime(LIVE_BUDGET_KILL_GRACE_MS * 4);
+    expect(h.kill).toHaveBeenCalledTimes(2);
 
     watch.stop();
     expect(h.stopped).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not kill again a turn that ended after the first kill', () => {
+    vi.useFakeTimers();
+    const h = hooks({ check: vi.fn(() => over()) });
+    const watch = new LiveBudgetWatch(h);
+    vi.advanceTimersByTime(LIVE_BUDGET_POLL_MS + LIVE_BUDGET_KILL_GRACE_MS);
+    expect(h.kill).toHaveBeenCalledTimes(1);
+    watch.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(LIVE_BUDGET_KILL_GRACE_MS * 2);
+    expect(h.kill).toHaveBeenCalledTimes(1);
   });
 
   it('does not kill a turn that ended within the grace period, and leaves no timer behind', () => {
@@ -135,6 +153,19 @@ describe('spend cap wording', () => {
     const between = new BudgetExceededError({ session: 'a', engine: 'agy' }, 1.5, 1);
     expect(between.message).not.toContain('stopped');
     expect(between.stoppedTurnOf).toBeUndefined();
+  });
+
+  it('says it was background work that was stopped, when it was', () => {
+    const own = new BudgetExceededError({ session: 'a', engine: 'claude' }, 1.5, 1, {
+      stoppedTurnOf: 'a',
+      background: true,
+    });
+    expect(own.message).toContain('The background work in flight was stopped.');
+    const child = new BudgetExceededError({ session: 'p', engine: 'claude' }, 2, 1, {
+      stoppedTurnOf: 'kid',
+      background: true,
+    });
+    expect(child.message).toContain('The background work in flight on session "kid" was stopped.');
   });
 
   it('caps nothing with an absent, zero, negative or non-finite cap', () => {

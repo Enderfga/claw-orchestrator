@@ -347,6 +347,13 @@ describe('acp engine commands', () => {
     expect(() => s.applyTurnCommand('boost', 'x')).toThrow(/no command \/boost .* turnCommand/);
   });
 
+  it('finds a command given with arguments by its name, and keeps the arguments', async () => {
+    const s = await open();
+    await s.listCommands();
+    expect(s.applyTurnCommand('review HEAD~1', 'the diff')).toBe('/review HEAD~1 the diff');
+    expect(() => s.applyTurnCommand('boost hard', 'x')).toThrow(/no command \/boost .* turnCommand/);
+  });
+
   it('puts the instructions of a new session in the arguments of a first message that is a command', async () => {
     const s = await open({ appendSystemPrompt: 'CHARTER' });
     await s.listCommands();

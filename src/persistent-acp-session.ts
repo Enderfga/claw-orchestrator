@@ -885,12 +885,16 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     }
   }
 
-  /** `/<command> <message>`, refused when the agent's command list lacks the command. */
+  /**
+   * `/<command> <message>`, refused when the agent's command list lacks the command. A command given
+   * with arguments (`workflow nightly-audit`) is looked up by its name, and keeps them.
+   */
   applyTurnCommand(command: string, message: string): string {
     const listed = this.state.commands;
-    if (listed?.length && !listed.some((c) => c.name === command)) {
+    const name = command.trim().split(/\s+/)[0];
+    if (listed?.length && !listed.some((c) => c.name === name)) {
       throw new Error(
-        `there is no command /${command} on ACP agent '${this.agent.name}' for the session's turnCommand: ` +
+        `there is no command /${name} on ACP agent '${this.agent.name}' for the session's turnCommand: ` +
           'session_command list shows what it has',
       );
     }

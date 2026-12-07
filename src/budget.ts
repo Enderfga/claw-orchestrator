@@ -31,16 +31,25 @@ export class BudgetExceededError extends Error {
   readonly engine: string;
   readonly spentUsd: number;
   readonly capUsd: number;
-  /** The session whose turn was stopped while it ran (`LiveBudgetWatch`); absent when none was. */
+  /**
+   * The session whose turn, or whose background work (`background`), was stopped while it ran
+   * (`LiveBudgetWatch`); absent when none was.
+   */
   readonly stoppedTurnOf?: string;
 
-  constructor(ctx: BudgetContext, spentUsd: number, capUsd: number, opts: { stoppedTurnOf?: string } = {}) {
+  constructor(
+    ctx: BudgetContext,
+    spentUsd: number,
+    capUsd: number,
+    opts: { stoppedTurnOf?: string; background?: boolean } = {},
+  ) {
+    const work = opts.background ? 'background work' : 'turn';
     const stopped =
       opts.stoppedTurnOf === undefined
         ? ''
         : opts.stoppedTurnOf === ctx.session
-          ? 'The turn in flight was stopped. '
-          : `The turn in flight on session "${opts.stoppedTurnOf}" was stopped. `;
+          ? `The ${work} in flight was stopped. `
+          : `The ${work} in flight on session "${opts.stoppedTurnOf}" was stopped. `;
     super(
       `Budget exceeded for session "${ctx.session}" (${ctx.engine}): ` +
         `spent $${spentUsd.toFixed(4)} of $${capUsd.toFixed(4)} cap. ` +
@@ -81,7 +90,10 @@ export function checkBudget(spentUsd: number, capUsd: number | undefined, ctx: B
 
 /** How often a turn in flight under a spend cap is measured. */
 export const LIVE_BUDGET_POLL_MS = 15_000;
-/** How long a turn stopped at a spend cap has to end before its engine's process tree is killed. */
+/**
+ * How long a turn stopped at a spend cap has to end before its engine's process tree is killed, and
+ * how long it then has before the kill is sent again (`SIGKILL`, where the first was `SIGTERM`).
+ */
 export const LIVE_BUDGET_KILL_GRACE_MS = 10_000;
 
 /** What a `LiveBudgetWatch` asks of the session whose turn it watches. */
@@ -90,7 +102,10 @@ export interface LiveBudgetHooks {
   check(): BudgetExceededError | undefined;
   /** Stop the turn the engine's own way. Called once, when a cap is passed. */
   interrupt(): unknown;
-  /** The turn is still running a grace period after the interrupt: kill the engine's process tree. */
+  /**
+   * The turn is still running a grace period after the interrupt: kill the engine's process tree.
+   * Called once more when it is still running a grace period after that.
+   */
   kill(): void;
   /** The watch has ended, with the turn. */
   stopped?(): void;
@@ -99,8 +114,9 @@ export interface LiveBudgetHooks {
 /**
  * One turn in flight, held to a spend cap while it runs: measured every
  * `pollMs`; once a cap is passed the turn is interrupted, and if it has not
- * ended `graceMs` later its engine's process tree is killed. `stop()`, called
- * when the turn ends, clears every timer, and no timer keeps the process alive.
+ * ended `graceMs` later its engine's process tree is killed, and killed again
+ * `graceMs` after that if it still has not. `stop()`, called when the turn
+ * ends, clears every timer, and no timer keeps the process alive.
  */
 export class LiveBudgetWatch {
   private _tripped: BudgetExceededError | undefined;
@@ -152,6 +168,17 @@ export class LiveBudgetWatch {
     this._tripped = over;
     clearInterval(this.poll);
     this.poll = undefined;
+    this.killAfterGrace(2);
+    try {
+      const pending = this.hooks.interrupt();
+      if (pending instanceof Promise) pending.catch(() => undefined);
+    } catch {
+      // An engine that cannot be interrupted is killed once the grace period is over.
+    }
+  }
+
+  /** Kill the turn's process tree `graceMs` from now unless it has ended: `times` kills at most, a grace period apart. */
+  private killAfterGrace(times: number): void {
     this.grace = setTimeout(() => {
       this.grace = undefined;
       if (this.ended) return;
@@ -160,14 +187,10 @@ export class LiveBudgetWatch {
       } catch {
         // Already gone.
       }
+      // A process that outlives the first kill (a SIGTERM it handles) gets the second.
+      if (times > 1 && !this.ended) this.killAfterGrace(times - 1);
     }, this.graceMs);
     this.grace.unref?.();
-    try {
-      const pending = this.hooks.interrupt();
-      if (pending instanceof Promise) pending.catch(() => undefined);
-    } catch {
-      // An engine that cannot be interrupted is killed once the grace period is over.
-    }
   }
 
   private clear(): void {

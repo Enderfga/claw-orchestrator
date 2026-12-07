@@ -196,6 +196,50 @@ describe('PersistentClaudeSession.liveSpend', () => {
     await waiting;
   });
 
+  it('counts the requests of background work a turn left running, between turns, until a result lands', async () => {
+    const waiting = session.send('go', { waitForComplete: true, timeout: 60_000 });
+    // The turn launches a background sub-agent and ends.
+    emit({
+      type: 'user',
+      parent_tool_use_id: null,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_bg', content: 'launched' }] },
+      tool_use_result: { status: 'async_launched', isAsync: true, agentId: 'a1', description: 'd' },
+    });
+    emit({ type: 'result', subtype: 'success', result: 'launched it', total_cost_usd: 0.2 });
+    await waiting;
+    expect(session.turnRunning).toBe(false);
+    expect(session.pendingBackground()).toBe(1);
+    expect(session.liveSpend()).toBe(0);
+
+    // The sub-agent works on with no turn open: its requests are what the work has spent so far.
+    emit({
+      type: 'stream_event',
+      parent_tool_use_id: 'tu_bg',
+      event: {
+        type: 'message_start',
+        message: { id: 'msg_bg1', model: 'claude-haiku-4-5', usage: { input_tokens: 40_000 } },
+      },
+    });
+    emit({
+      type: 'stream_event',
+      parent_tool_use_id: 'tu_bg',
+      event: { type: 'message_delta', usage: { output_tokens: 2_000 } },
+    });
+    expect(session.turnRunning).toBe(false);
+    expect(session.liveSpend()).toBeCloseTo(usd('claude-haiku-4-5', { in: 40_000, out: 2_000 }), 10);
+
+    // The turn that reports it lands the spend, and the work is no longer pending: nothing is live.
+    emit({ type: 'system', subtype: 'task_notification', task_id: 'a1', tool_use_id: 'tu_bg', status: 'completed' });
+    emit({ type: 'system', subtype: 'init', session_id: 'sess_live' });
+    emit({
+      type: 'assistant',
+      message: { id: 'msg_rep', model: 'claude-sonnet-4-6', content: [{ type: 'text', text: 'report' }] },
+    });
+    emit({ type: 'result', subtype: 'success', result: 'report', total_cost_usd: 0.6 });
+    expect(session.pendingBackground()).toBe(0);
+    expect(session.liveSpend()).toBeUndefined();
+  });
+
   it('starts each turn from nothing, a turn that died before its result included', async () => {
     const first = session.send('one');
     expect(first).toBeDefined();

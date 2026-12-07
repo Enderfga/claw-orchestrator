@@ -490,11 +490,13 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    * What the turn running now has spent so far: the usage its requests have
    * reported on the stream, its subagents' included, each priced at the model
    * it ran on as `_updateCost` prices tokens. The CLI's own figure
-   * (`total_cost_usd`) comes only with the turn's result. Undefined when no
-   * turn is running.
+   * (`total_cost_usd`) comes only with the turn's result. Between turns, while
+   * background work a turn launched is pending (a workflow, background
+   * subagents), what its requests have spent since the last result. Undefined
+   * when no turn is running and no background work is pending.
    */
   liveSpend(): number | undefined {
-    if (!this.turnRunning) return undefined;
+    if (!this.turnRunning && this.pendingBackground() === 0) return undefined;
     let usd = 0;
     for (const request of this._liveRequests.values()) {
       usd += claudeTokensUsd(request, this._pricing(this._livePricedModel(request.model)));

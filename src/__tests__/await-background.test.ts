@@ -259,6 +259,53 @@ describe('a send by default', () => {
     expect(mgr.getStatus('s').engineTurns?.[0]).not.toHaveProperty('textPath');
     expect(fs.existsSync(turnsDir('s'))).toBe(false);
   });
+
+  it('leaves the idle clock alone on an engine turn that reports no background work (a /loop tick)', async () => {
+    await start('s');
+    await mgr.sendMessage('s', 'plain');
+    managed('s').lastActivity = Date.now() - 2 * 3_600_000;
+    live('s').report('a /loop tick');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (mgr as any)._cleanupIdleSessions();
+    expect(mgr.hasSession('s')).toBe(false);
+  });
+});
+
+describe('the wait of a send through a command', () => {
+  it("lasts the command's own time when the caller gives none, as its turn does", async () => {
+    await start('g', { awaitBackground: true });
+    Object.assign(live('g'), {
+      commandStyle: 'text',
+      listCommands: async () => [
+        {
+          name: 'deep-research',
+          source: 'builtin',
+          startsTurn: true,
+          defaultTimeoutMs: 45 * 60_000,
+          completes: 'background',
+        },
+      ],
+    });
+    // The deadline each wait is given, measured from when it starts.
+    const deadlines: number[] = [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const m = mgr as any;
+    const wait = m._awaitBackground.bind(mgr);
+    m._awaitBackground = (...args: unknown[]) => {
+      deadlines.push((args[4] as number) - Date.now());
+      return wait(...args);
+    };
+    const sent = mgr.sendMessage('g', '/deep-research LAUNCH the market');
+    await until(() => live('g').pending === 1);
+    live('g').report('the report');
+    const r = await sent;
+    expect(r.output).toBe('launched: /deep-research LAUNCH the market\n\nthe report');
+    expect(r.error).toBeUndefined();
+    expect(live('g').sends[0].options?.timeout).toBe(45 * 60_000);
+    expect(deadlines).toHaveLength(1);
+    expect(deadlines[0]).toBeGreaterThan(44 * 60_000);
+    expect(deadlines[0]).toBeLessThanOrEqual(45 * 60_000);
+  });
 });
 
 describe('a send with awaitBackground', () => {
