@@ -66,6 +66,7 @@ import {
   agyInfoCommands,
   agyLeadingCommand,
   agySkillCommands,
+  agyWithSkipInterview,
 } from './agy-commands.js';
 import {
   AgyMemberSpend,
@@ -672,10 +673,18 @@ export class PersistentAgySession extends BaseOneShotSession {
     return !!turn.agyCommands || !!turn.plan || !this.options.disableSlashCommands;
   }
 
-  /** The `-p` text of a turn: the message, as `/plan` asks for it, with the read-only note. */
+  /**
+   * The `-p` text of a turn: the message, as `/plan` asks for it, with the read-only note. A message
+   * written as `/teamwork …` gets `[skip-interview]`, as `session_command` and `turnCommand` give it.
+   */
   private _turnPrompt(message: string, turn: AgyTurnOptions): string {
     const commands = this._readsCommands(turn);
-    const planned = turn.plan && agyLeadingCommand(message) !== 'plan' ? `/plan ${message}` : message;
+    const planned =
+      turn.plan && agyLeadingCommand(message) !== 'plan'
+        ? `/plan ${message}`
+        : commands
+          ? agyWithSkipInterview(message)
+          : message;
     return this.options.sandboxMode === 'read-only'
       ? agyPrefixPrompt(planned, agyReadOnlyNote(this._allowedCommands()), commands)
       : planned;

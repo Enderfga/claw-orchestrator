@@ -339,6 +339,39 @@ function delegationUnsupported(engine: EngineType, config: Partial<SessionConfig
   }
   return undefined;
 }
+
+/**
+ * The engines whose wrappers pass subagent definitions (`agents`) on: Claude
+ * Code and grok as `--agents`, Cursor as a plugin directory of the session's
+ * own. The others (agy, Codex, codex-app, OpenCode, ACP, A2A, custom engines)
+ * have no way to, and would run without them.
+ */
+const AGENT_DEFINITION_ENGINES: ReadonlySet<EngineType> = new Set(['claude', 'grok', 'cursor']);
+
+/** Why `agents` cannot be used on `engine`, or undefined when it can or none are given. */
+function agentsUnsupported(engine: EngineType, agents: unknown, fromDefaults: boolean): string | undefined {
+  const given =
+    typeof agents === 'string'
+      ? agents.trim() !== ''
+      : !!agents && typeof agents === 'object' && Object.keys(agents).length > 0;
+  if (!given || AGENT_DEFINITION_ENGINES.has(engine)) return undefined;
+  return (
+    `agents is not supported on ${engine}: only Claude Code, grok and Cursor take subagent definitions` +
+    (fromDefaults ? '; the defaults file gives them to every engine, so set them under engines.<engine> instead' : '')
+  );
+}
+
+/** A send's own command (`SendOptions.command`), checked (`_checkSendCommand`). */
+interface SendCommand {
+  /** Without its `/`, with any arguments of its own (`teamwork [skip-interview]`). */
+  command: string;
+  /** Its name. */
+  word: string;
+  /** It runs as the engine's own call (`commandStyle: 'rpc'`), not in the message. */
+  rpc: boolean;
+  /** The session's listing, as the check read it. */
+  listed?: EngineCommand[];
+}
 import { PersistentClaudeSession } from './persistent-session.js';
 import {
   ClaudeAccountPool,
@@ -398,6 +431,7 @@ import {
   type ExecutorSpec,
 } from './orchestrator.js';
 import { TextJoiner } from './turn-stream.js';
+import { commandDefaultTimeoutMs, commandWord, leadingCommandWord, tableCommandTiming } from './command-timeouts.js';
 import {
   type SessionConfig,
   type SessionInfo,
@@ -1769,6 +1803,11 @@ export class SessionManager {
     // real engine even when it came from the persisted registry.
     fullConfig.engine = engine;
 
+    // Subagent definitions, the defaults file's included, refused before anything spawns on an engine
+    // that cannot pass them on: the session would run without them.
+    const agentsRefused = agentsUnsupported(engine, fullConfig.agents, config.agents === undefined);
+    if (agentsRefused) throw new CapabilityUnsupportedError(agentsRefused);
+
     // The session's MCP servers, the defaults file's included: checked, and refused
     // before anything spawns on an engine that cannot take them per session.
     if (fullConfig.mcpServers !== undefined) {
@@ -2019,8 +2058,130 @@ export class SessionManager {
     replyTo?: string,
   ): Promise<SendResult> {
     const managed = this._getSession(name);
+    if (options.command !== undefined) {
+      return this._sendWithCommand(name, managed, message, options, onDispatch, replyTo);
+    }
     if (managed.config.executor && !options.plan) return this._orchestrate(name, message, options, onDispatch, replyTo);
     return this._sendTurn(name, message, options, onDispatch, replyTo);
+  }
+
+  /**
+   * A send through an engine command of its own (`SendOptions.command`), checked first. On an engine
+   * whose messages take commands, the message goes through it as through a `turnCommand`; on one whose
+   * commands are calls of their own (`commandStyle: 'rpc'`: Codex, OpenCode), the command runs as
+   * `session_command` runs it, with the message as its arguments.
+   */
+  private async _sendWithCommand(
+    name: string,
+    managed: ManagedSession,
+    message: string,
+    options: SendOptions,
+    onDispatch?: () => void,
+    replyTo?: string,
+  ): Promise<SendResult> {
+    const checked = await this._checkSendCommand(name, managed, options);
+    if (!checked.rpc) return this._sendTurn(name, message, options, onDispatch, replyTo, { command: checked });
+    // Refused, not dropped: the engine's command call takes none of them.
+    for (const key of ['images', 'model', 'effort'] as const) {
+      if (options[key] !== undefined) {
+        throw new Error(
+          `${key} cannot go with a command on ${this._engineOf(managed)} (session '${name}'): its commands run as calls of the engine's own, which take none`,
+        );
+      }
+    }
+    const args = [checked.command.slice(checked.word.length).trim(), message.trim()].filter(Boolean).join(' ');
+    onDispatch?.();
+    const outcome = await this.runSessionCommand(name, checked.word, args || undefined, {
+      timeout: options.timeout,
+      parentRunId: options.parentRunId,
+    });
+    return {
+      output: outcome.text,
+      sessionId: this._managedResumeId(managed),
+      events: [],
+      ...(outcome.ok ? {} : { error: outcome.error || `/${checked.word} failed` }),
+      ...(outcome.startedTurn ? {} : { localCommand: true as const }),
+    };
+  }
+
+  /**
+   * A command for one send (`SendOptions.command`), checked as `session_command` checks one: a
+   * command the session lists (when its listing can be read), that runs a turn and needs no person.
+   */
+  private async _checkSendCommand(name: string, managed: ManagedSession, options: SendOptions): Promise<SendCommand> {
+    const raw = options.command;
+    const command = typeof raw === 'string' ? raw.trim().replace(/^\//, '').trim() : '';
+    const word = commandWord(command);
+    if (!word) throw new Error('command must name an engine command, e.g. /boost');
+    const engine = this._engineOf(managed);
+    const session = managed.session;
+    const rpc = session.commandStyle === 'rpc' && !!session.runCommand;
+    if (!rpc && session.commandStyle !== 'text' && !session.applyTurnCommand) {
+      throw new CapabilityUnsupportedError(
+        `a command per send is not supported on ${engine} (session '${name}'): its sessions take no engine commands`,
+      );
+    }
+    if (options.plan) throw new Error('plan and command cannot be combined: each decides how the message is run');
+    if (managed.config.executor) {
+      throw new Error(
+        `session '${name}' is orchestrated: its executor runs a command on every task through executor.turnCommand`,
+      );
+    }
+    if (!rpc && managed.config.disableSlashCommands) {
+      throw new Error(
+        `a command needs ${engine} to read slash commands, which disableSlashCommands turns off for session '${name}'`,
+      );
+    }
+    const listed = await this._listedCommands(name, managed);
+    const entry = listed?.find((c) => c.name === word);
+    // Sent as `/name`, a name the engine has no command for reaches the model as a message: a paid turn.
+    if (listed?.length && !entry) {
+      throw new Error(
+        `there is no command /${word} on ${engine} (session '${name}'): session_command list shows what there is`,
+      );
+    }
+    if (entry?.needsHuman) throw new Error(`/${word} needs a person on ${engine} and cannot run headless`);
+    if (entry && !entry.startsTurn) {
+      throw new Error(`/${word} answers without a turn on ${engine}: run it with session_command, not with a message`);
+    }
+    return { command, word, rpc, ...(listed ? { listed } : {}) };
+  }
+
+  /** The session's command listing; undefined when it has none or it could not be read. */
+  private async _listedCommands(name: string, managed: ManagedSession): Promise<EngineCommand[] | undefined> {
+    if (!managed.session.listCommands) return undefined;
+    try {
+      return await managed.session.listCommands();
+    } catch (err) {
+      this.logger.warn(`[SessionManager] ${name}: could not list the engine's commands: ${(err as Error).message}`);
+      return undefined;
+    }
+  }
+
+  /**
+   * The timeout a send that runs as `command` gets when its caller gives none: what the session's
+   * listing (`listed`, else read now) says of the command, else clawo's tables for the engine, at most
+   * `COMMAND_TIMEOUT_CAP_MS`. Undefined for no command, or one that names no timeout.
+   */
+  private async _commandTimeout(
+    name: string,
+    managed: ManagedSession,
+    command: string | undefined,
+    listed?: EngineCommand[],
+  ): Promise<number | undefined> {
+    const word = command ? commandWord(command) : undefined;
+    if (!word) return undefined;
+    const list = listed ?? (await this._listedCommands(name, managed));
+    return commandDefaultTimeoutMs(
+      list?.find((c) => c.name === word),
+      tableCommandTiming(this._engineOf(managed), word, managed.config.acpAgent),
+    );
+  }
+
+  /** The command a message itself is (`/compact …`), on an engine that reads commands in its messages. */
+  private _messageCommand(managed: ManagedSession, message: string): string | undefined {
+    if (managed.session.commandStyle !== 'text' || managed.config.disableSlashCommands) return undefined;
+    return leadingCommandWord(message);
   }
 
   /**
@@ -2034,7 +2195,7 @@ export class SessionManager {
     options: SendOptions,
     onDispatch?: () => void,
     replyTo?: string,
-    internal: { record?: boolean; continues?: string; handoff?: Transcript } = {},
+    internal: { record?: boolean; continues?: string; handoff?: Transcript; command?: SendCommand } = {},
   ): Promise<SendResult> {
     const managed = this._getSession(name);
     const releaseChain = await this._acquireSendChain(name, managed);
@@ -2054,10 +2215,29 @@ export class SessionManager {
       const swarm = this._swarmFor(name, managed);
       const swarmInbox = swarm?.inboxFor(name, !!message.trim());
       let sent = swarmInbox ? (message.trim() ? `${swarmInbox.text}\n\n${message}` : swarmInbox.text) : message;
-      // The messages waiting for the session go in front of every turn of it, held for this turn
-      // until it is dispatched. A turn with no message of its own was started for them.
-      const forMessages = !message.trim() && !swarmInbox;
-      msgInbox = swarm ? undefined : this._messaging.turnInbox(name);
+      // A command of the send's own runs whether or not it has a message (`/compact`).
+      const forMessages = !message.trim() && !swarmInbox && !internal.command;
+      // The command the turn runs as: this send's own, else the session's turnCommand, which a message
+      // that is itself a command (`/compact`) goes without. Read for the engine the turn goes to:
+      // neither carries to another engine a usage limit moves the session to.
+      const checkedOn = managed.session;
+      const commandOf = (): string | undefined =>
+        internal.command
+          ? managed.session === checkedOn
+            ? internal.command.command
+            : undefined
+          : message.trimStart().startsWith('/')
+            ? undefined
+            : turnCommandOf(managed.config);
+      const turnCommand = commandOf();
+      const messageCommand = turnCommand ? undefined : this._messageCommand(managed, message);
+      // The messages waiting for the session go in front of its turns, held for this turn until it is
+      // dispatched. A turn with no message of its own was started for them. A command turn with a
+      // message of its own leaves them waiting for the next turn: in front of a command the message
+      // starts with they would push it off the start, where the engine reads one, and in a command's
+      // message they would become part of its task.
+      const commandTurn = !forMessages && (!!turnCommand || !!messageCommand);
+      msgInbox = swarm || commandTurn ? undefined : this._messaging.turnInbox(name);
       if (msgInbox) sent = sent.trim() ? `${msgInbox.text}\n\n${sent}` : msgInbox.text;
       // Started for messages that were handed over meanwhile: nothing to send.
       if (forMessages && !msgInbox) return { output: '', sessionId: this._managedResumeId(managed), events: [] };
@@ -2115,9 +2295,16 @@ export class SessionManager {
       const leaving = this._rotateBeforeTurn(name, managed);
       if (leaving) await leaving;
 
+      // A command that starts long work (agy /teamwork, Cursor /best-of-n) has a default of its own. Read
+      // only for a command turn its caller gave no timeout, so any other send goes on the same tick.
+      const runsAs = turnCommand ?? messageCommand;
+      const commandTimeout =
+        !options.timeout && runsAs
+          ? await this._commandTimeout(name, managed, runsAs, internal.command?.listed)
+          : undefined;
       const sendOpts: Record<string, unknown> = {
         waitForComplete: true,
-        timeout: options.timeout || TURN_TIMEOUT_MS,
+        timeout: options.timeout || commandTimeout || TURN_TIMEOUT_MS,
       };
 
       if (options.effort) sendOpts.effort = options.effort;
@@ -2128,6 +2315,7 @@ export class SessionManager {
         managed.config.jsonSchema !== undefined &&
         !options.plan &&
         internal.record !== false &&
+        !internal.command &&
         !message.trimStart().startsWith('/')
           ? loadJsonSchema(managed.config.jsonSchema, managed.cwd)
           : undefined;
@@ -2233,12 +2421,12 @@ export class SessionManager {
           let body = planInMessage ? withPlanInstruction(sent) : sent;
           if (schema && !managed.session.nativeJsonSchema) body = withSchemaInstruction(body, schema.text);
           let outgoing = managed.pendingHandoff ? `${managed.pendingHandoff}\n\n${body}` : body;
-          // The session's turn command takes every message, except one that is itself a command.
-          const turnCommand = turnCommandOf(managed.config);
-          if (turnCommand && !message.trimStart().startsWith('/')) {
+          // The turn's command (this send's, else the session's) takes the whole message.
+          const command = commandOf();
+          if (command) {
             outgoing = managed.session.applyTurnCommand
-              ? managed.session.applyTurnCommand(turnCommand, outgoing)
-              : `/${turnCommand} ${outgoing}`;
+              ? managed.session.applyTurnCommand(command, outgoing)
+              : `/${command}${outgoing ? ` ${outgoing}` : ''}`;
           }
           return outgoing;
         };
@@ -4401,16 +4589,13 @@ export class SessionManager {
     if (!session.runCommand && session.commandStyle !== 'text') {
       throw this._unsupported(name, managed, 'running engine commands');
     }
-    const listed = session.listCommands
-      ? await session.listCommands().catch((err: Error) => {
-          this.logger.warn(`[SessionManager] ${name}: could not list the engine's commands: ${err.message}`);
-          return undefined;
-        })
-      : undefined;
+    const listed = await this._listedCommands(name, managed);
     const entry = listed?.find((c) => c.name === cmd);
     if (entry?.needsHuman) {
       throw new Error(`/${cmd} needs a person on ${this._engineOf(managed)} and cannot run headless`);
     }
+    // A command that starts long work (agy /teamwork, a Codex review) has a default of its own.
+    const timeout = opts.timeout || (await this._commandTimeout(name, managed, cmd, listed ?? [])) || TURN_TIMEOUT_MS;
     const argText = args?.trim() || undefined;
     const runCommand = session.runCommand?.bind(session);
     if (!runCommand) {
@@ -4423,7 +4608,7 @@ export class SessionManager {
         );
       }
       const result = await this._sendTurn(name, `/${cmd}${argText ? ` ${argText}` : ''}`, {
-        timeout: opts.timeout,
+        timeout,
         parentRunId: opts.parentRunId,
       });
       return {
@@ -4455,9 +4640,7 @@ export class SessionManager {
       if (held) managed.ledgerMark = before;
       const startedAt = Date.now();
       const outcome = await runInLineage(this._lineage(name), () =>
-        runWithSessionEnv(managed.memberEnv, () =>
-          runCommand(cmd, argText, { timeout: opts.timeout || TURN_TIMEOUT_MS }),
-        ),
+        runWithSessionEnv(managed.memberEnv, () => runCommand(cmd, argText, { timeout })),
       );
       if (outcome.startedTurn) {
         this._recordRunTurn(

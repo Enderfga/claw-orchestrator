@@ -289,9 +289,15 @@ describe('runCommand and listCommands', () => {
         skills: [
           { name: 'echo-word', description: 'Echo', path: '/ws/.agents/skills/echo-word/SKILL.md', builtin: false },
           {
-            name: 'swarm',
-            description: 'Swarm',
-            path: '/x/antigravity-cli/builtin/plugins/swarm/skills/swarm/SKILL.md',
+            name: 'deploy',
+            description: 'Deploy',
+            path: '/x/.gemini/config/plugins/ops/skills/deploy/SKILL.md',
+            builtin: false,
+          },
+          {
+            name: 'run-workflow',
+            description: 'Run a workflow',
+            path: '/x/antigravity-cli/builtin/skills/run-workflow/SKILL.md',
             builtin: true,
           },
           { name: 'goal', description: 'shadowed by the system command' },
@@ -310,7 +316,13 @@ describe('runCommand and listCommands', () => {
     expect(byName.get('goal')).toMatchObject({ startsTurn: true, source: 'builtin' });
     expect(byName.get('grill-me')).toMatchObject({ needsHuman: true });
     expect(byName.get('echo-word')).toMatchObject({ source: 'skill', startsTurn: true });
-    expect(byName.get('swarm')).toMatchObject({ source: 'plugin' });
+    expect(byName.get('deploy')).toMatchObject({ source: 'plugin' });
+    // A skill that starts agents of its own carries its default send timeout.
+    expect(byName.get('run-workflow')).toMatchObject({ source: 'skill', defaultTimeoutMs: 60 * 60_000 });
+    // /skills leaves /swarm out (its skill is not model-invocable): it is listed with the system commands.
+    expect(byName.get('swarm')).toMatchObject({ source: 'builtin', startsTurn: true, defaultTimeoutMs: 120 * 60_000 });
+    expect(byName.get('teamwork')).toMatchObject({ defaultTimeoutMs: 240 * 60_000 });
+    expect(byName.get('echo-word')?.defaultTimeoutMs).toBeUndefined();
     expect(list.filter((c) => c.name === 'goal')).toHaveLength(1);
     await s.listCommands();
     expect(mockSpawn).toHaveBeenCalledTimes(2);
@@ -339,6 +351,45 @@ describe('runCommand and listCommands', () => {
     expect(s.applyTurnCommand('teamwork', 'do it')).toBe('/teamwork [skip-interview] do it');
     expect(s.applyTurnCommand('teamwork [skip-interview]', 'do it')).toBe('/teamwork [skip-interview] do it');
     expect(s.applyTurnCommand('teamwork', '[skip-interview] do it')).toBe('/teamwork [skip-interview] do it');
+  });
+
+  it('runs /swarm as a command whatever /skills lists, with agy deadline set from the timeout given', async () => {
+    const s = await started();
+    script(turn('swarm done'));
+    const out = await s.runCommand('swarm', 'Split the refactor', { timeout: 2 * 60 * 60_000 });
+    expect(out).toMatchObject({ name: 'swarm', ok: true, text: 'swarm done', startedTurn: true });
+    // A system command: no listing is read first, and the one process is the turn.
+    expect(mockSpawn).toHaveBeenCalledTimes(1);
+    const args = argsOf(0);
+    expect(args[1]).toBe('/swarm Split the refactor');
+    // agy's own deadline ends ahead of the wrapper's (10 s margin).
+    expect(args[args.indexOf('--print-timeout') + 1]).toBe('7190s');
+  });
+
+  it('gives a message written as /teamwork [skip-interview], as session_command does', async () => {
+    const s = await started();
+    script(turn('a'), turn('b'), turn('c'));
+    await s.send('/teamwork Build the site', { waitForComplete: true });
+    await s.send('/teamwork [interview] Build the site', { waitForComplete: true });
+    await s.send('/boost Build the site', { waitForComplete: true });
+    expect(argsOf(0)[1]).toBe('/teamwork [skip-interview] Build the site');
+    // A directive of the caller's own is left as written, and so is any other command.
+    expect(argsOf(1)[1]).toBe('/teamwork [interview] Build the site');
+    expect(argsOf(2)[1]).toBe('/boost Build the site');
+  });
+
+  it('keeps [skip-interview] right after /teamwork when appendSystemPrompt goes first', async () => {
+    const s = await started({ appendSystemPrompt: 'Be brief.' });
+    script(turn('a'));
+    await s.send('/teamwork Build the site', { waitForComplete: true });
+    expect(argsOf(0)[1]).toBe('/teamwork [skip-interview] Be brief.\n\n---\n\nBuild the site');
+  });
+
+  it('leaves /teamwork as text in a session that reads no slash commands', async () => {
+    const s = await started({ disableSlashCommands: true });
+    script(turn('a'));
+    await s.send('/teamwork Build the site', { waitForComplete: true });
+    expect(argsOf(0)[1]).toBe('/teamwork Build the site');
   });
 
   it('refuses turnCommand with disableSlashCommands', () => {

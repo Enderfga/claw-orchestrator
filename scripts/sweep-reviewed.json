@@ -415,7 +415,7 @@
       "thinking": "skip: TUI display toggle",
       "title": "skip: TUI-only",
       "voice": "skip: TUI-only (microphone)",
-      "swarm": "support: plugin skill via turnCommand/session_command; worker spend counted; agy 1.5.24 no longer lists it in -p /help but still has it (its changelog fixes /swarm board)"
+      "swarm": "support: a builtin skill (builtin/skills/native_swarm) that -p /skills leaves out, being disable-model-invocation; clawo lists it with the system commands (AGY_SYSTEM_COMMANDS), so session_command run swarm and turnCommand both take it; 120 min default send timeout; worker spend counted"
     }
   },
   "grok": {

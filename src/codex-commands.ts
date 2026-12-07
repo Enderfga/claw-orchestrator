@@ -258,6 +258,8 @@ const BUILTINS: BuiltinSpec[] = [
     thread: true,
     args: '[uncommitted | base <branch> | commit <sha> | <instructions>]',
     description: 'Review code on the thread (review/start): uncommitted changes by default',
+    // The review runs a reviewer agent of its own over the change, past the send default.
+    defaultTimeoutMs: 30 * 60_000,
   },
   {
     name: 'init',
@@ -319,12 +321,14 @@ export interface CodexCommandContext {
 export function codexBuiltinCommands(ctx: CodexCommandContext): EngineCommand[] {
   return BUILTINS.filter(
     (c) => (!c.only || c.only === ctx.engine) && (!c.unsandboxed || ctx.sandboxMode === 'danger-full-access'),
-  ).map(({ name, description, source, args, startsTurn }) => ({
+  ).map(({ name, description, source, args, startsTurn, defaultTimeoutMs, completes }) => ({
     name,
     source,
     startsTurn,
     ...(description ? { description } : {}),
     ...(args ? { args } : {}),
+    ...(defaultTimeoutMs ? { defaultTimeoutMs } : {}),
+    ...(completes ? { completes } : {}),
   }));
 }
 
