@@ -15,7 +15,9 @@ import type { ModeTemplateInput } from '../kernel/templates/modes.js';
 import type { RunRecord, WorkflowSpec } from '../kernel/types.js';
 
 // clawo's templates are another unit's: two stand-ins, each a single agent node whose output is the answer.
-vi.mock('../kernel/templates/modes.js', () => {
+vi.mock('../kernel/templates/modes.js', async (importOriginal) => {
+  // The real module's other exports (its template names, its defaults) stay; only the builders are stubs.
+  const actual = await importOriginal<typeof import('../kernel/templates/modes.js')>();
   const template =
     (verb: string) =>
     (input: ModeTemplateInput): WorkflowSpec => ({
@@ -27,7 +29,10 @@ vi.mock('../kernel/templates/modes.js', () => {
         { id: 'gate', kind: 'router', routes: [] },
       ],
     });
-  return { MODE_TEMPLATES: { boost: template('boost'), review: template('review'), 'best-of-n': template('bon') } };
+  return {
+    ...actual,
+    MODE_TEMPLATES: { boost: template('boost'), review: template('review'), 'best-of-n': template('bon') },
+  };
 });
 
 const { runMode, MODE_TEXT_CHARS } = await import('../mode-runner.js');

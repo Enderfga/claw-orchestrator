@@ -400,8 +400,8 @@ async function runGoalAgent(
         // A writing goal waits for the agents ahead of it in its workspace for as long as the fan-out may run.
         ...(ctx.timeoutMs ? { workspaceLockTimeoutMs: ctx.timeoutMs } : {}),
       };
-      // The goal's run gets what a turn agent's session gets: the node's per-agent cap, held to what is left of the run's.
-      const maxBudgetUsd = minDefined(spec.maxBudgetUsd, ctx.budgetUsd);
+      // The goal's run gets what a turn agent's session gets: the node's per-agent cap, held to its share of what is left of the run's.
+      const maxBudgetUsd = minDefined(spec.maxBudgetUsd, agentShareUsd(spec, ctx));
       record = await kernel.start(
         {
           name: `${ctx.record.spec.name}/${spec.id}/${a.name}`,
@@ -523,8 +523,8 @@ async function runTurnAgents(
       ...(spec.workspaceLock ? { workspaceLock: spec.workspaceLock } : {}),
       // A writing agent waits for the agents ahead of it, goals included, for as long as the node may run.
       ...(ctx.timeoutMs ? { workspaceLockTimeoutMs: ctx.timeoutMs } : {}),
-      // The node's per-agent cap, held to what is left of the run's.
-      maxBudgetUsd: minDefined(spec.maxBudgetUsd, ctx.budgetUsd),
+      // The node's per-agent cap, held to each agent's share of what is left of the run's.
+      maxBudgetUsd: minDefined(spec.maxBudgetUsd, agentShareUsd(spec, ctx)),
       agentTimeoutMs: spec.agentTimeoutMs ?? spec.timeoutMs,
       // A cancelled run, or an attempt the kernel timed out, must stop taking
       // queued agents off the queue rather than keep starting paid turns.
@@ -571,6 +571,19 @@ async function runTurnAgents(
   if (ctx.signal.aborted) return undefined;
   setHandle(fanout);
   return fanout.run();
+}
+
+/**
+ * What one agent of the node may spend of what is left of the run's budget. The
+ * agents run at once, each under its own cap, so each cap is an even share — the
+ * synthesis pass, which runs after them, counted as one more — or the node could
+ * spend the remaining budget once per agent before the kernel's check between
+ * nodes refuses the next one.
+ */
+function agentShareUsd(spec: FanoutNode, ctx: NodeContext): number | undefined {
+  if (ctx.budgetUsd === undefined) return undefined;
+  const parties = spec.agents.length + (spec.synthesize ? 1 : 0);
+  return ctx.budgetUsd / Math.max(1, parties);
 }
 
 function minDefined(a: number | undefined, b: number | undefined): number | undefined {

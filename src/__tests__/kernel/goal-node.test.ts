@@ -1354,6 +1354,36 @@ describe("a goal under the run's spend cap", () => {
   });
 });
 
+describe('goals of one fan-out, run at once', () => {
+  it('each get an even share of what is left of the run, not the whole of it', async () => {
+    const m = fakeManager(() => {
+      const s = new FakeGoalSession('thread-share');
+      s.onSet = (_p, self) => self.move('complete', { tokensUsed: 1, timeUsedSeconds: 1 });
+      return s;
+    });
+    const kernel = kernelWith(m);
+    const run = await kernel.start({
+      name: 'fan-shared',
+      cwd: tmp,
+      maxBudgetUsd: 2,
+      nodes: [
+        {
+          id: 'fan',
+          kind: 'fanout',
+          prompt: 'p',
+          agents: [
+            { name: 'a', engine: 'codex', objective: 'make it faster' },
+            { name: 'b', engine: 'codex', objective: 'make it smaller' },
+          ],
+        } as never,
+      ],
+    });
+    const done = await kernel.wait(run.runId);
+    const goalRuns = (done!.nodes.fan.data as { goalRuns: Record<string, string> }).goalRuns;
+    for (const name of ['a', 'b']) expect(loadRun(goalRuns[name])!.spec.maxBudgetUsd).toBe(1);
+  });
+});
+
 describe("a goal's spend in the run's ledger row", () => {
   it('is counted under the engine and model the goal ran on', async () => {
     const m = fakeManager(() => {
