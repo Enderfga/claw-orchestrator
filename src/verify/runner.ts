@@ -412,7 +412,14 @@ export async function runChecks(
   // command may have rewritten. Only a command check runs the repository's tests,
   // so only then can editing them change the verdict.
   if (ctx.baseTests !== undefined && protectsFiles(contract)) {
-    results.push(await checkProtectedTests(ctx.cwd, ctx.baseTests, contractScripts(contract)));
+    results.push(
+      await checkProtectedTests(
+        ctx.cwd,
+        ctx.baseTests,
+        contractScripts(contract),
+        contract.protectTests === false ? (contract.protectPaths ?? []) : undefined,
+      ),
+    );
   }
   for (let i = 0; i < contract.checks.length; i++) {
     const check = contract.checks[i];

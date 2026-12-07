@@ -1053,6 +1053,22 @@ describe('modes held to the session that asks for them', () => {
     expect(internals().kernel.liveRecords().length).toBe(runs);
   });
 
+  it('lists where each mode runs as a send would take it, a spend cap included', async () => {
+    await mgr.startSession({ name: 'free', cwd: tmpDir, engine: 'claude', noSessionPersistence: true });
+    await mgr.startSession({
+      name: 'capped',
+      cwd: tmpDir,
+      engine: 'claude',
+      maxBudgetUsd: 3,
+      noSessionPersistence: true,
+    });
+    const [free] = await mgr.engineCapabilities({ name: 'free' });
+    const [capped] = await mgr.engineCapabilities({ name: 'capped' });
+    expect(free.modes['deep-research']).toMatchObject({ route: 'source', engine: 'acp:grok' });
+    // grok's research run is seen only at its end, so a capped session runs clawo's.
+    expect(capped.modes['deep-research']).toMatchObject({ route: 'clawo' });
+  });
+
   it("starts a mode's child and a delegate with what is left of the caps as their own", async () => {
     await mgr.startSession({
       name: 'k',

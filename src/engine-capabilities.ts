@@ -145,7 +145,7 @@ export interface ModeCapability {
  * the resolver's decision without a quota reading, as a send takes it. A verb
  * the resolver refuses (a route in the defaults file that cannot be taken, or no
  * route at all: a workflow with no engine to run it by name, a swarm in a
- * session that only reads) is left out. For a live session, `deniesTools` and
+ * session that only reads) is left out. For a live session, `deniesTools`, `capped` and
  * `ultracode` are its own: a session that denies tools calls no engine that
  * cannot hold it to that, and Claude Code's workflows run in a child with
  * `ultracode` when the session runs without it.
@@ -153,7 +153,13 @@ export interface ModeCapability {
 export function autoModeRoutes(
   target: string,
   nativeModes: NativeModes | undefined,
-  opts: { readOnly?: boolean; allowedEngines?: string[]; deniesTools?: boolean; ultracode?: boolean } = {},
+  opts: {
+    readOnly?: boolean;
+    allowedEngines?: string[];
+    deniesTools?: boolean;
+    capped?: boolean;
+    ultracode?: boolean;
+  } = {},
 ): Partial<Record<ModeVerb, ModeCapability>> {
   const out: Partial<Record<ModeVerb, ModeCapability>> = {};
   const ctx = modeRouteContext(
@@ -163,6 +169,7 @@ export function autoModeRoutes(
       readOnly: opts.readOnly === true,
       ...(opts.allowedEngines ? { allowedEngines: opts.allowedEngines } : {}),
       ...(opts.deniesTools ? { deniesTools: true } : {}),
+      ...(opts.capped ? { capped: true } : {}),
     },
     modeDefaults(),
   );
@@ -200,7 +207,14 @@ export interface DescribeContext {
    * (`acp:<preset>`), whether it only reads, the engines it may hand work to,
    * whether it denies tools, and whether it runs Claude Code's workflows (`ultracode`).
    */
-  modes?: { target: string; readOnly?: boolean; allowedEngines?: string[]; deniesTools?: boolean; ultracode?: boolean };
+  modes?: {
+    target: string;
+    readOnly?: boolean;
+    allowedEngines?: string[];
+    deniesTools?: boolean;
+    capped?: boolean;
+    ultracode?: boolean;
+  };
   /** A live session's delegation channels, as the session manager reads them from its config. */
   delegationChannels?: DelegationChannel[];
 }
@@ -259,6 +273,7 @@ export function describeCapabilities(session: ISession, ctx: DescribeContext): E
       readOnly: ctx.modes?.readOnly,
       ...(ctx.modes?.allowedEngines ? { allowedEngines: ctx.modes.allowedEngines } : {}),
       ...(ctx.modes?.deniesTools ? { deniesTools: true } : {}),
+      ...(ctx.modes?.capped ? { capped: true } : {}),
       ...(ctx.modes?.ultracode !== undefined ? { ultracode: ctx.modes.ultracode } : {}),
     }),
     delegationChannels: ctx.delegationChannels ?? delegationChannels(engine, { engine }, false),

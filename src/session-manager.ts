@@ -7074,12 +7074,13 @@ export class SessionManager {
           source: 'session',
           session: opts.name,
           version: knownEngineVersion(managed.versionCommand) ?? (await noteEngineVersion(managed.versionCommand)),
-          // As a send routes them: the session's denied tools and its ultracode setting count.
+          // As a send routes them: the session's denied tools, its spend cap and its ultracode setting count.
           modes: {
             target: view.target,
             readOnly: view.readOnly,
             ...(view.allowedEngines ? { allowedEngines: view.allowedEngines } : {}),
             ...(modeSessionFacts(view).deniesTools ? { deniesTools: true } : {}),
+            ...(modeSessionFacts(view).capped ? { capped: true } : {}),
             ultracode: view.config.ultracode === true,
           },
           delegationChannels: channelsOf(engine, managed.config),

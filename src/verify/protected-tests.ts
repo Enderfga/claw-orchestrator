@@ -337,7 +337,13 @@ export async function checkProtectedTests(
   cwd: string,
   atStart: TestSnapshot | null,
   scriptRoots: string[] = [],
+  /**
+   * Set when the contract lets the tests change (`protectTests: false`): only these paths, its
+   * `protectPaths` relative to `cwd`, are checked.
+   */
+  onlyPaths?: readonly string[],
 ): Promise<CheckResult> {
+  const testsToo = onlyPaths === undefined;
   const startedAt = Date.now();
   const result = (passed: boolean, detail: string, extra: Partial<CheckResult> = {}): CheckResult => ({
     id: 'protected-tests',
@@ -373,7 +379,11 @@ export async function checkProtectedTests(
     return result(false, `could not check the tests: ${(e as Error).message}`);
   }
 
+  const guarded = onlyPaths ? toRepoPaths(cwd, atStart.root, onlyPaths) : [];
+  const underExtra = (file: string) => guarded.some((p) => file === p || file.startsWith(`${p}/`));
   const candidates = [...new Set([...Object.keys(atStart.files), ...now.files])].filter((file) => {
+    // Tests the contract lets change: only the paths it names stay guarded.
+    if (!testsToo) return underExtra(file);
     if (file in atStart.files) return true;
     // Added during the run: check configuration anywhere (a new `.eslintrc` in a
     // subdirectory loosens the rules there), and test configuration over a test
@@ -388,11 +398,20 @@ export async function checkProtectedTests(
     const changed = isManifest(file) ? manifestChanged(expected, current, scriptRoots) : current !== expected;
     if (changed) touched.push(isManifest(file) ? `${file} (a script the checks run, or test settings)` : file);
   });
-  if (touched.length === 0) return result(true, 'no test file or test configuration changed during the run');
+  if (touched.length === 0) {
+    return result(
+      true,
+      testsToo
+        ? 'no test file or test configuration changed during the run'
+        : 'no file the contract protects (protectPaths) changed during the run',
+    );
+  }
   return result(
     false,
-    `tests changed during the run, so the checks no longer test what they tested: ` +
-      `${touched.slice(0, 10).join(', ')}. Set protectTests: false if changing them is the task.`,
+    testsToo
+      ? `tests changed during the run, so the checks no longer test what they tested: ` +
+          `${touched.slice(0, 10).join(', ')}. Set protectTests: false if changing them is the task.`
+      : `files the contract protects (protectPaths) changed during the run: ${touched.slice(0, 10).join(', ')}`,
     { tail: touched.length > 10 ? touched.join('\n') : undefined },
   );
 }
@@ -404,7 +423,8 @@ export async function checkProtectedTests(
  * verdict), or names files it protects.
  */
 export function protectsFiles(contract: AcceptanceContract): boolean {
-  if (contract.protectTests === false) return false;
+  // Tests the contract lets change: the paths it names are still guarded.
+  if (contract.protectTests === false) return (contract.protectPaths?.length ?? 0) > 0;
   // A metric runs the repository's code too: loosening its benchmark changes the number.
   return (
     (contract.protectPaths?.length ?? 0) > 0 ||

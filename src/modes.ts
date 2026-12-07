@@ -108,7 +108,7 @@ export interface NativeModeEntry {
    * spend cap, which could not stop it mid-way.
    */
   spendAtEnd?: boolean;
-  /** Why an entry is as it is, shown in `engine_capabilities`. */
+  /** Why an entry is as it is: what was measured, on which version. */
   note?: string;
 }
 

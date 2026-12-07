@@ -16,6 +16,10 @@
  *     entry runs read-only, since the child is held to reading as it is.
  *  5. Otherwise clawo's route, where clawo has a version of the mode.
  *
+ * For a session with a spend cap over it, steps 2 and 4 pass over an entry whose
+ * agents' spend is seen only when it reports back (`spendAtEnd`, grok's ACP
+ * runs): a cap could not stop it mid-way, and clawo's route is held live.
+ *
  * `goal` keeps its own meaning: clawo's goal loop unless `route: 'native'`,
  * which is the engine's own loop (`nativeGoal`). A writing mode asked to land on
  * a branch of its own (`worktree`) takes clawo's route, the one that can; a mode

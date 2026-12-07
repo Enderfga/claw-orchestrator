@@ -434,6 +434,28 @@ describe('protected files beyond the tests', () => {
     expect((await guard(snap, c))?.passed).toBe(true);
   });
 
+  it('still protects the paths a contract names when it lets the tests change, and those only', async () => {
+    write('eval/fixtures/case1.json', '{"expect":3}\n');
+    git('add -A');
+    git('commit -m fixtures');
+    const c = contract({ protectTests: false, protectPaths: ['eval/fixtures'] });
+    const { protectedPathsFor } = await import('../../verify/protected-tests.js');
+    const snap = await snapshotTests(repo, protectedPathsFor([c], repo));
+    // Changing the tests is the task: allowed.
+    write('test/sum.test.js', 'expect(sum).toBe(-1)\n');
+    const tests = await guard(snap, c);
+    expect(tests?.passed).toBe(true);
+    expect(tests?.detail).toBe('no file the contract protects (protectPaths) changed during the run');
+    // The fixtures it names are not.
+    write('eval/fixtures/case1.json', '{"expect":4}\n');
+    const fixture = await guard(snap, c);
+    expect(fixture?.passed).toBe(false);
+    expect(fixture?.detail).toContain('protectPaths');
+    expect(fixture?.detail).toContain('eval/fixtures/case1.json');
+    // With nothing named, nothing is guarded.
+    expect(await guard(snap, contract({ protectTests: false }))).toBeUndefined();
+  });
+
   it('fails, rather than passing unchecked, when the tests could not be recorded in a repository', async () => {
     const r = await guard({ root: repo, files: {}, error: 'git could not list the files in the repository' });
     expect(r).toMatchObject({ passed: false, required: true });
