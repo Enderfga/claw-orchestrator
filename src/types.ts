@@ -1406,6 +1406,16 @@ export interface ISession {
    * runaway turn. Undefined: not readable now.
    */
   liveSpend?(): number | undefined;
+  /**
+   * Background work the session's turns launched and that has not reported back
+   * yet: a Claude workflow or background sub-agent whose call answered
+   * `async_launched`, a grok `/deep-research` or `/workflow` run on the ACP route.
+   * A piece of work counts until the turn the engine starts to report it has
+   * ended. The session emits `SESSION_EVENT.BACKGROUND_DONE` when this falls to 0,
+   * and when the engine process ends with work still counted (the work ends with
+   * it). Absent: the engine reports no such work.
+   */
+  pendingBackground?(): number;
   /** The MCP server transports this live session's engine takes, where they are its own (an ACP agent's). */
   readonly mcpTransports?: ReadonlyArray<McpTransport>;
   /** The executable the session runs, as the wrapper resolved it (its `--version` is the ledger's `engineVersion`). */

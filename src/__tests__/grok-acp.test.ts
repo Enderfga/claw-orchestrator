@@ -12,7 +12,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { PersistentAcpSession } from '../persistent-acp-session.js';
-import { grokTurnEnd } from '../grok-acp-extension.js';
+import { grokReportedRun, grokTurnEnd } from '../grok-acp-extension.js';
+import { grokLaunchesWorkflow } from '../grok-commands.js';
 import { cursorAcpExtension } from '../cursor-acp-extension.js';
 import { getModelPricing } from '../models.js';
 import { resolveAcpAgent, _resetEnginePresetCache } from '../engine-presets.js';
@@ -87,6 +88,63 @@ describe('grok ACP route', () => {
     expect((await turn(s, 'again')).text).toBe('echo:again');
   });
 
+  it('counts a deep-research run from its launch until the turn that reports it is out', async () => {
+    const s = await open();
+    const seen: string[] = [];
+    s.on(SESSION_EVENT.UNSOLICITED_RESULT, (r: unknown) => seen.push(`turn:${(r as { text: string }).text}`));
+    s.on(SESSION_EVENT.BACKGROUND_DONE, () => seen.push('done'));
+    const engine = nextEngineTurn(s);
+    expect(s.pendingBackground()).toBe(0);
+    await turn(s, '/deep-research BACKGROUND');
+    expect(s.pendingBackground()).toBe(1);
+    await engine;
+    expect(s.pendingBackground()).toBe(0);
+    expect(seen).toEqual(['turn:workflow report', 'done']);
+  });
+
+  it('counts no run for a prompt that launches none, and a report it did not see launch changes nothing', async () => {
+    const s = await open();
+    const done: unknown[] = [];
+    s.on(SESSION_EVENT.BACKGROUND_DONE, () => done.push(1));
+    const engine = nextEngineTurn(s);
+    await turn(s, 'BACKGROUND, but no command');
+    expect(s.pendingBackground()).toBe(0);
+    await engine;
+    expect(s.pendingBackground()).toBe(0);
+    expect(done).toEqual([]);
+  });
+
+  it('counts no run without the extension, which cannot tell a report from any turn', async () => {
+    const s = await open(null);
+    await turn(s, '/deep-research BACKGROUND');
+    expect(s.pendingBackground()).toBe(0);
+  });
+
+  it('ends the count when the agent stops', async () => {
+    const s = await open();
+    const done: unknown[] = [];
+    s.on(SESSION_EVENT.BACKGROUND_DONE, () => done.push(1));
+    // The report comes 50 ms after the launch reply; the stop comes first.
+    await turn(s, '/deep-research BACKGROUND');
+    s.stop();
+    expect(s.pendingBackground()).toBe(0);
+    expect(done).toHaveLength(1);
+  });
+
+  it("names the run a turn reports from grok's prompt id, and tells a launch from a command that answers at once", () => {
+    expect(grokReportedRun({ sessionId: 's', promptId: 'workflow-completed-wf_1-11' })).toBe('wf_1');
+    expect(grokReportedRun({ sessionId: 's', promptId: 'workflow-completed-wf-a-b' })).toBe('wf-a-b');
+    expect(grokReportedRun({ sessionId: 's', promptId: 'p1' })).toBeUndefined();
+    expect(grokReportedRun({ sessionId: 's' })).toBeUndefined();
+    expect(grokLaunchesWorkflow('/deep-research why is the sky blue')).toBe(true);
+    expect(grokLaunchesWorkflow('/deep-research')).toBe(false);
+    expect(grokLaunchesWorkflow('/workflow nightly-audit --fast')).toBe(true);
+    expect(grokLaunchesWorkflow('/workflow runs')).toBe(false);
+    expect(grokLaunchesWorkflow('/workflow resume wf_1')).toBe(false);
+    expect(grokLaunchesWorkflow('please /deep-research this')).toBe(false);
+    expect(grokLaunchesWorkflow('/learn-traces', new Set(['learn-traces']))).toBe(true);
+  });
+
   it('reports a refused engine turn as failed, with grok’s reason', async () => {
     const s = await open();
     const engine = nextEngineTurn(s);
@@ -120,6 +178,7 @@ describe('grok ACP route', () => {
       }),
     ).toEqual({
       sessionId: 's',
+      promptId: 'p',
       stopReason: 'end_turn',
       usage: { inputTokens: 35891, outputTokens: 302, cachedReadTokens: 2176, costUsd: 0.07033 },
     });

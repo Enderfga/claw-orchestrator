@@ -214,6 +214,7 @@ import {
   annotateVerdicts,
   appendRunRow,
   readRunLedger,
+  runsDir,
   summarizeRuns,
   type RunLedgerQuery,
   type RunLedgerRow,
@@ -604,7 +605,9 @@ interface ManagedSession {
    */
   ledgerMark?: LedgerSnapshot;
   /** The last turns the engine started itself, oldest first (`coding_session_status.engineTurns`). */
-  engineTurns?: EngineTurn[];
+  engineTurns?: KeptEngineTurn[];
+  /** A send waiting for the background work its turn left running (`awaitBackground`). */
+  background?: BackgroundWaiter;
   /** Set once the engine said it cannot compact: `autoCompactPercent` stops trying. */
   cannotCompact?: boolean;
   /** An orchestrated send in progress: which side runs now, and whether it was interrupted. */
@@ -670,6 +673,45 @@ type LedgerSnapshot = {
 const ENGINE_TURNS_KEPT = 5;
 /** Characters of an engine turn's reply kept on the session. */
 const ENGINE_TURN_TEXT_CHARS = 2_000;
+/** How often a wait on background work looks again at what an event does not announce (an interrupt, a stop). */
+const BACKGROUND_POLL_MS = 1_000;
+
+/** An engine turn as the session keeps it, with where its full text was written when it was. */
+type KeptEngineTurn = EngineTurn & { textPath?: string };
+
+/** A send waiting for the background work its turn left running (`awaitBackground`). */
+interface BackgroundWaiter {
+  /** The engine turns that ended since the send was dispatched, oldest first, with their full text. */
+  turns: Array<Omit<KeptEngineTurn, 'at'>>;
+  /** Called when one more has ended. */
+  wake?: () => void;
+}
+
+/** Where the full text of a session's engine turns is written. */
+function engineTurnsDir(name: string): string {
+  return path.join(runsDir(), 'engine-turns', name.replace(/[^A-Za-z0-9_-]/g, '_'));
+}
+
+/** Write an engine turn's full text under `engineTurnsDir`; its path, or undefined when it could not be written. */
+function writeEngineTurnText(name: string, text: string, at: string): string | undefined {
+  try {
+    const dir = engineTurnsDir(name);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const stem = path.join(dir, at.replace(/[:.]/g, '-'));
+    for (let n = 1; ; n++) {
+      const file = n === 1 ? `${stem}.md` : `${stem}-${n}.md`;
+      try {
+        // A reply may quote what the engine read: readable by its owner only.
+        fs.writeFileSync(file, text, { mode: 0o600, flag: 'wx' });
+        return file;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
+    }
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * An engine-initiated result as a `TurnResult`: wrappers emit one, and Claude's
@@ -2041,6 +2083,7 @@ export class SessionManager {
     let workspaceHold: WorkspaceHold | undefined;
     let msgInbox: TurnInbox | undefined;
     let msgDispatched = false;
+    let background: BackgroundWaiter | undefined;
 
     try {
       managed.lastActivity = Date.now();
@@ -2220,6 +2263,13 @@ export class SessionManager {
         tokensOut: 0,
         costUsd: 0,
       };
+      // With `awaitBackground` the send returns once the background work its turn leaves running has
+      // reported back, within its timeout: the engine turns that end from the dispatch on are collected.
+      if ((options.awaitBackground ?? managed.config.awaitBackground) === true && managed.session.pendingBackground) {
+        background = managed.background = { turns: [] };
+      }
+      const backgroundDeadline = Date.now() + (options.timeout || TURN_TIMEOUT_MS);
+      let launched: SendResult;
 
       try {
         // A session handed off from another engine carries that conversation in
@@ -2395,7 +2445,7 @@ export class SessionManager {
           );
           // A swarm member's posts go on the board and its actions run; the caller sees the rest.
           const said = swarm ? swarm.turnEnded(name, { text: result.text, error: turnError }) : result.text;
-          return {
+          launched = {
             // A value the engine reported beside an empty reply (`structured_output`) is the answer.
             output: said || (value !== undefined ? JSON.stringify(value) : ''),
             sessionId: this._managedResumeId(managed),
@@ -2411,18 +2461,18 @@ export class SessionManager {
             ...(moves.records.length ? { failovers: moves.records } : {}),
             ...waited,
           };
+        } else {
+          this._messaging.turnEnded(name, { turn: turnId, text: '', forMessages, inbox: msgInbox }, relay);
+          swarm?.turnEnded(name, { text: '' });
+          launched = {
+            output: '',
+            sessionId: this._managedResumeId(managed),
+            events: [],
+            usage,
+            ...(moves.records.length ? { failovers: moves.records } : {}),
+            ...waited,
+          };
         }
-
-        this._messaging.turnEnded(name, { turn: turnId, text: '', forMessages, inbox: msgInbox }, relay);
-        swarm?.turnEnded(name, { text: '' });
-        return {
-          output: '',
-          sessionId: this._managedResumeId(managed),
-          events: [],
-          usage,
-          ...(moves.records.length ? { failovers: moves.records } : {}),
-          ...waited,
-        };
       } catch (err) {
         turnError = (err as Error).message;
         if (msgDispatched) this._messaging.turnEnded(name, { turn: turnId, error: turnError, inbox: msgInbox });
@@ -2445,7 +2495,12 @@ export class SessionManager {
           );
         }
       }
+      // The launch turn has its ledger row; the engine turns that report its work have theirs.
+      return background
+        ? await this._awaitBackground(name, managed, background, launched, backgroundDeadline)
+        : launched;
     } finally {
+      if (background && managed.background === background) managed.background = undefined;
       if (workspaceHold) this._releaseWhenIdle(managed, workspaceHold);
       // Messages held for a turn that was never sent wait again.
       if (msgInbox && !msgDispatched) this._messaging.released(name, msgInbox.ids);
@@ -2453,6 +2508,83 @@ export class SessionManager {
       // Free now: what waits for the session is handed over (a turn of its own where the wake rules allow).
       this._messaging.idle(name);
     }
+  }
+
+  /**
+   * Wait for the background work a send's turn left running (a Claude workflow or background
+   * sub-agent, a grok run) to report back, and return the launch reply followed by the full text of
+   * the engine turns that reported it, their spend added to the send's. The caller holds the send
+   * chain and the workspace meanwhile. The wait ends at the send's deadline, at an interrupt, or when
+   * the session stops or its engine process ends; the result then says so, and where the text of
+   * the turns that report the rest is written.
+   */
+  private async _awaitBackground(
+    name: string,
+    managed: ManagedSession,
+    waiter: BackgroundWaiter,
+    launched: SendResult,
+    deadline: number,
+  ): Promise<SendResult> {
+    const session = managed.session;
+    const pending = (): number => session.pendingBackground?.() ?? 0;
+    if (pending() === 0) return launched;
+    const interrupts = managed.interrupts ?? 0;
+    const startedAt = Date.now();
+    const outcome = await new Promise<'done' | 'timeout' | 'interrupted' | 'stopped'>((resolve) => {
+      const check = (): void => {
+        const ended =
+          this.sessions.get(name) !== managed || managed.session !== session || !session.isReady
+            ? 'stopped'
+            : pending() === 0
+              ? 'done'
+              : (managed.interrupts ?? 0) !== interrupts
+                ? 'interrupted'
+                : Date.now() >= deadline
+                  ? 'timeout'
+                  : undefined;
+        if (!ended) return;
+        clearInterval(poll);
+        clearTimeout(timer);
+        session.removeListener(SESSION_EVENT.BACKGROUND_DONE, check);
+        session.removeListener(SESSION_EVENT.CLOSE, check);
+        waiter.wake = undefined;
+        resolve(ended);
+      };
+      const poll = setInterval(check, BACKGROUND_POLL_MS);
+      const timer = setTimeout(check, Math.max(0, deadline - Date.now()));
+      session.on(SESSION_EVENT.BACKGROUND_DONE, check);
+      session.on(SESSION_EVENT.CLOSE, check);
+      waiter.wake = check;
+    });
+    const turns = waiter.turns;
+    const sum = (key: 'tokensIn' | 'tokensOut' | 'costUsd'): number =>
+      (launched.usage?.[key] ?? 0) + turns.reduce((n, t) => n + t[key], 0);
+    const notes: string[] = [];
+    const failed = turns.filter((t) => !t.ok).length;
+    if (failed) notes.push(`${failed} of the engine turns that reported background work failed`);
+    if (outcome !== 'done') {
+      const left = pending();
+      const why =
+        outcome === 'timeout'
+          ? `after ${Math.round((Date.now() - startedAt) / 1000)}s of waiting, at the send's timeout`
+          : outcome === 'interrupted'
+            ? 'when the session was interrupted'
+            : 'when the session stopped or its engine process ended, which ends it';
+      notes.push(
+        `background work was still running ${why}` +
+          (left ? ` (${left} not reported back)` : '') +
+          (outcome === 'timeout' || outcome === 'interrupted'
+            ? `; the full text of the turns that report it is written to ${engineTurnsDir(name)}`
+            : ''),
+      );
+      this.logger.warn(`[SessionManager] ${name}: ${notes[notes.length - 1]}`);
+    }
+    return {
+      ...launched,
+      output: [launched.output, ...turns.map((t) => t.text)].filter((t) => t.trim()).join('\n\n'),
+      usage: { tokensIn: sum('tokensIn'), tokensOut: sum('tokensOut'), costUsd: sum('costUsd') },
+      ...(notes.length ? { error: [launched.error, ...notes].filter(Boolean).join('; ') } : {}),
+    };
   }
 
   /**
@@ -2912,11 +3044,13 @@ export class SessionManager {
   /**
    * Whether the session, or a session working for it, is doing something: a
    * send in flight or queued, an orchestrated send between its steps, a
-   * delegated task running, a delegate call starting a child.
+   * delegated task running, a delegate call starting a child, background work
+   * a turn left running that has not reported back.
    */
   private _busy(name: string, managed: ManagedSession, depth = 0): boolean {
     if (managed.sendChain || managed.orchestration || managed.delegatesStarting) return true;
     if (managed.delegateTask && !managed.delegateTask.done) return true;
+    if ((managed.session.pendingBackground?.() ?? 0) > 0) return true;
     if (depth >= 16) return false;
     for (const [child, m] of this.sessions) {
       if ((m.config.executorOf === name || m.config.delegatedBy === name) && this._busy(child, m, depth + 1)) {
@@ -3353,10 +3487,22 @@ export class SessionManager {
   /**
    * Let the workspace go once the session's engine is idle: a turn that timed
    * out leaves its process stopping, and it can still write until it exits
-   * (at most the stop grace and the kill wait). A stopped session's holds are
+   * (at most the stop grace and the kill wait). Work a turn left running in the
+   * background writes as the turn did, so the hold stays until it has reported
+   * back or the engine process has ended. A stopped session's holds are
    * released with it.
    */
   private _releaseWhenIdle(managed: ManagedSession, hold: WorkspaceHold): void {
+    const session = managed.session;
+    if ((session.pendingBackground?.() ?? 0) > 0 && session.isReady) {
+      const poll = setInterval(() => {
+        if ((session.pendingBackground?.() ?? 0) > 0 && session.isReady) return;
+        clearInterval(poll);
+        this._releaseWhenIdle(managed, hold);
+      }, BACKGROUND_POLL_MS);
+      poll.unref?.();
+      return;
+    }
     if (!managed.session.isBusy) return hold.release();
     const until = Date.now() + STOPPED_ENGINE_GRACE_MS + STOPPED_ENGINE_KILL_WAIT_MS + 1_000;
     const timer = setInterval(() => {
@@ -3657,15 +3803,19 @@ export class SessionManager {
   /**
    * A turn the engine started itself (a `/loop` tick, a scheduled wakeup, a
    * background workflow or sub-agent reporting back): its own ledger row, marked
-   * `origin: 'engine'`, and kept on the session for its status. It is routed
-   * nowhere — not to a waiting send, not to a forum. On a session a goal adapter
-   * drives, the spend is the goal's, which its node reports, so there is no row.
+   * `origin: 'engine'`, and kept on the session for its status. A turn that
+   * reports background work, or that ends while a send waits for some
+   * (`awaitBackground`), has its full text written under
+   * `runs/engine-turns/<session>/`, and the waiting send gets it. It goes to no
+   * other send. On a session a goal adapter drives, the spend is the goal's,
+   * which its node reports, so there is no row.
    */
   private _onEngineTurn(name: string, session: ISession, payload: unknown): void {
     const managed = this.sessions.get(name);
     if (!managed || managed.session !== session) return;
     const turn = engineTurnOf(payload);
     if (!turn) return;
+    managed.lastActivity = Date.now();
     // An info command that ran no model is not a turn.
     if (turn.localCommand) {
       managed.ledgerMark = this._statsSnapshot(managed);
@@ -3690,17 +3840,25 @@ export class SessionManager {
           { origin: 'engine', ok: !failed },
         );
       }
-      const kept = (managed.engineTurns ??= []);
-      kept.push({
-        at: new Date().toISOString(),
-        text: turn.text.slice(-ENGINE_TURN_TEXT_CHARS),
+      const at = new Date().toISOString();
+      const spent = {
         ok: !failed,
         tokensIn: Math.max(0, after.tokensIn - before.tokensIn),
         tokensOut: Math.max(0, after.tokensOut - before.tokensOut),
         costUsd: Math.round(Math.max(0, after.costUsd - before.costUsd) * 10000) / 10000,
-      });
+      };
+      // The wrapper counts the work this turn reports until the turn is out, so it is still pending here.
+      const waiter = managed.background;
+      const textPath =
+        waiter || (session.pendingBackground?.() ?? 0) > 0 ? writeEngineTurnText(name, turn.text, at) : undefined;
+      const kept = (managed.engineTurns ??= []);
+      kept.push({ at, text: turn.text.slice(-ENGINE_TURN_TEXT_CHARS), ...spent, ...(textPath ? { textPath } : {}) });
       if (kept.length > ENGINE_TURNS_KEPT) kept.splice(0, kept.length - ENGINE_TURNS_KEPT);
       this.logger.info(`[SessionManager] ${name}: a turn the engine started ended (${failed ? 'failed' : 'ok'})`);
+      if (waiter) {
+        waiter.turns.push({ text: turn.text, ...spent, ...(textPath ? { textPath } : {}) });
+        waiter.wake?.();
+      }
       // Its answers go out as any turn's do: a message handed mid-turn that the engine ran as a turn
       // of its own is answered here.
       this._messaging.turnEnded(name, {

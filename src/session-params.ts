@@ -277,7 +277,12 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
   ultracode: {
     type: 'boolean',
     description:
-      'Claude engine only. Enable "ultracode" / dynamic workflows: Claude plans a JS orchestration script per substantive task and fans out to subagents. Injected as the ultracode:true settings key (not a --effort value). A workflow runs in the background: session_send returns the launch reply, and the completion arrives later in a turn that no send returns.',
+      'Claude engine only. Enable "ultracode" / dynamic workflows: Claude plans a JS orchestration script per substantive task and fans out to subagents. Injected as the ultracode:true settings key (not a --effort value). A workflow runs in the background: session_send returns the launch reply, and the completion arrives later in a turn that no send returns — unless awaitBackground is on.',
+  },
+  awaitBackground: {
+    type: 'boolean',
+    description:
+      "A send whose turn leaves work running in the background — a Claude workflow (ultracode) or background sub-agent, a /deep-research or /workflow run of grok's ACP route (acpAgent grok) — returns once that work has reported back, with the launch reply followed by the full text of the turns the engine started to report it, instead of with the launch reply alone. The wait counts toward the send's timeout; at the timeout the send returns what there is, with an error naming the directory the rest is written to (~/.claw-orchestrator/runs/engine-turns/<session>/). Default false. Background work keeps a session busy and its workspace held either way.",
   },
   fastMode: {
     type: 'boolean',

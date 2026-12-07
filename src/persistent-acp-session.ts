@@ -76,6 +76,8 @@ const COMMANDS_WAIT_MS = 5_000;
 /** A turn's end as an agent extension reports it. */
 export interface AcpTurnEnd {
   sessionId: string;
+  /** The agent's id of the prompt the turn ran (grok: `workflow-completed-<run>-<rev>` for a run reporting back). */
+  promptId?: string;
   stopReason?: string;
   /** Why the turn failed, when it did. */
   error?: string;
@@ -116,6 +118,17 @@ export interface AcpExtension {
    * result as `images` / `videos`.
    */
   media?(rawOutput: unknown, prompt: string | undefined): GrokMedia | undefined;
+  /**
+   * Runs a prompt leaves going in the background, each reporting back later as a
+   * turn the agent starts itself (grok's `/deep-research` and `/workflow` runs):
+   * `launches` says whether a prompt that ended well launched one, and `reports`
+   * names the run a turn's end reports, if any. They count as the session's
+   * `pendingBackground` until then.
+   */
+  background?: {
+    launches(prompt: string): boolean;
+    reports(end: AcpTurnEnd): string | undefined;
+  };
 }
 
 const ACP_EXTENSIONS = new Map<string, AcpExtension>();
@@ -232,6 +245,10 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private turnRestore?: AcpTurnSettings['restore'];
   /** Text that arrived while no prompt was in flight: a turn the agent started itself. */
   private engineText = '';
+  /** Runs the session's prompts launched in the background that have not reported back (`AcpExtension.background`). */
+  private runsOpen = 0;
+  /** Runs that reported back, by the agent's name for them: a run reports once. */
+  private runsReported = new Set<string>();
   private readonly extension?: AcpExtension;
   /** Removes what the extension made for the process, once it has exited. */
   private disposeEnvironment?: () => void;
@@ -401,6 +418,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       proc.once('exit', (code, signal) => {
         this._isReady = false;
         this._disposeEnvironment();
+        this._endRuns();
         const err = new Error(`ACP agent ${this.agent.name} exited (${signal ?? `code ${code}`})`);
         this.turnFail?.(err);
         this.turnFail = null;
@@ -540,6 +558,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       killEngineTree(this.proc);
       this.proc = null;
     }
+    this._endRuns();
   }
 
   pause(): void {
@@ -658,6 +677,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       // An agent whose extension reports each turn's usage, instead of the standard totals.
       if (!response.usage && this.turnUsage) this._addTurnUsage(this.turnUsage);
       const ok = response.stopReason === 'end_turn';
+      // Counted before the turn is out, so whoever the reply reaches finds the run pending.
+      if (ok && this.extension?.background?.launches(text)) this.runsOpen++;
       this._stats.turns++;
       if (ok) this._stats.turnsSucceeded++;
       this._stats.lastActivity = new Date().toISOString();
@@ -1004,8 +1025,14 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private _onTurnEnd(end: AcpTurnEnd | undefined): void {
     // Subagents' own sessions report their turns too.
     if (!end || end.sessionId !== this.acpSessionId) return;
+    const run = this.extension?.background?.reports(end);
     if (this._isBusy) {
-      this.turnUsage = end.usage;
+      // A run reporting back while a prompt is in flight is a turn of its own, whose text went into that
+      // prompt's reply; its usage is added, not taken for the prompt's.
+      if (run) {
+        if (end.usage) this._addTurnUsage(end.usage);
+        this._runReported(run);
+      } else this.turnUsage = end.usage;
       return;
     }
     if (end.usage) this._addTurnUsage(end.usage);
@@ -1023,6 +1050,29 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     };
     this._addHistory({ time: this._stats.lastActivity, type: 'engine_turn', event });
     this.emit(SESSION_EVENT.UNSOLICITED_RESULT, { text, event });
+    // After the turn is out: whoever waits for the run has its text first.
+    if (run) this._runReported(run);
+  }
+
+  /** Background runs the session's prompts launched that have not reported back. */
+  pendingBackground(): number {
+    return this.runsOpen;
+  }
+
+  /** A run reported back. One the session did not see launch (the agent's own) changes nothing. */
+  private _runReported(run: string): void {
+    if (this.runsReported.has(run)) return;
+    this.runsReported.add(run);
+    if (this.runsOpen === 0) return;
+    this.runsOpen--;
+    if (this.runsOpen === 0) this.emit(SESSION_EVENT.BACKGROUND_DONE);
+  }
+
+  /** The agent process ended, and the runs in it with it. */
+  private _endRuns(): void {
+    if (this.runsOpen === 0) return;
+    this.runsOpen = 0;
+    this.emit(SESSION_EVENT.BACKGROUND_DONE);
   }
 
   /** One turn's usage, added to the session's: an extension reports turns, not totals. */

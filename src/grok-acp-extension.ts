@@ -22,6 +22,7 @@
  */
 
 import { grokGeneratedMedia, grokRegistryCost } from './grok-cli.js';
+import { grokLaunchesWorkflow } from './grok-commands.js';
 import { registerAcpExtension, type AcpTurnEnd } from './persistent-acp-session.js';
 
 interface GrokAcpUsage {
@@ -37,6 +38,7 @@ interface GrokSessionNotification {
   sessionId?: unknown;
   update?: {
     sessionUpdate?: unknown;
+    prompt_id?: unknown;
     stop_reason?: unknown;
     usage?: GrokAcpUsage;
     error?: { message?: unknown; data?: unknown };
@@ -69,10 +71,20 @@ export function grokTurnEnd(params: unknown): AcpTurnEnd | undefined {
   const error = typeof data === 'string' && data ? data : typeof message === 'string' && message ? message : undefined;
   return {
     sessionId: p.sessionId,
+    ...(typeof update.prompt_id === 'string' && update.prompt_id ? { promptId: update.prompt_id } : {}),
     ...(typeof update.stop_reason === 'string' ? { stopReason: update.stop_reason } : {}),
     ...(error ? { error } : {}),
     ...(usage ? { usage } : {}),
   };
+}
+
+/**
+ * The workflow run a turn reports finished: grok runs it as the prompt
+ * `workflow-completed-<run>-<rev>` (1.0.92). Undefined for any other turn.
+ */
+export function grokReportedRun(end: AcpTurnEnd): string | undefined {
+  const m = /^workflow-completed-(.+?)(?:-\d+)?$/.exec(end.promptId ?? '');
+  return m ? m[1] : undefined;
 }
 
 // grok 1.0.92 declares `mcpCapabilities.sse`, but connects to an SSE server as it
@@ -83,4 +95,6 @@ registerAcpExtension('grok', {
   // grok's image and video tools report the file they saved (`{ type: 'ImageGen', path }`).
   media: (rawOutput, prompt) => grokGeneratedMedia(rawOutput, prompt),
   mcpCapabilities: { http: true },
+  // A `/deep-research` or `/workflow` run goes on after its launch reply, and reports back as a turn grok starts.
+  background: { launches: (prompt) => grokLaunchesWorkflow(prompt), reports: grokReportedRun },
 });
