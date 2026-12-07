@@ -5,14 +5,21 @@
  * way `grok agent stdio` 1.0.92 was measured to.
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { PersistentAcpSession, registerAcpExtension } from '../persistent-acp-session.js';
-import { grokAcpExtension, grokReportedRun, grokRunNamed, grokTurnEnd } from '../grok-acp-extension.js';
+import {
+  grokAcpExtension,
+  grokReportedRun,
+  grokRunNamed,
+  grokRunNotice,
+  grokRunReport,
+  grokTurnEnd,
+} from '../grok-acp-extension.js';
 import { grokLaunchesWorkflow, grokStartedRuns } from '../grok-commands.js';
 import { cursorAcpExtension } from '../cursor-acp-extension.js';
 import { getModelPricing } from '../models.js';
@@ -47,6 +54,7 @@ function nextEngineTurn(s: PersistentAcpSession): Promise<{ text: string; event:
 
 afterEach(() => {
   for (const s of live.splice(0)) s.stop();
+  vi.unstubAllEnvs();
 });
 
 describe('grok ACP route', () => {
@@ -103,6 +111,38 @@ describe('grok ACP route', () => {
     await engine;
     expect(s.pendingBackground()).toBe(0);
     expect(seen).toEqual(['turn:workflow report', 'done']);
+  });
+
+  it("takes a 2.0.13 run's report from the file its notice names, and its workers' spend from grok's record", async () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-grok-report-')), 'wf_1.txt');
+    fs.writeFileSync(file, JSON.stringify({ report: '# The whole report\n\nWith every source.' }));
+    vi.stubEnv('FIXTURE_REPORT_FILE', file);
+    // grok's record of the session: the launch and the report turn, the run's workers in them.
+    const asked: unknown[] = [];
+    registerAcpExtension('grok-recorded', {
+      ...grokAcpExtension,
+      background: {
+        ...grokAcpExtension.background!,
+        spent: async (...args) => {
+          asked.push(args);
+          return { inputTokens: 2_000_000, outputTokens: 100_000, cachedReadTokens: 1_500_000, costUsd: 2.25 };
+        },
+      },
+    });
+    const s = await open('grok-recorded');
+    const seen: string[] = [];
+    s.on(SESSION_EVENT.BACKGROUND_DONE, () => seen.push(`done:${s.getStats().costUsd.toFixed(2)}`));
+    const engine = nextEngineTurn(s);
+    await turn(s, '/deep-research REPORT_V2');
+    expect(s.pendingBackground()).toBe(1);
+    const reported = await engine;
+    // The report, not the reply that points at it.
+    expect(reported.text).toBe('# The whole report\n\nWith every source.');
+    expect(s.pendingBackground()).toBe(0);
+    // grok's record counts $2.25 for the run, its workers in it: that is the session's spend by the time it is done.
+    expect(s.getStats().costUsd).toBeCloseTo(2.25, 6);
+    expect(seen).toEqual(['done:2.25']);
+    expect(asked[0]).toEqual([process.execPath, s.agentSessionId, expect.any(Number), expect.any(String)]);
   });
 
   it('counts no run for a prompt that launches none, and a report it did not see launch changes nothing', async () => {
@@ -223,8 +263,26 @@ describe('grok ACP route', () => {
     expect(done).toHaveLength(1);
   });
 
+  it("reads a 2.0.13 run's notice: the run, its file and the report it carries", () => {
+    const text =
+      "<system_notification>\n<task>\ntitle: Workflow 'deep-research' (run id wf_01a2) finished\n" +
+      'status: complete; 6 agents used; 501.8 s.\n**Status: Partial**\n\nThe findings.\n' +
+      'output_path: /x/execute-runs/s/wf_01a2.txt\n</task>\n</system_notification>';
+    expect(grokRunNotice(text)).toEqual({
+      runId: 'wf_01a2',
+      outputPath: '/x/execute-runs/s/wf_01a2.txt',
+      report: '**Status: Partial**\n\nThe findings.',
+    });
+    expect(grokRunNotice('just a message')).toBeUndefined();
+    expect(grokRunReport('/no/such/file')).toBeUndefined();
+    expect(grokRunReport('relative.txt')).toBeUndefined();
+  });
+
   it("names the run a turn reports from grok's prompt id, and tells a launch from a command that answers at once", () => {
     expect(grokReportedRun({ sessionId: 's', promptId: 'workflow-completed-wf_1-11' })).toBe('wf_1');
+    expect(
+      grokReportedRun({ sessionId: 's', promptId: 'task-completed-execute-wf_01a2519b84b6-65#91c62be6-5ce7' }),
+    ).toBe('wf_01a2519b84b6');
     expect(grokReportedRun({ sessionId: 's', promptId: 'workflow-completed-wf-a-b' })).toBe('wf-a-b');
     expect(grokReportedRun({ sessionId: 's', promptId: 'p1' })).toBeUndefined();
     expect(grokReportedRun({ sessionId: 's' })).toBeUndefined();

@@ -24,6 +24,7 @@ import { grokUsageQuotaFrom, readGrokQuota } from '../grok-quota.js';
 import { readEngineQuota } from '../engine-quota.js';
 import '../cursor-commands.js';
 import { grokRegistryCost } from '../persistent-grok-session.js';
+import { grokRecordedSpend } from '../grok-acp-extension.js';
 import { grokCommandRefusal } from '../grok-commands.js';
 import { getModelPricing } from '../models.js';
 import { turnStreamEvent } from '../turn-stream.js';
@@ -170,6 +171,50 @@ describe('a turn grok reports no cost for', () => {
   it('is undefined when nothing names a model', () => {
     expect(grokRegistryCost(undefined)).toBeUndefined();
     expect(grokRegistryCost({})).toBeUndefined();
+  });
+});
+
+describe("a session's spend in grok's record", () => {
+  it('sums the turns that ended since a time, priced from their models, the record read from grok usage <id>', async () => {
+    const record = {
+      turns: [
+        // Before the run: not counted.
+        {
+          endedAt: '2026-12-07T10:00:00Z',
+          inputTokens: 5,
+          outputTokens: 5,
+          modelUsage: { 'grok-4.7': { inputTokens: 5 } },
+        },
+        {
+          endedAt: '2026-12-07T17:18:04Z',
+          inputTokens: 2_027_281,
+          outputTokens: 114_620,
+          cachedReadTokens: 1_656_448,
+          modelUsage: {
+            'grok-4.7': {
+              inputTokens: 2_027_281,
+              outputTokens: 114_620,
+              cachedReadTokens: 1_656_448,
+              cacheCreationTokens: 0,
+            },
+          },
+        },
+      ],
+    };
+    const bin = join(dir, 'grok-record');
+    writeFileSync(
+      bin,
+      `#!${process.execPath}\n` +
+        `const a = process.argv.slice(2);\n` +
+        `if (a[0] === 'usage' && a[1] === 's-1') { console.log(${JSON.stringify(JSON.stringify(record))}); process.exit(0); }\n` +
+        `console.error('No usage recorded'); process.exit(1);\n`,
+    );
+    chmodSync(bin, 0o755);
+    const since = Date.parse('2026-12-07T17:01:57Z');
+    const spent = await grokRecordedSpend(bin, 's-1', since, undefined);
+    expect(spent).toMatchObject({ inputTokens: 2_027_281, outputTokens: 114_620, cachedReadTokens: 1_656_448 });
+    expect(spent!.costUsd).toBeCloseTo(grokRegistryCost(record.turns[1].modelUsage)!, 9);
+    expect(await grokRecordedSpend(bin, 'unknown', since, undefined)).toBeUndefined();
   });
 });
 

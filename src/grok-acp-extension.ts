@@ -22,10 +22,21 @@
  *
  * A launch's reply says whether grok started a run (`grokStartedRuns`) but not its
  * id; grok names a run's id (`wf_…`) in the `workflow_updated` session updates it
- * sends while the run goes on (2.0.13, read from the binary, not measured), and
- * again in the prompt id of the turn that reports it.
+ * sends while the run goes on, and again in the prompt id of the turn that
+ * reports it. On 2.0.13 (measured, a `/deep-research` run): that prompt id is
+ * `task-completed-execute-<run>-<n>#<uuid>`; the turn opens with the run's notice
+ * as the user's message, which names the file the whole report is in
+ * (`output_path`), and the agent's reply only points at it; and the run's workers
+ * report no usage on the stream (`response_completed` and `workflow_updated`
+ * carry zeros) — grok's record of the session (`grok usage <id>`) counts them in
+ * the turn that launched the run, so a cap sees their spend only once the run
+ * reports back.
  */
 
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+
+import { execEngine } from './engine-spawn.js';
 import { grokGeneratedMedia, grokRegistryCost } from './grok-cli.js';
 import { grokStartedRuns } from './grok-commands.js';
 import type { NativeModes } from './modes.js';
@@ -34,8 +45,8 @@ import { registerAcpExtension, type AcpExtension, type AcpTurnEnd } from './pers
 /**
  * The modes grok's ACP route runs itself: `/deep-research <query>` and
  * `/workflow <name>` launch a run that reports back as a turn grok starts
- * (`background`). The report's shape was measured on 1.0.92; the modes
- * themselves are not measured end to end, on the unified build least of all.
+ * (`background`). A `/deep-research` run was measured end to end on 2.0.13:
+ * launch, report, the report's file and the record of its spend.
  */
 export const GROK_ACP_NATIVE_MODES: NativeModes = {
   'deep-research': {
@@ -109,11 +120,94 @@ export function grokTurnEnd(params: unknown): AcpTurnEnd | undefined {
 
 /**
  * The workflow run a turn reports finished: grok runs it as the prompt
- * `workflow-completed-<run>-<rev>` (1.0.92). Undefined for any other turn.
+ * `workflow-completed-<run>-<rev>` (1.0.92), or as the prompt that tells of its
+ * finished task, `task-completed-execute-<run>-<n>#<uuid>` (2.0.13). Undefined
+ * for any other turn.
  */
 export function grokReportedRun(end: AcpTurnEnd): string | undefined {
-  const m = /^workflow-completed-(.+?)(?:-\d+)?$/.exec(end.promptId ?? '');
+  const id = end.promptId ?? '';
+  const task = /^task-completed-execute-(wf_[A-Za-z0-9]+)-\d+(?:#.*)?$/.exec(id);
+  if (task) return task[1];
+  const m = /^workflow-completed-(.+?)(?:-\d+)?$/.exec(id);
   return m ? m[1] : undefined;
+}
+
+/**
+ * What grok's notice of a finished run says (2.0.13): the run, and the file its
+ * whole report is in. grok hands the turn that reports a run a
+ * `<system_notification>` as the user's message — `title: Workflow '<name>' (run
+ * id <run>) finished`, the report, `output_path: <file>` — and the agent's reply
+ * to it only points at the report. The file holds `{"report": "…"}`.
+ */
+export function grokRunNotice(text: string): { runId: string; outputPath?: string; report?: string } | undefined {
+  if (!text.includes('<system_notification>')) return undefined;
+  const run = /\(run id (wf_[A-Za-z0-9]+)\) finished/.exec(text);
+  if (!run) return undefined;
+  const output = /^output_path: (.+)$/m.exec(text);
+  // The report as the notice carries it: what follows the run's status line, up to the output path.
+  const inline = /^status: complete;[^\n]*\n([\s\S]*?)\n(?:output_path: |<\/task>)/m.exec(text)?.[1]?.trim();
+  return {
+    runId: run[1],
+    ...(output ? { outputPath: output[1].trim() } : {}),
+    ...(inline ? { report: inline } : {}),
+  };
+}
+
+/** A run's whole report from the file grok wrote it to (`{"report": "…"}`); undefined when it cannot be read. */
+export function grokRunReport(outputPath: string | undefined): string | undefined {
+  if (!outputPath || !path.isAbsolute(outputPath)) return undefined;
+  try {
+    const st = fs.statSync(outputPath);
+    if (!st.isFile() || st.size > 8 * 1024 * 1024) return undefined;
+    const raw = fs.readFileSync(outputPath, 'utf8');
+    try {
+      const report = (JSON.parse(raw) as { report?: unknown }).report;
+      if (typeof report === 'string' && report.trim()) return report;
+    } catch {
+      // Not JSON: the file is the report.
+    }
+    return raw.trim() ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What grok's record says a session spent in the turns that ended at or after
+ * `since` (`grok usage <session>`), priced as the turns are: its ticks, else its
+ * models' tokens. A run's workers report nothing on the ACP stream while they
+ * work (2.0.13: `response_completed` and `workflow_updated` carry zeros), but the
+ * record counts them in the turn that launched the run, which ends when it
+ * reports back. Undefined when the record cannot be read.
+ */
+export async function grokRecordedSpend(
+  bin: string,
+  sessionId: string,
+  since: number,
+  cwd: string | undefined,
+): Promise<{ inputTokens: number; outputTokens: number; cachedReadTokens: number; costUsd: number } | undefined> {
+  let record: { turns?: Array<Record<string, unknown>> };
+  try {
+    const { stdout } = await execEngine(bin, ['usage', sessionId], { timeout: 15_000, ...(cwd ? { cwd } : {}) });
+    record = JSON.parse(stdout) as typeof record;
+  } catch {
+    return undefined;
+  }
+  const out = { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, costUsd: 0 };
+  let any = false;
+  for (const t of record.turns ?? []) {
+    const ended = typeof t.endedAt === 'string' ? Date.parse(t.endedAt) : Number.NaN;
+    if (!Number.isFinite(ended) || ended < since - 5_000) continue;
+    const ticks = num(t.costUsdTicks);
+    const cost = ticks !== undefined ? ticks / 1e10 : grokRegistryCost(t.modelUsage);
+    if (cost === undefined) continue;
+    out.inputTokens += num(t.inputTokens) ?? 0;
+    out.outputTokens += num(t.outputTokens) ?? 0;
+    out.cachedReadTokens += num(t.cachedReadTokens) ?? 0;
+    out.costUsd += cost;
+    any = true;
+  }
+  return any ? out : undefined;
 }
 
 /**
@@ -142,6 +236,13 @@ export const grokAcpExtension: AcpExtension = {
     launched: grokStartedRuns,
     reports: grokReportedRun,
     named: { '_x.ai/session_notification': grokRunNamed },
+    notice: (text) => {
+      const n = grokRunNotice(text);
+      if (!n) return undefined;
+      const report = grokRunReport(n.outputPath) ?? n.report;
+      return { runId: n.runId, ...(report ? { report } : {}) };
+    },
+    spent: grokRecordedSpend,
   },
   nativeModes: GROK_ACP_NATIVE_MODES,
 };

@@ -156,6 +156,23 @@ export interface AcpExtension {
     launched(prompt: string, reply: string): AcpBackgroundLaunch[];
     reports(end: AcpTurnEnd): string | undefined;
     named?: Record<string, (params: unknown) => AcpRunNamed | undefined>;
+    /**
+     * A finished run's notice, read from what the agent hands the turn that reports
+     * it as the user's message: the run, and its whole report, which then is that
+     * turn's text (the agent's own reply may only point at it).
+     */
+    notice?(text: string): { runId: string; report?: string } | undefined;
+    /**
+     * What the agent's own record says the session spent in the turns that ended
+     * at or after `since`, a run's workers included, where its stream reports less;
+     * read when a run reports back, and the difference added.
+     */
+    spent?(
+      bin: string,
+      agentSessionId: string,
+      since: number,
+      cwd: string | undefined,
+    ): Promise<NonNullable<AcpTurnEnd['usage']> | undefined>;
   };
   /** The modes the agent runs itself (`src/modes.ts`), as the session's `nativeModes`. */
   nativeModes?: NativeModes;
@@ -224,6 +241,9 @@ function errorText(err: unknown): string {
         : '';
   return detail && !message.includes(detail) ? `${message} (${detail})` : message;
 }
+
+/** How long a run's report waits for the agent's record of its spend (`background.spent`). */
+const RECONCILE_MS = 20_000;
 
 /** Tool-call kinds (ACP `ToolKind`) that only read. */
 const READ_KINDS: ReadonlySet<string> = new Set(['read', 'search', 'think']);
@@ -306,6 +326,15 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private turnRestore?: AcpTurnSettings['restore'];
   /** Text that arrived while no prompt was in flight: a turn the agent started itself. */
   private engineText = '';
+  /** What the agent handed a turn it started itself as the user's message (a finished run's notice). */
+  private engineUserText = '';
+  /** When the prompt in flight started, and what the session had spent then. */
+  private promptStart?: { at: number; costUsd: number; tokensIn: number; tokensOut: number; cachedTokens: number };
+  /**
+   * Where the spend of the session's runs is reckoned from (`background.spent`):
+   * the start of the prompt that launched the first of the runs now counting.
+   */
+  private runSpendBase?: { at: number; costUsd: number; tokensIn: number; tokensOut: number; cachedTokens: number };
   /**
    * Runs the session's prompts started in the background that have not reported
    * back (`AcpExtension.background`), oldest first: each with the agent's id for
@@ -744,6 +773,13 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     const sessionId = this.acpSessionId!;
     this.turnText = '';
     this.turnUsage = undefined;
+    this.promptStart = {
+      at: Date.now(),
+      costUsd: this._stats.costUsd,
+      tokensIn: this._stats.tokensIn,
+      tokensOut: this._stats.tokensOut,
+      cachedTokens: this._stats.cachedTokens,
+    };
     this.turnLive = { costBase: this._stats.costUsd };
     this.otherSessionsUsd = 0;
     this.turnMedia = [];
@@ -1059,6 +1095,12 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     this._stats.lastActivity = new Date().toISOString();
     if (this._absorbState(update as unknown as Record<string, unknown>)) return;
     switch (update.sessionUpdate) {
+      case 'user_message_chunk':
+        // A turn the agent starts itself for a finished run opens with the run's notice as the user's message.
+        if (!this._isBusy && this.runs.length && update.content.type === 'text') {
+          this.engineUserText += update.content.text;
+        }
+        break;
       case 'agent_message_chunk':
         if (update.content.type === 'text') {
           // With no prompt in flight, the agent is running a turn of its own.
@@ -1167,7 +1209,11 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     }
     if (end.usage) this._addTurnUsage(end.usage);
     const ok = (end.stopReason ?? 'end_turn') === 'end_turn' && !end.error;
-    const text = this.engineText || (ok ? '' : (end.error ?? `the turn stopped: ${end.stopReason}`));
+    // A run's whole report, from its notice, is the text of the turn that reports it.
+    const notice = run ? this.extension?.background?.notice?.(this.engineUserText) : undefined;
+    const report = notice && notice.runId === run ? notice.report : undefined;
+    this.engineUserText = '';
+    const text = report || this.engineText || (ok ? '' : (end.error ?? `the turn stopped: ${end.stopReason}`));
     this.engineText = '';
     this._stats.lastActivity = new Date().toISOString();
     const event: StreamEvent = {
@@ -1179,9 +1225,49 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       session_id: this.sessionId,
     };
     this._addHistory({ time: this._stats.lastActivity, type: 'engine_turn', event });
-    this.emit(SESSION_EVENT.UNSOLICITED_RESULT, { text, event });
-    // After the turn is out: whoever waits for the run has its text first.
-    if (run) this._runReported(run);
+    const out = (): void => {
+      this.emit(SESSION_EVENT.UNSOLICITED_RESULT, { text, event });
+      // After the turn is out: whoever waits for the run has its text first.
+      if (run) this._runReported(run);
+    };
+    // The run's workers' spend, which the stream did not report, is in the session's before the turn is out.
+    if (run && this.extension?.background?.spent) void this._reconcileRunSpend().finally(out);
+    else out();
+  }
+
+  /**
+   * Add what the agent's own record says the session's runs spent beyond what its
+   * stream reported (`background.spent`): their workers report nothing while they
+   * work. At most `RECONCILE_MS`; nothing is added when the record cannot be read.
+   */
+  private async _reconcileRunSpend(): Promise<void> {
+    const base = this.runSpendBase;
+    const spent = this.extension?.background?.spent;
+    const id = this.acpSessionId;
+    if (!base || !spent || !id) return;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), RECONCILE_MS);
+      timer.unref?.();
+    });
+    const recorded = await Promise.race([
+      spent(this.agent.command, id, base.at, this.options.cwd).catch(() => undefined),
+      timeout,
+    ]);
+    clearTimeout(timer);
+    if (!recorded) return;
+    const missing = (recorded.costUsd ?? 0) - (this._stats.costUsd - base.costUsd);
+    if (missing <= 1e-9) return;
+    this._addTurnUsage({
+      inputTokens: Math.max(0, recorded.inputTokens - (this._stats.tokensIn - base.tokensIn)),
+      outputTokens: Math.max(0, recorded.outputTokens - (this._stats.tokensOut - base.tokensOut)),
+      cachedReadTokens: Math.max(0, (recorded.cachedReadTokens ?? 0) - (this._stats.cachedTokens - base.cachedTokens)),
+      costUsd: missing,
+    });
+    this.emit(
+      SESSION_EVENT.LOG,
+      `[acp:${this.agent.name}] its record counts $${missing.toFixed(4)} more for the session's background runs than it reported`,
+    );
   }
 
   /**
@@ -1214,6 +1300,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
    */
   private _runStarted(launch: AcpBackgroundLaunch, id: string | undefined, sendTimeoutMs?: number): void {
     if (id && this.runsReported.has(id)) return;
+    // The record counts a run in the turn that launched it: its spend is reckoned from that prompt's start.
+    if (!this.runs.length && this.promptStart) this.runSpendBase = { ...this.promptStart };
     const counts = Math.max(launch.timeoutMs, sendTimeoutMs ? sendTimeoutMs + RUN_PAST_SEND_TIMEOUT_MS : 0);
     this.runs.push({ name: launch.name, ...(id ? { id } : {}), until: Date.now() + counts });
     this._armRunsTimer();
@@ -1303,6 +1391,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private _runsSettled(): void {
     clearTimeout(this.runsTimer);
     this.runsTimer = undefined;
+    this.runSpendBase = undefined;
     this.emit(SESSION_EVENT.BACKGROUND_DONE);
   }
 

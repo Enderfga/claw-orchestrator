@@ -18,6 +18,10 @@
 //   EVENTS           a run the prompt starts is named in a `workflow_updated` notification first
 //   NAME:<run>       name run <run> during the prompt: a run the prompt did not launch (the model's own)
 //   REPORT:<run>     after answering, run <run> reports back
+//   REPORT_V2        after answering, the run the prompt started reports back as grok 2.0.13 does: the
+//                    turn opens with the run's notice as the user's message, naming the file
+//                    FIXTURE_REPORT_FILE holds its report in; the reply only points at it; the prompt id
+//                    is `task-completed-execute-<run>-65#…`
 import fs from 'node:fs';
 import process from 'node:process';
 import { Readable, Writable } from 'node:stream';
@@ -109,6 +113,32 @@ const app = acp
           });
         }
       }, 50);
+    }
+    if (text.includes('REPORT_V2')) {
+      const run = started ?? 'wf_1';
+      setTimeout(async () => {
+        const file = process.env.FIXTURE_REPORT_FILE;
+        await client.notify('session/update', {
+          sessionId: id,
+          update: {
+            sessionUpdate: 'user_message_chunk',
+            content: {
+              type: 'text',
+              text:
+                `<system_notification>\nThe following task has finished.\n\n<task>\nkind: shell\nstatus: success\n` +
+                `task_id: execute-${run}-65\ntitle: Workflow 'deep-research' (run id ${run}) finished\n` +
+                `status: complete; 6 agents used; 501.8 s.\nThe short report.\n` +
+                (file ? `output_path: ${file}\n` : '') +
+                `</task>\n</system_notification>`,
+            },
+          },
+        });
+        await say('The report is in the message above.');
+        await turnCompleted(id, `task-completed-execute-${run}-65#91c62be6`, {
+          stop_reason: 'end_turn',
+          usage: usage(4000, 200, 0),
+        });
+      }, 30);
     }
     for (const m of text.matchAll(/REPORT:(\S+)/g)) {
       setTimeout(async () => {
