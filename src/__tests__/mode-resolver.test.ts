@@ -89,8 +89,8 @@ describe('auto, on each engine (design table 3.1, verified entries only)', () =>
       agy: 'clawo agy',
       grok: 'clawo grok',
       cursor: 'clawo cursor',
-      // OpenCode's /review is declared, not verified.
-      opencode: 'clawo opencode',
+      // OpenCode 2's own /review (verified live in a session that may write).
+      opencode: 'native opencode',
       custom: 'clawo custom',
     },
     // A goal is clawo's loop unless asked otherwise, even where the engine has its own.
@@ -160,6 +160,8 @@ describe('auto, in a read-only session', () => {
     expect(() => route('codex', { verb: 'swarm' }, ro)).toThrow(/swarm's workers write/);
     // boost runs read-only, so a read-only codex session still calls agy's.
     expect(route('codex', { verb: 'boost' }, ro)).toBe('source agy');
+    // OpenCode's /review was measured only where the session may write.
+    expect(route('opencode', { verb: 'review' }, ro)).toBe('clawo opencode');
   });
 });
 

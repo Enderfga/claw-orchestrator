@@ -368,11 +368,19 @@ export function isOpencodeV2Prerelease(version: string | undefined): boolean {
 
 /**
  * The modes OpenCode 2 runs itself, through its held server: its built-in
- * `/review` command, and its own `/goal` (`nativeGoal`). Neither is measured
- * end to end. OpenCode 1 has neither.
+ * `/review` command (measured in a session that may write; whether it runs
+ * under clawo's read-only agent is not, so a read-only session does not take
+ * it), and its own `/goal` (`nativeGoal`, not measured end to end). OpenCode 1
+ * has neither.
  */
 export const OPENCODE_NATIVE_MODES: NativeModes = {
-  review: { command: 'review', completes: 'turn', readOnlyOk: true, verified: false, note: 'not measured' },
+  review: {
+    command: 'review',
+    completes: 'turn',
+    readOnlyOk: false,
+    verified: true,
+    note: 'measured on OpenCode 2.4.5 in a session that may write; not measured read-only',
+  },
   goal: { command: 'goal', completes: 'turn', readOnlyOk: false, verified: false, note: "OpenCode 2's own /goal" },
 };
 
