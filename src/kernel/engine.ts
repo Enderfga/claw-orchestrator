@@ -52,7 +52,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { configPath, defaultEngine, sessionDefaults } from '../clawo-config.js';
-import { normalizeFallbackEngines } from '../failover.js';
+import { normalizeFallbackEngines, normalizeFallbackTarget } from '../failover.js';
+import { normalizeSwarm } from '../swarm.js';
+import { isScalar } from './conditions.js';
+import { agentSpecProblems } from './agent-spec.js';
 import { sanitizeCwd } from '../validation.js';
 import type { EngineType } from '../types.js';
 import { createConsoleLogger, type Logger } from '../logger.js';
@@ -133,11 +136,14 @@ import {
   type RunRecord,
   type RunResume,
   type ContractDrift,
+  type RouterCondition,
   type SubflowNode,
   type WorkflowSpec,
   GOAL_ENGINES,
+  MAP_MAX_ITEMS,
   type FanoutAgentSpec,
   type GoalEngine,
+  type MapNode,
 } from './types.js';
 import { DEFAULT_AGENT_TIMEOUT_MS as FANOUT_AGENT_TIMEOUT_MS } from '../fanout.js';
 import { SESSION_READY_TIMEOUT_MS } from '../constants.js';
@@ -180,6 +186,24 @@ export function fanoutAgentsBudget(
   );
   return turnBudget + goalBudget || fanoutNodeBudget(agents.length, synthesize, agentTimeoutMs);
 }
+
+/**
+ * Worst case for a map node: every item it may run, one after another, each
+ * with its start. How many items there are is known only when it runs, so this
+ * counts `maxItems`.
+ */
+export function mapNodeBudget(spec: Pick<MapNode, 'maxItems' | 'agent'>): number {
+  const items = Math.min(MAP_MAX_ITEMS, Math.max(1, spec.maxItems ?? MAP_MAX_ITEMS));
+  const perItem = spec.agent?.timeoutMs ?? FANOUT_AGENT_TIMEOUT_MS;
+  return (perItem + SESSION_READY_TIMEOUT_MS) * items;
+}
+
+/**
+ * How long a swarm node may run without a `timeoutMs` of its own: the kernel's
+ * 30-minute node default is shorter than a swarm's work, and an unattended
+ * swarm ends `stalled` on its own once nobody has anything to do.
+ */
+export const SWARM_NODE_TIMEOUT_MS = 2 * 60 * 60_000;
 
 /** setTimeout fires at once for a delay past a signed 32-bit millisecond count. */
 const MAX_TIMER_MS = 2_147_483_647;
@@ -226,12 +250,20 @@ export interface NodeResult {
   childRunId?: string;
   /** Mode-specific payload to checkpoint on the node record. */
   data?: unknown;
+  /** The node's validated structured output (`NodeRecord.structured`); absent clears the last visit's. */
+  structured?: unknown;
 }
 
 export interface NodeContext {
   runId: string;
   record: RunRecord;
   cwd: string;
+  /**
+   * The session that started the run (`RunRecord.parentSession`), when one did.
+   * A node hands it to the runs it starts, so they are counted in that
+   * session's tree too.
+   */
+  parentSession?: string;
   /**
    * 1-based attempt number for this visit. Nodes that name external resources
    * must include it: a timed-out attempt is abandoned, not killed, so it is
@@ -498,6 +530,11 @@ export interface StartOptions {
   baseTests?: TestSnapshot;
   /** Put this run's agent on another run's forum (a fan-out goal agent's child run). */
   forum?: ForumBinding;
+  /**
+   * The session that starts this run (a delegate call, a mode run): recorded on
+   * the run (`RunRecord.parentSession`) and handed to every node.
+   */
+  parentSession?: string;
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -583,6 +620,19 @@ function specContractHashes(spec: WorkflowSpec): RunRecord['contractHashes'] {
 }
 
 /**
+ * The contracts of an agent-written spec that are the agent's own: the
+ * run-level one unless the caller supplied it (`StartOptions.contract`), and
+ * every verifier's inline one. Undefined for a caller's spec, or one with none.
+ */
+function selfAssessedContracts(spec: WorkflowSpec, callerContract: boolean): RunRecord['selfAssessed'] {
+  if (spec.authoredBy !== 'agent') return undefined;
+  const nodes = spec.nodes.filter((n) => n.kind === 'verifier' && n.contract && n.contract !== 'run').map((n) => n.id);
+  const run = !!spec.contract && !callerContract;
+  if (!run && nodes.length === 0) return undefined;
+  return { ...(run ? { run: true } : {}), ...(nodes.length ? { nodes } : {}) };
+}
+
+/**
  * Compare the rules a caller declares at a resume with the ones the run started
  * with. The run's own are compared by content, so a run from before fingerprints
  * is compared too, and reported with `checkpoint: 'unknown'` rather than a
@@ -635,11 +685,18 @@ function checkSpecDirs(spec: WorkflowSpec, startCwd: string | undefined): void {
   check(startCwd, process.cwd(), `Workflow '${spec.name}'`);
   check(spec.cwd, process.cwd(), `Workflow '${spec.name}'`);
   for (const node of spec.nodes) {
-    const own = node as { cwd?: unknown; projectDir?: unknown; agents?: Array<{ name?: string; cwd?: unknown }> };
+    const own = node as {
+      cwd?: unknown;
+      projectDir?: unknown;
+      agents?: Array<{ name?: string; cwd?: unknown }>;
+      agent?: { cwd?: unknown };
+    };
     check(own.cwd, base, `Node '${node.id}'`);
     check(own.projectDir, base, `Node '${node.id}'`);
     const nodeDir = typeof own.cwd === 'string' && own.cwd ? path.resolve(base, own.cwd) : base;
     for (const a of own.agents ?? []) check(a.cwd, nodeDir, `Node '${node.id}': agent '${a.name ?? '?'}'`);
+    // A map node's agent works where its own `cwd` says, relative to the node's.
+    if (node.kind === 'map') check(own.agent?.cwd, nodeDir, `Node '${node.id}': its agent`);
   }
 }
 
@@ -810,8 +867,16 @@ export function validateSpec(spec: WorkflowSpec): void {
     }
   }
 
+  for (const node of spec.nodes) {
+    const problem = primitiveProblem(node);
+    if (problem) throw new Error(`Node '${node.id}': ${problem}`);
+  }
+
   if (spec.maxBudgetUsd !== undefined && (typeof spec.maxBudgetUsd !== 'number' || !(spec.maxBudgetUsd > 0))) {
     throw new Error(`Workflow '${spec.name}': maxBudgetUsd must be a positive number of USD`);
+  }
+  if (spec.authoredBy !== undefined && spec.authoredBy !== 'agent') {
+    throw new Error(`Workflow '${spec.name}': authoredBy is 'agent' or absent`);
   }
   if (spec.maxNodeVisits !== undefined && (!Number.isInteger(spec.maxNodeVisits) || spec.maxNodeVisits < 1)) {
     throw new Error(`Workflow '${spec.name}': maxNodeVisits must be a positive integer`);
@@ -829,9 +894,171 @@ export function validateSpec(spec: WorkflowSpec): void {
       for (const route of node.routes ?? []) {
         check(route.to, `Router '${node.id}' route`);
         if (!route.when?.type) throw new Error(`Router '${node.id}' has a route with no condition`);
+        const problem = conditionProblem(route.when, ids);
+        if (problem) throw new Error(`Router '${node.id}': ${problem}`);
+      }
+    }
+    if (node.kind === 'map') {
+      check(node.over.node, `Map '${node.id}' over`);
+      if (node.over.node === node.id) throw new Error(`Map '${node.id}' cannot map over its own output`);
+    }
+    if (node.kind === 'verifier' && node.candidates !== undefined) {
+      const source = spec.nodes.find((n) => n.id === node.candidates);
+      if (!source || source.kind !== 'fanout') {
+        throw new Error(`Verifier '${node.id}': candidates names no fanout node ('${node.candidates}')`);
+      }
+      if (!source.agents.some((a) => a.workspace === 'worktree')) {
+        throw new Error(
+          `Verifier '${node.id}': the agents of '${node.candidates}' have no branches to pick from; give them workspace: 'worktree'`,
+        );
       }
     }
   }
+}
+
+/** Why a JSON Schema as a node takes it is not one, if it is not. */
+function schemaProblem(schema: unknown, where: string): string | undefined {
+  if (schema === undefined) return undefined;
+  const ok =
+    (typeof schema === 'string' && schema.trim() !== '') ||
+    (!!schema && typeof schema === 'object' && !Array.isArray(schema));
+  return ok ? undefined : `${where}jsonSchema must be a JSON Schema object, its JSON text, or a file path`;
+}
+
+/** Why an engine list (`"codex"`, `"claude:opus"`, `"acp:<preset>"`) cannot be used, if it cannot. */
+function engineListProblem(list: unknown, what: string): string | undefined {
+  if (!Array.isArray(list) || list.length === 0) return `${what} must be a non-empty list of engines`;
+  for (const entry of list) {
+    try {
+      const target = normalizeFallbackTarget(entry);
+      // Credentials for a custom engine travel only through the start's secrets, by agent name.
+      if (target.engine === 'custom') return `${what}: a custom engine cannot be named here`;
+    } catch (err) {
+      return `${what}: ${(err as Error).message.replace(/a fallback engine/g, 'an engine')}`;
+    }
+  }
+  return undefined;
+}
+
+const positiveInt = (v: unknown, max = Number.MAX_SAFE_INTEGER): boolean =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= max;
+
+/**
+ * What is wrong with the parts of a node the workflow primitives added
+ * (structured output, worktree agents, map, swarm, candidates, goal judges).
+ * Refused at start, not when the node runs: a map whose engines cannot be read
+ * would otherwise fail after the nodes before it had spent their budget.
+ */
+function primitiveProblem(node: NodeSpec): string | undefined {
+  switch (node.kind) {
+    case 'agent':
+      return schemaProblem(node.jsonSchema, '');
+    case 'fanout':
+      for (const a of node.agents ?? []) {
+        const s = schemaProblem(a.jsonSchema, `agent '${a.name}': `);
+        if (s) return s;
+        if (a.workspace !== undefined && a.workspace !== 'worktree') {
+          return `agent '${a.name}': workspace is 'worktree' or absent`;
+        }
+        if (a.workspace === 'worktree' && a.cwd) {
+          return `agent '${a.name}': a worktree agent works in its worktree; drop its cwd`;
+        }
+      }
+      return undefined;
+    case 'map': {
+      if (!node.over || typeof node.over.node !== 'string' || !node.over.node) {
+        return 'over must name the node whose structured output it maps ({ node, field })';
+      }
+      if (node.over.field !== undefined && typeof node.over.field !== 'string') return 'over.field must be a string';
+      if (!node.agent || typeof node.agent.prompt !== 'string' || !node.agent.prompt.trim()) {
+        return 'agent.prompt must be a non-empty prompt template';
+      }
+      if (node.agent.engine === 'custom') return 'a map agent cannot run on a custom engine';
+      if (node.maxItems !== undefined && !positiveInt(node.maxItems, MAP_MAX_ITEMS)) {
+        return `maxItems must be a whole number from 1 to ${MAP_MAX_ITEMS}`;
+      }
+      if (node.concurrency !== undefined && !positiveInt(node.concurrency)) {
+        return 'concurrency must be a positive whole number';
+      }
+      if (node.maxBudgetUsd !== undefined && !(typeof node.maxBudgetUsd === 'number' && node.maxBudgetUsd > 0)) {
+        return 'maxBudgetUsd must be a positive number of USD';
+      }
+      if (node.engines !== undefined) {
+        const problem = engineListProblem(node.engines, 'engines');
+        if (problem) return problem;
+      }
+      return schemaProblem(node.agent.jsonSchema, 'agent.');
+    }
+    case 'swarm': {
+      if (typeof node.task !== 'string' || !node.task.trim()) return 'a swarm needs a task';
+      if (node.coordinator !== undefined && (typeof node.coordinator !== 'object' || node.coordinator === null)) {
+        return 'coordinator must be an object (engine, model, permissions)';
+      }
+      if (node.coordinator?.engine === 'custom') return 'a swarm coordinator cannot run on a custom engine';
+      try {
+        normalizeSwarm(node.swarm ?? {});
+      } catch (err) {
+        return (err as Error).message;
+      }
+      return undefined;
+    }
+    case 'verifier': {
+      if (node.candidates !== undefined && (typeof node.candidates !== 'string' || !node.candidates)) {
+        return 'candidates must name a fanout node';
+      }
+      if (node.select !== undefined && node.candidates === undefined) return 'select needs candidates';
+      const judges = node.select?.judges;
+      if (judges !== undefined) {
+        if (!Array.isArray(judges) || judges.length === 0) return 'select.judges must be a non-empty list';
+        if (judges.some((j) => !j || typeof j !== 'object' || j.engine === 'custom')) {
+          return 'select.judges must be engine bindings ({ engine, model }), not custom engines';
+        }
+      }
+      if (node.select?.metric !== undefined && typeof node.select.metric !== 'string') {
+        return 'select.metric must name a metric check of the contract';
+      }
+      return undefined;
+    }
+    case 'goal': {
+      const judge = node.judge;
+      if (judge === undefined || typeof judge === 'boolean') return undefined;
+      const spec = Array.isArray(judge) ? { engines: judge } : judge;
+      if (!spec || typeof spec !== 'object') return 'judge is true, a list of engines, or { engines, maxRounds }';
+      const problem = engineListProblem(spec.engines, 'judge.engines');
+      if (problem) return problem;
+      if (spec.maxRounds !== undefined && !positiveInt(spec.maxRounds, 10)) {
+        return 'judge.maxRounds must be a whole number from 1 to 10';
+      }
+      if (spec.timeoutMs !== undefined && !(typeof spec.timeoutMs === 'number' && spec.timeoutMs > 0)) {
+        return 'judge.timeoutMs must be a positive number';
+      }
+      return undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+/** What is wrong with a router condition the primitives added, nested ones included. */
+function conditionProblem(cond: RouterCondition, ids: Set<string>, depth = 0): string | undefined {
+  if (depth > 6) return 'conditions nest more than six deep';
+  if (cond.type === 'and') {
+    if (!Array.isArray(cond.all)) return "an 'and' condition needs a list in all";
+    for (const c of cond.all) {
+      const problem = c?.type
+        ? conditionProblem(c, ids, depth + 1)
+        : "an 'and' condition holds a condition with no type";
+      if (problem) return problem;
+    }
+    return undefined;
+  }
+  if (cond.type !== 'structured_eq') return undefined;
+  if (typeof cond.node !== 'string' || !ids.has(cond.node)) {
+    return `structured_eq names unknown node '${String(cond.node)}'`;
+  }
+  if (typeof cond.field !== 'string') return 'structured_eq needs a field (a dotted path; empty for the whole value)';
+  if (!isScalar(cond.value)) return 'structured_eq compares with a string, number, boolean or null';
+  return undefined;
 }
 
 /**
@@ -867,6 +1094,14 @@ export function stampEngines(spec: WorkflowSpec, defaults: EngineDefaults): Work
         a.engine ? a : { ...a, engine: a.objective !== undefined ? defaults.goal() : defaults.session },
       );
       return { ...node, agents } as typeof node;
+    }
+    if (node.kind === 'map' && node.agent && !node.agent.engine) {
+      changed = true;
+      return { ...node, agent: { ...node.agent, engine: defaults.session } };
+    }
+    if (node.kind === 'swarm' && !node.coordinator?.engine) {
+      changed = true;
+      return { ...node, coordinator: { ...node.coordinator, engine: defaults.session } };
     }
     return node;
   });
@@ -1025,6 +1260,19 @@ export class RunKernel extends EventEmitter {
   // ─── Lifecycle ────────────────────────────────────────────────────────────
 
   async start(rawSpec: WorkflowSpec, opts: StartOptions = {}): Promise<RunRecord> {
+    // An agent's spec was held to its session by `normalizeAgentSpec`; what it
+    // may never carry is refused here again, whoever starts it, and it gets
+    // nothing the spec cannot carry (credentials ride in `secrets`).
+    if (rawSpec?.authoredBy === 'agent') {
+      const problems = agentSpecProblems(rawSpec);
+      if (problems.length) throw new Error(`An agent-written workflow was refused: ${problems.join('; ')}`);
+      if (opts.secrets && Object.keys(opts.secrets).length > 0) {
+        throw new Error('An agent-written workflow was refused: it runs with no secrets');
+      }
+    }
+    if (opts.parentSession !== undefined && (typeof opts.parentSession !== 'string' || !opts.parentSession.trim())) {
+      throw new Error('StartOptions.parentSession must name a session');
+    }
     let spec = stampEngines(prepareSpec(normalizeSpecContracts(rawSpec, opts.contract)), configuredEngines());
     validateSpec(spec);
     checkSpecDirs(spec, opts.cwd);
@@ -1090,10 +1338,13 @@ export class RunKernel extends EventEmitter {
           }
         : {}),
       ...(isolation ? { isolation } : {}),
+      ...(opts.parentSession ? { parentSession: opts.parentSession } : {}),
     };
     // The rules this run is verified under, named once, here.
     const contractHashes = specContractHashes(spec);
     if (contractHashes) record.contractHashes = contractHashes;
+    const selfAssessed = selfAssessedContracts(spec, opts.contract !== undefined);
+    if (selfAssessed) record.selfAssessed = selfAssessed;
 
     if (opts.secrets) this._secrets.set(runId, opts.secrets);
     if (opts.tag) this._tags.set(runId, opts.tag);
@@ -1250,6 +1501,7 @@ export class RunKernel extends EventEmitter {
           draft.outcome = 'unverified';
           draft.outcomeReason = undefined;
           draft.verdict = undefined;
+          if (draft.selfAssessed) delete draft.selfAssessed.passed;
         }
         draft.error = undefined;
         // Back to work in the run's worktree: the branch holds what it left.
@@ -2056,7 +2308,11 @@ export class RunKernel extends EventEmitter {
         ? undefined
         : spec.kind === 'fanout'
           ? fanoutAgentsBudget(spec.agents, spec.synthesize, spec.agentTimeoutMs)
-          : this.nodeTimeoutMs);
+          : spec.kind === 'map'
+            ? mapNodeBudget(spec)
+            : spec.kind === 'swarm'
+              ? SWARM_NODE_TIMEOUT_MS
+              : this.nodeTimeoutMs);
     let last: NodeResult = { ok: false, error: 'not attempted' };
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -2096,6 +2352,7 @@ export class RunKernel extends EventEmitter {
           return txn.record;
         },
         cwd: txn.record.cwd,
+        ...(txn.record.parentSession ? { parentSession: txn.record.parentSession } : {}),
         attempt,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         ...(txn.record.spec.maxBudgetUsd !== undefined
@@ -2290,6 +2547,8 @@ export class RunKernel extends EventEmitter {
     'subflow',
     'autoloop',
     'goal',
+    'map',
+    'swarm',
     'ultraapp_synth',
     'ultraapp_deploy',
   ];
@@ -2360,6 +2619,10 @@ export class RunKernel extends EventEmitter {
           ];
         }
         if (result.data !== undefined) node.data = result.data;
+        // Each visit's own: a revisit that produced none must not leave the last
+        // visit's answer for a router or a map to read.
+        if (result.structured !== undefined) node.structured = result.structured;
+        else delete node.structured;
         if (result.childRunId) node.childRunId = result.childRunId;
         if (typeof result.costUsd === 'number') draft.costUsd = (draft.costUsd ?? 0) + result.costUsd;
         if (result.consensusVotes?.length) {
@@ -2435,12 +2698,24 @@ export class RunKernel extends EventEmitter {
         downgrade = stale;
       }
     }
+    // A pass of a contract the agent wrote is the agent's own assessment, not a
+    // check independent of it: the run says what passed and that it does not
+    // know. A failed check of it still refutes the run.
+    let selfAssessedPass = false;
+    if (outcome === 'verified' && this._verdictSelfAssessed(txn.record)) {
+      outcome = 'unverified';
+      selfAssessedPass = true;
+      downgrade =
+        `self-assessed: evidence ${txn.record.verdict?.evidenceId ?? '(none)'} passed, but its contract was ` +
+        `written by the agent that wrote this workflow, so nothing independent of it checked the work`;
+    }
     if (downgrade) {
       const reason = downgrade;
       txn.apply(
         (draft) => {
           draft.outcome = outcome;
           draft.outcomeReason = reason;
+          if (selfAssessedPass) draft.selfAssessed = { ...draft.selfAssessed, passed: true };
         },
         [{ ts: new Date().toISOString(), type: 'log', level: 'warn', message: `[verify] ${reason}` }],
       );
@@ -2462,6 +2737,16 @@ export class RunKernel extends EventEmitter {
       return;
     }
     this._setRunState(handle, 'completed');
+  }
+
+  /** Whether the verdict in force came from a contract an agent wrote (`RunRecord.selfAssessed`). */
+  private _verdictSelfAssessed(record: RunRecord): boolean {
+    const own = record.selfAssessed;
+    const node = record.verdict?.node;
+    if (!own || !node) return false;
+    if (own.nodes?.includes(node)) return true;
+    const declared = record.spec.nodes.find((n) => n.id === node);
+    return !!own.run && declared?.kind === 'verifier' && declared.contract === 'run';
   }
 
   /**

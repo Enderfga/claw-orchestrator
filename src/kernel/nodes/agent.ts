@@ -9,6 +9,8 @@ import type { CheckResult } from '../../verify/contract.js';
 import { evidenceDir, failureLines, readEvidence } from '../../verify/evidence.js';
 import { fenceForumText, onForum, type ForumReplyRelay } from '../forum.js';
 import { nodeOutputPath, openAsksNote, outputExcerpt } from '../handover.js';
+import { loadNodeSchema, settleStructured } from '../structured.js';
+import type { LoadedSchema } from '../../structured-output.js';
 
 /**
  * Failing required checks as a list, each with twenty telling lines of its
@@ -242,6 +244,16 @@ async function runAgentNode(
   ];
   const prompt = preface.length > 0 ? `${preface.join('\n\n')}\n\n---\n\n${spec.prompt}` : spec.prompt;
 
+  // A schema is read before the turn: one that cannot be read fails the node without spending.
+  let schema: LoadedSchema | undefined;
+  if (spec.jsonSchema !== undefined) {
+    try {
+      schema = loadNodeSchema(spec.jsonSchema, spec.cwd || ctx.cwd);
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  }
+
   // Forum posts written as blocks in the reply go up as they are written.
   let streamed = '';
   const result = await runAgentStep({
@@ -280,6 +292,8 @@ async function runAgentNode(
       ...(spec.sandboxMode ? { sandboxMode: spec.sandboxMode } : {}),
       ...(spec.fallbackEngines?.length ? { fallbackEngines: spec.fallbackEngines } : {}),
       ...(spec.workspaceLock ? { workspaceLock: spec.workspaceLock } : {}),
+      // The session reads the reply's value and sends it back once when it does not conform.
+      ...(schema ? { jsonSchema: schema.text } : {}),
       // What is left of the run's cap, as the session's own: the session
       // manager refuses a turn once its spend reaches it.
       ...(ctx.budgetUsd !== undefined ? { maxBudgetUsd: ctx.budgetUsd } : {}),
@@ -289,13 +303,24 @@ async function runAgentNode(
   // The whole reply too: an engine that streams nothing has written its blocks here.
   relay?.take(result.output);
 
+  // The node's structured output: a turn that succeeded but carries no value
+  // that conforms fails the node, so nothing downstream branches or maps on it.
+  let structured: unknown;
+  let structuredError: string | undefined;
+  if (schema && result.ok) {
+    const settled = settleStructured(schema, result);
+    if (settled.ok) structured = settled.value;
+    else structuredError = settled.error;
+  }
+
   // The ASKs this agent left open, or that name it, said in its result, so a later node and whoever reads the run see them.
   const asks = ctx.forum.exposed ? openAsksNote(ctx.forum.id, [ctx.forum.self ?? spec.id]) : undefined;
   return {
-    ok: result.ok,
+    ok: result.ok && !structuredError,
     output: asks?.note ? result.output + asks.note : result.output,
-    error: result.error,
+    error: result.error ?? (structuredError ? `no structured output: ${structuredError}` : undefined),
     costUsd: result.costUsd,
+    ...(structured !== undefined ? { structured } : {}),
     ...(asks?.openAsks.length ? { data: { forum: { openAsks: asks.openAsks } } } : {}),
   };
 }

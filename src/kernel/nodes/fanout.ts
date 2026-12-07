@@ -36,6 +36,9 @@ import type { GoalNodeData } from './goal.js';
 import { loadRun, runDir } from '../store.js';
 import { sanitizeCwd } from '../../validation.js';
 import type { EngineType } from '../../types.js';
+import { finishAgentWorktree, prepareAgentWorktree, type AgentWorktree } from '../candidates.js';
+import { loadNodeSchema, settleStructured } from '../structured.js';
+import type { LoadedSchema } from '../../structured-output.js';
 
 /** The fan-out executor without goal agents; one with them needs the kernel (`makeFanoutExecutor`). */
 export async function executeFanoutNode(node: NodeSpec, ctx: NodeContext): Promise<NodeResult> {
@@ -59,12 +62,114 @@ interface FanoutNodeData {
 async function runFanout(node: NodeSpec, ctx: NodeContext, kernel: RunKernel | undefined): Promise<NodeResult> {
   const spec = node as FanoutNode;
   if (!ctx.manager) return { ok: false, error: 'fanout node requires a session manager' };
-  const goalAgents = spec.agents.filter((a) => !!a.objective?.trim());
-  const turnAgents = spec.agents.filter((a) => !a.objective?.trim());
-  if (goalAgents.length > 0 && !kernel) {
+  if (spec.agents.some((a) => !!a.objective?.trim()) && !kernel) {
     return { ok: false, error: 'fanout goal agents need a kernel; register makeFanoutExecutor' };
   }
   const projectDir = spec.cwd || ctx.cwd;
+  // Agents with a worktree of their own get it first, and those with a schema
+  // have it read: an agent whose worktree or schema fails does not run.
+  const prepared = await prepareAgents(spec, ctx, projectDir);
+  const { worktrees, schemas, refused } = prepared;
+  let result: NodeResult | undefined;
+  try {
+    result = await runAgents(spec, ctx, kernel, projectDir, prepared.agents, refused, schemas);
+  } finally {
+    const saved = await saveWorktrees(spec, ctx, worktrees);
+    const results = (result?.data as { results?: FanoutAgentResult[] } | undefined)?.results ?? [];
+    for (const r of results) {
+      const s = saved[r.agent];
+      if (!s) continue;
+      r.branch = s.branch;
+      if (s.commit) r.commit = s.commit;
+    }
+  }
+  // The node's structured output: each agent's value, in the spec's order, where agents have a schema.
+  if (schemas.size > 0) {
+    const results = (result.data as { results?: FanoutAgentResult[] } | undefined)?.results ?? [];
+    result.structured = results.map((r) => r.structured ?? null);
+  }
+  return result;
+}
+
+/** What `prepareAgents` hands on: the agents to run, placed, and what it made or refused. */
+interface PreparedAgents {
+  agents: FanoutAgentSpec[];
+  worktrees: Map<string, AgentWorktree>;
+  schemas: Map<string, LoadedSchema>;
+  refused: Map<string, string>;
+}
+
+async function prepareAgents(spec: FanoutNode, ctx: NodeContext, projectDir: string): Promise<PreparedAgents> {
+  const worktrees = new Map<string, AgentWorktree>();
+  const schemas = new Map<string, LoadedSchema>();
+  const refused = new Map<string, string>();
+  for (const a of spec.agents) {
+    if (ctx.signal.aborted) break;
+    if (a.workspace === 'worktree') {
+      try {
+        worktrees.set(a.name, await prepareAgentWorktree(projectDir, ctx.runId, spec.id, a.name));
+      } catch (err) {
+        refused.set(a.name, (err as Error).message);
+        continue;
+      }
+    }
+    if (a.jsonSchema !== undefined) {
+      try {
+        schemas.set(a.name, loadNodeSchema(a.jsonSchema, worktrees.get(a.name)?.cwd ?? projectDir));
+      } catch (err) {
+        refused.set(a.name, (err as Error).message);
+      }
+    }
+  }
+  const agents = spec.agents
+    .filter((a) => !refused.has(a.name))
+    .map((a) => {
+      const w = worktrees.get(a.name);
+      const s = schemas.get(a.name);
+      return { ...a, ...(w ? { cwd: w.cwd } : {}), ...(s ? { jsonSchema: s.text } : {}) };
+    });
+  return { agents, worktrees, schemas, refused };
+}
+
+/**
+ * Each worktree agent's work committed to its branch and its worktree removed,
+ * the branch and commit on its result. Done however the node ends: a cancelled
+ * or timed-out fan-out leaves no worktree behind, and its work is on the branch.
+ */
+async function saveWorktrees(
+  spec: FanoutNode,
+  ctx: NodeContext,
+  worktrees: Map<string, AgentWorktree>,
+): Promise<Record<string, { branch: string; commit?: string; error?: string }>> {
+  const saved: Record<string, { branch: string; commit?: string; error?: string }> = {};
+  if (worktrees.size === 0) return saved;
+  for (const [agent, w] of worktrees) {
+    const done = await finishAgentWorktree(w, `clawo ${ctx.runId} ${spec.id}: ${agent}'s work`);
+    if (done.error) ctx.logger.warn?.(`[fanout ${ctx.runId}/${spec.id}] ${done.error}`);
+    saved[agent] = { branch: w.branch, ...done };
+  }
+  ctx.emit({
+    ts: new Date().toISOString(),
+    type: 'log',
+    level: 'info',
+    message: `[fanout] ${spec.id}: agents' branches ${Object.values(saved)
+      .map((s) => s.branch)
+      .join(', ')}`,
+  });
+  return saved;
+}
+
+async function runAgents(
+  spec: FanoutNode,
+  ctx: NodeContext,
+  kernel: RunKernel | undefined,
+  projectDir: string,
+  agents: FanoutAgentSpec[],
+  refused: Map<string, string>,
+  schemas: Map<string, LoadedSchema>,
+): Promise<NodeResult> {
+  const goalAgents = agents.filter((a) => !!a.objective?.trim());
+  const turnAgents = agents.filter((a) => !a.objective?.trim());
   const prior = ctx.record.nodes[spec.id]?.data as FanoutNodeData | undefined;
   const goalRuns: Record<string, string> = { ...(prior?.goalRuns ?? {}) };
   const children = new Set<string>();
@@ -91,10 +196,41 @@ async function runFanout(node: NodeSpec, ctx: NodeContext, kernel: RunKernel | u
   ]);
   if (ctx.signal.aborted) return { ok: false, error: 'cancelled', data: { goalRuns } };
 
-  // Results in the order the spec lists the agents.
+  // Results in the order the spec lists the agents; an agent refused before it
+  // ran (its worktree or schema) is a failed result of its own.
   const byName = new Map<string, FanoutAgentResult>();
   for (const r of [...(turns?.results ?? []), ...goals]) byName.set(r.agent, r);
+  for (const [agent, error] of refused) {
+    const a = spec.agents.find((x) => x.name === agent);
+    byName.set(agent, {
+      agent,
+      engine: a?.engine ?? 'claude',
+      ...(a?.model ? { model: a.model } : {}),
+      ok: false,
+      output: '',
+      error,
+      durationMs: 0,
+    });
+  }
   const results = spec.agents.map((a) => byName.get(a.name)).filter((r): r is FanoutAgentResult => !!r);
+  // An agent with a schema whose answer carries no value that conforms has not answered.
+  for (const r of results) {
+    const schema = schemas.get(r.agent);
+    if (!schema || !r.ok) continue;
+    const settled = settleStructured(schema, {
+      output: r.output,
+      structuredOutput: r.structured,
+      structuredOutputError: r.structuredError,
+    });
+    if (settled.ok) {
+      r.structured = settled.value;
+      delete r.structuredError;
+    } else {
+      r.ok = false;
+      r.structuredError = settled.error;
+      r.error = `no structured output: ${settled.error}`;
+    }
+  }
   const synthesisFile = writeOutputs(ctx, results, turns?.synthesis);
   const failures = results.filter((r) => !r.ok);
   const body =
@@ -267,8 +403,16 @@ async function runGoalAgent(
           cwd,
           nodes: [goal],
           ...(maxBudgetUsd !== undefined ? { maxBudgetUsd } : {}),
+          // An agent's workflow stays one in the runs it starts.
+          ...(ctx.record.spec.authoredBy ? { authoredBy: ctx.record.spec.authoredBy } : {}),
         },
-        { cwd, secrets: ctx.secrets, ...(forum ? { forum: { runId: forum.runId, agent: member } } : {}) },
+        {
+          cwd,
+          secrets: ctx.secrets,
+          ...(forum ? { forum: { runId: forum.runId, agent: member } } : {}),
+          // The session that started the parent run counts this one in its tree too.
+          ...(ctx.parentSession ? { parentSession: ctx.parentSession } : {}),
+        },
       );
       goalRuns[a.name] = record.runId;
       // Checkpointed at once: a parent that dies from here on must find this run.
@@ -357,6 +501,9 @@ async function runTurnAgents(
         permissionMode: a.permissionMode as never,
         sandboxMode: a.sandboxMode,
         ...(a.fallbackEngines?.length ? { fallbackEngines: a.fallbackEngines } : {}),
+        ...(a.ultracode ? { ultracode: true } : {}),
+        // Read already (`prepareAgents`): the schema's JSON text.
+        ...(typeof a.jsonSchema === 'string' ? { jsonSchema: a.jsonSchema } : {}),
         // Credentials never travel in the spec; they arrive through the
         // in-memory side channel keyed by agent name.
         customEngine: customEngines[a.name] as never,

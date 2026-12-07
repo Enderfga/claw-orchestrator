@@ -253,6 +253,19 @@ export async function landBranch(cwd: string, branch: string, expectBranch: stri
 }
 
 /**
+ * What `branch` changed since it left the HEAD of `cwd`'s repository (`git diff
+ * HEAD...branch`): the stat, then the patch, cut to `maxChars`. Empty when it
+ * changed nothing or git cannot say.
+ */
+export async function branchDiff(cwd: string, branch: string, maxChars: number): Promise<string> {
+  const stat = await runGit(cwd, ['diff', '--stat', '--no-color', `HEAD...${branch}`]);
+  if (stat.code !== 0) return '';
+  const patch = await runGit(cwd, ['diff', '--no-color', '--no-ext-diff', `HEAD...${branch}`]);
+  const text = `${stat.stdout.trim()}\n\n${patch.code === 0 ? patch.stdout : ''}`.trim();
+  return text.length > maxChars ? `${text.slice(0, maxChars)}\n[… cut at ${maxChars} characters]` : text;
+}
+
+/**
  * Merge the coordinator's HEAD into an author's worktree (`sync`, and after a
  * land that conflicted). A conflict is left in the files, marked, for the
  * author to resolve and commit.

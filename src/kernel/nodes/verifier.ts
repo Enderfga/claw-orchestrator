@@ -19,15 +19,26 @@
 import type { NodeContext, NodeResult } from '../engine.js';
 import { runAgentStep } from '../agent-step.js';
 import { runDir } from '../store.js';
-import type { NodeSpec, VerifierNode } from '../types.js';
+import type { FanoutNode, NodeSpec, VerifierNode } from '../types.js';
 import { evidenceDir, makeEvidenceId, writeEvidence } from '../../verify/evidence.js';
 import { runContract, type FixerSpawner } from '../../verify/runner.js';
-import { contractFingerprint } from '../../verify/contract.js';
+import { contractFingerprint, type AcceptanceContract } from '../../verify/contract.js';
 import { fileBaselineStore } from '../../verify/metric.js';
 import { chooseCheckEnv } from '../../verify/check-env.js';
 import type { CheckResult } from '../../verify/contract.js';
 import { fixerForumName, onForum } from '../forum.js';
 import { failingCheckSummary } from './agent.js';
+import {
+  agentWorktreePlace,
+  JUDGE_DIFF_CHARS,
+  selectCandidate,
+  type Candidate,
+  type Selection,
+} from '../candidates.js';
+import { judgeTarget, runJudge } from '../judges.js';
+import { addWorkerWorktree, branchDiff, landBranch, removeWorktree, repoState } from '../../swarm-git.js';
+import type { FanoutAgentResult } from '../../fanout.js';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 /** How long one fix turn may run; `contractBudget` sizes the node with it. */
@@ -156,7 +167,30 @@ async function postVerdict(
 export async function executeVerifierNode(node: NodeSpec, ctx: NodeContext): Promise<NodeResult> {
   const spec = node as VerifierNode;
   const contract = spec.contract === 'run' ? ctx.runContract : spec.contract;
+  if (spec.candidates === undefined) return verifyTree(spec, ctx, contract);
 
+  // A fan-out's candidates: pick one, land its branch here, then check the tree it made.
+  const picked = await pickAndLand(spec, ctx, contract);
+  if (!picked.ok) return { ...picked.result, data: { selection: picked.selection } };
+  const verdict = await verifyTree(spec, ctx, contract);
+  const judged = picked.selection.costUsd;
+  return {
+    ...verdict,
+    output: `${picked.summary}\n\n${verdict.output ?? ''}`.trim(),
+    ...(judged > 0 || verdict.costUsd !== undefined ? { costUsd: (verdict.costUsd ?? 0) + judged } : {}),
+    data: { ...(verdict.data as Record<string, unknown> | undefined), selection: picked.selection },
+  };
+}
+
+/**
+ * The checks of `contract` on the verifier's tree: an evidence bundle, the
+ * verdict, and fix rounds on red when the contract asks for them.
+ */
+async function verifyTree(
+  spec: VerifierNode,
+  ctx: NodeContext,
+  contract: AcceptanceContract | undefined,
+): Promise<NodeResult> {
   if (!contract || contract.checks.length === 0) {
     // Nothing declared. Pass through without claiming verification — the run
     // stays `unverified`, which is the honest answer.
@@ -228,4 +262,140 @@ export async function executeVerifierNode(node: NodeSpec, ctx: NodeContext): Pro
     output: results.map((r) => `[${r.passed ? 'PASS' : r.required ? 'FAIL' : 'warn'}] ${r.id}: ${r.detail}`).join('\n'),
     error: passed ? undefined : `acceptance contract failed: ${failed.map((r) => r.detail).join('; ')}`,
   };
+}
+
+/** The selection as the node records it: why the winner won, and how its branch landed. */
+export type CandidateSelection = Selection & { landed?: { sha?: string; files: string[]; note?: string } };
+
+type Picked =
+  | { ok: true; selection: CandidateSelection; summary: string }
+  | { ok: false; selection: CandidateSelection; result: NodeResult };
+
+const safeName = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, '_');
+
+/**
+ * Pick one of the fan-out's candidates (`selectCandidate`) and merge its branch
+ * into the verifier's directory. Each candidate's checks run in a worktree of
+ * its branch, without fix rounds: a candidate is compared as its agent left it.
+ */
+async function pickAndLand(
+  spec: VerifierNode,
+  ctx: NodeContext,
+  contract: AcceptanceContract | undefined,
+): Promise<Picked> {
+  const sourceId = spec.candidates!;
+  const results = (ctx.record.nodes[sourceId]?.data as { results?: FanoutAgentResult[] } | undefined)?.results ?? [];
+  const source = ctx.record.spec.nodes.find((n) => n.id === sourceId) as FanoutNode | undefined;
+  const candidates: Candidate[] = results
+    .filter((r) => r.ok && r.branch)
+    .map((r) => ({ agent: r.agent, branch: r.branch!, engine: r.engine, ...(r.model ? { model: r.model } : {}) }));
+  const cwd = spec.cwd || ctx.cwd;
+  const refuse = (selection: CandidateSelection, error: string): Picked => ({
+    ok: false,
+    selection,
+    result: { ok: false, error, output: `${error}\n\n${reportLines(selection)}`.trim() },
+  });
+  const repo = await repoState(cwd);
+  if (!repo) {
+    return refuse(
+      { reason: 'not in a git repository', decidedBy: 'none', candidates: [], costUsd: 0 },
+      `${cwd} is not in a git repository with a commit, so no candidate branch can land in it`,
+    );
+  }
+  const dir = runDir(ctx.runId);
+  const checkEnv = contract ? chooseCheckEnv(contract, ctx.record.spec) : undefined;
+  const baselines = fileBaselineStore(path.join(dir, 'metric-baselines.json'));
+  const visit = ctx.record.nodes[spec.id]?.visits ?? 1;
+  const prefix = `${ctx.runId}-${spec.id}-v${visit}a${ctx.attempt}`;
+  const manager = ctx.manager;
+
+  const selection: CandidateSelection = await selectCandidate({
+    candidates,
+    ...(contract ? { contract } : {}),
+    ...(spec.select?.metric ? { metric: spec.select.metric } : {}),
+    ...(spec.select?.judges ? { judges: spec.select.judges } : {}),
+    task: source?.prompt ?? '',
+    signal: ctx.signal,
+    evaluate: async (c) => {
+      // The fan-out's own place for the agent's worktree: one a crash left behind is reused, not doubled.
+      const place = agentWorktreePlace(ctx.runId, sourceId, c.agent);
+      // One already there is the fan-out's, kept because its work could not be committed: it stays.
+      const existed = fs.existsSync(place.worktree);
+      const made = await addWorkerWorktree({
+        repo: repo.repo,
+        cwd,
+        worktree: place.worktree,
+        branch: c.branch,
+        baseSha: repo.head,
+      });
+      try {
+        const r = await runContract(contract!, {
+          cwd: made.cwd,
+          artifactDir: path.join(dir, 'candidates', safeName(spec.id), safeName(c.agent)),
+          baseSha: ctx.record.baseSha,
+          baselines,
+          ...(checkEnv?.env ? { env: checkEnv.env } : {}),
+          logger: ctx.logger,
+          signal: ctx.signal,
+        });
+        return r.results;
+      } finally {
+        if (!existed) await removeWorktree(repo.repo, place.worktree).catch(() => undefined);
+      }
+    },
+    diff: (c) => branchDiff(cwd, c.branch, JUDGE_DIFF_CHARS),
+    judgeTarget: (binding) => judgeTarget(binding),
+    judge: async (target, i, prompt, schema) =>
+      manager
+        ? runJudge({
+            manager,
+            sessionName: `${prefix}-judge-${i + 1}`,
+            cwd,
+            target,
+            prompt,
+            schema,
+            runId: ctx.runId,
+            ...(ctx.budgetUsd !== undefined ? { budgetUsd: ctx.budgetUsd } : {}),
+          })
+        : { judge: `judge ${i + 1}`, engine: target.engine, error: 'no session manager to run a judge', costUsd: 0 },
+  });
+  if (!selection.winner || !selection.branch) return refuse(selection, `no candidate to land: ${selection.reason}`);
+
+  const land = await landBranch(cwd, selection.branch, repo.branch);
+  if (land.ok) selection.landed = { sha: land.sha, files: land.files };
+  else if (land.reason === 'nothing') selection.landed = { files: [], note: land.message };
+  else return refuse(selection, `the winner ${selection.winner} could not land: ${land.message}`);
+  ctx.emit({
+    ts: new Date().toISOString(),
+    type: 'log',
+    level: 'info',
+    message: `[verify] ${spec.id}: picked ${selection.winner} (${selection.branch}) by ${selection.decidedBy}: ${selection.reason}`,
+  });
+  const landed = selection.landed.sha
+    ? `landed as ${selection.landed.sha.slice(0, 12)} (${selection.landed.files.length} files)`
+    : 'nothing to land: its branch has nothing this tree lacks';
+  return {
+    ok: true,
+    selection,
+    summary: `Picked ${selection.winner} (${selection.branch}): ${selection.reason}; ${landed}.\n${reportLines(selection)}`,
+  };
+}
+
+/** One line per candidate: what the contract, the metric and the judges said of it. */
+function reportLines(selection: Selection): string {
+  return selection.candidates
+    .map((c) => {
+      const parts = [
+        c.passed === undefined
+          ? undefined
+          : c.passed
+            ? 'passed'
+            : `failed${c.failed?.length ? ` ${c.failed.join(', ')}` : ''}`,
+        c.metric === undefined ? undefined : `metric ${c.metric}`,
+        c.votes ? `${c.votes} vote(s)` : undefined,
+        c.error,
+      ].filter(Boolean);
+      return `- ${c.agent} (${c.branch})${parts.length ? `: ${parts.join('; ')}` : ''}`;
+    })
+    .join('\n');
 }

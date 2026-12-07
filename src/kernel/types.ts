@@ -16,6 +16,7 @@
 import type { TestSnapshot } from '../verify/protected-tests.js';
 import type { AcceptanceContract } from '../verify/contract.js';
 import type { AgentBinding, EngineType } from '../types.js';
+import type { SwarmSpec } from '../swarm.js';
 
 // ─── Run + node state ───────────────────────────────────────────────────────
 
@@ -50,6 +51,8 @@ export type NodeKind =
   | 'subflow'
   | 'autoloop'
   | 'goal'
+  | 'map'
+  | 'swarm'
   | 'ultraapp_synth'
   | 'ultraapp_deploy';
 
@@ -110,7 +113,18 @@ export interface AgentNode extends NodeBase, AgentBinding {
    * place of the default sentences after the tag list (a mode's own rules).
    */
   forumNorms?: string;
+  /**
+   * The reply is a JSON value that conforms to this JSON Schema: the schema
+   * object, its JSON text, or the path of a file holding it (relative to the
+   * node's directory). The value, validated (`structured-output.ts`), is the
+   * node's `structured` output, which a `map` node and a `structured_eq`
+   * condition read. A reply that carries none fails the node.
+   */
+  jsonSchema?: NodeJsonSchema;
 }
+
+/** A JSON Schema as a node takes it: the object, its JSON text, or a file path. */
+export type NodeJsonSchema = string | Record<string, unknown>;
 
 /**
  * One agent in a fan-out or council.
@@ -163,6 +177,19 @@ export interface FanoutAgentSpec extends AgentBinding {
    * timeout bounds it.
    */
   timeoutMs?: number;
+  /**
+   * Fan-out only: the reply is a JSON value that conforms to this schema, as on
+   * an agent node; the validated value is on the agent's result (`structured`).
+   */
+  jsonSchema?: NodeJsonSchema;
+  /**
+   * Fan-out only: `worktree` runs the agent in a git worktree of its own, on a
+   * branch of its own from the fan-out directory's HEAD. What it leaves is
+   * committed to the branch when it ends and the worktree is removed; the
+   * branch is on its result, for a verifier to pick a winner from
+   * (`VerifierNode.candidates`).
+   */
+  workspace?: 'worktree';
 }
 
 export interface FanoutNode extends NodeBase {
@@ -249,6 +276,23 @@ export interface VerifierNode extends NodeBase {
     permissionMode?: string;
     sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
   };
+  /**
+   * A fan-out node whose agents worked in worktrees of their own
+   * (`workspace: 'worktree'`): the verifier picks one of their branches and
+   * lands it in its directory before it checks the tree. The contract decides
+   * first (a candidate whose required checks fail is out), then a metric check
+   * of the contract among those left, then `select.judges`; a tie nothing
+   * breaks goes to the agent listed first. Why the winner won is on the node's
+   * data (`selection`).
+   */
+  candidates?: string;
+  /** How `candidates` are compared after the contract. */
+  select?: {
+    /** The id of the contract's `metric` check to rank by; default its first metric check. */
+    metric?: string;
+    /** Read-only judges that compare the candidates still tied; the majority wins. */
+    judges?: AgentBinding[];
+  };
 }
 
 export interface HumanGateNode extends NodeBase {
@@ -273,7 +317,13 @@ export type RouterCondition =
    * on its own. The `solve` repair loop read as "red AND budget left" and
    * behaved as "budget left".
    */
-  | { type: 'and'; all: RouterCondition[] };
+  | { type: 'and'; all: RouterCondition[] }
+  /**
+   * A field of a node's structured output (`jsonSchema`) equals a JSON scalar.
+   * `field` is a dotted path (`verdict`, `review.blocking`, `items.0.id`); empty,
+   * the value itself. Strict equality, so `"1"` is not `1`.
+   */
+  | { type: 'structured_eq'; node: string; field: string; value: string | number | boolean | null };
 
 export interface RouterNode extends NodeBase {
   kind: 'router';
@@ -407,6 +457,94 @@ export interface GoalNode extends NodeBase {
    * session has none. Claude Code and Codex run their own loop either way.
    */
   nativeGoal?: boolean;
+  /**
+   * Judges on other engines decide when the goal is met. Once the agent says it
+   * is, each judge, a read-only session in the goal's directory, reviews the
+   * work against the objective; the goal is complete only when every judge
+   * agrees, and otherwise goes back to work on its thread with their reasons.
+   * Their spend is the node's. `true` picks one judge on an engine other than
+   * the goal's; a list names the engines (`"codex"`, `"claude:opus"`,
+   * `"acp:<preset>"`).
+   */
+  judge?: boolean | string[] | GoalJudgeSpec;
+}
+
+export interface GoalJudgeSpec {
+  engines: string[];
+  /** Times the judges may send the goal back to work before the node fails. Default 3. */
+  maxRounds?: number;
+  /** One judge's turn. Default 20 minutes. */
+  timeoutMs?: number;
+}
+
+/** The agent each item of a `map` node runs. */
+export interface MapAgentSpec extends AgentBinding {
+  /**
+   * The prompt for one item. `{{item}}` is the item (a string as it is, anything
+   * else as JSON), `{{item.<key>}}` one field of an object item, `{{index}}` its
+   * 1-based position. The item came from an agent, so it is fenced as data; a
+   * prompt that names no `{{item…}}` gets the item after it.
+   */
+  prompt: string;
+  permissionMode?: string;
+  sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+  appendSystemPrompt?: string;
+  /** The reply of each item is a JSON value that conforms to this schema, as on an agent node. */
+  jsonSchema?: NodeJsonSchema;
+  /** Its directory, absolute or relative to the node's. */
+  cwd?: string;
+  /** One item's turn. Default: a fan-out agent's (30 minutes). */
+  timeoutMs?: number;
+}
+
+/**
+ * One agent per item of an earlier node's structured output: the array at
+ * `over.field` of `over.node`'s `structured` value. At most `maxItems` (32) run,
+ * no more at once than there are session slots (and `concurrency`, when set);
+ * the results are in the items' order. The node's own `structured` output is
+ * the array of each item's result: its structured value with `agent.jsonSchema`,
+ * its reply text otherwise, `null` for an item that failed.
+ */
+export interface MapNode extends NodeBase {
+  kind: 'map';
+  over: { node: string; field?: string };
+  agent: MapAgentSpec;
+  /**
+   * Engines assigned to the items in turn (`"codex"`, `"claude:opus"`,
+   * `"acp:<preset>"`): item 1 on the first, item 2 on the second, and round.
+   * Absent: every item on the agent's engine.
+   */
+  engines?: string[];
+  /** At most 32; more items than this are cut, and the node says so. Default 32. */
+  maxItems?: number;
+  /** At most this many items at once, under the free session slots. */
+  concurrency?: number;
+  cwd?: string;
+  /** Each item's session cap in USD, held to what is left of the run's. */
+  maxBudgetUsd?: number;
+}
+
+/** The most items a `map` node runs. */
+export const MAP_MAX_ITEMS = 32;
+
+/**
+ * A clawo swarm as one node (`src/swarm.ts`): a coordinator session on any
+ * engine adds workers on any engines, which work and talk on the swarm's board,
+ * until the coordinator writes `<swarm-done>`. The node succeeds when the swarm
+ * ends `done`, with the coordinator's summary as its output. It runs
+ * unattended: a swarm whose members all stop with nothing to read ends
+ * `stalled`, and the node fails.
+ */
+export interface SwarmNode extends NodeBase {
+  kind: 'swarm';
+  task: string;
+  coordinator: AgentBinding & {
+    permissionMode?: string;
+    sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+    appendSystemPrompt?: string;
+  };
+  swarm: SwarmSpec;
+  cwd?: string;
 }
 
 /**
@@ -455,6 +593,8 @@ export type NodeSpec =
   | SubflowNode
   | AutoloopNode
   | GoalNode
+  | MapNode
+  | SwarmNode
   | UltraappSynthNode
   | UltraappDeployNode;
 
@@ -492,6 +632,13 @@ export interface WorkflowSpec {
    * config for what is pushed to agents and what score each post carries.
    */
   forum?: boolean | import('./forum.js').ForumConfig;
+  /**
+   * `agent`: an agent wrote this spec, and `normalizeAgentSpec` (agent-spec.ts)
+   * held it to the session it came from. Its contracts are the agent's, so a
+   * pass of theirs is self-assessed: the run ends `unverified`, never
+   * `verified`, and says so (`RunRecord.selfAssessed`). Absent: the caller wrote it.
+   */
+  authoredBy?: 'agent';
 }
 
 // ─── Persisted records ──────────────────────────────────────────────────────
@@ -514,6 +661,12 @@ export interface NodeRecord {
   evidenceId?: string;
   /** Subflow nodes: the child run this node started, so it stays addressable. */
   childRunId?: string;
+  /**
+   * The node's structured output, validated against its schema: an agent node's
+   * with `jsonSchema`, a map node's array. What `structured_eq` and a later
+   * `map` node read. Cleared by a visit that produced none.
+   */
+  structured?: unknown;
   /**
    * Times a resume found this node running, i.e. its process stopped part-way
    * through it. Execution is at-least-once, so the node runs again from the top;
@@ -577,6 +730,22 @@ export interface ContractDrift {
 
 export interface RunRecord {
   runId: string;
+  /**
+   * The session that started this run (a delegate call, a mode run), set by the
+   * caller at start (`StartOptions.parentSession`) and carried into the runs it
+   * starts (subflows, fan-out goal agents); every node sees it as
+   * `NodeContext.parentSession`. The run's sessions carry the run
+   * (`ownerRunId`), so the session manager can count the run in that session's
+   * tree: its spend, its being busy, its stop, its workspace lineage.
+   */
+  parentSession?: string;
+  /**
+   * An agent-written spec (`WorkflowSpec.authoredBy`): which of its contracts
+   * were the agent's (`run`, the run-level one unless the caller supplied it;
+   * `nodes`, verifiers' inline ones), and `passed` once the run ended on a pass
+   * of one of them, which is why it is `unverified` rather than `verified`.
+   */
+  selfAssessed?: { run?: boolean; nodes?: string[]; passed?: boolean };
   /**
    * The forum this run's agent belongs to when the forum is another run's: a
    * fan-out goal agent's child run carries its parent's forum and its own name
