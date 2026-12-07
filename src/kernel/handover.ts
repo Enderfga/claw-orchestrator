@@ -25,10 +25,13 @@ export function nodeOutputPath(runId: string, nodeId: string): string {
   return path.join(nodeDir(runId, nodeId), 'output.txt');
 }
 
-/** An output as a handover and `inputs` carry it: whole, or cut with where the whole is. */
-export function outputExcerpt(text: string, wholePath: string | undefined): string {
-  if (text.length <= HANDOVER_EXCERPT_CHARS) return text;
-  return `${text.slice(0, HANDOVER_EXCERPT_CHARS)}\n\n[cut; the whole output is ${wholePath ? `in ${wholePath}` : 'in the run'}]`;
+/**
+ * An output as a handover and `inputs` carry it: whole, or cut to `max` with
+ * where the whole is. `inputs` gives each item of a map or fan-out its own `max`.
+ */
+export function outputExcerpt(text: string, wholePath: string | undefined, max = HANDOVER_EXCERPT_CHARS): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max)}\n\n[cut; the whole output is ${wholePath ? `in ${wholePath}` : 'in the run'}]`;
 }
 
 /** The machine part of a handover post. */

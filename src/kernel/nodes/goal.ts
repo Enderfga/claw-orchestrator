@@ -613,6 +613,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     if (left !== undefined && left <= 0) {
       return { error: `the run's budget is spent (maxBudgetUsd) before the judges could judge the goal` };
     }
+    // The judges run at once: each gets an even share of what is left, or together they could spend it k times.
+    const share = left === undefined ? undefined : left / judges.targets.length;
     const answers = await Promise.all(
       judges.targets.map((target, i) =>
         runJudge({
@@ -624,7 +626,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
           schema: GOAL_JUDGE_SCHEMA as unknown as Record<string, unknown>,
           runId: ctx.runId,
           ...(judges.timeoutMs ? { timeoutMs: judges.timeoutMs } : {}),
-          ...(left !== undefined ? { budgetUsd: left } : {}),
+          ...(share !== undefined ? { budgetUsd: share } : {}),
         }),
       ),
     );

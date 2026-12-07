@@ -19,6 +19,7 @@ import { normalizeFallbackTarget, type FallbackTarget } from '../failover.js';
 import type { AgentBinding, EngineType, SessionConfig } from '../types.js';
 import type { SessionManagerLike } from './agent-step.js';
 import { loadNodeSchema, settleStructured } from './structured.js';
+import { TOOL_LIST_ENGINES, toolLimitsProblem } from './limits.js';
 
 /** How long one judge's turn may run, by default. */
 export const JUDGE_TURN_TIMEOUT_MS = 20 * 60_000;
@@ -61,6 +62,7 @@ export function judgeSessionConfig(
   schemaText: string,
   runId: string,
   budgetUsd?: number,
+  disallowedTools?: string[],
 ): SessionConfig {
   // `asideSessionConfig` decides the read-only form per engine; `plan` is only the starting point.
   const base: SessionConfig = {
@@ -79,6 +81,8 @@ export function judgeSessionConfig(
     // The run's session: counted in its run, and so in the tree of the session that started the run.
     ownerRunId: runId,
     ...(budgetUsd !== undefined ? { maxBudgetUsd: Math.max(0, budgetUsd) } : {}),
+    // The tools the session the run is for may not use, where the judge's engine takes a tool list.
+    ...(disallowedTools?.length && TOOL_LIST_ENGINES.has(target.engine) ? { disallowedTools } : {}),
   };
 }
 
@@ -95,7 +99,10 @@ export async function runJudge(args: {
   schema: Record<string, unknown>;
   runId: string;
   timeoutMs?: number;
+  /** What the judge may spend; 0 or less starts none: a session cap of 0 caps nothing. */
   budgetUsd?: number;
+  /** Tools it may not use (the session the run is for denies them); its engine must take a tool list. */
+  disallowedTools?: string[];
 }): Promise<JudgeAnswer> {
   const { manager, sessionName, target } = args;
   const answer: JudgeAnswer = {
@@ -104,11 +111,19 @@ export async function runJudge(args: {
     ...(target.model ? { model: target.model } : {}),
     costUsd: 0,
   };
+  if (args.budgetUsd !== undefined && !(args.budgetUsd > 0)) {
+    answer.error = "the run's budget is spent (maxBudgetUsd)";
+    return answer;
+  }
+  if (args.disallowedTools?.length && !TOOL_LIST_ENGINES.has(target.engine)) {
+    answer.error = toolLimitsProblem(target.engine, { disallowedTools: args.disallowedTools });
+    return answer;
+  }
   let started = false;
   try {
     const schema = loadNodeSchema(args.schema, args.cwd);
     await manager.startSession(
-      judgeSessionConfig(sessionName, args.cwd, target, schema.text, args.runId, args.budgetUsd),
+      judgeSessionConfig(sessionName, args.cwd, target, schema.text, args.runId, args.budgetUsd, args.disallowedTools),
     );
     started = true;
     const before = costOf(manager, sessionName);

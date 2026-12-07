@@ -23,6 +23,7 @@ import { hasBudgetCap } from '../../budget.js';
 import { mapBounded } from '../../concurrency.js';
 import { normalizeFallbackTarget, type FallbackTarget } from '../../failover.js';
 import { finishAgentWorktree, prepareAgentWorktree, type AgentWorktree } from '../candidates.js';
+import { deniedToolsProblem, heldPermissions } from '../limits.js';
 import { fenceAgentText } from '../forum/grammar.js';
 import { runDir } from '../store.js';
 import { loadNodeSchema, settleStructured, structuredField, valueAtPath } from '../structured.js';
@@ -290,7 +291,9 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
       durationMs: 0,
     };
     if (ctx.signal.aborted) return { ...base, error: 'cancelled before it started' };
-    const refusal = refused.get(index);
+    // Tools its agent or the session the run is for denies, which this item's engine would run with all the same.
+    const refusal =
+      refused.get(index) ?? deniedToolsProblem(engine, spec.agent.disallowedTools, ctx.record.permissionLimits);
     if (refusal) return { ...base, error: refusal };
     const worktree = worktrees.get(index);
     const taken = await budget.take(items.length - i, () => ctx.signal.aborted);
@@ -306,6 +309,8 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
     const effort = target?.effort ?? (same ? spec.agent.effort : undefined);
     const acpAgent = target?.acpAgent ?? (same ? spec.agent.acpAgent : undefined);
     const a2aAgent = target?.a2aAgent ?? (same ? spec.agent.a2aAgent : undefined);
+    // The item's permissions, on its own engine, no further than the session the run is for may go.
+    const held = heldPermissions(spec.agent, engine, ctx.record.permissionLimits);
     const r = await runAgentStep({
       manager,
       sessionName,
@@ -327,12 +332,15 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
         ...(a2aAgent ? { a2aAgent } : {}),
         ...(same && spec.agent.fallbackEngines?.length ? { fallbackEngines: spec.agent.fallbackEngines } : {}),
         ...(spec.agent.appendSystemPrompt ? { appendSystemPrompt: spec.agent.appendSystemPrompt } : {}),
-        ...(spec.agent.sandboxMode ? { sandboxMode: spec.agent.sandboxMode } : {}),
+        ...(held.sandboxMode ? { sandboxMode: held.sandboxMode } : {}),
+        // Tool lists only reach an engine that takes them: denied ones elsewhere were refused above.
+        ...(held.allowedTools ? { allowedTools: held.allowedTools } : {}),
+        ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
         ...(schema ? { jsonSchema: schema.text } : {}),
         // Writing items share a directory and take turns in it; each waits for as long as the node may run.
         ...(ctx.timeoutMs ? { workspaceLockTimeoutMs: ctx.timeoutMs } : {}),
         ...(cap !== undefined ? { maxBudgetUsd: Math.max(0, cap) } : {}),
-        permissionMode: (spec.agent.permissionMode as never) ?? 'bypassPermissions',
+        permissionMode: held.permissionMode as never,
       },
     });
     live.delete(sessionName);

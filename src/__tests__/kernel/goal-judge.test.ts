@@ -211,6 +211,19 @@ describe('goal judges', () => {
     expect(done.nodes.goal.error).toBe('the judge on claude could not judge the goal: usage limit reached');
     expect((done.nodes.goal.data as GoalNodeData).status).toBe('complete');
   });
+
+  it("gives the judges an even share of what is left of the run's budget: they run at once", async () => {
+    const m = manager([{ complete: true, reason: 'all green' }]);
+    const kernel = kernelWith(m);
+    const spec = { ...oneGoal(['claude', 'agy', 'grok']), maxBudgetUsd: 6 };
+    const done = (await kernel.wait((await kernel.start(spec)).runId))!;
+    expect(done.nodes.goal.state).toBe('succeeded');
+    const caps = m.judgeStarts.map((j) => Number(j.maxBudgetUsd));
+    expect(caps).toHaveLength(3);
+    // What is left after the goal's own spend, in three: together never more than is left.
+    const left = 6 - 0.5;
+    for (const cap of caps) expect(cap).toBeCloseTo(left / 3);
+  });
 });
 
 describe('goalJudges', () => {

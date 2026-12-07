@@ -17,9 +17,11 @@
  */
 
 import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { addWorkerWorktree, commitWorktree, removeWorktree, repoState } from '../swarm-git.js';
+import { exec } from './exec.js';
 import { contractPassed, type AcceptanceContract, type CheckResult } from '../verify/contract.js';
 import type { AgentBinding } from '../types.js';
 import { fenceAgentText } from './forum/grammar.js';
@@ -105,6 +107,139 @@ export async function finishAgentWorktree(
   return { ...(commit ? { commit } : {}), ...(error ? { error } : {}) };
 }
 
+// ─── Merging the branches, committing a turn ────────────────────────────────
+
+/** One branch a map item or a fan-out agent left: who it is, the branch, the commit its work was saved as. */
+export interface WorkBranch {
+  /** `item 3`, `agent candidate-2`. */
+  label: string;
+  branch: string;
+  commit?: string;
+  ok: boolean;
+}
+
+/** The branches in a map or fan-out node's data (`results[].branch`), in its order. */
+export function workBranches(data: unknown): WorkBranch[] {
+  const results = (data as { results?: unknown } | undefined)?.results;
+  if (!Array.isArray(results)) return [];
+  const out: WorkBranch[] = [];
+  for (const r of results as Array<Record<string, unknown>>) {
+    if (!r || typeof r.branch !== 'string' || !r.branch) continue;
+    const label = typeof r.index === 'number' ? `item ${r.index}` : `agent ${String(r.agent ?? '?')}`;
+    out.push({
+      label,
+      branch: r.branch,
+      ...(typeof r.commit === 'string' && r.commit ? { commit: r.commit } : {}),
+      ok: r.ok === true,
+    });
+  }
+  return out;
+}
+
+const GIT_SAFE = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false'];
+const GIT_TIMEOUT_MS = 120_000;
+
+/**
+ * The branches whose work is not in `cwd`'s HEAD: each one's saved commit (or
+ * the branch, when it has none recorded) is not an ancestor of HEAD. A branch
+ * with no work saved on it (nothing was committed) has nothing to merge.
+ */
+export async function unmergedBranches(cwd: string, branches: WorkBranch[]): Promise<WorkBranch[]> {
+  const out: WorkBranch[] = [];
+  for (const b of branches) {
+    const rev = b.commit ?? `refs/heads/${b.branch}`;
+    const r = await exec('git', ['-C', cwd, ...GIT_SAFE, 'merge-base', '--is-ancestor', rev, 'HEAD'], {
+      timeoutMs: GIT_TIMEOUT_MS,
+    });
+    if (r.code !== 0) out.push(b);
+  }
+  return out;
+}
+
+/** The uncommitted files of a repository, each with a digest of what is in it now: what a turn is measured against. */
+export interface TreeSnapshot {
+  repo: string;
+  files: Map<string, string>;
+}
+
+/** Every uncommitted path of the repository at `top` (both sides of a rename), relative to it. */
+async function uncommittedPaths(top: string): Promise<string[]> {
+  const r = await exec('git', ['-C', top, ...GIT_SAFE, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], {
+    timeoutMs: GIT_TIMEOUT_MS,
+  });
+  if (r.code !== 0) return [];
+  const out: string[] = [];
+  const entries = r.out.split('\0').filter(Boolean);
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    out.push(e.slice(3));
+    // A rename's or a copy's second entry is the old path.
+    if ((e[0] === 'R' || e[0] === 'C') && i + 1 < entries.length) out.push(entries[++i]);
+  }
+  return out;
+}
+
+function fileDigest(file: string): string {
+  try {
+    const st = fs.lstatSync(file);
+    if (st.isSymbolicLink()) return `link:${fs.readlinkSync(file)}`;
+    if (!st.isFile()) return `other:${st.mode}`;
+    return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  } catch {
+    return 'missing';
+  }
+}
+
+/** The uncommitted files of `cwd`'s repository as they are now; undefined outside a repository with a commit. */
+export async function snapshotTree(cwd: string): Promise<TreeSnapshot | undefined> {
+  const repo = await repoState(cwd).catch(() => undefined);
+  if (!repo) return undefined;
+  const files = new Map<string, string>();
+  for (const f of await uncommittedPaths(repo.repo)) files.set(f, fileDigest(path.join(repo.repo, f)));
+  return { repo: repo.repo, files };
+}
+
+/**
+ * Commit what changed in the repository since `before` on the branch it is on:
+ * the files uncommitted now that were clean then or have changed since. Files
+ * that were uncommitted then and are as they were are left out, so what was
+ * there before the turn (the user's own work) stays uncommitted. The commit
+ * made, nothing when nothing changed, or why it could not be made.
+ */
+export async function commitTreeChanges(
+  before: TreeSnapshot,
+  message: string,
+): Promise<{ commit?: string; files?: string[]; error?: string }> {
+  const top = before.repo;
+  const changed: string[] = [];
+  for (const f of await uncommittedPaths(top)) {
+    if (before.files.get(f) !== fileDigest(path.join(top, f))) changed.push(f);
+  }
+  const files = [...new Set(changed)];
+  if (files.length === 0) return {};
+  const git = (args: string[]) => exec('git', ['-C', top, ...GIT_SAFE, ...args], { timeoutMs: GIT_TIMEOUT_MS });
+  const add = await git(['add', '-A', '--ignore-errors', '--', ...files]);
+  if (add.code !== 0 && add.code !== 1)
+    return { files, error: (add.err || add.out).trim() || `git add exit ${add.code}` };
+  const named = (await git(['config', 'user.name'])).code === 0 && (await git(['config', 'user.email'])).code === 0;
+  const who = named ? [] : ['-c', 'user.name=clawo', '-c', 'user.email=clawo@localhost'];
+  const commit = await git([
+    ...who,
+    'commit',
+    '--no-verify',
+    '--no-gpg-sign',
+    '-q',
+    '-m',
+    message,
+    '--only',
+    '--',
+    ...files,
+  ]);
+  if (commit.code !== 0) return { files, error: (commit.err || commit.out).trim() || `git commit exit ${commit.code}` };
+  const head = await git(['rev-parse', 'HEAD']);
+  return { files, ...(head.code === 0 ? { commit: head.out.trim() } : {}) };
+}
+
 // ─── Selection ──────────────────────────────────────────────────────────────
 
 /** One candidate: a fan-out agent that succeeded and has a branch. */
@@ -160,6 +295,8 @@ export interface SelectArgs {
   judge(target: FallbackTarget, index: number, prompt: string, schema: Record<string, unknown>): Promise<JudgeAnswer>;
   /** Resolve a judge binding to its engine. */
   judgeTarget(binding: AgentBinding): FallbackTarget;
+  /** Why the judges were not asked (the run's budget is spent): said in the reason when they would have decided. */
+  judgesSkipped?: string;
   signal?: { aborted: boolean };
 }
 
@@ -305,11 +442,13 @@ export async function selectCandidate(args: SelectArgs): Promise<Selection> {
 
   // 4. The order the fan-out lists its agents.
   const tied = pool.map((c) => c.agent).join(', ');
+  const skipped =
+    !judges && args.judgesSkipped && pool.length > 1 ? `; the judges were not asked: ${args.judgesSkipped}` : '';
   return {
     ...done(
       pool[0],
       'order',
-      `tied (${tied}) after ${checks ? 'the contract' : 'nothing to compare'}${metric ? ', the metric' : ''}${judges ? ', the judges' : ''}; the first the fan-out lists`,
+      `tied (${tied}) after ${checks ? 'the contract' : 'nothing to compare'}${metric ? ', the metric' : ''}${judges ? ', the judges' : ''}; the first the fan-out lists${skipped}`,
     ),
     ...(judges ? { judges } : {}),
   };

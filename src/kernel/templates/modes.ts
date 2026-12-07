@@ -21,6 +21,10 @@
  *  - read-only input: every agent only reads (`permissionMode: 'plan'`, sandbox
  *    `read-only`) and nothing runs in a worktree; checkers, judges, critics,
  *    refuters and auditors only read whatever the input;
+ *  - no agent goes further than the session the mode runs for may: its
+ *    permission mode, sandbox and tool lists (`ModeTemplateInput`) hold every
+ *    agent, map item, fan-out candidate and fixer (`heldPermissions`), and a
+ *    session that denies tools refuses engines that cannot be held to that;
  *  - `maxBudgetUsd` is the run's cap, and no node or agent turn may run longer
  *    than `timeoutMinutes`, the mode's wall-clock budget, to which the runner
  *    holds the whole run;
@@ -34,6 +38,14 @@
 import { normalizeFallbackTarget } from '../../failover.js';
 import { MODE_DEFAULT_TIMEOUT_MIN, MODE_LIMITS, type ModeVerb } from '../../modes.js';
 import type { AgentBinding, PermissionMode, SessionConfig } from '../../types.js';
+import {
+  heldPermissions,
+  limitsBypass,
+  limitsReadOnly,
+  toolLimitsProblem,
+  type AgentPermissions,
+  type PermissionLimits,
+} from '../limits.js';
 import type { AcceptanceContract } from '../../verify/contract.js';
 import type {
   AgentNode,
@@ -141,6 +153,8 @@ interface Prepared {
   /** Runs in a worktree of its own (`isolation`). */
   isolate: boolean;
   readOnly: boolean;
+  /** What the session the mode runs for may do; undefined when it sets nothing. */
+  limits?: PermissionLimits;
   timeoutMs: number;
   maxBudgetUsd?: number;
 }
@@ -213,7 +227,13 @@ function prepare(verb: ModeVerb, input: ModeTemplateInput, opts: { readOnly?: bo
       throw new Error(`mode ${verb}: ${(err as Error).message.replace(/a fallback engine/g, 'an engine')}`);
     }
   }
-  const readOnly = opts.readOnly === true || input.readOnly === true;
+  const limits = sessionLimits(input);
+  // A session that denies tools cannot be held to that on an engine without tool lists: refused, not dropped.
+  for (const e of engines) {
+    const problem = toolLimitsProblem(modeEngineBinding(e).engine, limits);
+    if (problem) throw new Error(`mode ${verb}: ${problem}`);
+  }
+  const readOnly = opts.readOnly === true || input.readOnly === true || limitsReadOnly(limits);
   const n = nBounds(verb);
   const minutes = bounded(input.timeoutMinutes, MODE_LIMITS.timeoutMinutes, MODE_DEFAULT_TIMEOUT_MIN[verb]);
   const budget = input.maxBudgetUsd;
@@ -228,8 +248,65 @@ function prepare(verb: ModeVerb, input: ModeTemplateInput, opts: { readOnly?: bo
     ...(input.contract ? { contract: input.contract } : {}),
     isolate: input.worktree === true && !readOnly,
     readOnly,
+    ...(limits ? { limits } : {}),
     timeoutMs: minutes * 60_000,
     ...(typeof budget === 'number' && Number.isFinite(budget) && budget > 0 ? { maxBudgetUsd: budget } : {}),
+  };
+}
+
+/** The session's limits as the input carries them; undefined when it sets none. */
+function sessionLimits(input: ModeTemplateInput): PermissionLimits | undefined {
+  const tools = (list: unknown): string[] | undefined => {
+    const names = Array.isArray(list) ? list.filter((t): t is string => typeof t === 'string' && !!t) : [];
+    return names.length ? names : undefined;
+  };
+  const allowed = tools(input.allowedTools);
+  const disallowed = tools(input.disallowedTools);
+  const limits: PermissionLimits = {
+    ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
+    ...(input.sandboxMode ? { sandboxMode: input.sandboxMode } : {}),
+    ...(allowed ? { allowedTools: allowed } : {}),
+    ...(disallowed ? { disallowedTools: disallowed } : {}),
+  };
+  return Object.keys(limits).length ? limits : undefined;
+}
+
+/** The engine an entry of `input.engines` names; undefined for a map's items, on the engines in turn. */
+const engineOf = (entry: string | undefined): string | undefined => entry && modeEngineBinding(entry).engine;
+
+/**
+ * The permissions of an agent that writes, on `engine` (undefined: a map's items,
+ * whose node keeps a tool list only for an item on an engine that takes one),
+ * held to the session's limits. Nothing to add when the limits hold nothing
+ * back: the kernel's default stands.
+ */
+function writer(p: Prepared, engine: string | undefined): AgentPermissions {
+  if (!p.limits) return {};
+  const held = heldPermissions({}, engineOf(engine), p.limits);
+  if (!limitsBypass(p.limits)) return held;
+  return {
+    ...(held.allowedTools ? { allowedTools: held.allowedTools } : {}),
+    ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
+  };
+}
+
+/** The permissions of an agent that only reads (`READ_ONLY`), with the tools the session denies. */
+function reader(p: Prepared, engine: string | undefined): AgentPermissions {
+  return heldPermissions(READ_ONLY, engineOf(engine), p.limits);
+}
+
+/**
+ * A map's agent binding: its engine alone (with its ACP preset or A2A agent).
+ * Each item takes its model and effort from its own entry of `engines`: a model
+ * on the binding was inherited by every item on that engine, so a bare `claude`
+ * entry ran on the model of a `claude:opus` one.
+ */
+function mapAgentBinding(entry: string): AgentBinding {
+  const b = modeEngineBinding(entry);
+  return {
+    engine: b.engine,
+    ...(b.acpAgent ? { acpAgent: b.acpAgent } : {}),
+    ...(b.a2aAgent ? { a2aAgent: b.a2aAgent } : {}),
   };
 }
 
@@ -271,6 +348,9 @@ function agentNode(
     jsonSchema?: Record<string, unknown>;
     onFailure?: 'continue';
     continueConversation?: boolean;
+    retry?: AgentNode['retry'];
+    mergeBranchesOf?: string[];
+    commitTurn?: boolean;
   },
 ): AgentNode {
   return {
@@ -279,12 +359,15 @@ function agentNode(
     prompt,
     cwd: p.cwd,
     ...modeEngineBinding(engine),
-    ...(o.readOnly ? READ_ONLY : {}),
+    ...(o.readOnly ? reader(p, engine) : writer(p, engine)),
     timeoutMs: p.timeoutMs,
     ...(o.inputs?.length ? { inputs: o.inputs } : {}),
     ...(o.jsonSchema ? { jsonSchema: o.jsonSchema } : {}),
     ...(o.continueConversation ? { continueConversation: true } : {}),
     ...(o.onFailure ? { onFailure: o.onFailure } : {}),
+    ...(o.retry ? { retry: o.retry } : {}),
+    ...(o.mergeBranchesOf?.length ? { mergeBranchesOf: o.mergeBranchesOf } : {}),
+    ...(o.commitTurn ? { commitTurn: true } : {}),
   };
 }
 
@@ -301,7 +384,7 @@ function verifierNode(p: Prepared, id: string, fixerEngine: string): VerifierNod
     cwd: p.cwd,
     onFailure: 'continue',
     timeoutMs: p.timeoutMs,
-    fixer: { ...modeEngineBinding(fixerEngine), ...(p.readOnly ? READ_ONLY : {}) },
+    fixer: { ...modeEngineBinding(fixerEngine), ...(p.readOnly ? reader(p, fixerEngine) : writer(p, fixerEngine)) },
   };
 }
 
@@ -547,8 +630,8 @@ export function teamworkWorkflow(input: ModeTemplateInput): WorkflowSpec {
       `checks that cover your item. Finish with a short report: what you changed and how you checked it.`;
   const itemAgent = (prompt: string): MapNode['agent'] => ({
     prompt,
-    ...modeEngineBinding(engineAt(p, 1)),
-    ...(ro ? READ_ONLY : { workspace: 'worktree' as const }),
+    ...mapAgentBinding(engineAt(p, 1)),
+    ...(ro ? reader(p, undefined) : { ...writer(p, undefined), workspace: 'worktree' as const }),
     timeoutMs: p.timeoutMs,
   });
   const mapNode = (id: string, over: MapNode['over'], prompt: string, next?: string): MapNode => ({
@@ -597,18 +680,21 @@ export function teamworkWorkflow(input: ModeTemplateInput): WorkflowSpec {
             `evidence for each finding. When checks or an audit of an earlier answer are above, answer what they ` +
             `found. ${NO_CHANGES}\n\nThe task:\n\n${task}`
         : `You are the integrator of a team working on the task below. Each implementer worked on a branch of ` +
-            `its own; their reports above name each branch ("branch clawo/…"). Merge every branch named above ` +
-            `that is not merged yet into the current branch, one at a time, with \`git merge --no-ff --no-edit ` +
-            `<branch>\` (\`git branch --merged\` lists those that are). Resolve every conflict so that each item's ` +
+            `its own; the runtime lists every branch above, each said merged already or not, and their reports ` +
+            `are above too. Merge every branch of that list that is not merged yet into the current branch, one ` +
+            `at a time, with \`git merge --no-ff --no-edit <branch>\`. Resolve every conflict so that each item's ` +
             `work is kept, then make the parts work together: build, run the tests, and fix what the merge broke. ` +
-            `When failing checks or an audit are above, fix what they found. Do not rebase, reset or push. Finish ` +
-            `with a short report: the branches you merged, the conflicts and how you resolved them, and the state ` +
-            `of the build and the tests.\n\nThe task:\n\n${task}`,
+            `When failing checks or an audit are above, fix what they found. What you change after the merges is ` +
+            `committed for you when your turn ends. Do not rebase, reset or push. Finish with a short report: the ` +
+            `branches you merged, the conflicts and how you resolved them, and the state of the build and the ` +
+            `tests.\n\nThe task:\n\n${task}`,
       {
         readOnly: ro,
         inputs: ['plan', 'implement', 'fix', 'test', 'audit'],
         // The test gate sends the work back here: the integrator keeps what it already tried.
         continueConversation: true,
+        // Held to the branches, not to its report: one left unmerged is one more attempt, then the run's failure.
+        ...(ro ? {} : { mergeBranchesOf: ['implement', 'fix'], retry: { max: 1 }, commitTurn: true }),
       },
     ),
   );
@@ -633,8 +719,16 @@ export function teamworkWorkflow(input: ModeTemplateInput): WorkflowSpec {
               `tests. Do not change the code under test and do not change existing tests: report what fails. ` +
               `Answer with JSON: passed (true when every test you wrote and every existing test passes), checks ` +
               `(each: name, command, passed, detail). Your checks are recorded as self-assessed: written by the ` +
-              `team, not declared by the caller.\n\nThe task:\n\n${task}`,
-        { readOnly: ro, inputs: ro ? ['integrate'] : [], jsonSchema: TEST_SCHEMA, onFailure: 'continue' },
+              `team, not declared by the caller. The tests you write are committed for you when your turn ends.` +
+              `\n\nThe task:\n\n${task}`,
+        {
+          readOnly: ro,
+          inputs: ro ? ['integrate'] : [],
+          jsonSchema: TEST_SCHEMA,
+          onFailure: 'continue',
+          // Committed, so a fix round's items, which start from HEAD, have the tests.
+          ...(ro ? {} : { commitTurn: true }),
+        },
       ),
     );
   }
@@ -718,7 +812,9 @@ export function bestOfNWorkflow(input: ModeTemplateInput): WorkflowSpec {
   const agents: FanoutAgentSpec[] = names.map((name, i) => ({
     name,
     ...modeEngineBinding(engineAt(p, i)),
-    ...(ro ? { ...READ_ONLY, jsonSchema: ANSWER_SCHEMA } : { workspace: 'worktree' as const }),
+    ...(ro
+      ? { ...reader(p, engineAt(p, i)), jsonSchema: ANSWER_SCHEMA }
+      : { ...writer(p, engineAt(p, i)), workspace: 'worktree' as const }),
   }));
   const candidates: FanoutNode = {
     id: 'candidates',
@@ -839,8 +935,8 @@ export function deepResearchWorkflow(input: ModeTemplateInput): WorkflowSpec {
         `every claim: a URL, or a file and line. Prefer primary sources, and say where they disagree. ` +
         `${NO_CHANGES} Finish with your findings, each with its source, and what you could not establish.` +
         `\n\nThe whole question, for context:\n\n${taskText(p, true)}`,
-      ...modeEngineBinding(engineAt(p, 1)),
-      ...READ_ONLY,
+      ...mapAgentBinding(engineAt(p, 1)),
+      ...reader(p, undefined),
       timeoutMs: p.timeoutMs,
     },
     engines: enginesFrom(p, 1),
@@ -912,7 +1008,7 @@ export function reviewWorkflow(input: ModeTemplateInput): WorkflowSpec {
     return {
       name: cycle === 0 ? lens.name : `${lens.name}-${cycle + 1}`,
       ...modeEngineBinding(engineAt(p, i)),
-      ...READ_ONLY,
+      ...reader(p, engineAt(p, i)),
       persona: `You review with one lens: ${lens.focus}. Other reviewers cover the other lenses; stay on yours.`,
       jsonSchema: FINDINGS_SCHEMA,
     };
@@ -936,9 +1032,11 @@ export function reviewWorkflow(input: ModeTemplateInput): WorkflowSpec {
   ];
   if (p.contract) nodes.push(verifierNode(p, 'verify', engineAt(p, 0)));
   const refuters = Array.from({ length: p.judges }, (_, j) => `refute-${j + 1}`);
+  const count = p.engines.length;
   refuters.forEach((id, j) => {
-    // Batch i was reviewed on engine i; its refuter j runs on engine i + j + 1.
-    const engines = enginesFrom(p, j + 1);
+    // Batch i was reviewed on engine i; its refuter j runs on engine i + 1 + (j mod (E - 1)), E engines: never
+    // on the batch's own engine while there is another, however many refuters there are.
+    const engines = enginesFrom(p, count > 1 ? 1 + (j % (count - 1)) : j + 1);
     nodes.push({
       id,
       kind: 'map',
@@ -952,8 +1050,8 @@ export function reviewWorkflow(input: ModeTemplateInput): WorkflowSpec {
           `JSON: verdicts (each: finding (its number in the batch, from 1), refuted (true or false), reason). ` +
           `When the batch is null or holds no findings, answer with an empty list.\n\nThe task:\n\n` +
           `${taskText(p, true)}`,
-        ...modeEngineBinding(engines[0]),
-        ...READ_ONLY,
+        ...mapAgentBinding(engines[0]),
+        ...reader(p, undefined),
         jsonSchema: VERDICTS_SCHEMA,
         timeoutMs: p.timeoutMs,
       },

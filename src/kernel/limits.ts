@@ -1,0 +1,206 @@
+/**
+ * How far the agents of a run may go: the permission limits of the session the
+ * run is for, and the one place an agent is held to them on whatever engine it
+ * runs.
+ *
+ * A run started for a session (a mode on clawo's route, a delegated job) starts
+ * agents of its own: a mode's template places them, and a fan-out, a council, a
+ * map or a fixer without a permission mode of its own runs `bypassPermissions`.
+ * Left at that, a session that may only accept edits, or that runs in its
+ * engine's sandbox, could reach further through a mode than it may itself. The
+ * limits carry what the session may do (`ModeTemplateInput`, and on the run
+ * `StartOptions.permissionLimits`), and `heldPermissions` holds each agent to
+ * them:
+ *
+ *  - a session that only reads: every agent only reads (`plan`, sandbox `read-only`);
+ *  - a session that does not bypass permissions, or runs sandboxed to its
+ *    workspace: no agent bypasses them. A permission mode is an engine's own
+ *    word, so the session's mode caps an agent's, and where the session is
+ *    sandboxed an agent is held to accepting edits, which is as far as an engine
+ *    without an OS sandbox (Claude Code, Antigravity) goes; every agent runs in
+ *    `workspace-write`, the OS sandbox of Codex, Grok and Cursor;
+ *  - a session that bypasses permissions unsandboxed, or names no limits: the
+ *    agents run as they say, `bypassPermissions` when they say nothing;
+ *  - the session's tool lists go to every agent on an engine that takes them
+ *    (`claude`, `grok`): its denied tools always, its allowed tools to the agents
+ *    that write. A session that denies tools cannot be held to that on any
+ *    other engine; `toolLimitsProblem` says so, and the caller refuses the agent.
+ */
+
+import type { PermissionMode } from '../types.js';
+
+export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+
+/** What the session a run is for may do. Absent fields: the session sets none. */
+export interface PermissionLimits {
+  /** Its permission mode, its engine's default included (Claude Code: `acceptEdits`). */
+  permissionMode?: PermissionMode;
+  /** The sandbox its turns run in, its engine's default included (Codex: `workspace-write`). */
+  sandboxMode?: SandboxMode;
+  allowedTools?: string[];
+  disallowedTools?: string[];
+}
+
+/** An agent's own permission fields, as a node, a fan-out agent or a fixer states them. */
+export interface AgentPermissions {
+  permissionMode?: string;
+  sandboxMode?: SandboxMode;
+  allowedTools?: string[];
+  disallowedTools?: string[];
+}
+
+/** The engines whose sessions take tool lists (`allowedTools`, `disallowedTools`). */
+export const TOOL_LIST_ENGINES: ReadonlySet<string> = new Set(['claude', 'grok']);
+
+const PERMISSION_RANK: Readonly<Record<string, number>> = {
+  plan: 0,
+  default: 1,
+  manual: 1,
+  dontAsk: 1,
+  acceptEdits: 2,
+  auto: 3,
+  bypassPermissions: 4,
+};
+const BYPASS = PERMISSION_RANK.bypassPermissions;
+const PERMISSION_MODES = Object.keys(PERMISSION_RANK);
+const SANDBOX_MODES: readonly SandboxMode[] = ['read-only', 'workspace-write', 'danger-full-access'];
+
+/** How much a permission mode lets an agent do; absent or unknown counts as bypassing permissions. */
+export function permissionRank(mode: unknown): number {
+  return typeof mode === 'string' && Object.hasOwn(PERMISSION_RANK, mode) ? PERMISSION_RANK[mode] : BYPASS;
+}
+
+/** The limits only read. */
+export function limitsReadOnly(l: PermissionLimits | undefined): boolean {
+  return !!l && (l.sandboxMode === 'read-only' || l.permissionMode === 'plan');
+}
+
+/** The limits hold no agent's permissions back: none, or a session that bypasses permissions unsandboxed. */
+export function limitsBypass(l: PermissionLimits | undefined): boolean {
+  if (!l) return true;
+  if (limitsReadOnly(l)) return false;
+  return permissionRank(l.permissionMode) >= BYPASS && l.sandboxMode !== 'workspace-write';
+}
+
+/** The furthest a writing agent's permission mode may go under limits that do not bypass. */
+function writerCap(l: PermissionLimits): string {
+  const own = l.permissionMode;
+  let cap: string = own !== undefined && permissionRank(own) < BYPASS ? own : 'acceptEdits';
+  // Sandboxed to its workspace: an engine with no OS sandbox goes no further than accepting edits.
+  if (l.sandboxMode === 'workspace-write' && permissionRank(cap) > PERMISSION_RANK.acceptEdits) cap = 'acceptEdits';
+  return cap;
+}
+
+const union = (a: string[] | undefined, b: string[] | undefined): string[] | undefined => {
+  const all = [...new Set([...(a ?? []), ...(b ?? [])])];
+  return all.length ? all : undefined;
+};
+
+/**
+ * What an agent that asks for `own`, on `engine`, runs with under `limits`: never
+ * further than they let it, and `bypassPermissions` where it says nothing and the
+ * limits allow it. Undefined limits leave it as it asked.
+ */
+export function heldPermissions(
+  own: AgentPermissions,
+  engine: string | undefined,
+  limits: PermissionLimits | undefined,
+): AgentPermissions & { permissionMode: string } {
+  const out: AgentPermissions & { permissionMode: string } = {
+    permissionMode: own.permissionMode ?? 'bypassPermissions',
+    ...(own.sandboxMode ? { sandboxMode: own.sandboxMode } : {}),
+    ...(own.allowedTools?.length ? { allowedTools: own.allowedTools } : {}),
+    ...(own.disallowedTools?.length ? { disallowedTools: own.disallowedTools } : {}),
+  };
+  if (!limits) return out;
+  const ownReadOnly = own.sandboxMode === 'read-only' || own.permissionMode === 'plan';
+  if (limitsReadOnly(limits)) {
+    out.permissionMode = 'plan';
+    out.sandboxMode = 'read-only';
+  } else if (!ownReadOnly && !limitsBypass(limits)) {
+    const cap = writerCap(limits);
+    if (permissionRank(out.permissionMode) > permissionRank(cap)) out.permissionMode = cap;
+    out.sandboxMode = 'workspace-write';
+  }
+  // Allowed tools only widen what runs without asking. Where the session bypasses nothing asks anyway;
+  // otherwise an agent's own are held to the session's, and one that only reads gets none of the session's.
+  if (!limitsBypass(limits)) {
+    const session = limits.allowedTools ?? [];
+    const reads = out.sandboxMode === 'read-only' || out.permissionMode === 'plan';
+    const allowed = own.allowedTools?.length
+      ? own.allowedTools.filter((t) => session.includes(t))
+      : reads
+        ? []
+        : session;
+    if (allowed.length) out.allowedTools = [...allowed];
+    else delete out.allowedTools;
+  }
+  if (!TOOL_LIST_ENGINES.has(engine ?? 'claude')) {
+    delete out.allowedTools;
+    return out;
+  }
+  const disallowed = union(own.disallowedTools, limits.disallowedTools);
+  if (disallowed) out.disallowedTools = disallowed;
+  return out;
+}
+
+/**
+ * Why an agent on `engine` that denies `own` tools, under `limits`, cannot run:
+ * an engine without tool lists would run with the tools all the same. Refused,
+ * not dropped, as an agent node's `disallowedTools` is. Undefined when it can.
+ */
+export function deniedToolsProblem(
+  engine: string | undefined,
+  own: string[] | undefined,
+  limits: PermissionLimits | undefined,
+): string | undefined {
+  if (own?.length && !TOOL_LIST_ENGINES.has(engine ?? 'claude')) {
+    return `disallowedTools is not supported on engine '${engine}' (engines ${[...TOOL_LIST_ENGINES].join(', ')})`;
+  }
+  return toolLimitsProblem(engine, limits);
+}
+
+/** Why an agent on `engine` cannot be held to the tools `limits` deny; undefined when it can, or they deny none. */
+export function toolLimitsProblem(
+  engine: string | undefined,
+  limits: PermissionLimits | undefined,
+): string | undefined {
+  const denied = limits?.disallowedTools ?? [];
+  if (denied.length === 0 || TOOL_LIST_ENGINES.has(engine ?? 'claude')) return undefined;
+  return (
+    `the session denies tools (${denied.join(', ')}), and an agent on engine '${engine}' cannot be held to that ` +
+    `(engines ${[...TOOL_LIST_ENGINES].join(', ')})`
+  );
+}
+
+/**
+ * Limits as a caller hands them (`StartOptions.permissionLimits`), checked: throws
+ * on a field that is not one; undefined when they set nothing.
+ */
+export function normalizePermissionLimits(raw: unknown, where: string): PermissionLimits | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${where} must be an object`);
+  const r = raw as Record<string, unknown>;
+  const out: PermissionLimits = {};
+  if (r.permissionMode !== undefined) {
+    if (typeof r.permissionMode !== 'string' || !PERMISSION_MODES.includes(r.permissionMode)) {
+      throw new Error(`${where}.permissionMode must be one of ${PERMISSION_MODES.join(', ')}`);
+    }
+    out.permissionMode = r.permissionMode as PermissionMode;
+  }
+  if (r.sandboxMode !== undefined) {
+    if (!SANDBOX_MODES.includes(r.sandboxMode as SandboxMode)) {
+      throw new Error(`${where}.sandboxMode must be one of ${SANDBOX_MODES.join(', ')}`);
+    }
+    out.sandboxMode = r.sandboxMode as SandboxMode;
+  }
+  for (const key of ['allowedTools', 'disallowedTools'] as const) {
+    const list = r[key];
+    if (list === undefined) continue;
+    if (!Array.isArray(list) || list.some((t) => typeof t !== 'string' || !t)) {
+      throw new Error(`${where}.${key} must be a list of tool names`);
+    }
+    if (list.length) out[key] = [...(list as string[])];
+  }
+  return Object.keys(out).length ? out : undefined;
+}

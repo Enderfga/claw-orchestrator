@@ -30,6 +30,7 @@ import { sanitizeCwd } from './validation.js';
 import { DEFAULT_WORKSPACE_WAIT_MS } from './workspace-lock.js';
 import { fenceForumText } from './kernel/forum/render.js';
 import { memberSendOptions, memberTurnTimeoutMs } from './member-run.js';
+import { deniedToolsProblem, heldPermissions, type PermissionLimits } from './kernel/limits.js';
 import * as path from 'node:path';
 
 /** Minimal SessionManager surface used by Fanout (avoids a circular import). */
@@ -66,6 +67,9 @@ export interface FanoutAgentSpec extends AgentBinding {
    * matters here because every agent shares the one project directory.
    */
   sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+  /** Tools the agent runs without asking, and tools it may not use (engines `claude` and `grok`). */
+  allowedTools?: string[];
+  disallowedTools?: string[];
   /** Claude Code's ultracode (dynamic workflows) for this agent's session; Claude engine only. */
   ultracode?: boolean;
   /**
@@ -140,6 +144,13 @@ export interface FanoutConfig {
    * the agents alone.
    */
   synthesisName?: string;
+  /**
+   * What the session the fan-out runs for may do, set by the kernel from its run
+   * (`RunRecord.permissionLimits`): every agent is held to it (`heldPermissions`),
+   * so one that names no permission mode bypasses permissions only where the
+   * session does.
+   */
+  permissionLimits?: PermissionLimits;
 }
 
 export interface FanoutAgentResult {
@@ -295,6 +306,11 @@ export class Fanout {
     let cwd = this.config.projectDir;
     try {
       cwd = spec.cwd ? sanitizeCwd(path.resolve(this.config.projectDir, spec.cwd))! : this.config.projectDir;
+      // No further than the session the fan-out runs for may go: bypassPermissions only where it does.
+      const limits = this.config.permissionLimits;
+      const refused = deniedToolsProblem(engine, spec.disallowedTools, limits);
+      if (refused) throw new Error(refused);
+      const held = heldPermissions(spec, engine, limits);
       await this.manager.startSession({
         name: sessionName,
         cwd,
@@ -302,8 +318,10 @@ export class Fanout {
         model: spec.model,
         ...(spec.effort === undefined ? {} : { effort: spec.effort }),
         baseUrl: spec.baseUrl,
-        permissionMode: spec.permissionMode ?? 'bypassPermissions',
-        sandboxMode: spec.sandboxMode,
+        permissionMode: held.permissionMode as PermissionMode,
+        sandboxMode: held.sandboxMode,
+        ...(held.allowedTools ? { allowedTools: held.allowedTools } : {}),
+        ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
         maxTurns: this.config.maxTurnsPerAgent ?? DEFAULT_MAX_TURNS,
         maxBudgetUsd: this.config.maxBudgetUsd,
         customEngine: spec.customEngine,

@@ -1645,6 +1645,12 @@ export interface CouncilConfig {
   maxTurnsPerAgent?: number;
   maxBudgetUsd?: number;
   defaultPermissionMode?: PermissionMode;
+  /**
+   * What the session the council runs for may do, set by the kernel from its run
+   * (`RunRecord.permissionLimits`): every seat is held to it, so a seat with no
+   * permission mode bypasses permissions only where that session does.
+   */
+  permissionLimits?: import('./kernel/limits.js').PermissionLimits;
   /** Polled like `abort()`; set by the kernel so a cancelled or timed-out run stops opening sessions. */
   signal?: { aborted: boolean };
   /**
