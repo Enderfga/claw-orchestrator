@@ -1240,7 +1240,7 @@ applied before the role's next message, never during a turn. Returns
 
 ### `autoloop_stop`
 
-Terminate the run and stop all role sessions.
+Terminate the run and stop all role sessions. When the run exists in the run store without a live handle in the current process, throws a diagnostic error (`Autoloop run '<id>' is not running in this process; nothing was stopped. If the run is detached (unfinished, and no live process holds it), workflow_cancel ends it as cancelled without running anything.`) without modifying durable state (`Run not found` is kept for unknown, invalid, or non-autoloop ids).
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |
