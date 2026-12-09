@@ -61,6 +61,8 @@ interface SessionManagerLike {
     cwd?: string;
     systemPrompt?: string;
     permissionMode?: string;
+    /** Off for the interview and the classifier: their turns are a conversation and a label, not agent work. */
+    turnNote?: boolean;
   }): Promise<{ name: string }>;
   sendMessage(name: string, message: string): Promise<{ output: string }>;
   stopSession(name: string): Promise<void>;
@@ -864,6 +866,7 @@ export class UltraappManager {
         engine: 'claude',
         model: 'haiku',
         permissionMode: 'bypassPermissions',
+        turnNote: false,
       });
       this.classifierSessions.add(runId);
     }
@@ -1142,6 +1145,7 @@ export class UltraappManager {
         cwd: process.cwd(),
         systemPrompt: this.skillContent,
         permissionMode: 'bypassPermissions',
+        turnNote: false,
       })
       .then(
         () => undefined,

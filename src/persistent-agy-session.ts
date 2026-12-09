@@ -83,7 +83,7 @@ import { runAgyInfoCommand } from './agy-quota.js';
 import { AGY_TURN_USAGE_EVENT, AgyGoalSession, type AgyGoalHost } from './agy-goal-session.js';
 import type { ClaudeGoalOpen } from './claude-goal-session.js';
 import type { GoalSession } from './kernel/nodes/goal.js';
-import { SESSION_EVENT } from './constants.js';
+import { SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
 
 /** Token usage as reported by agy's `result` event. */
@@ -250,6 +250,13 @@ function agyJsonSchemaArg(schema: string, cwd: string): string {
  * background tasks and delivers the reply. The other order killed the process
  * and failed a finished turn as a timeout. SIGTERM is no substitute: agy answers
  * it with an empty `interrupted` error and leaves the background task running.
+ *
+ * So a turn that leaves a background task running returns only at this
+ * deadline: with the 30-minute send default (`TURN_TIMEOUT_MS`), about 29.8
+ * minutes after it started, however soon the agent finished. Kept, because
+ * ending at the deadline is what delivers the reply; such turns are rare (1 of
+ * 604 agy turns in the run ledger when the default was raised), and a caller
+ * who expects one can pass a shorter timeout.
  */
 function agyPrintTimeoutSec(timeoutMs: number): number {
   const marginMs = Math.min(10_000, Math.floor(timeoutMs / 10));
@@ -1011,7 +1018,7 @@ export class PersistentAgySession extends BaseOneShotSession {
    * every part's text, in order. A compaction is not continued.
    */
   protected async _run(message: string, options: AgyTurnOptions): Promise<TurnResult> {
-    const deadline = Date.now() + (options.timeout || 300_000);
+    const deadline = Date.now() + (options.timeout || TURN_TIMEOUT_MS);
     const picking = this._pickAliasModel(options);
     if (picking) await picking;
     const parts: AgyTurnResult[] = [];
@@ -1047,7 +1054,7 @@ export class PersistentAgySession extends BaseOneShotSession {
   }
 
   private _runOnce(message: string, options: AgyTurnOptions): Promise<AgyTurnResult> {
-    const timeout = options.timeout || 300_000;
+    const timeout = options.timeout || TURN_TIMEOUT_MS;
     const text = this._turnPrompt(message, options);
     const args = this._buildArgs(text, timeout, options);
     const turnModel = this._turnModel(options);

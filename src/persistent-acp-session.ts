@@ -49,7 +49,7 @@ import { AcpAgentState, type AcpPlanEntry, type AcpSetting, type AcpTurnSettings
 import { killEngineTree, signalEngineGroup, spawnEngine } from './engine-spawn.js';
 import { resolveAcpAgent } from './engine-presets.js';
 import { resolveAlias } from './models.js';
-import { SESSION_EVENT, MAX_HISTORY_ITEMS, DEFAULT_HISTORY_LIMIT } from './constants.js';
+import { SESSION_EVENT, MAX_HISTORY_ITEMS, DEFAULT_HISTORY_LIMIT, TURN_TIMEOUT_MS } from './constants.js';
 import type {
   AcpAgentConfig,
   ContextBreakdown,
@@ -71,7 +71,6 @@ import { acpMcpServers, type AcpMcpCapabilities } from './mcp-servers.js';
 import { generatedMediaFields, type GrokMedia } from './grok-cli.js';
 import type { NativeModes } from './modes.js';
 
-const DEFAULT_TURN_TIMEOUT_MS = 600_000;
 /**
  * The waits before a prompt is sent again that the agent ended `cancelled` with
  * nothing done and no cancel of this client's: an agent still settling from the
@@ -866,7 +865,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         timer = setTimeout(() => {
           conn.agent.notify(acp.methods.agent.session.cancel, { sessionId }).catch(() => undefined);
           reject(new Error(`Timeout waiting for ACP agent ${this.agent.name} to finish the turn`));
-        }, options.timeout || DEFAULT_TURN_TIMEOUT_MS);
+        }, options.timeout || TURN_TIMEOUT_MS);
       });
       this.promptPending = true;
       let response: acp.PromptResponse;

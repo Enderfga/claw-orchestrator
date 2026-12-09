@@ -60,6 +60,8 @@ export interface AgentStepArgs {
   /** Stamped onto the ledger row so the turn can be traced back to this run. */
   parentRunId?: string;
   timeoutMs?: number;
+  /** When the time the step belongs to runs out (`SendOptions.deadlineAt`): a node's attempt. */
+  deadlineAt?: number;
   /** Leave the session running (a multi-turn node owns its own teardown). */
   keepAlive?: boolean;
   /** Skip startSession — the caller already started this session. */
@@ -147,6 +149,7 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
     const before = statsOf(manager, sessionName);
     const result = await manager.sendMessage(sessionName, prompt, {
       timeout: args.timeoutMs,
+      ...(args.deadlineAt !== undefined ? { deadlineAt: args.deadlineAt } : {}),
       parentRunId: args.parentRunId,
       ...(args.onChunk ? { onChunk: args.onChunk } : {}),
       ...memberSendOptions(args),

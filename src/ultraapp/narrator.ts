@@ -20,6 +20,7 @@ interface SessionManagerLike {
     model?: string;
     systemPrompt?: string;
     permissionMode?: string;
+    turnNote?: boolean;
   }): Promise<{ name: string }>;
   sendMessage(name: string, msg: string): Promise<{ output: string }>;
   stopSession(name: string): Promise<void>;
@@ -52,6 +53,8 @@ export class Narrator {
       model: 'haiku',
       systemPrompt: NARRATOR_SYSTEM_PROMPT,
       permissionMode: 'bypassPermissions',
+      // Its replies are shown to the user, and it does no agent work a time limit would shape.
+      turnNote: false,
     });
     this.sessionName = r.name;
     const interval = this.opts.flushIntervalMs ?? 15000;

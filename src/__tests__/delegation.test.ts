@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
+import { TURN_NOTE_RE } from '../turn-limits.js';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
@@ -210,7 +211,8 @@ class ScriptedSession extends EventEmitter implements ISession {
     return true;
   }
   async send(message: string | unknown[], _options?: SessionSendOptions): Promise<TurnResult> {
-    const text = String(message);
+    // The turn's limits note (turn-limits.test.ts) is left out of what the session records.
+    const text = String(message).replace(TURN_NOTE_RE, '');
     this.sends.push(text);
     const next = this.replies.shift() ?? 'ok';
     const reply = typeof next === 'function' ? await next(text) : next;

@@ -1254,6 +1254,8 @@ export async function handleChatCompletion(
       // Note: noSessionPersistence (--no-session-persistence) is NOT set
       // because some CLI forks don't support this flag.
       skipPersistence: true,
+      // A gateway's replies reach its end users: no limits note in the turns they answer.
+      turnNote: false,
     };
     // When the caller provides tool definitions, disable CLI built-in tools
     // (Bash, Read, Edit, etc.) so the model uses our text-defined tools

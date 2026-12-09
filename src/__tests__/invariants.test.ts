@@ -23,6 +23,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { TURN_NOTE_RE } from '../turn-limits.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -85,7 +86,8 @@ class FakeSession extends EventEmitter implements Partial<ISession> {
     this.stats.turnsSucceeded++;
     this.stats.costUsd += fakeTurnCostUsd;
     const record = observed.find((o) => o.config.name === this.config.name);
-    record?.messages.push(message);
+    // The turn's limits note (turn-limits.test.ts) is left out of what the session records.
+    record?.messages.push(message.replace(TURN_NOTE_RE, ''));
     // An agent that is allowed to write, writes. What stops it is engine-specific,
     // as it is for the real CLIs: `plan` is Claude's own mode and holds only there;
     // every other engine is held by the engine-agnostic `sandboxMode: 'read-only'`.

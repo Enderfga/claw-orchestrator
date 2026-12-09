@@ -10,6 +10,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
+import { TURN_NOTE_RE } from '../turn-limits.js';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
@@ -144,19 +145,21 @@ class FakeSession extends EventEmitter implements ISession {
     this.release();
     return true;
   }
-  async send(message: string | unknown[], options?: SessionSendOptions): Promise<TurnResult> {
-    this.sends.push({ message: String(message), timeout: options?.timeout });
+  async send(sent: string | unknown[], options?: SessionSendOptions): Promise<TurnResult> {
+    // The turn's limits note (turn-limits.test.ts) is left out of what the session records.
+    const message = String(sent).replace(TURN_NOTE_RE, '');
+    this.sends.push({ message, timeout: options?.timeout });
     if (this.spec.hold) await new Promise<void>((r) => this.waiting.push(r));
     this.spec.onSend?.(this.config.cwd ?? ROOT);
     this.turns++;
     this.cost += this.spec.turnCost ?? 0;
     const event = {
       type: 'result',
-      result: `done: ${String(message)}`,
+      result: `done: ${message}`,
       ...(this.spec.members ? { member_usage: this.spec.members } : {}),
     };
     this.emit(SESSION_EVENT.RESULT, event);
-    return { text: `done: ${String(message)}`, event };
+    return { text: `done: ${message}`, event };
   }
   getStats(): SessionStats & { sessionId?: string; uptime: number } {
     return {

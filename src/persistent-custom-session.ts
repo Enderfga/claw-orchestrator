@@ -586,7 +586,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     // Extra static args
     if (a.extra?.length) args.push(...a.extra);
 
-    const timeout = options.timeout || 300_000;
+    const timeout = options.timeout || TURN_TIMEOUT_MS;
     const spawnEnv: NodeJS.ProcessEnv = {
       ...process.env,
       ...this.engineConfig.env,

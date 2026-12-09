@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Each agent turn's message ends with a short note of its limits: the clock with its UTC offset, when the turn's time
+  limit ends, and, under a spend cap, what is left of it, as in
+  `Time: it is 14:02 (UTC+08:00); this turn's time limit ends at 14:32, in 30 minutes.` It follows the message and a
+  plan instruction and comes before a `jsonSchema` instruction; a turn sent again under another Claude account or on a
+  fallback engine gets one of its own. Command turns carry none, except a mode's boost, teamwork, swarm, workflow and
+  best-of-n command on its native or source route, where it is part of the command's argument; clawo's own goal loop
+  adds the time line to each turn (on an A2A agent only with `turnNote: true`). Side questions, compaction summaries,
+  structured-output retries, commands run as the engine's own calls, text handed in mid-turn, goal objectives and the
+  conversation record a handoff carries get none.
+- The session field `turnNote` (`--turn-note false`, `defaults.turnNote`, `engines.<engine>.turnNote`) turns the note
+  off. It is off by default on the `custom` and `a2a` engines, and for the sessions of the OpenAI-compatible endpoint
+  and UltraApp's interview, classifier and narrator. A handoff, a failover and a mode's source-route child keep the
+  session's setting. Ledger rows of turns that carried it have `turnNote: true`.
+- A workflow `agent` or `map` node's turn is told the end of the node's attempt when that comes before the turn's own
+  timeout.
+
+### Changed
+
+- The default send timeout is 30 minutes (was 5): `session_send`, a `session_command` that runs a turn,
+  `claude_goal_*`, `codex_resume`, and every engine wrapper's own fallback (some were 10 minutes). Side questions,
+  compaction summaries and info commands keep 5 minutes (`AUX_TIMEOUT_MS`). On Antigravity a turn that leaves a
+  background task running (a dev server) returns at agy's own deadline, now about 30 minutes in; give such a send a
+  shorter `timeout`.
+
+### Fixed
+
+- `session_command run` with no timeout no longer hands every command the send default: Claude Code's control
+  commands are back on 15 seconds, and Codex's info calls on 5 minutes.
+
 ## [8.7.1] - 2026-12-09
 
 ### Fixed

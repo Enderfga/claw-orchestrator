@@ -10,6 +10,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
+import { TURN_NOTE_RE } from '../turn-limits.js';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -70,15 +71,17 @@ class PlainSession extends EventEmitter implements ISession {
   stop(): void {}
   pause(): void {}
   resume(): void {}
-  async send(message: string | unknown[], options?: SessionSendOptions): Promise<TurnResult> {
-    this.sends.push({ message: String(message), options });
+  async send(sent: string | unknown[], options?: SessionSendOptions): Promise<TurnResult> {
+    // The turn's limits note (turn-limits.test.ts) is left out of what the session records.
+    const message = String(sent).replace(TURN_NOTE_RE, '');
+    this.sends.push({ message, options });
     const next = this.nextResult;
     this.nextResult = undefined;
     if (!next?.localCommand) {
       this.turns++;
       this.costUsd += 0.25;
     }
-    return { text: `reply: ${String(message)}`, event: { type: 'result', result: 'done' }, ...next };
+    return { text: `reply: ${message}`, event: { type: 'result', result: 'done' }, ...next };
   }
   getStats(): SessionStats & { sessionId?: string; uptime: number } {
     return {

@@ -2,7 +2,7 @@
  * How long a send through an engine command may run when its caller gives no
  * timeout.
  *
- * A send's default is `TURN_TIMEOUT_MS` (5 minutes). Some engine commands start
+ * A send's default is `TURN_TIMEOUT_MS` (30 minutes). Some engine commands start
  * agents of their own that run far longer (agy `/boost`, `/teamwork`, `/swarm`,
  * Cursor `/best-of-n`, grok's workflows, a review), and a run cut at its
  * deadline ends with every agent it started. Each such command carries a

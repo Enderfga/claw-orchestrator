@@ -307,6 +307,11 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
     description:
       "A send whose turn leaves work running in the background — a Claude workflow (ultracode) or background sub-agent, a /deep-research or /workflow run of grok's ACP route (acpAgent grok) — returns once that work has reported back, with the launch reply followed by the full text of the turns the engine started to report it, instead of with the launch reply alone. The wait counts toward the send's timeout; at the timeout the send returns what there is, with an error naming the directory the rest is written to (~/.claw-orchestrator/runs/engine-turns/<session>/). Default false. Background work keeps a session busy and its workspace held either way.",
   },
+  turnNote: {
+    type: 'boolean',
+    description:
+      "End each turn's message with a short note of the clock, when the turn's time limit ends and, under a spend cap, the spend left. Default true; false on the custom and a2a engines.",
+  },
   fastMode: {
     type: 'boolean',
     description:

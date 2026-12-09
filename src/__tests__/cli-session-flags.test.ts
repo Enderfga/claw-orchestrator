@@ -105,6 +105,19 @@ describe('the session flags', () => {
       turnCommand: '/boost',
     });
     expect(() => sessionBody(parse(['--max-turns', 'lots']))).toThrow(/needs a number/);
+    // On by default, so the flag also takes `false`.
+    expect(sessionBody(parse(['--turn-note', 'false'])).turnNote).toBe(false);
+    expect(sessionBody(parse(['--turn-note', 'true'])).turnNote).toBe(true);
+    expect(sessionBody(parse(['--turn-note'])).turnNote).toBe(true);
+    // Any other word after it is refused, not read as false: a session name, `yes`, `1`.
+    for (const word of ['my-session', 'yes', '1', 'off']) {
+      expect(() => sessionBody(parse(['--turn-note', word]))).toThrow(/--turn-note takes true or false, got /);
+    }
+    // A session name after a bare flag stays the name.
+    const named = new Command().exitOverride().argument('[name]');
+    addSessionFlags(named).parse(['node', 'clawo', 'my-session', '--turn-note']);
+    expect(named.args).toEqual(['my-session']);
+    expect(sessionBody(named.opts()).turnNote).toBe(true);
   });
 
   it('read a JSON value from @<file> or stdin (-), so a credential in it need not be an argument', () => {

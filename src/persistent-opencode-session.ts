@@ -85,7 +85,7 @@ import type {
 } from './types.js';
 import { estimateTokens } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
-import { SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
+import { AUX_TIMEOUT_MS, SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
 import {
   OPENCODE_BUILTIN_COMMANDS,
@@ -821,7 +821,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
     if (model) args.push('--model', model);
     if (!this._v2 && wantsEffort) args.push('--variant', effort);
 
-    const timeout = options.timeout || 300_000;
+    const timeout = options.timeout || TURN_TIMEOUT_MS;
 
     return new Promise<TurnResult>((resolve, reject) => {
       const state: TurnState = {
@@ -1586,7 +1586,8 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
       } finally {
         lease.release();
       }
-      if (!shadowed) return this._runOperation(name, args, timeout);
+      // clawo's operations are no agent turn (a compaction, a shell command, a listing).
+      if (!shadowed) return this._runOperation(name, args, opts.timeout || AUX_TIMEOUT_MS);
     }
     return this._runServerCommand(name, args, { timeout, callbacks: opts.callbacks });
   }
@@ -1833,7 +1834,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
       async (server, id) => {
         await server.call('POST', `/api/session/${id}/compact`, {});
       },
-      { timeout: TURN_TIMEOUT_MS, model: false },
+      { timeout: AUX_TIMEOUT_MS, model: false },
     );
     const compaction = result.messages.filter((m) => m.type === 'compaction').at(-1);
     const ignored = summary?.trim()
@@ -1878,7 +1879,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
         'POST',
         `/api/session/${id}/generate`,
         { prompt: question },
-        { timeoutMs: opts.timeout || TURN_TIMEOUT_MS },
+        { timeoutMs: opts.timeout || AUX_TIMEOUT_MS },
       );
       if (r?.data?.tokens) this._addUsage(r.data.tokens, r.data.cost, false);
       return { text: r?.data?.text ?? '' };

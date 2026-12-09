@@ -462,7 +462,7 @@ const plugin = {
           timeout: {
             type: 'number',
             description:
-              "Timeout in ms (default 300000; a command that starts long work, such as agy's /boost, and a mode default to their own)",
+              "Timeout in ms (default 1800000; a command that starts long work, such as agy's /boost, and a mode default to their own)",
           },
           mode: {
             type: ['string', 'object'],
@@ -860,7 +860,11 @@ const plugin = {
           action: { type: 'string', enum: ['list', 'run'], description: 'list the commands, or run one' },
           command: { type: 'string', description: "`run`: the command, with or without its '/', e.g. review" },
           args: { type: 'string', description: '`run`: its arguments, as one string' },
-          timeout: { type: 'number', description: '`run`: timeout in ms (default 300000)' },
+          timeout: {
+            type: 'number',
+            description:
+              "`run`: timeout in ms (default: the command's own; else 1800000 for a command that runs a turn, and the engine's shorter default for one that does not)",
+          },
         },
         required: ['name', 'action'],
       },
@@ -1055,7 +1059,7 @@ const plugin = {
             type: 'string',
             description: 'The completion condition. Claude pursues this until satisfied, cleared, or session ends.',
           },
-          timeout: { type: 'number', description: 'Timeout in ms for the resulting turn (default 300000).' },
+          timeout: { type: 'number', description: 'Timeout in ms for the resulting turn (default 1800000).' },
         },
         required: ['name', 'objective'],
       },
@@ -1075,7 +1079,7 @@ const plugin = {
         type: 'object',
         properties: {
           name: { type: 'string', description: 'Session name.' },
-          timeout: { type: 'number', description: 'Timeout in ms (default 300000).' },
+          timeout: { type: 'number', description: 'Timeout in ms (default 1800000).' },
         },
         required: ['name'],
       },
@@ -1092,7 +1096,7 @@ const plugin = {
         type: 'object',
         properties: {
           name: { type: 'string', description: 'Session name.' },
-          timeout: { type: 'number', description: 'Timeout in ms (default 300000).' },
+          timeout: { type: 'number', description: 'Timeout in ms (default 1800000).' },
         },
         required: ['name'],
       },
@@ -1115,7 +1119,7 @@ const plugin = {
           message: { type: 'string', description: 'Prompt to send after resuming.' },
           cwd: { type: 'string', description: 'Working directory to run codex in.' },
           model: { type: 'string', description: 'Override model (e.g. gpt-5.5).' },
-          timeout: { type: 'number', description: 'Timeout in ms (default 300000).' },
+          timeout: { type: 'number', description: 'Timeout in ms (default 1800000).' },
         },
         required: ['message'],
       },
