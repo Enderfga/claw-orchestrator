@@ -211,6 +211,37 @@ describe('runCouncilSynth', () => {
     }
   });
 
+  it("reports what the council's seats spent, on success and on failure", async () => {
+    const session = (status: CouncilSession['status']) =>
+      ({
+        id: 'c1',
+        task: 't',
+        status,
+        config: { agents: [], maxRounds: 8, projectDir: '' },
+        responses: [],
+        startTime: '2026-05-12T00:00:00Z',
+        costUsd: 1.25,
+      }) satisfies CouncilSession;
+    for (const status of ['awaiting_user', 'max_rounds'] as const) {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-cs-'));
+      try {
+        const spec = makeEmptySpec('ua-1');
+        spec.meta.name = 'demo';
+        const r = await runCouncilSynth({
+          spec,
+          runId: 'ua-1',
+          runDir: tmp,
+          sessionManager: { startSession: vi.fn(), sendMessage: vi.fn(), stopSession: vi.fn() } as never,
+          councilRun: vi.fn().mockResolvedValue(session(status)),
+        });
+        expect(r.ok).toBe(status === 'awaiting_user');
+        expect(r.costUsd).toBe(1.25);
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  });
+
   it('returns failed when council reaches max rounds without consensus', async () => {
     const fakeCouncilRun = vi.fn().mockResolvedValue({
       id: 'c1',
