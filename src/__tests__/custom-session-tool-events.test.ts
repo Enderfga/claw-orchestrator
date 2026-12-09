@@ -53,7 +53,8 @@ describe('PersistentCustomSession tool events', () => {
 });
 
 describe('PersistentCustomSession onContextHigh', () => {
-  const run = (config: Partial<SessionConfig>, customEngine: Partial<CustomEngineConfig>, turns: number[]) => {
+  /** Each turn is the prompts of its requests; the result reports their sum, as claude's does. */
+  const run = (config: Partial<SessionConfig>, customEngine: Partial<CustomEngineConfig>, turns: number[][]) => {
     const session = new PersistentCustomSession({
       name: 'custom-context',
       cwd: process.cwd(),
@@ -66,23 +67,65 @@ describe('PersistentCustomSession onContextHigh', () => {
     const feed = (session as unknown as { _handlePersistentEvent(e: unknown): void })._handlePersistentEvent.bind(
       session,
     );
-    for (const tokens of turns) feed({ type: 'result', usage: { input_tokens: tokens, output_tokens: 0 } });
+    for (const requests of turns) {
+      for (const prompt of requests) {
+        feed({
+          type: 'assistant',
+          message: { content: [], usage: { input_tokens: 2, cache_read_input_tokens: prompt - 2 } },
+        });
+      }
+      const sum = requests.reduce((a, b) => a + b, 0);
+      feed({
+        type: 'result',
+        usage: { input_tokens: 2 * requests.length, cache_read_input_tokens: sum - 2 * requests.length },
+      });
+    }
     return fired;
   };
 
   it("fires once at 70% of the engine's configured context window", () => {
-    expect(run({}, { contextWindow: 400_000 }, [200_000, 90_000, 10_000])).toEqual([
+    expect(run({}, { contextWindow: 400_000 }, [[100_000], [290_000], [300_000]])).toEqual([
       { tokensUsed: 290_000, threshold: 280_000 },
     ]);
   });
 
+  it("measures the context as the last request's prompt, not the session's or the turn's summed tokens", () => {
+    // Prompts that grow by the replayed history: 30% of the window, though the session has billed 333k input tokens.
+    expect(run({}, { contextWindow: 400_000 }, [[100_000], [110_000], [120_000]])).toEqual([]);
+    // A turn of three tool rounds: the result's 450k is their sum; the context is the last one's 160k.
+    expect(run({}, { contextWindow: 400_000 }, [[140_000, 150_000, 160_000]])).toEqual([]);
+  });
+
+  it("leaves out a subagent's requests, and takes the result's prompt when no request reported usage", () => {
+    const session = new PersistentCustomSession({
+      name: 'custom-context',
+      cwd: process.cwd(),
+      customEngine: { name: 'stream-json-cli', bin: 'node', persistent: true, args: {}, contextWindow: 400_000 },
+    });
+    const fired: unknown[] = [];
+    session.on('hook:onContextHigh', (d: unknown) => fired.push(d));
+    const feed = (session as unknown as { _handlePersistentEvent(e: unknown): void })._handlePersistentEvent.bind(
+      session,
+    );
+    feed({ type: 'assistant', message: { content: [], usage: { input_tokens: 50_000 } } });
+    feed({
+      type: 'assistant',
+      parent_tool_use_id: 'toolu_1',
+      message: { content: [], usage: { input_tokens: 300_000 } },
+    });
+    feed({ type: 'result', usage: { input_tokens: 350_000 } });
+    expect(fired).toEqual([]);
+    feed({ type: 'result', usage: { input_tokens: 10_000, cache_read_input_tokens: 280_000 } });
+    expect(fired).toEqual([{ tokensUsed: 290_000, threshold: 280_000 }]);
+  });
+
   it("takes the registry's window for the session's model", () => {
-    expect(run({ model: 'claude-sonnet-5-5' }, {}, [500_000])).toEqual([]);
-    expect(run({ model: 'claude-sonnet-5-5' }, {}, [710_000])).toEqual([{ tokensUsed: 710_000, threshold: 700_000 }]);
+    expect(run({ model: 'claude-sonnet-5-5' }, {}, [[500_000]])).toEqual([]);
+    expect(run({ model: 'claude-sonnet-5-5' }, {}, [[710_000]])).toEqual([{ tokensUsed: 710_000, threshold: 700_000 }]);
   });
 
   it('falls back to 140k tokens when the window is not known', () => {
-    expect(run({}, {}, [150_000])).toEqual([{ tokensUsed: 150_000, threshold: 140_000 }]);
+    expect(run({}, {}, [[150_000]])).toEqual([{ tokensUsed: 150_000, threshold: 140_000 }]);
   });
 });
 

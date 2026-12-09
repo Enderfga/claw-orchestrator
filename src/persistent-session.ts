@@ -2816,8 +2816,13 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    * Preferring it over the registry closes the gap the registry keeps drifting
    * into, and matches what the codex-app session already does with
    * `tokenUsage.modelContextWindow`.
+   *
+   * Not in proxy mode: the CLI is told it runs `opus` there, so the window it
+   * reports is Opus's, not the proxied model's (1M against o3's 200k), and the
+   * registry's window for the model asked for is the better figure.
    */
   private _captureContextWindow(modelUsage: unknown): void {
+    if (this._realModel) return;
     if (!modelUsage || typeof modelUsage !== 'object') return;
     for (const entry of Object.values(modelUsage as Record<string, unknown>)) {
       const w = (entry as Record<string, unknown> | null)?.contextWindow;

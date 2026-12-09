@@ -225,9 +225,20 @@ describe('PersistentCustomSession pricing — the guard as shipped, not a copy o
     expect(rateOf('claude-opus-5')).toEqual({ inputPer1M: 0, outputPer1M: 0 });
   });
 
-  it('a zeroing override on the engine default beats the engine rate when no model is named', () => {
+  it('an override on the fallback model leaves the engine rate to a session that names no model', () => {
+    // The override prices claude-sonnet-5-5; a session with no model runs whatever the CLI
+    // runs by default, which is what the engine's own rate is for.
     overrideModelPricing({ 'claude-sonnet-5-5': { input: 0, output: 0, cached: 0 } });
-    expect(rateOf(undefined)).toEqual({ inputPer1M: 0, outputPer1M: 0 });
+    expect(rateOf(undefined)).toEqual({ inputPer1M: 12, outputPer1M: 60 });
+    // An engine with no rate of its own falls back to that model, override included.
+    const unpriced = new PersistentCustomSession({
+      name: 'custom-unpriced-default',
+      cwd: TMP_HOME,
+      engine: 'custom',
+      permissionMode: 'acceptEdits',
+      customEngine: { name: 'my-cli', bin: 'my-cli', args: {} },
+    }).getCost().pricing;
+    expect(unpriced).toEqual({ inputPer1M: 0, outputPer1M: 0 });
   });
 
   it('a whole turn is billed at the zeroed override, not at the engine rate', async () => {

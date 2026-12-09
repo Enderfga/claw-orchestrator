@@ -164,9 +164,13 @@ seat's reply is the workflow's report, not the launch reply, and is judged whole
 `codex-app` seat in a workspace-write sandbox (Codex's default) cannot write git's metadata, so the council
 commits the seat's changes to `council/<agent>` for it after each of its turns, leaving out submodules and any
 repository the seat creates inside its worktree. Such a seat's charter opens with a Commits section that replaces the
-charter's steps that commit, claim on `main` or merge into `main`: it leaves its changes in its worktree for the other
-seats to merge, and votes YES only in a round where it changed nothing. Grok and Cursor seats in their
-workspace-write sandboxes commit in their worktrees themselves.
+charter's steps that commit, pull, claim on `main` or merge into `main`: it leaves its changes in its worktree, and the
+seats that can merge are told, in a Commits section of their own, to review its branch and merge it into `main` when
+they integrate. It votes YES only in a round where it changed nothing, `plan.md` included, and `main` holds its work.
+When no seat of the council can merge (every seat is such a Codex seat), nobody merges into `main`: the seats' branches
+are what the council delivers, each seat votes on the branches together, and `council_accept` deletes those branches,
+so merge them before accepting. Grok and Cursor seats in their workspace-write sandboxes commit in their worktrees
+themselves.
 
 ```json
 {
@@ -279,8 +283,9 @@ The council system prompt is loaded from `configs/council-system-prompt.md` and 
 | §8 Efficient Tool Use             | Minimum necessary principle                                      |
 
 Placeholders: `{{emoji}}`, `{{name}}`, `{{persona}}`, `{{workDir}}`, `{{projectDir}}`, `{{otherBranches}}`,
-`{{reviewRules}}`, `{{commits}}` (the Commits section of a seat whose sandbox keeps git's metadata read-only, empty
-for the others). `{{reviewRules}}` is filled by the council: with the run forum on, reviews are posts
+`{{reviewRules}}`, `{{commits}}` (the Commits section: for a seat whose sandbox keeps git's metadata read-only, what
+it does instead of the git steps; for the other seats, which branches to merge for those seats; empty in a council
+without such seats). `{{reviewRules}}` is filled by the council: with the run forum on, reviews are posts
 (`WIN: approve @<seat> …`, `FAIL @<seat>: request changes …`) that answer the reviewed round report; without it,
 they are files `reviews/<name>-on-<target>.md` with `[APPROVE]` or `[REQUEST_CHANGES]`.
 

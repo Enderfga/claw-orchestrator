@@ -148,6 +148,49 @@ describe('a sandboxed Codex seat’s changes', { timeout: 30_000 }, () => {
     expect(charter('carol')).not.toContain('for you');
   });
 
+  it('are merged by the seats that can merge, which their charters say', async () => {
+    const m = fakeManager();
+    await runCouncil([seat('alice', { engine: 'codex' }), seat('carol', { engine: 'claude' })], m);
+    const charter = (name: string) =>
+      m.started.find((c) => (c.name as string).endsWith(`-${name}-r1`))!.appendSystemPrompt as string;
+
+    // The seat that can merge is told which branch to merge, ahead of the charter.
+    const carol = charter('carol');
+    expect(carol).toContain('the council commits its changes to `council/alice`');
+    expect(carol).toContain('merge it into `main` along with your own branch');
+    expect(carol.indexOf('# Commits')).toBeLessThan(carol.indexOf('# Core Collaboration Charter'));
+
+    // The seat that cannot is told who merges, and its YES round is one the charter's
+    // per-round plan.md update does not rule out.
+    const alice = charter('alice');
+    expect(alice).toContain('and carol merges that branch into `main`');
+    expect(alice).toContain('only in a round where you changed nothing, `plan.md` included');
+    expect(alice).toContain("the charter's per-round `plan.md` update and its YES conditions");
+  });
+
+  it('are what the council delivers when no seat can merge', async () => {
+    const m = fakeManager();
+    await runCouncil([seat('alice', { engine: 'codex' }), seat('bob', { engine: 'codex-app' })], m);
+    const alice = m.started.find((c) => (c.name as string).endsWith('-alice-r1'))!.appendSystemPrompt as string;
+    expect(alice).toContain('committed to `council/alice` for you');
+    expect(alice).toContain('nobody merges into `main` while it runs');
+    expect(alice).toContain("Vote `[CONSENSUS: YES]` when the members' branches together deliver the task");
+    expect(alice).not.toContain('only in a round where you changed nothing');
+    expect(alice).not.toContain('merges that branch');
+  });
+
+  it('leave a council whose seats all commit themselves without a Commits section', async () => {
+    const m = fakeManager();
+    await runCouncil(
+      [seat('carol', { engine: 'claude' }), seat('dave', { engine: 'codex', sandboxMode: 'read-only' })],
+      m,
+    );
+    for (const cfg of m.started) {
+      expect(cfg.appendSystemPrompt).not.toContain('# Commits');
+      expect(cfg.appendSystemPrompt).not.toContain('{{commits}}');
+    }
+  });
+
   it('leave out a repository the seat makes, and never run git inside a submodule', async () => {
     // The project has a submodule at sub/ (a gitlink; the worktree gets it empty).
     const sha = git(repo, 'rev-parse HEAD');

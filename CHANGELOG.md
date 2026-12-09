@@ -14,9 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   neither was a real limit (a seat's turn has 30 minutes).
 - A council seat whose sandbox keeps git's metadata read-only (a Codex or `codex-app` seat in a workspace-write
   sandbox) gets its Commits section ahead of the charter, and that section now replaces the charter's and the round
-  prompts' steps that commit, claim a task on `main`, merge into `main` or follow the commit message convention. The
-  seat leaves its changes for the others to merge and votes YES only in a round where it changed nothing. It used to
-  be told both to merge into `main` and that `git commit` fails for it.
+  prompts' steps that commit, pull, claim a task on `main`, merge into `main` or follow the commit message convention.
+  It used to be told both to merge into `main` and that `git commit` fails for it. The other seats' charters now name
+  its branch and tell them to review and merge it when they integrate, and the seat votes YES only in a round where it
+  changed nothing, `plan.md` included, and `main` holds its work. In a council where no seat can merge, the seats are
+  told that their branches are what the council delivers and vote on the branches instead of on `main`.
 - Autoloop role prompts: their rules section is headed "Rules", with every rule and its reason kept. The Planner's
   prompt no longer carries a worked example; `skills/references/autoloop.md` has it.
 - UltraApp's seat persona, council vote instructions and narrator prompt use plain casing for emphasis.
@@ -26,8 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session that names no model and reports no cost.
 - The `onContextHigh` hook fires at 70% of the session's context window when the window is known (the one Claude
   Code reports, a custom engine's `contextWindow`, else the registry's for the session's model) instead of at 140,000
-  tokens, which is 14% of a 1M window. 140,000 tokens stays the threshold when the window is not known. A custom
-  engine session now emits it too (`hook:onContextHigh`); it used to only mark it as reached.
+  tokens, which is 14% of a 1M window. 140,000 tokens stays the threshold when the window is not known. A Claude
+  session in proxy mode takes the registry's window for the model it proxies, not the window the CLI reports for the
+  `opus` it is told it runs. A custom engine session now emits it too (`hook:onContextHigh`), measured on the prompt of
+  the turn's last request; it used to only mark it as reached, on the session's summed tokens.
+- A custom engine's `pricing` prices a session that names no model even when `pricingOverrides` has an entry for
+  `claude-sonnet-5-5`, the model such a session otherwise falls back to; that entry used to take precedence.
 
 ### Fixed
 

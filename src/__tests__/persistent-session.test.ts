@@ -1572,6 +1572,16 @@ describe('PersistentClaudeSession', () => {
       result(150_000);
       expect(fired).toEqual([{ tokensUsed: 150_000, threshold: 140_000 }]);
     });
+
+    it("takes the proxied model's window, not the one the CLI reports for the `opus` it is told it runs", async () => {
+      const s = new PersistentClaudeSession(makeConfig({ model: 'o3', baseUrl: 'http://localhost:3000' }));
+      const fired = await started(s);
+      result(130_000, 1_000_000);
+      expect(fired).toEqual([]);
+      result(190_000, 1_000_000);
+      expect(fired).toEqual([{ tokensUsed: 190_000, threshold: 140_000 }]);
+      expect(s.getStats().contextPercent).toBe(95);
+    });
   });
 
   describe('getHistory()', () => {
