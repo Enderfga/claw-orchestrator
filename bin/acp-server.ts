@@ -16,7 +16,7 @@
  *      `createConsoleLogger`, whose `info`/`debug` write to stdout.
  *
  * Environment variables read at startup:
- *   CLAWO_ACP_MODEL      default model for a new session (default: claude-sonnet-4-6)
+ *   CLAWO_ACP_MODEL      default model for a new session (default: claude-sonnet-5-5)
  *   CLAWO_ACP_PERMISSION default permission mode: plan | acceptEdits | bypassPermissions
  *                        (default: acceptEdits)
  *   OPENCLAW_LOG_LEVEL   as elsewhere; 'warn' keeps the stderr channel quiet

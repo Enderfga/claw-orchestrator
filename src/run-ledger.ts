@@ -107,6 +107,12 @@ export interface RunLedgerRow {
   repoLang?: string;
   /** Caller-declared task class. Never inferred — an inferred label is not a label. */
   taskKind?: string;
+  /**
+   * True when the turn's message carried its limits note (the clock, when its
+   * time limit ends, the spend left: `SessionConfig.turnNote`). Absent when it
+   * did not, and on rows written before the note existed.
+   */
+  turnNote?: boolean;
 
   // ─── Provenance ───────────────────────────────────────────────────────────
   // Absent on rows written before they were recorded.

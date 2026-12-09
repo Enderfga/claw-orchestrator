@@ -4,9 +4,17 @@
  * Grouped by domain. Import what you need rather than using inline numbers.
  */
 
+import { FALLBACK_MODEL } from './models.js';
+
 // ─── Context & Token Limits ────────────────────────────────────────────────
 
-/** Token threshold that triggers the onContextHigh hook */
+/**
+ * The share of a session's context window at which the onContextHigh hook
+ * fires, when the window is known: the one the engine reports, a custom
+ * engine's configured `contextWindow`, else the registry's for the session's model.
+ */
+export const CONTEXT_HIGH_RATIO = 0.7;
+/** Token threshold that triggers the onContextHigh hook when the session's context window is not known */
 export const CONTEXT_HIGH_THRESHOLD = 140_000;
 
 // ─── History ────────────────────────────────────────────────────────────────
@@ -24,8 +32,16 @@ export const GREP_HISTORY_FETCH = 500;
 export const SESSION_READY_TIMEOUT_MS = 30_000;
 /** Fallback delay before checking if proc is alive (resume path) */
 export const SESSION_READY_FALLBACK_MS = 2_000;
-/** Default timeout for a send() / turn completion */
-export const TURN_TIMEOUT_MS = 300_000;
+/**
+ * Default timeout for a send() / turn completion: an agent turn's backstop.
+ * The turn is told when it ends (src/turn-limits.ts), so it plans by that.
+ */
+export const TURN_TIMEOUT_MS = 1_800_000;
+/**
+ * Default timeout for work that is not an agent turn: side questions,
+ * compaction summaries, info and RPC commands.
+ */
+export const AUX_TIMEOUT_MS = 300_000;
 /** Timeout for compact / context summary operations */
 export const COMPACT_TIMEOUT_MS = 60_000;
 /** Delay before SIGKILL after initial SIGTERM on stop() */
@@ -136,15 +152,16 @@ export type SessionEventName = (typeof SESSION_EVENT)[keyof typeof SESSION_EVENT
 // ─── OpenAI Compat ───────────────────────────────────────────────────────────
 
 /** Default model when the OpenAI-compat request omits `model` */
-export const OPENAI_COMPAT_DEFAULT_MODEL = 'claude-sonnet-4-6';
+export const OPENAI_COMPAT_DEFAULT_MODEL = FALLBACK_MODEL;
 /** Context utilization % threshold for auto-compact */
 export const OPENAI_COMPAT_AUTO_COMPACT_THRESHOLD = 80;
 /**
- * Turn timeout for OpenAI-compat requests. A gateway agent can spend well over
- * TURN_TIMEOUT_MS on one reply (a nightly job writing a long log in a single
- * tool call), and cutting it off only makes the gateway retry the same slow
- * turn. The HTTP client's own timeout decides when to give up; this is just a
- * ceiling. Override with OPENAI_COMPAT_TURN_TIMEOUT_MS.
+ * Turn timeout for OpenAI-compat requests, the same as TURN_TIMEOUT_MS and
+ * kept apart for its override. A gateway agent can spend a long time on one
+ * reply (a nightly job writing a long log in a single tool call), and cutting
+ * it off only makes the gateway retry the same slow turn. The HTTP client's
+ * own timeout decides when to give up; this is just a ceiling. Override with
+ * OPENAI_COMPAT_TURN_TIMEOUT_MS.
  */
 export const OPENAI_COMPAT_TURN_TIMEOUT_MS = 1_800_000;
 /** Session name prefix for OpenAI-compat sessions */

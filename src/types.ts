@@ -284,7 +284,7 @@ export interface CustomEngineConfig {
 
   /**
    * Pricing per 1M tokens for a model the registry cannot price: an unregistered
-   * one, or none. Without it such a model is priced at the claude-sonnet-4-6 rate.
+   * one, or none. Without it such a model is priced at the claude-sonnet-5-5 rate.
    */
   pricing?: { input: number; output: number; cached?: number };
 
@@ -453,6 +453,13 @@ export interface SessionConfig {
    * set it.
    */
   awaitBackground?: boolean;
+  /**
+   * Each turn's message ends with a short note of the clock, when the turn's
+   * time limit ends, and, under a spend cap, the spend left (src/turn-limits.ts).
+   * Default true; false on the `custom` engine, whose message format is the
+   * user's, and on `a2a`, whose remote agent sets its own limits.
+   */
+  turnNote?: boolean;
   /**
    * The executor of an orchestrated session (src/orchestrator.ts): another
    * session, on any engine, that does the work this session's model plans and
@@ -890,6 +897,14 @@ export interface SessionStats {
 
 export interface HookConfig {
   onToolError?: string;
+  /**
+   * Fires once (on Claude Code, again after a compaction or `/clear`) when a turn ends with the
+   * context (the prompt of the turn's last request) past 70% of the session's context window —
+   * the window the engine reports (not in proxy mode, where the CLI reports the window of the
+   * `opus` it is told it runs), a custom engine's `contextWindow`, else the registry's for the
+   * session's model — or past 140,000 tokens when the window is not known.
+   * The session also emits `hook:onContextHigh` with `{ tokensUsed, threshold }`.
+   */
   onContextHigh?: string;
   onStop?: string;
   onTurnComplete?: string;
@@ -955,6 +970,20 @@ export interface SendOptions {
    * enable.
    */
   taskKind?: string;
+  /**
+   * Set by clawo's own callers, not a tool parameter: the turn's note
+   * (`SessionConfig.turnNote`) goes into a command turn too, inside the
+   * command's argument. The mode runner sets it for the commands whose argument
+   * is a free-text task (boost, teamwork, swarm, workflow, best-of-n).
+   */
+  limitsNote?: boolean;
+  /**
+   * Set by clawo's own callers, not a tool parameter: when the time this turn
+   * belongs to runs out (epoch ms), when that is before its timeout does — a
+   * workflow node's attempt, which also counted the wait for the session and
+   * its workspace. The turn's note says the earlier of the two.
+   */
+  deadlineAt?: number;
 }
 
 // ─── Stream Events ───────────────────────────────────────────────────────────

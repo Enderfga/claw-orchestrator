@@ -11,6 +11,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A Claude turn that stops at its `maxTurns` limit (a fan-out agent at `maxTurnsPerAgent`, for one) now reports `the turn reached its max-turns limit (N) and stopped before it finished` as its error, instead of the progress the turn had streamed, which stays in `output`. With `fallbackEngines`, that progress no longer moves the session to its next engine when it happens to mention a usage or rate limit.
 
+## [8.8.0] - 2026-12-09
+
+### Added
+
+- Each agent turn's message ends with a short note of its limits: the clock with its UTC offset, when the turn's time
+  limit ends, and, under a spend cap, what is left of it, as in
+  `Time: it is 14:02 (UTC+08:00); this turn's time limit ends at 14:32, in 30 minutes.` It follows the message and a
+  plan instruction and comes before a `jsonSchema` instruction; a turn sent again under another Claude account or on a
+  fallback engine gets one of its own. Command turns carry none, except a mode's boost, teamwork, swarm, workflow and
+  best-of-n command on its native or source route, where it is part of the command's argument; clawo's own goal loop
+  adds the time line to each turn (on an A2A agent only with `turnNote: true`). Side questions, compaction summaries,
+  structured-output retries, commands run as the engine's own calls, text handed in mid-turn, goal objectives and the
+  conversation record a handoff carries get none.
+- The session field `turnNote` (`--turn-note false`, `defaults.turnNote`, `engines.<engine>.turnNote`) turns the note
+  off. It is off by default on the `custom` and `a2a` engines, and for the sessions of the OpenAI-compatible endpoint
+  and UltraApp's interview, classifier and narrator. A handoff, a failover and a mode's source-route child keep the
+  session's setting. Ledger rows of turns that carried it have `turnNote: true`.
+- A workflow `agent` or `map` node's turn is told the end of the node's attempt when that comes before the turn's own
+  timeout.
+- `CLAWO_MCP_TOOLS` takes toolsets besides tool names: `@core`, `@modes`, `@messaging`, `@codex-app`, `@claude-cli`,
+  `@autoloop`, `@ultraapp` and `@all`, alone or beside names (`@core,@modes,msg_send`). Unset, `clawo-mcp` still serves
+  every tool; a value of separators only (`,`) still serves none. Each entry that names neither a tool nor a toolset gets
+  a warning on stderr, also when the rest of the list matches.
+
+### Changed
+
+- The default send timeout is 30 minutes (was 5): `session_send`, a `session_command` that runs a turn,
+  `claude_goal_*`, `codex_resume`, and every engine wrapper's own fallback (some were 10 minutes). Side questions,
+  compaction summaries and info commands keep 5 minutes (`AUX_TIMEOUT_MS`). On Antigravity a turn that leaves a
+  background task running (a dev server) returns at agy's own deadline, now about 30 minutes in; give such a send a
+  shorter `timeout`.
+- The tool definitions `clawo-mcp` serves are about 13% smaller (133,012 to 115,710 characters; `session_start` 29,316
+  to 24,208, with the new `turnNote` field), with no tool renamed or removed:
+  - The MCP schema of `session_start` leaves out eleven operator settings: `debug`, `debugFile`, `otelLogUserPrompts`,
+    `otelLogRawApiBodies`, `bedrockServiceTier`, `enablePromptCaching1H`, `excludeDynamicSystemPromptSections`,
+    `betas`, `dangerouslyLoadDevelopmentChannels`, `systemPromptSnapshot` and `noSessionPersistence`. They are still
+    `clawo session-start` flags, defaults-file keys and A2A session-extension fields, and a call that sends one is
+    honoured as before.
+  - The inline-config branches of `customEngine` (on `session_start`, `session_handoff`, council agents and the
+    autoloop roles), `acpAgent` and `a2aAgent` are declared as one object each, its fields named in the description
+    and only the required fields and list caps typed; the full shapes are in `multi-engine.md` and
+    `configs/engines/README.md`. Preset ids are taken as before.
+  - `verify_run`'s contract declares only what it applies (`id`, `checkEnv`, `passEnv`, `checks`). `workflow_start`'s
+    contract names the check types and each one's fields in brief, and describes `checkEnv`, `passEnv`,
+    `fixOnFailureRounds`, `protectTests` and `protectPaths` in text.
+  - Shorter descriptions for `engine`, `delegation`, `fallbackEngines`, `awaitBackground`, `workspaceLock` and `mode`
+    on `session_start`, `effort` and `plan` on `session_send`, an agent's `mode` in fan-out, council and workflow, and
+    the `*CustomEngineRef` fields of `autoloop_resume`. Every default, bound and refusal is kept; per-engine support
+    is read from `engine_capabilities`. `msg_inbox` and `msg_who` refer to `msg_send` for the agent they act as, and
+    `codex_goal_get`, `_pause`, `_resume` and `_clear` to `codex_goal_set` for the goal they return.
+- Council charter: section 0 says in plain words to work through tools and to report only what the tools returned.
+  The charter's "Round 1 should be completed within 2-3 minutes" and the round-1 prompt's matching line are gone:
+  neither was a real limit (a seat's turn has 30 minutes).
+- A council seat whose sandbox keeps git's metadata read-only (a Codex or `codex-app` seat in a workspace-write
+  sandbox) gets its Commits section ahead of the charter, and that section now replaces the charter's and the round
+  prompts' steps that commit, pull, claim a task on `main`, merge into `main` or follow the commit message convention.
+  It used to be told both to merge into `main` and that `git commit` fails for it. The other seats' charters now name
+  its branch and tell them to review and merge it when they integrate, and the seat votes YES only in a round where it
+  changed nothing, `plan.md` included, and `main` holds its work. In a council where no seat can merge, the seats are
+  told that their branches are what the council delivers and vote on the branches instead of on `main`.
+- Autoloop role prompts: their rules section is headed "Rules", with every rule and its reason kept. The Planner's
+  prompt no longer carries a worked example; `skills/references/autoloop.md` has it.
+- UltraApp's seat persona, council vote instructions and narrator prompt use plain casing for emphasis.
+- Where no model is named, the model is now Claude Sonnet 5.5 (`claude-sonnet-5-5`) instead of Sonnet 4.6: an
+  OpenAI-compatible request without `model`, a new ACP session without `CLAWO_ACP_MODEL`, and the price of a model
+  the registry cannot price ($2/$10 per Mtok instead of $3/$15), which also prices an OpenCode or custom-engine
+  session that names no model and reports no cost.
+- The `onContextHigh` hook fires at 70% of the session's context window when the window is known (the one Claude
+  Code reports, a custom engine's `contextWindow`, else the registry's for the session's model) instead of at 140,000
+  tokens, which is 14% of a 1M window. 140,000 tokens stays the threshold when the window is not known. A Claude
+  session in proxy mode takes the registry's window for the model it proxies, not the window the CLI reports for the
+  `opus` it is told it runs. A custom engine session now emits it too (`hook:onContextHigh`), measured on the prompt of
+  the turn's last request; it used to only mark it as reached, on the session's summed tokens.
+- A custom engine's `pricing` prices a session that names no model even when `pricingOverrides` has an entry for
+  `claude-sonnet-5-5`, the model such a session otherwise falls back to; that entry used to take precedence.
+
+### Fixed
+
+- Autoloop runs and UltraApp builds report what their agents spent: their run row in `clawo runs --by workflow` and
+  the run's `costUsd` showed $0, although each turn was in the ledger.
+- `session_command run` with no timeout no longer hands every command the send default: Claude Code's control
+  commands are back on 15 seconds, and Codex's info calls on 5 minutes.
+- The model proxy sends `temperature` only when the request set it, instead of 1.0 by default, and forwards a Claude
+  thinking block as the request sent it: `budget_tokens` only when the request gave one, and its type unchanged (an
+  `adaptive` request was forwarded as `disabled`).
+
 ## [8.7.1] - 2026-12-09
 
 ### Fixed
@@ -295,7 +381,6 @@ command>` for swarm workers, and `executor.engines` with `<executor-task engine 
 - Parallel fan-out agents and goal agents in a run each get an even share of what is left of the run's budget,
   rather than each being capped at all of it.
 
-||||||| 155da20
 ## [8.5.0] - 2026-12-07
 
 ### Added

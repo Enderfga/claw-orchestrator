@@ -191,6 +191,15 @@ whose roles are not on its forum takes no steers.
 Stopping at a target or at `max_iters` from `goal.json` is the Planner's
 decision: the runtime does not evaluate `goal.json`.
 
+The Planner hands every deliverable to the Coder, however small. Asked to "read
+paper.pdf and write me a review report in LaTeX, plus slides", it reads
+paper.pdf, asks one focused question (who the review is for, which strengths to
+stress), writes `plan.md` with `write_plan` (gates such as "review.tex compiles
+cleanly" and "slides.tex has 10–16 beamer slides") and `goal.json` with
+`write_goal`, asks whether to spawn the Coder, and emits `spawn_subagents` with
+an initial directive once you say go. It writes neither review.tex nor the
+slides itself.
+
 ### Starting on a Git workspace
 
 On a Git workspace, `autoloop_start` refuses with _Autoloop workspace has

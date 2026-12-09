@@ -146,22 +146,26 @@ export function convertAnthropicToOpenAI(req: AnthropicRequest): OpenAIRequest {
   if (!isClaudeModel(req.model)) maxTokens = Math.min(maxTokens, 16384);
   if (isGemini && maxTokens < 8192) maxTokens = 8192;
 
-  // 6. Build request
+  // 6. Build request. Sampling parameters go only when the caller set them:
+  // the provider's own default applies otherwise, and newer models refuse
+  // some of them outright.
   const openaiReq: OpenAIRequest = {
     model: req.model,
     messages,
     max_completion_tokens: maxTokens,
-    temperature: req.temperature ?? 1.0,
     stream: req.stream ?? false,
   };
 
+  if (req.temperature !== undefined) openaiReq.temperature = req.temperature;
   if (req.top_p !== undefined) openaiReq.top_p = req.top_p;
 
-  // 7. Thinking (Claude only)
+  // 7. Thinking (Claude only), as the caller sent it: a budget only when it
+  // gave one, since current Claude models refuse `budget_tokens`, and its type
+  // unchanged (`adaptive` is not `disabled`).
   if (req.thinking && isClaudeModel(req.model)) {
     openaiReq.thinking = {
-      type: req.thinking.type === 'enabled' ? 'enabled' : 'disabled',
-      budget_tokens: req.thinking.budget_tokens || Math.max(maxTokens - 1000, 1024),
+      type: req.thinking.type,
+      ...(req.thinking.budget_tokens !== undefined ? { budget_tokens: req.thinking.budget_tokens } : {}),
     };
   }
 

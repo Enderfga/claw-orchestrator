@@ -28,6 +28,8 @@ export interface UltraappSynthOutcome {
   worktreePath?: string;
   reason?: string;
   rounds: number;
+  /** What the council's seats spent, reported as the node's cost. */
+  costUsd?: number;
 }
 
 export interface UltraappDeployOutcome {
@@ -88,6 +90,7 @@ export function makeUltraappSynthExecutor(deps: UltraappNodeDeps): NodeExecutor 
         : (result.reason ?? 'council did not converge'),
       error: result.ok ? undefined : (result.reason ?? 'council did not converge'),
       data: { worktreePath: result.worktreePath, rounds: result.rounds },
+      ...(typeof result.costUsd === 'number' ? { costUsd: result.costUsd } : {}),
     };
   };
 }

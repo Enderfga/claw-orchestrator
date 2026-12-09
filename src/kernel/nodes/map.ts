@@ -331,6 +331,8 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
       parentRunId: ctx.runId,
       signal: ctx.signal,
       timeoutMs: mapItemTimeoutMs(spec.agent),
+      // The node's attempt ends for every item at once, whatever is left of each item's own time.
+      ...(ctx.deadlineAt !== undefined ? { deadlineAt: ctx.deadlineAt } : {}),
       // The agent's mode on every item; its command, one engine's, on the items on its engine.
       ...(spec.agent.mode !== undefined ? { mode: spec.agent.mode } : {}),
       ...(same && spec.agent.command !== undefined ? { command: spec.agent.command } : {}),

@@ -596,7 +596,9 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.25
   (10% earlier, at most 10s), so the default timeout of a long command (`/boost` 60 minutes, `/teamwork` 240) is also agy's own deadline. Since agy 1.2.9 a headless run whose agent started a
   background task (a dev server, a watcher) stays open until that deadline and
   delivers the reply when it exits, ending the task; the earlier deadline lets it
-  do so before the send times out. A run that reaches the deadline while the agent
+  do so before the send times out. Such a turn therefore returns at the deadline, about
+  30 minutes in with the default send timeout, however soon its agent finished; pass a
+  shorter `timeout` to a send that may leave a server running. A run that reaches the deadline while the agent
   is still working fails as a timeout, partial reply or not. agy 1.4.11+ reports
   that as `finished_reason: print_timeout` on the result, which decides; for a
   result without the field, agy's stderr line and the elapsed time do. Any other
@@ -870,9 +872,10 @@ name of the former Cursor desktop app, and this CLI is its terminal product.
     `--disallowed-tools Bash` names no tool and changes nothing. `tools: 'default'` passes nothing.
 
 - **No wait for background work.** After a turn, grok would wait up to 600 s for background shells
-  and subagents it started, and answer each in a further turn — longer than the default 300 s send
-  timeout, so the send would time out without the reply, the cost or the session id. The session
-  passes `--no-wait-for-background`: grok exits when the turn ends and stops the work still running,
+  and subagents it started, and answer each in a further turn: a server left running in the
+  background would hold every such turn for the full 600 s, finished or not, and a send whose
+  timeout ended inside the wait would time out without the reply, the cost or the session id. The
+  session passes `--no-wait-for-background`: grok exits when the turn ends and stops the work still running,
   with the exit code and the `end` event unchanged (a turn that left `sleep 90` running returned in
   12 s). A model that needs a background result has to wait for it within its turn. The one
   exception is a `/goal` set or resumed (by `session_send`, `session_command` or `nativeGoal`): the
@@ -1686,9 +1689,10 @@ command name that is not one word, fails at session start.
 
 Cost is the reported tokens priced at the registry rate for the session's `model`,
 or at its `pricingOverrides` entry when it has one. An unregistered model, or no
-model, is priced at `pricing`, and at the `claude-sonnet-4-6` rate when the engine
-sets none. With no model, a `pricingOverrides` entry for `claude-sonnet-4-6` still
-takes precedence over `pricing`.
+model, is priced at `pricing`, and at the `claude-sonnet-5-5` rate (its
+`pricingOverrides` entry included) when the engine sets none. A `pricingOverrides`
+entry for `claude-sonnet-5-5` does not replace `pricing` for a session with no model:
+it prices that model, not the CLI's own default.
 
 ### args field
 

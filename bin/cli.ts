@@ -278,7 +278,7 @@ program
   )
   .option(
     '-t, --timeout <ms>',
-    "Timeout (default 300000; a command that starts long work, such as agy's /boost, and a mode default to their own)",
+    "Timeout (default 1800000; a command that starts long work, such as agy's /boost, and a mode default to their own)",
   )
   .option(
     '--mode <verb[@route]|json>',

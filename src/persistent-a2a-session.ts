@@ -49,7 +49,7 @@ import {
   type Task,
   type TaskState,
 } from './a2a/protocol.js';
-import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_ITEMS, SESSION_EVENT } from './constants.js';
+import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_ITEMS, SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { resolveA2aAgent } from './engine-presets.js';
 import { estimateTokens, resolveAlias } from './models.js';
 import type {
@@ -64,7 +64,6 @@ import type {
   TurnResult,
 } from './types.js';
 
-const DEFAULT_TURN_TIMEOUT_MS = 600_000;
 /** How long to wait before each poll of a task when the agent does not stream: soon at first, then every second. */
 const POLL_MS = [250, 500, 1_000];
 /** How long after a cancel the turn is waited for before it is ended here. */
@@ -407,7 +406,7 @@ export class PersistentA2aSession extends EventEmitter implements ISession {
       turn.timedOut = true;
       if (turn.taskId) this._cancelTask(turn.taskId);
       abort.abort(new Error(`Timeout waiting for a2a agent ${this.label} to finish the turn`));
-    }, options.timeout || DEFAULT_TURN_TIMEOUT_MS);
+    }, options.timeout || TURN_TIMEOUT_MS);
     const state: TurnState = { artifacts: new Map(), artifactChars: 0, messageText: '', statusText: '' };
     const onText = (chunk: string) => {
       if (!chunk) return;
@@ -429,7 +428,7 @@ export class PersistentA2aSession extends EventEmitter implements ISession {
         const first = await client.call(
           'SendMessage',
           { message: msg, configuration: { returnImmediately: true } },
-          { signal: abort.signal, timeoutMs: options.timeout || DEFAULT_TURN_TIMEOUT_MS },
+          { signal: abort.signal, timeoutMs: options.timeout || TURN_TIMEOUT_MS },
         );
         done = this._absorb(first, state, turn, onText, options);
       }

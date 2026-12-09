@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
+import { TURN_NOTE_RE } from '../turn-limits.js';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -245,7 +246,8 @@ class RecordingSession extends EventEmitter implements ISession {
     message: string | unknown[],
     _o?: SessionSendOptions,
   ): Promise<TurnResult | { requestId: number; sent: boolean }> {
-    this.received.push(String(message));
+    // The turn's limits note (turn-limits.test.ts) is left out of what the session records.
+    this.received.push(String(message).replace(TURN_NOTE_RE, ''));
     if (this.failNext) {
       this.failNext = false;
       return { text: 'boom', event: { type: 'result', is_error: true, result: 'boom' } as TurnResult['event'] };

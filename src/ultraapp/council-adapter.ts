@@ -61,6 +61,8 @@ export interface CouncilSynthResult {
   worktreePath?: string;
   reason?: string;
   rounds: number;
+  /** What the council's seats spent, when it ran. */
+  costUsd?: number;
 }
 
 export function composeCouncilPrompt(spec: AppSpec): string {
@@ -78,7 +80,7 @@ ${JSON.stringify(spec, null, 2)}
 The slug is "${spec.meta.name}" — use it for container name, BASE_PATH, and
 all routing.
 
-# Architectural conventions (NON-NEGOTIABLE)
+# Architectural conventions
 
 ${ARCHITECTURAL_CONVENTIONS}
 
@@ -87,9 +89,9 @@ ${ARCHITECTURAL_CONVENTIONS}
 Refer to the voting protocol in section 5 of the conventions above. Vote
 [CONSENSUS: YES] only when (a) every AppSpec field is implemented, (b) every
 architectural convention is met, (c) "npm run build && npm test && docker
-build . && npm run smoke" all pass green in your worktree, AND (d) you have
+build . && npm run smoke" all pass green in your worktree, and (d) you have
 personally executed the §7g frontend gate by capturing Chrome headless
-screenshots at BOTH 1440×900 and 375×812 and visually inspecting the PNGs
+screenshots at both 1440×900 and 375×812 and visually inspecting the PNGs
 — not by reading source code or meta tags. A green smoke test with a
 bare-bones UI, or a UI that overflows on mobile, is still a NO vote.
 `.trim();
@@ -115,6 +117,7 @@ export async function runCouncilSynth(args: CouncilSynthArgs): Promise<CouncilSy
   }
 
   const rounds = session.responses.length > 0 ? Math.max(...session.responses.map((r) => r.round)) : 0;
+  const spent = typeof session.costUsd === 'number' ? { costUsd: session.costUsd } : {};
 
   // Council's lifecycle on success is: round-with-all-YES → status='awaiting_user'
   // (waiting for the human-review tools council_review/council_accept). For
@@ -129,14 +132,15 @@ export async function runCouncilSynth(args: CouncilSynthArgs): Promise<CouncilSy
         ok: false,
         reason: `council reached max rounds (${rounds}) without consensus`,
         rounds,
+        ...spent,
       };
     }
-    return { ok: false, reason: `council ended in status '${session.status}'`, rounds };
+    return { ok: false, reason: `council ended in status '${session.status}'`, rounds, ...spent };
   }
 
   const codebaseDir = args.codebaseDir ?? path.join(args.runDir, 'versions', 'v1', 'codebase');
   await snapshotMainBranch(projectDir, codebaseDir);
-  return { ok: true, worktreePath: codebaseDir, rounds };
+  return { ok: true, worktreePath: codebaseDir, rounds, ...spent };
 }
 
 function buildCouncilConfig(projectDir: string, slug: string): CouncilConfig {
@@ -163,7 +167,7 @@ function buildCouncilConfig(projectDir: string, slug: string): CouncilConfig {
       {
         name: ULTRAAPP_COUNCIL_SEATS[2],
         emoji: '🟢',
-        persona: `${personaIntro} You verify and harden: smoke test, Dockerfile multi-stage, base path correctness, ESLint rule for no-server-keys, AND the §7g frontend gate. The §7g gate is binding: you MUST capture Chrome headless screenshots at 1440×900 AND 375×812, open the PNGs, and verify by eye that the rendering matches §7a–§7f at BOTH viewports — particularly that mobile has no horizontal overflow and h1 wraps at word (not letter) boundaries. Reading source code or meta tags is insufficient evidence; only the screenshots count. You vote NO until "npm run build && npm test && docker build . && npm run smoke" all pass green AND your screenshots are publishable. A working but ugly app, or one that overflows on mobile, is a NO vote.`,
+        persona: `${personaIntro} You verify and harden: smoke test, Dockerfile multi-stage, base path correctness, ESLint rule for no-server-keys, and the §7g frontend gate. The §7g gate is binding: capture Chrome headless screenshots at 1440×900 and 375×812, open the PNGs, and verify by eye that the rendering matches §7a–§7f at both viewports — particularly that mobile has no horizontal overflow and h1 wraps at word (not letter) boundaries. Reading source code or meta tags is insufficient evidence; only the screenshots count. You vote NO until "npm run build && npm test && docker build . && npm run smoke" all pass green and your screenshots are publishable. A working but ugly app, or one that overflows on mobile, is a NO vote.`,
         engine: 'claude',
         model: 'opus',
       },

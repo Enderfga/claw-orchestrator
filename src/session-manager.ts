@@ -400,6 +400,7 @@ import { PersistentCodexAppServerSession, type ThreadGoal } from './persistent-c
 import type { GoalSession } from './kernel/nodes/goal.js';
 import { ClaudeGoalSession, type ClaudeGoalOpen } from './claude-goal-session.js';
 import { TURN_GOAL_ENGINES, TurnGoalSession, type TurnGoalHost } from './turn-goal-session.js';
+import { turnNoteOn, withTurnLimitsNote, type TurnLimits } from './turn-limits.js';
 import {
   DEFAULT_WORKSPACE_WAIT_MS,
   normalizeWorkspaceLock,
@@ -623,6 +624,7 @@ import {
   DEBOUNCED_SAVE_MS,
   CLEANUP_INTERVAL_MS,
   TURN_TIMEOUT_MS,
+  AUX_TIMEOUT_MS,
   GREP_HISTORY_FETCH,
   ULTRAPLAN_TIMEOUT_MS,
   STOP_SIGKILL_DELAY_MS,
@@ -2791,6 +2793,8 @@ export class SessionManager {
         taskKind: options.taskKind,
         ...(sendModel ? { model: sendModel } : {}),
       };
+      // Whether the turn last sent carried its limits note, for its ledger row.
+      let noted = false;
       // The engines this send moved to on usage limits, and what the turns they refused spent.
       const moves = {
         tried: new Set<number>(),
@@ -2821,10 +2825,19 @@ export class SessionManager {
           if (options.plan && !planInMessage) sendOpts.plan = true;
           else delete sendOpts.plan;
           let body = planInMessage ? withPlanInstruction(sent) : sent;
-          if (schema && !managed.session.nativeJsonSchema) body = withSchemaInstruction(body, schema.text);
-          let outgoing = managed.pendingHandoff ? `${managed.pendingHandoff}\n\n${body}` : body;
           // The turn's command (this send's, else the session's) takes the whole message.
           const command = commandOf();
+          // The turn's limits as they stand when it is sent: after the plan instruction, before the
+          // schema's, whose "reply with the JSON value only" stays the last thing the turn reads.
+          noted = this._turnNoteFor(managed, sent, !!command || !!messageCommand, options);
+          if (noted) {
+            body = withTurnLimitsNote(
+              body,
+              this._turnLimits(name, managed, sendOpts.timeout as number, options.deadlineAt),
+            );
+          }
+          if (schema && !managed.session.nativeJsonSchema) body = withSchemaInstruction(body, schema.text);
+          let outgoing = managed.pendingHandoff ? `${managed.pendingHandoff}\n\n${body}` : body;
           if (command) {
             outgoing = managed.session.applyTurnCommand
               ? managed.session.applyTurnCommand(command, outgoing)
@@ -2866,10 +2879,11 @@ export class SessionManager {
           try {
             result = await sendNow(outgoing);
             // An account that refused the turn: continue the conversation under the next
-            // account in the rotation and send the turn again, at most once per account.
+            // account in the rotation and send the turn again, at most once per account,
+            // composed again so its limits note reads the clock of that send.
             for (let tries = this._rotationSize(); tries > 0 && !budgetWatch?.tripped; tries--) {
               if (!(await this._rotateAfterTurn(name, managed))) break;
-              result = await sendNow(outgoing);
+              result = await sendNow(compose());
             }
             limit = this._turnLimit(managed, { result }, startedAt);
           } catch (err) {
@@ -2885,7 +2899,7 @@ export class SessionManager {
             (await this._failOver(name, managed, limit, {
               startedAt,
               parent: options.parentRunId,
-              dims,
+              dims: noted ? { ...dims, turnNote: true } : dims,
               moves,
               images: sendOpts.images !== undefined,
               handoff: internal.handoff,
@@ -3051,7 +3065,8 @@ export class SessionManager {
         if (versionRead) await versionRead;
         if (localCommand) managed.ledgerMark = this._statsSnapshot(managed);
         else {
-          const rowDims = moves.records.length ? { nodeKind: options.nodeKind, taskKind: options.taskKind } : dims;
+          const kept = moves.records.length ? { nodeKind: options.nodeKind, taskKind: options.taskKind } : dims;
+          const rowDims = noted ? { ...kept, turnNote: true } : kept;
           this._recordRunTurn(
             name,
             managed,
@@ -4423,9 +4438,7 @@ export class SessionManager {
                 ? cfg.a2aAgent
                 : undefined;
         // What is left under each cap over the session, the least of them (`maxBudgetUsd: 0` caps nothing).
-        const left = this._cappedChain(name, managed)
-          .filter((c) => hasBudgetCap(c.cap))
-          .map((c) => c.cap - this._treeSpentUsd(c.name, c.managed));
+        const left = this._budgetLeftUsd(name, managed);
         // A swarm's worker hands its mode only to the engines the swarm's workers may run on, an executor
         // only to its own and `executor.engines`, and a run's member (a fan-out agent, a seat, a node)
         // only to those the session that started the run may delegate to.
@@ -4456,7 +4469,7 @@ export class SessionManager {
           readOnly: readsOnly(cfg),
           ...(managed.session.nativeModes ? { nativeModes: managed.session.nativeModes } : {}),
           ...(allowedEngines ? { allowedEngines } : {}),
-          ...(left.length ? { budgetLeftUsd: Math.max(0, Math.min(...left)) } : {}),
+          ...(left !== undefined ? { budgetLeftUsd: left } : {}),
           limits: sessionLimits(cfg, engine),
           ...(pending > 0 ? { pendingBackground: pending } : {}),
           ...(agentParent ? { agentParent } : {}),
@@ -4657,7 +4670,7 @@ export class SessionManager {
    * reading when the session is and otherwise to how far the session may go (`_heldChild`), on
    * its `fallbackEngines`, working for it as a delegated agent does (its spend in the session's
    * tree and under its caps; stopped with it), waiting for the background work its turns leave
-   * running, and not kept in the registry.
+   * running, with the session's `turnNote` (its turn is the session's), and not kept in the registry.
    */
   private async _startModeChild(
     parent: string,
@@ -4683,6 +4696,8 @@ export class SessionManager {
       ...(cfg.ownerRunId ? { ownerRunId: cfg.ownerRunId } : {}),
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
       ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),
+      // As set; unset, the child's engine decides, as it would for the session's own turn there.
+      ...(cfg.turnNote !== undefined ? { turnNote: cfg.turnNote } : {}),
       ...this._childCap(parent),
       awaitBackground: true,
       // Out of the registry only: the engine keeps the conversation its spend is read from.
@@ -4780,6 +4795,43 @@ export class SessionManager {
       m = at === undefined ? undefined : this.sessions.get(at);
     }
     return capped;
+  }
+
+  /**
+   * What is left under the spend caps over the session (its own, and those of the sessions it
+   * works for), the least of them; undefined when none caps it (`maxBudgetUsd: 0` caps nothing).
+   */
+  private _budgetLeftUsd(name: string, managed: ManagedSession): number | undefined {
+    const left = this._cappedChain(name, managed)
+      .filter((c) => hasBudgetCap(c.cap))
+      .map((c) => c.cap - this._treeSpentUsd(c.name, c.managed));
+    return left.length ? Math.max(0, Math.min(...left)) : undefined;
+  }
+
+  /**
+   * Whether a turn's message ends with its limits note (src/turn-limits.ts): the session's
+   * `turnNote` (its default read for the engine the turn goes to now), a message with text of its
+   * own, and not a command turn unless the send asks for the note inside the command's argument
+   * (`SendOptions.limitsNote`).
+   */
+  private _turnNoteFor(managed: ManagedSession, text: string, commandTurn: boolean, options: SendOptions): boolean {
+    if (!turnNoteOn(managed.config.turnNote, this._engineOf(managed))) return false;
+    if (!text.trim()) return false;
+    return !commandTurn || options.limitsNote === true;
+  }
+
+  /**
+   * A turn's limits as they stand now: its time limit ends at its timeout, or at the earlier
+   * deadline of the work it belongs to (`SendOptions.deadlineAt`), and under a spend cap what is
+   * left of it (`_budgetLeftUsd`).
+   */
+  private _turnLimits(name: string, managed: ManagedSession, timeoutMs: number, deadlineAt?: number): TurnLimits {
+    const now = Date.now();
+    const byTimeout = now + timeoutMs;
+    const endsAt =
+      typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) ? Math.min(byTimeout, deadlineAt) : byTimeout;
+    const leftUsd = this._budgetLeftUsd(name, managed);
+    return { now, endsAt, ...(leftUsd !== undefined ? { leftUsd } : {}) };
   }
 
   /**
@@ -5664,7 +5716,7 @@ export class SessionManager {
    * two go their separate ways from here, and the caller stops the source if it
    * is done with it. The new session inherits the source's working directory and
    * its engine-neutral settings (permission and sandbox mode, effort, spend cap,
-   * system prompts, extra directories), and nothing tied to the source engine
+   * system prompts, extra directories, `turnNote`), and nothing tied to the source engine
    * (model, tool allowlists written in its tool names, resume ids, profiles).
    *
    * The conversation travels as text in front of the new session's first message
@@ -5716,6 +5768,8 @@ export class SessionManager {
       addDir: source.config.addDir,
       mcpServers: source.config.mcpServers,
       fallbackEngines: source.config.fallbackEngines,
+      // As set; unset, the target engine's default applies, as on failover.
+      turnNote: source.config.turnNote,
     };
     // A session that reads only reads on the engine it hands off to too, whatever way its own
     // engine had; skipping permission checks is a writer's setting and stays behind.
@@ -5854,6 +5908,8 @@ export class SessionManager {
       ok?: boolean;
       model?: string;
       limited?: RunLimit;
+      /** The turn's message carried its limits note (`SessionConfig.turnNote`). */
+      turnNote?: boolean;
     } = {},
   ): void {
     const after = this._statsSnapshot(managed);
@@ -5905,6 +5961,7 @@ export class SessionManager {
     if (managed.config.delegatedBy) row.delegatedBy = managed.config.delegatedBy;
     if (dims.nodeKind) row.nodeKind = dims.nodeKind;
     if (dims.taskKind) row.taskKind = dims.taskKind;
+    if (dims.turnNote) row.turnNote = true;
     // Detected from a manifest, never guessed. `verified` is deliberately absent
     // here: the verdict does not exist yet at turn time, and is joined in at read
     // time by annotateVerdicts().
@@ -6225,9 +6282,7 @@ export class SessionManager {
     const readOnly = readsOnly(cfg);
     const sandboxMode =
       cfg.sandboxMode ?? (engine === 'codex' || engine === 'codex-app' ? ('workspace-write' as const) : undefined);
-    const left = this._cappedChain(name, managed)
-      .filter((c) => hasBudgetCap(c.cap))
-      .map((c) => c.cap - this._treeSpentUsd(c.name, c.managed));
+    const left = this._budgetLeftUsd(name, managed);
     return {
       cwd: managed.cwd,
       readOnly,
@@ -6237,7 +6292,7 @@ export class SessionManager {
       ...(typeof cfg.delegation === 'object' && Array.isArray(cfg.delegation.modes)
         ? { modes: cfg.delegation.modes }
         : {}),
-      ...(left.length ? { maxBudgetUsd: Math.max(0, Math.min(...left)) } : {}),
+      ...(left !== undefined ? { maxBudgetUsd: left } : {}),
       runsCommands:
         !readOnly &&
         cfg.permissionMode === 'bypassPermissions' &&
@@ -6718,7 +6773,7 @@ export class SessionManager {
     try {
       const r = await session.send(compactionSummaryPrompt(instructions), {
         waitForComplete: true,
-        timeout: TURN_TIMEOUT_MS,
+        timeout: AUX_TIMEOUT_MS,
       });
       const turn = 'text' in r ? r : undefined;
       const e = turn?.event as Record<string, unknown> | undefined;
@@ -6815,8 +6870,10 @@ export class SessionManager {
     if (entry?.needsHuman) {
       throw new Error(`/${cmd} needs a person on ${this._engineOf(managed)} and cannot run headless`);
     }
-    // A command that starts long work (agy /teamwork, a Codex review) has a default of its own.
-    const timeout = opts.timeout || (await this._commandTimeout(name, managed, cmd, listed ?? [])) || TURN_TIMEOUT_MS;
+    // A command that starts long work (agy /teamwork, a Codex review) has a default of its own. With
+    // none, the engine's runCommand picks one for what the command is (a Claude control request 15 s,
+    // a Codex info call AUX_TIMEOUT_MS, a turn TURN_TIMEOUT_MS); a command sent as a message is a turn.
+    const timeout = opts.timeout || (await this._commandTimeout(name, managed, cmd, listed ?? []));
     const argText = args?.trim() || undefined;
     const runCommand = session.runCommand?.bind(session);
     if (!runCommand) {
@@ -6829,7 +6886,7 @@ export class SessionManager {
         );
       }
       const result = await this._sendTurn(name, `/${cmd}${argText ? ` ${argText}` : ''}`, {
-        timeout,
+        timeout: timeout || TURN_TIMEOUT_MS,
         parentRunId: opts.parentRunId,
       });
       return {
@@ -6872,7 +6929,7 @@ export class SessionManager {
       let outcome: CommandOutcome;
       try {
         outcome = await runInLineage(this._lineage(name), () =>
-          runWithSessionEnv(managed.memberEnv, () => runCommand(cmd, argText, { timeout })),
+          runWithSessionEnv(managed.memberEnv, () => runCommand(cmd, argText, timeout ? { timeout } : {})),
         );
       } catch (err) {
         // A turn stopped at a spend cap has its row whatever the engine made of the stop, as a send's does.
@@ -6913,7 +6970,7 @@ export class SessionManager {
     const managed = this._getSession(name);
     if (typeof question !== 'string' || !question.trim()) throw new Error('question must not be empty');
     managed.lastActivity = Date.now();
-    const timeout = opts.timeout || TURN_TIMEOUT_MS;
+    const timeout = opts.timeout || AUX_TIMEOUT_MS;
     if (managed.session.askAside) {
       // The engine's own side question is a turn of its: it runs only under the spend cap.
       this._checkBudgets(name, managed);
@@ -7464,7 +7521,7 @@ export class SessionManager {
     ctx: {
       startedAt: number;
       parent?: string;
-      dims: { nodeKind?: string; taskKind?: string; model?: string };
+      dims: { nodeKind?: string; taskKind?: string; model?: string; turnNote?: boolean };
       moves: { tried: Set<number>; records: FailoverRecord[]; tokensIn: number; tokensOut: number; costUsd: number };
       /** The turn carries images: only an engine that takes them can answer it. */
       images: boolean;
@@ -8012,7 +8069,10 @@ export class SessionManager {
     if (!adapter) {
       adapter = claude
         ? new ClaudeGoalSession(session, open)
-        : new TurnGoalSession(host, () => this._storedResumeId(engine, this._sessionResumeId(engine, session)), open);
+        : new TurnGoalSession(host, () => this._storedResumeId(engine, this._sessionResumeId(engine, session)), open, {
+            // Each turn of clawo's loop says when its time limit ends, as a send's does.
+            limitsNote: turnNoteOn(managed.config.turnNote, engine),
+          });
       this._claudeGoals.set(name, adapter);
     }
     return adapter;
@@ -8440,7 +8500,7 @@ export class SessionManager {
     if (opts.model) args.push('--model', opts.model);
     const run = await this._runCodexOnce(args, opts.message, {
       cwd: opts.cwd ? path.resolve(opts.cwd) : undefined,
-      timeout: opts.timeout || 300_000,
+      timeout: opts.timeout || TURN_TIMEOUT_MS,
       maxBuffer: 32 * 1024 * 1024,
     });
     const parsed = this._parseCodexJsonl(run.stdout);

@@ -15,7 +15,7 @@ import {
   A2A_AGENT_SCHEMA,
   CUSTOM_ENGINE_OR_PRESET_SCHEMA,
   CUSTOM_ENGINE_SCHEMA,
-  SESSION_START_PROPERTIES,
+  MCP_SESSION_START_PROPERTIES,
 } from './session-params.js';
 import { createProxyHandler } from './proxy/handler.js';
 import { EmbeddedServer } from './embedded-server.js';
@@ -175,7 +175,7 @@ function normalizeToolResult(result: unknown): AgentToolResult {
 const CHECK_ITEM_SCHEMA = {
   type: 'object',
   description:
-    "One check. `command` runs argv and gates on the exit code; `http` polls a URL; `screenshot` captures the page at each viewport and stores the PNGs as evidence (it does NOT judge the pixels); `diff_policy` asserts what the run was allowed to touch; `file` asserts a path exists / matches; `metric` reads a number from a command's output and holds it to bounds and, with `minDelta` / `maxRegression`, to the same command run on the run's base commit.",
+    "One check. `command` runs argv and gates on the exit code; `http` polls a URL; `screenshot` captures the page at each viewport and stores the PNGs as evidence (it does not judge the pixels); `diff_policy` asserts what the run was allowed to touch; `file` asserts a path exists / matches; `metric` reads a number from a command's output and holds it to bounds and, with `minDelta` / `maxRegression`, to the same command run on the run's base commit.",
   properties: {
     type: { type: 'string', enum: ['command', 'http', 'screenshot', 'diff_policy', 'file', 'metric'] },
     required: {
@@ -255,7 +255,7 @@ const ACP_AGENT_ID_SCHEMA = {
 const MEMBER_MODE_SCHEMA = {
   type: ['string', 'object'],
   description:
-    'This agent\'s turn runs as a mode, as session_send mode runs a message: boost, teamwork, workflow, best-of-n, deep-research, review, goal or swarm; "verb@route" picks the route ("boost@agy"), or the options {verb, route, engines, n, rounds, judges, level, worktree, timeoutMinutes}. It gets at least the mode\'s own time (boost 60 min, teamwork 240, …). Not with command, jsonSchema or objective.',
+    'This agent\'s turn runs as a mode, as session_send mode runs a message: a verb (boost, teamwork, swarm, workflow, best-of-n, deep-research, review, goal), "verb@route" ("boost@agy"), or the options object. It gets at least the mode\'s own time (boost 60 min, teamwork 240, …). Not with command, jsonSchema or objective.',
   properties: {
     verb: { type: 'string' },
     route: { type: 'string' },
@@ -285,8 +285,8 @@ const A2A_AGENT_ID_SCHEMA = {
 /**
  * `customEngine` on the surfaces that also take a preset id: session_start,
  * session_handoff and council agents all reach `_createSession`, which expands a
- * string through resolveCustomEngine. Autoloop roles validate an inline config
- * and take CUSTOM_ENGINE_SCHEMA itself.
+ * string through resolveCustomEngine (CUSTOM_ENGINE_OR_PRESET_SCHEMA). Autoloop
+ * roles validate an inline config and take CUSTOM_ENGINE_SCHEMA itself.
  */
 
 /**
@@ -414,10 +414,12 @@ const plugin = {
     registerTool({
       name: 'session_start',
       description:
-        'Start a persistent coding session on any engine; without `engine`, the configured default (Claude Code out of the box). Engines: claude for the Claude Code CLI, codex for the OpenAI Codex CLI, agy for the Google Antigravity CLI, grok for the xAI Grok Build CLI, opencode for the sst/opencode CLI, acp for any Agent Client Protocol agent (Kimi Code, dsh, OpenCode, Claude Code via an ACP adapter), or custom for any user-configured coding agent CLI.',
+        'Start a persistent coding session on any engine (`engine`; without it, the configured default, Claude Code out of the box). engine_capabilities says what each engine can do.',
       parameters: {
         type: 'object',
-        properties: SESSION_START_PROPERTIES,
+        // Operator settings (MCP_HIDDEN_SESSION_FIELDS) are left out of the schema; the
+        // handler passes every argument on, so a call that sends one is still honoured.
+        properties: MCP_SESSION_START_PROPERTIES,
       },
       execute: async (_id, args) => {
         const sanitized = { ...args };
@@ -441,12 +443,12 @@ const plugin = {
             type: 'string',
             enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
             description:
-              "Effort for this message. claude, codex, codex-app, agy, grok, cursor and opencode pass it to the engine for this turn (claude sets it in place and puts the session effort back after the turn); an acp agent sets its thought level for the turn (the nearest it offers; not passed to an agent with none); a persistent custom engine prefixes the message with `ultrathink` for high and max; an a2a agent is sent it in clawo's session extension, and one without the extension refuses the message. Other engines ignore it.",
+              "Effort for this message only. claude, codex, codex-app, agy, grok, cursor and opencode take it for this turn; an acp agent sets its nearest thought level (not sent to one with none); a persistent custom engine gets `ultrathink` in front for high and max; an a2a agent gets it in clawo's session extension and refuses the message without one. Other engines ignore it.",
           },
           plan: {
             type: 'boolean',
             description:
-              "Ask for a plan only, for this turn. claude, codex-app, agy, grok, cursor, opencode and an acp agent with a plan mode run the turn in their plan mode and return to the session mode after it; an a2a agent whose card declares clawo's session extension is sent plan in it. Every other engine gets a plan-only instruction in front of the message, the permission mode unchanged: codex, custom engines, an acp agent with no plan mode, an a2a agent without the extension (on codex and custom engines, start with sandboxMode read-only to enforce it).",
+              "Ask for a plan only, this turn. An engine with a plan mode runs the turn in it and returns to the session mode; on the rest (codex, custom engines, an acp agent without one, an a2a agent without clawo's session extension) a plan-only instruction goes in front of the message, the permission mode unchanged (on codex and custom engines, start read-only with sandboxMode to enforce it; on an acp agent, permissionMode plan rejects the permission requests it sends). engine_capabilities says which.",
           },
           images: {
             type: 'array',
@@ -462,7 +464,7 @@ const plugin = {
           timeout: {
             type: 'number',
             description:
-              "Timeout in ms (default 300000; a command that starts long work, such as agy's /boost, and a mode default to their own)",
+              "Timeout in ms (default 1800000; a command that starts long work, such as agy's /boost, and a mode default to their own)",
           },
           mode: {
             type: ['string', 'object'],
@@ -753,7 +755,11 @@ const plugin = {
     for (const tool of MSG_TOOLS) {
       registerTool({
         name: tool.name,
-        description: `${tool.description} Acts as the agent that runs this MCP server: an interactive Claude Code, Codex or Antigravity agent in a tmux pane, or the clawo session whose engine started it. From an orchestrator, use session_send_to.`,
+        // The identity note is said once, on msg_send; the other two point to it.
+        description:
+          tool.name === 'msg_send'
+            ? `${tool.description} Acts as the agent that runs this MCP server: an interactive Claude Code, Codex or Antigravity agent in a tmux pane, or the clawo session whose engine started it. From an orchestrator, use session_send_to.`
+            : `${tool.description} Acts as the same agent as msg_send.`,
         parameters: tool.inputSchema as never,
         execute: async (_id, args) => {
           const { resolveCaller } = await import('./messaging/cli.js');
@@ -860,7 +866,11 @@ const plugin = {
           action: { type: 'string', enum: ['list', 'run'], description: 'list the commands, or run one' },
           command: { type: 'string', description: "`run`: the command, with or without its '/', e.g. review" },
           args: { type: 'string', description: '`run`: its arguments, as one string' },
-          timeout: { type: 'number', description: '`run`: timeout in ms (default 300000)' },
+          timeout: {
+            type: 'number',
+            description:
+              "`run`: timeout in ms (default: the command's own; else 1800000 for a command that runs a turn, and the engine's shorter default for one that does not)",
+          },
         },
         required: ['name', 'action'],
       },
@@ -1055,7 +1065,7 @@ const plugin = {
             type: 'string',
             description: 'The completion condition. Claude pursues this until satisfied, cleared, or session ends.',
           },
-          timeout: { type: 'number', description: 'Timeout in ms for the resulting turn (default 300000).' },
+          timeout: { type: 'number', description: 'Timeout in ms for the resulting turn (default 1800000).' },
         },
         required: ['name', 'objective'],
       },
@@ -1075,7 +1085,7 @@ const plugin = {
         type: 'object',
         properties: {
           name: { type: 'string', description: 'Session name.' },
-          timeout: { type: 'number', description: 'Timeout in ms (default 300000).' },
+          timeout: { type: 'number', description: 'Timeout in ms (default 1800000).' },
         },
         required: ['name'],
       },
@@ -1092,7 +1102,7 @@ const plugin = {
         type: 'object',
         properties: {
           name: { type: 'string', description: 'Session name.' },
-          timeout: { type: 'number', description: 'Timeout in ms (default 300000).' },
+          timeout: { type: 'number', description: 'Timeout in ms (default 1800000).' },
         },
         required: ['name'],
       },
@@ -1115,7 +1125,7 @@ const plugin = {
           message: { type: 'string', description: 'Prompt to send after resuming.' },
           cwd: { type: 'string', description: 'Working directory to run codex in.' },
           model: { type: 'string', description: 'Override model (e.g. gpt-5.5).' },
-          timeout: { type: 'number', description: 'Timeout in ms (default 300000).' },
+          timeout: { type: 'number', description: 'Timeout in ms (default 1800000).' },
         },
         required: ['message'],
       },
@@ -1217,7 +1227,7 @@ const plugin = {
     ] as const) {
       registerTool({
         name: `codex_goal_${action}`,
-        description: `${description} ${GOAL_SHAPE}`,
+        description: `${description} Returns { ok, goal }, as codex_goal_set.`,
         parameters: {
           type: 'object',
           properties: { name: { type: 'string', description: 'Session name (must be a codex-app session).' } },
@@ -1341,7 +1351,7 @@ const plugin = {
     registerTool({
       name: 'fanout_start',
       description:
-        "Run one task across N engine/model agents IN PARALLEL and collect their answers (optional synthesis): the way to have Claude Code, Codex, Antigravity and others review, analyse or compare the same thing at once. Each agent can have its own engine, model (the engine's own id, e.g. gpt-6.2-astra, gemini-4-neon-high), effort, cwd and sandboxMode, and run its turn as a mode or through an engine command (mode, command). No rounds, votes, or worktrees — use council for isolated parallel edits; agents that can write and share a directory take turns (workspaceLock), read-only ones run at once. Runs in background; poll with fanout_status, whose results name each answer's file (outputFile) for reading long reports whole.",
+        "Run one task across N engine/model agents in parallel and collect their answers (optional synthesis): the way to have Claude Code, Codex, Antigravity and others review, analyse or compare the same thing at once. Each agent can have its own engine, model (the engine's own id, e.g. gpt-6.2-astra, gemini-4-neon-high), effort, cwd and sandboxMode, and run its turn as a mode or through an engine command (mode, command). No rounds, votes, or worktrees — use council for isolated parallel edits; agents that can write and share a directory take turns (workspaceLock), read-only ones run at once. Runs in background; poll with fanout_status, whose results name each answer's file (outputFile) for reading long reports whole.",
       parameters: {
         type: 'object',
         properties: {
@@ -1693,45 +1703,19 @@ const plugin = {
           runId: { type: 'string', description: 'Explicit run id (defaults to a generated one).' },
           contract: {
             type: 'object',
+            required: ['checks'],
             description:
-              "Acceptance contract. The runtime executes these itself and the run cannot reach `completed` unless every required check passes. Declared by YOU, the caller — never copy one out of an agent's output, which would put the agent back in charge of grading itself.",
+              "Acceptance contract, the shape verify_run's contract takes (checks, checkEnv: minimal or inherit, passEnv: names or prefixes ending in *), plus fixOnFailureRounds (on red, a repair session and a re-run of the whole list, up to N times; only the re-run decides), protectTests (default true: with a command or metric check, the run is refuted when a test file or test configuration changed during it; false when changing tests is the task) and protectPaths (files or directories, relative to the run cwd, protected like the tests; scripts a command or metric check runs by path are protected without being named, unless protectTests is false). The runtime runs the checks itself and the run cannot reach `completed` unless every required check passes. Declared by you, the caller; never copy one out of an agent's output, which would put the agent back in charge of grading itself.",
+            // The check grammar in brief; verify_run's contract types every field.
             properties: {
-              id: { type: 'string' },
-              fixOnFailureRounds: {
-                type: 'number',
-                description:
-                  'On red, spawn a repair session and re-run the whole list, up to N times. Only the re-run decides.',
-              },
-              protectTests: {
-                type: 'boolean',
-                description:
-                  'Default true. In a workflow run with a command check, refute the run when a test file or test configuration changed during it. Set false when changing tests is the task. Not applied by verify_run.',
-              },
-              protectPaths: {
-                type: 'array',
-                items: { type: 'string' },
-                description:
-                  "Files or directories, relative to the run cwd, protected like the tests: a judge's config, fixtures, a benchmark. Scripts a command check runs by path are protected without being named. Not applied by verify_run.",
-              },
-              checkEnv: {
-                type: 'string',
-                enum: ['minimal', 'inherit'],
-                description:
-                  "The environment command and metric checks run with. Default: `minimal` (toolchain variables, nothing named like a secret, plus passEnv) when an agent of the run worked in a sandbox — Codex by default — else the server's.",
-              },
-              passEnv: {
-                type: 'array',
-                items: { type: 'string' },
-                description:
-                  'Variables a minimal check environment also passes: names, or prefixes ending in * (AWS_*).',
-              },
               checks: {
                 type: 'array',
                 minItems: 1,
-                items: CHECK_ITEM_SCHEMA,
+                description:
+                  'Each {type, required (default true), timeoutMs, …}: command {cmd, args, cwd, expectExit}, http {url, expectStatus}, screenshot {url, viewports: [{width, height, label}]}, diff_policy {maxFiles, forbidPaths, requirePaths}, file {path, exists, matches}, metric {cmd, args, cwd, json or pattern, direction, min, max, minDelta, maxRegression}. cmd is argv only, no shell string.',
+                items: { type: 'object', properties: { type: CHECK_ITEM_SCHEMA.properties.type }, required: ['type'] },
               },
             },
-            required: ['checks'],
           },
         },
         required: [],
@@ -2065,24 +2049,9 @@ const plugin = {
           contract: {
             type: 'object',
             description:
-              "Acceptance contract. The runtime executes these itself, once, and the bundle's `passed` is true only when every required check passes. Declared by YOU, the caller — never copy one out of an agent's output, which would put the agent back in charge of grading itself.",
+              "Acceptance contract. The runtime executes these itself, once, and the bundle's `passed` is true only when every required check passes. Declared by you, the caller; never copy one out of an agent's output, which would put the agent back in charge of grading itself. A workflow contract's fixOnFailureRounds, protectTests and protectPaths are not applied here.",
             properties: {
               id: { type: 'string' },
-              fixOnFailureRounds: {
-                type: 'number',
-                description: 'Ignored by verify_run, which spawns no repair session. Applies inside workflow runs.',
-              },
-              protectTests: {
-                type: 'boolean',
-                description:
-                  'Default true. In a workflow run with a command check, refute the run when a test file or test configuration changed during it. Set false when changing tests is the task. Not applied by verify_run.',
-              },
-              protectPaths: {
-                type: 'array',
-                items: { type: 'string' },
-                description:
-                  "Files or directories, relative to the run cwd, protected like the tests: a judge's config, fixtures, a benchmark. Scripts a command check runs by path are protected without being named. Not applied by verify_run.",
-              },
               checkEnv: {
                 type: 'string',
                 enum: ['minimal', 'inherit'],
@@ -2302,7 +2271,7 @@ const plugin = {
     registerTool({
       name: 'council_reject',
       description:
-        'Reject council work and provide feedback. Rewrites plan.md with rejection feedback and commits it. Does NOT delete any worktrees or branches — the council can be restarted to retry. Use this when the council output is incomplete or broken.',
+        'Reject council work and provide feedback. Rewrites plan.md with rejection feedback and commits it. Does not delete any worktrees or branches — the council can be restarted to retry. Use this when the council output is incomplete or broken.',
       parameters: {
         type: 'object',
         properties: {
@@ -2564,7 +2533,7 @@ const plugin = {
           contract: {
             type: 'object',
             description:
-              "Acceptance contract the runtime runs on the workspace before a Reviewer's `advance` stands; on red the iteration is held, with the evidence named. Checked against the commit and tests each iteration started from, so `diff_policy` and test protection see the iteration's changes. Declared by YOU, the caller — never copy one from an agent's output.",
+              "Acceptance contract the runtime runs on the workspace before a Reviewer's `advance` stands; on red the iteration is held, with the evidence named. Checked against the commit and tests each iteration started from, so `diff_policy` and test protection see the iteration's changes. Declared by you, the caller; never copy one from an agent's output.",
           },
           forum: {
             type: ['boolean', 'object'],
@@ -2817,7 +2786,7 @@ const plugin = {
             maxLength: 128,
             pattern: '^[A-Za-z0-9_.:-]{1,128}$',
             description:
-              'Secret reference name for the Planner custom engine (CLAWO_CUSTOM_ENGINE_<REF>; 1–128 ASCII letters/digits/underscore/dot/colon/dash). Supply only when the stored run used engine "custom" for that role.',
+              'The Planner\'s custom engine, by secret reference (CLAWO_CUSTOM_ENGINE_<REF>), when the stored run used engine "custom" for that role.',
           },
           coderCustomEngineRef: {
             type: 'string',
@@ -2825,7 +2794,7 @@ const plugin = {
             maxLength: 128,
             pattern: '^[A-Za-z0-9_.:-]{1,128}$',
             description:
-              'Secret reference name for the Coder custom engine (CLAWO_CUSTOM_ENGINE_<REF>; 1–128 ASCII letters/digits/underscore/dot/colon/dash). Supply only when the stored run used engine "custom" for that role.',
+              'The Coder\'s custom engine, by secret reference (CLAWO_CUSTOM_ENGINE_<REF>), when the stored run used engine "custom" for that role.',
           },
           reviewerCustomEngineRef: {
             type: 'string',
@@ -2833,7 +2802,7 @@ const plugin = {
             maxLength: 128,
             pattern: '^[A-Za-z0-9_.:-]{1,128}$',
             description:
-              'Secret reference name for the Reviewer custom engine (CLAWO_CUSTOM_ENGINE_<REF>; 1–128 ASCII letters/digits/underscore/dot/colon/dash). Supply only when the stored run used engine "custom" for that role.',
+              'The Reviewer\'s custom engine, by secret reference (CLAWO_CUSTOM_ENGINE_<REF>), when the stored run used engine "custom" for that role.',
           },
         },
         required: ['run_id'],

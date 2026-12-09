@@ -56,7 +56,7 @@ import type {
   StreamEvent,
   TurnResult,
 } from './types.js';
-import { SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
+import { AUX_TIMEOUT_MS, SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
 import type { NativeModes } from './modes.js';
 import { sanitizeSecrets } from './sanitize.js';
@@ -700,7 +700,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
     if (options.plan) message = withPlanInstruction(message);
     this._turnModel = options.model;
     const args = this._buildArgs(options.images, lastMessagePath, { model: options.model, effort: options.effort });
-    const timeout = options.timeout || 300_000;
+    const timeout = options.timeout || TURN_TIMEOUT_MS;
 
     /** The final message codex wrote, if it wrote one; the file is removed either way. */
     const takeLastMessage = (): string | undefined => {
@@ -1467,7 +1467,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
       return (await client.request(
         'thread/sample',
         { threadId, expectedTurnId, prompt: question },
-        opts.timeout || TURN_TIMEOUT_MS,
+        opts.timeout || AUX_TIMEOUT_MS,
       )) as {
         text?: string | null;
         inputTokens?: number | null;
@@ -1562,7 +1562,10 @@ export class PersistentCodexSession extends BaseOneShotSession {
     opts: { timeout?: number; callbacks?: StreamCallbacks } = {},
   ): Promise<CommandOutcome> {
     if (!this.isReady) throw new Error('Session not ready. Call start() first.');
+    // A command that runs a model turn (`review`, `init`, a skill) gets a turn's default; an info or
+    // thread call, and `shell`, the shorter one of work that is not an agent turn.
     const timeout = opts.timeout || TURN_TIMEOUT_MS;
+    const auxTimeout = opts.timeout || AUX_TIMEOUT_MS;
     switch (name) {
       case 'rollout': {
         const file = this.codexThreadId ? (this._rolloutPath ?? findCodexRollout(this.codexThreadId)) : undefined;
@@ -1605,7 +1608,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
         return { name, ok: true, text: 'added to the thread history; the next turn reads it', startedTurn: false };
       }
       case 'shell':
-        return this._runShell(args, timeout);
+        return this._runShell(args, auxTimeout);
     }
     const isBuiltin = codexBuiltinCommands({ engine: 'codex', sandboxMode: 'danger-full-access' }).some(
       (c) => c.name === name,
@@ -1623,7 +1626,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
             this.options.sandboxMode,
             (this.options.addDir ?? []).map((d) => resolvePath(cwd, d)),
           ),
-          timeoutMs: timeout,
+          timeoutMs: auxTimeout,
         });
       let outcome: CommandOutcome | undefined;
       if (touchesThread) outcome = await this._withThread(`/${name}`, (client, threadId) => run(client, threadId));

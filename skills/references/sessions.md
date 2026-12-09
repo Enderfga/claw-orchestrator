@@ -47,7 +47,7 @@ Key options:
 const result = await manager.sendMessage('my-task', 'Fix the auth bug', {
   effort: 'high', // override effort for this message
   plan: true, // ask for a plan only, for this turn
-  timeout: 600_000, // 10 min timeout (default 5 min)
+  timeout: 3_600_000, // 60 min timeout (default 30 min)
   onChunk: (text) => process.stdout.write(text), // streaming
 });
 
@@ -60,13 +60,58 @@ Sends to one session run one at a time: a second `sendMessage()` waits for the f
 
 `model` runs this one message on another model, on an engine whose session takes a model per send; the session's own model is unchanged. Any other engine refuses the message before the turn starts, as it does for `images`; switch the session with `switchModel()` there.
 
-`command` sends this one message through an engine command ([Engine commands](#engine-commands)), `mode` runs it as a mode ([Modes](#modes)), and `awaitBackground` makes the send wait for the background work its turn leaves running ([Background work](#background-work)). A send with no `timeout` gets 5 minutes, except a turn that runs a command which starts long work — the send's `command`, the session's `turnCommand`, or a message that starts with `/name` — which gets that command's own default, and a mode, which gets its verb's.
+`command` sends this one message through an engine command ([Engine commands](#engine-commands)), `mode` runs it as a mode ([Modes](#modes)), and `awaitBackground` makes the send wait for the background work its turn leaves running ([Background work](#background-work)). A send with no `timeout` gets 30 minutes, except a turn that runs a command which starts long work — the send's `command`, the session's `turnCommand`, or a message that starts with `/name` — which gets that command's own default, and a mode, which gets its verb's.
 
 A turn can end early with a budget error: while it runs under a `maxBudgetUsd` (its session's, or that of a session it works for), clawo measures the session tree's spend every 15 seconds and stops the turn once the tree passes the cap. The result then has `budgetLimited: true`, the partial reply as `output` and the cap's message as `error` ([observability.md](./observability.md#spend-caps)); `session_command` turns are held to the cap the same way.
 
 A session started with `jsonSchema` gets structured output on every engine. Claude Code, Antigravity, Grok and both Codex engines take the schema themselves (`ISession.nativeJsonSchema`); on the others the message asks for one JSON value conforming to it. Either way the reply is read — the engine's `structured_output`, else the first conforming JSON value in the text — and validated against the schema, and the result carries the value as `structuredOutput`, or `structuredOutputError` saying why there is none. A reply that does not conform is sent back once, in the same send, with the validation error and the schema; the second reply is the result's `output`, and the send's `usage` and ledger row cover both turns. The schema is inline JSON or a file path relative to `cwd`, read and compiled when the session starts, so a schema that cannot be used fails the start.
 
 A reply the engine gave itself — an info command that ran no model, such as a bare `/goal` or `/help` — comes back with `localCommand: true`. It is not a turn: it has no ledger row, it is not carried by a handoff, and it leaves the context figure as the last turn left it.
+
+### Turn limits note
+
+Each agent turn clawo starts ends its message with a short note of the turn's limits, so the agent can plan by
+them rather than guess:
+
+```
+Time: it is 14:02 (UTC+08:00); this turn's time limit ends at 14:32, in 30 minutes.
+Spend: about $1.84 is left under this session's spend cap.
+```
+
+- The time is the server's local time with its UTC offset. The end carries its date when it falls on another day;
+  the span is in minutes under two hours, in hours (`in 2.5 hours`) after.
+- The time limit ends at the send's timeout, or earlier when the turn belongs to a workflow node (an `agent` or `map`
+  node) whose attempt ends first: the attempt's time also covered the session's start and its wait for the workspace.
+- The spend line is there only under a `maxBudgetUsd`: the least of what is left under the session's own cap and
+  those of the sessions it works for (a delegating session, an orchestrated session, the session a run was started
+  for).
+- The note says when the limit ends, not what happens then. The limits are enforced as before: on Claude Code and
+  `codex-app` a timeout ends the send's wait while the engine's turn goes on, and on an engine that reports no spend
+  mid-turn a cap refuses the next turn rather than stopping this one.
+
+The note follows the message and a `plan` instruction, and comes before the `jsonSchema` instruction, so "reply with
+the JSON value only" stays the last thing the turn reads. A turn sent again under another Claude account, or on
+another engine after a usage limit (`fallbackEngines`), gets a note of its own, with the clock of that send. A
+command turn — the send's `command`, the session's `turnCommand`, a message that is itself a command — carries none,
+except a mode's turn on its native or source route for boost, teamwork, swarm, workflow and best-of-n, whose commands
+take a free-text task: there the note is part of the command's argument (`/boost <task>` and the note); a source
+route's child runs with the session's `turnNote`. clawo's own goal loop (a goal on agy, grok, Cursor, OpenCode, an
+ACP or A2A agent without `nativeGoal`) adds the time line to each turn it sends when the session's turns carry the
+note, so on an A2A agent only with `turnNote: true`.
+
+No note goes into side questions, compaction summaries, structured-output retries, commands that run as the engine's
+own calls (Codex, OpenCode), text handed to a turn mid-turn, Claude Code's `/goal` condition, native goal objectives,
+or the conversation record a handoff carries. Sessions of the [OpenAI-compatible endpoint](./openai-compat.md) and
+UltraApp's interview, classifier and narrator start with `turnNote: false`: the endpoint's replies reach a gateway's
+users, and UltraApp's turns are a conversation, a label and a narration rather than agent work.
+
+`turnNote: false` turns the note off for a session. It is off by default on `custom`, whose message format is the
+user's, and on `a2a`, whose remote agent's own harness sets its limits; `turnNote: true` turns it on there. The
+defaults file takes it as `defaults.turnNote` or `engines.<engine>.turnNote` ([Defaults](#defaults)). A ledger row of
+a turn that carried the note has `turnNote: true` ([observability.md](./observability.md#row-schema)).
+
+In the SDK, `SendOptions.limitsNote` puts the note into a command turn's argument, and `SendOptions.deadlineAt`
+(epoch ms) ends the turn's time limit earlier than its timeout; the mode runner and workflow nodes set them.
 
 ### Streaming a turn
 
@@ -830,7 +875,7 @@ store.
 recorded per session as it happens. The session's own history buffer is not used for this — it is
 capped by event count, and on a long session the opening request is the first thing it loses. The
 new session inherits the source's working directory and its engine-neutral settings (permission and
-sandbox mode, effort, spend cap, auto-compact threshold, system prompts, extra directories). It does
+sandbox mode, effort, spend cap, auto-compact threshold, system prompts, extra directories, `turnNote`). It does
 not inherit anything written for the source engine — its model, tool allowlists in that engine's
 tool names, resume ids, profiles.
 
@@ -884,7 +929,7 @@ limit:
    session that refused the turn, under the same name: the send chain, the conversation record, the
    ledger counters and `maxBudgetUsd` stay the session's. It keeps what the session was given about
    where and how to work (directory, `addDir`, permission and sandbox mode, effort, spend cap, turn
-   limit, system prompts, `launcher`, `mcpServers`, `jsonSchema`, `delegation`, `mode`, `awaitBackground`, workspace turns, the
+   limit, system prompts, `launcher`, `mcpServers`, `jsonSchema`, `delegation`, `mode`, `awaitBackground`, `turnNote`, workspace turns, the
    run it belongs to, its executor and its fallback list), its `allowedTools` and `disallowedTools` when the new
    engine is Claude Code or Grok (which take Claude Code's tool names), and nothing written for the engine it
    leaves (model, tool lists on any other engine, resume ids, profiles, `turnCommand`). A

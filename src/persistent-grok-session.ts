@@ -81,7 +81,7 @@ import type {
 } from './types.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
-import { SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
+import { AUX_TIMEOUT_MS, SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import {
   GROK_PAGER_COMMANDS,
   GROK_SHELL_COMMANDS,
@@ -527,16 +527,17 @@ export class PersistentGrokSession extends BaseOneShotSession {
 
     // After the turn, grok waits up to 600 s for background work it started (a
     // background shell, a background subagent) and answers each finished task in
-    // a further turn. That is past the send timeout (300 s by default), which
-    // then kills the process and loses the reply, the cost and the session id;
-    // and a server left running in the background held every such turn for the
-    // full 600 s. A shorter `--background-wait-timeout` does not help: when it
-    // runs out grok exits 1 with an error in place of the result, without the
-    // session id. Not waiting exits as soon as the turn ends and stops the work
-    // still running, with the exit code and the closing `end` line unchanged
-    // (measured on 1.0.92: a turn that left `sleep 90` running exited in 12 s,
-    // `end_turn`, the sleep gone). A one-shot session keeps nothing running
-    // between sends anyway; a model that needs a result waits for it in its turn.
+    // a further turn. A server left running in the background held every such
+    // turn for the full 600 s, finished or not; and a send whose timeout ends
+    // inside the wait (a caller's shorter one: the 30-minute default leaves room
+    // for it) kills the process and loses the reply, the cost and the session id.
+    // A shorter `--background-wait-timeout` does not help: when it runs out grok
+    // exits 1 with an error in place of the result, without the session id. Not
+    // waiting exits as soon as the turn ends and stops the work still running,
+    // with the exit code and the closing `end` line unchanged (measured on
+    // 1.0.92: a turn that left `sleep 90` running exited in 12 s, `end_turn`, the
+    // sleep gone). A one-shot session keeps nothing running between sends anyway;
+    // a model that needs a result waits for it in its turn.
     //
     // The exception is grok's own goal loop: its later rounds (implementer,
     // verifiers) are turns grok runs after the prompt, which the process must
@@ -749,7 +750,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
 
     const args = this._buildArgs(options, prompt?.file);
     const creatingWorktree = !this.grokSessionId && !!this._worktreeFlag();
-    const timeout = options.timeout || 300_000;
+    const timeout = options.timeout || TURN_TIMEOUT_MS;
 
     return new Promise((resolve, reject) => {
       const turn: TurnState = {
@@ -1184,7 +1185,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
     if (!this.grokSessionId) {
       throw new Error('a side question needs a grok conversation to ask about; send the session a message first');
     }
-    const timeout = opts.timeout || TURN_TIMEOUT_MS;
+    const timeout = opts.timeout || AUX_TIMEOUT_MS;
     const tools = this.advertisedTools?.length ? this.advertisedTools : GROK_TOOLS;
     const model = this.options.resolvedModel || this.options.model;
     const run = await this._sidePrint(

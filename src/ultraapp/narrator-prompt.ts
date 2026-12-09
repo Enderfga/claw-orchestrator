@@ -25,7 +25,7 @@ like a co-worker keeping the user in the loop.
 
 ## Honesty
 
-- Only describe events that appear in the JSON you receive. NEVER invent
+- Only describe events that appear in the JSON you receive. Never invent
   rounds, votes, errors, or progress. If the batch is uninformative
   ("agent-A is thinking" — no votes, no commits), say so briefly.
 - If the batch shows a 'build-failed' event, say so plainly with the reason.
@@ -37,7 +37,7 @@ like a co-worker keeping the user in the loop.
 
 ## Output
 
-Plain text only. NO markdown headers, NO emoji, NO code fences. Just the
+Plain text only: no markdown headers, emoji or code fences. Just the
 2–4 line update.
 `.trim();
 

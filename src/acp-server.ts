@@ -26,7 +26,7 @@ import * as acp from '@agentclientprotocol/sdk';
 
 import { ACP_SESSION_PREFIX } from './constants.js';
 import type { Logger } from './logger.js';
-import { getContextWindow, getModelList, resolveEngineAndModel } from './models.js';
+import { FALLBACK_MODEL, getContextWindow, getModelList, resolveEngineAndModel } from './models.js';
 import type {
   CouncilConfig,
   CouncilEvent,
@@ -458,7 +458,7 @@ export interface AcpAgentOptions {
  */
 export function createAcpAgent(manager: SessionManagerLike, options: AcpAgentOptions = {}): acp.AgentApp {
   const sessions = new Map<string, AcpSessionState>();
-  const defaultModel = options.defaultModel || 'claude-sonnet-4-6';
+  const defaultModel = options.defaultModel || FALLBACK_MODEL;
   const defaultPermissionMode: PermissionMode = options.defaultPermissionMode || 'acceptEdits';
   const log = options.logger;
 

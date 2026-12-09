@@ -6,6 +6,7 @@ import { SessionManager } from '../session-manager.js';
 import { ENGINE_TYPES, EFFORT_LEVELS } from '../types.js';
 import { __rejectCustomEngineOverHttpForTest as rejectCustomEngineOverHttp } from '../embedded-server.js';
 import { TOOL_ANNOTATIONS } from '../mcp-annotations.js';
+import { MCP_TOOLSETS, MCP_TOOLSET_NAMES, selectMcpTools } from '../mcp-toolsets.js';
 import type { PluginConfig, PermissionMode, EffortLevel, ProxyConfig } from '../types.js';
 
 interface RegisteredTool {
@@ -798,6 +799,63 @@ describe('MCP tool annotations', () => {
   it('annotate every registered tool, and only registered tools', () => {
     const registered = collectRegistration().tools.map((t) => t.name);
     expect(Object.keys(TOOL_ANNOTATIONS).sort()).toEqual([...registered].sort());
+  });
+});
+
+// `CLAWO_MCP_TOOLS` takes these besides tool names. A tool in no toolset would be
+// served only by name or by `@all`, so every tool is in exactly one.
+describe('MCP toolsets', () => {
+  const registered = collectRegistration().tools.map((t) => t.name);
+
+  it('put every registered tool in exactly one toolset, and name no other tool', () => {
+    expect(Object.values(MCP_TOOLSETS).flat().sort()).toEqual([...registered].sort());
+  });
+
+  it('serve every tool unless CLAWO_MCP_TOOLS names some', () => {
+    expect(selectMcpTools(undefined, registered)).toEqual({ names: new Set(registered), unknown: [] });
+    expect(selectMcpTools('  ', registered).names.size).toBe(registered.length);
+    expect(selectMcpTools('@all', registered)).toEqual({ names: new Set(registered), unknown: [] });
+  });
+
+  it('select nothing from a value of separators only, so it fails closed', () => {
+    expect(selectMcpTools(',', registered)).toEqual({ names: new Set(), unknown: [] });
+    expect(selectMcpTools(' , ', registered)).toEqual({ names: new Set(), unknown: [] });
+  });
+
+  it('take toolsets and tool names together, and report each entry that names nothing', () => {
+    const picked = selectMcpTools('@core, msg_send ,@nope,council_statu,@core', registered);
+    expect([...picked.names].sort()).toEqual([...MCP_TOOLSETS.core, 'msg_send'].sort());
+    expect(picked.unknown).toEqual(['@nope', 'council_statu']);
+    // A toolset name is the key with `@`; the key alone is not a tool.
+    expect(selectMcpTools('core', registered)).toEqual({ names: new Set(), unknown: ['core'] });
+    expect(MCP_TOOLSET_NAMES).toEqual([
+      '@all',
+      '@core',
+      '@modes',
+      '@messaging',
+      '@codex-app',
+      '@claude-cli',
+      '@autoloop',
+      '@ultraapp',
+    ]);
+  });
+});
+
+// What `clawo-mcp` serves for tools/list (bin/mcp-server.ts), measured the way a host
+// receives it. The budgets sit a little above the sizes after the 2026-12 compaction, so
+// the list cannot grow back unnoticed: before raising one, cut repetition and internals
+// (never a refusal, a default, a bound or a safety sentence).
+describe('MCP tool definitions', () => {
+  it('stay within their size budgets', () => {
+    const served = collectRegistration().tools.map((t) => ({
+      name: t.name,
+      description: t.description,
+      inputSchema: t.parameters,
+      ...(TOOL_ANNOTATIONS[t.name] ? { annotations: TOOL_ANNOTATIONS[t.name] } : {}),
+    }));
+    const size = (value: unknown) => JSON.stringify(value).length;
+    expect(size({ tools: served })).toBeLessThan(117_500);
+    expect(size(served.find((t) => t.name === 'session_start'))).toBeLessThan(24_500);
   });
 });
 

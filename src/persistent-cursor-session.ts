@@ -31,7 +31,7 @@ import type {
 } from './types.js';
 import { estimateTokens, getContextWindow, getModelPricing } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
-import { SESSION_EVENT } from './constants.js';
+import { SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
 import { CursorConfigMirror } from './cursor-config-dir.js';
 import { cursorMcpAllowRules, removeMcpSecretDir, writeCursorMcpPlugin } from './mcp-servers.js';
@@ -748,7 +748,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
     // Workspace directory (prefer --workspace over cwd for explicit path)
     if (this.options.cwd) args.push('--workspace', this.options.cwd);
 
-    const timeout = options.timeout || 300_000;
+    const timeout = options.timeout || TURN_TIMEOUT_MS;
     const loop = isCursorLoopCommand(message);
 
     // Read-only sessions run with an isolated temp dir as their process cwd so
