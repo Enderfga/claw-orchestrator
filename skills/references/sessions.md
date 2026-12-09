@@ -94,9 +94,10 @@ the JSON value only" stays the last thing the turn reads. A turn sent again unde
 another engine after a usage limit (`fallbackEngines`), gets a note of its own, with the clock of that send. A
 command turn — the send's `command`, the session's `turnCommand`, a message that is itself a command — carries none,
 except a mode's turn on its native or source route for boost, teamwork, swarm, workflow and best-of-n, whose commands
-take a free-text task: there the note is part of the command's argument (`/boost <task>` and the note). clawo's own
-goal loop (a goal on agy, grok, Cursor, OpenCode, an ACP or A2A agent without `nativeGoal`) adds the time line to each
-turn it sends.
+take a free-text task: there the note is part of the command's argument (`/boost <task>` and the note); a source
+route's child runs with the session's `turnNote`. clawo's own goal loop (a goal on agy, grok, Cursor, OpenCode, an
+ACP or A2A agent without `nativeGoal`) adds the time line to each turn it sends when the session's turns carry the
+note, so on an A2A agent only with `turnNote: true`.
 
 No note goes into side questions, compaction summaries, structured-output retries, commands that run as the engine's
 own calls (Codex, OpenCode), text handed to a turn mid-turn, Claude Code's `/goal` condition, native goal objectives,
@@ -874,7 +875,7 @@ store.
 recorded per session as it happens. The session's own history buffer is not used for this — it is
 capped by event count, and on a long session the opening request is the first thing it loses. The
 new session inherits the source's working directory and its engine-neutral settings (permission and
-sandbox mode, effort, spend cap, auto-compact threshold, system prompts, extra directories). It does
+sandbox mode, effort, spend cap, auto-compact threshold, system prompts, extra directories, `turnNote`). It does
 not inherit anything written for the source engine — its model, tool allowlists in that engine's
 tool names, resume ids, profiles.
 
@@ -928,7 +929,7 @@ limit:
    session that refused the turn, under the same name: the send chain, the conversation record, the
    ledger counters and `maxBudgetUsd` stay the session's. It keeps what the session was given about
    where and how to work (directory, `addDir`, permission and sandbox mode, effort, spend cap, turn
-   limit, system prompts, `launcher`, `mcpServers`, `jsonSchema`, `delegation`, `mode`, `awaitBackground`, workspace turns, the
+   limit, system prompts, `launcher`, `mcpServers`, `jsonSchema`, `delegation`, `mode`, `awaitBackground`, `turnNote`, workspace turns, the
    run it belongs to, its executor and its fallback list), its `allowedTools` and `disallowedTools` when the new
    engine is Claude Code or Grok (which take Claude Code's tool names), and nothing written for the engine it
    leaves (model, tool lists on any other engine, resume ids, profiles, `turnCommand`). A

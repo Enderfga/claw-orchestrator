@@ -163,7 +163,11 @@ function jsonText(value: string): string {
 function parseValue(f: SessionFlag, value: unknown): unknown {
   switch (f.kind) {
     case 'bool':
-      return value === true || value === 'true';
+      // A flag that takes a value (`--turn-note [bool]`) takes only these two, so a word after it that is
+      // not one (a session name, `yes`) is an error rather than a quiet false.
+      if (value === true || value === 'true') return true;
+      if (value === 'false') return false;
+      throw new Error(`${f.spec.replace(/ .*/, '')} takes true or false, got ${String(value)}`);
     case 'number': {
       const n = Number(value);
       if (!Number.isFinite(n)) throw new Error(`${f.spec.replace(/ .*/, '')} needs a number, got ${String(value)}`);

@@ -522,6 +522,34 @@ describe('a turn without the note', () => {
     expect(mgr.getStatus('file')).toBeDefined();
   });
 
+  it("is a mode's turn on its source route for a session with turnNote false, whose child keeps that", async () => {
+    await start('on');
+    await start('off', { turnNote: false });
+    // The children the mode starts on agy, which runs /boost.
+    specs.set('on-boost-1', { commandStyle: 'text' });
+    specs.set('off-boost-1', { commandStyle: 'text' });
+    await mgr.sendMessage('on', 'make it fast', { mode: 'boost@agy' });
+    await mgr.sendMessage('off', 'make it fast', { mode: 'boost@agy' });
+    expect(on('on-boost-1', 'agy').sends[0].message).toMatch(/^\/boost make it fast\n\nTime: it is /);
+    expect(on('off-boost-1', 'agy').config.turnNote).toBe(false);
+    expect(on('off-boost-1', 'agy').sends.map((x) => x.message)).toEqual(['/boost make it fast']);
+  });
+
+  it('is on the session a handoff starts from one with turnNote false', async () => {
+    await start('h', { turnNote: false });
+    await start('h2');
+    await mgr.sendMessage('h', 'first');
+    await mgr.sendMessage('h2', 'first');
+    await mgr.handoffSession('h', { engine: 'grok', message: 'go on' });
+    await mgr.handoffSession('h2', { engine: 'grok', message: 'go on' });
+    expect(on('h-grok').config.turnNote).toBe(false);
+    expect(on('h-grok').sends[0].message).toMatch(/\n\ngo on$/);
+    expect(notes(on('h-grok').sends[0].message)).toBe(0);
+    // Unset, the target engine's default applies.
+    expect(on('h2-grok').config.turnNote).toBeUndefined();
+    expect(on('h2-grok').sends[0].message).toMatch(/\n\ngo on\n\nTime: it is /);
+  });
+
   it('is on the custom and a2a engines unless turnNote is set', async () => {
     const custom = { name: 'echo', bin: 'echo', args: {} };
     const c = await start('cu', { engine: 'custom', customEngine: custom });

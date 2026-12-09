@@ -128,7 +128,7 @@ grok research run — and return its report ([sessions.md](./sessions.md#modes),
 `--turn-note false` sends the session's messages without the note of the turn's limits each one otherwise ends
 with — the clock, when the turn's time limit ends, the spend left under a cap
 ([sessions.md](./sessions.md#turn-limits-note)); `clawo config set defaults.turnNote false` turns it off for every
-session.
+session. The flag takes `true` or `false` and refuses any other word after it; a bare `--turn-note` is `true`.
 
 `--fallback-engines codex,agy` lists the engines the session goes on on, in order, when a turn hits a usage
 limit: the session moves there under the same name, with the conversation carried, and the message is sent

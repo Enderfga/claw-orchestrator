@@ -15,11 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plan instruction and comes before a `jsonSchema` instruction; a turn sent again under another Claude account or on a
   fallback engine gets one of its own. Command turns carry none, except a mode's boost, teamwork, swarm, workflow and
   best-of-n command on its native or source route, where it is part of the command's argument; clawo's own goal loop
-  adds the time line to each turn. Side questions, compaction summaries, structured-output retries, commands run as the
-  engine's own calls, text handed in mid-turn, goal objectives and the conversation record a handoff carries get none.
+  adds the time line to each turn (on an A2A agent only with `turnNote: true`). Side questions, compaction summaries,
+  structured-output retries, commands run as the engine's own calls, text handed in mid-turn, goal objectives and the
+  conversation record a handoff carries get none.
 - The session field `turnNote` (`--turn-note false`, `defaults.turnNote`, `engines.<engine>.turnNote`) turns the note
   off. It is off by default on the `custom` and `a2a` engines, and for the sessions of the OpenAI-compatible endpoint
-  and UltraApp's interview, classifier and narrator. Ledger rows of turns that carried it have `turnNote: true`.
+  and UltraApp's interview, classifier and narrator. A handoff, a failover and a mode's source-route child keep the
+  session's setting. Ledger rows of turns that carried it have `turnNote: true`.
 - A workflow `agent` or `map` node's turn is told the end of the node's attempt when that comes before the turn's own
   timeout.
 

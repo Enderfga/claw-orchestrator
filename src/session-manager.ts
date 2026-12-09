@@ -4657,7 +4657,7 @@ export class SessionManager {
    * reading when the session is and otherwise to how far the session may go (`_heldChild`), on
    * its `fallbackEngines`, working for it as a delegated agent does (its spend in the session's
    * tree and under its caps; stopped with it), waiting for the background work its turns leave
-   * running, and not kept in the registry.
+   * running, with the session's `turnNote` (its turn is the session's), and not kept in the registry.
    */
   private async _startModeChild(
     parent: string,
@@ -4683,6 +4683,8 @@ export class SessionManager {
       ...(cfg.ownerRunId ? { ownerRunId: cfg.ownerRunId } : {}),
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
       ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),
+      // As set; unset, the child's engine decides, as it would for the session's own turn there.
+      ...(cfg.turnNote !== undefined ? { turnNote: cfg.turnNote } : {}),
       ...this._childCap(parent),
       awaitBackground: true,
       // Out of the registry only: the engine keeps the conversation its spend is read from.
@@ -5701,7 +5703,7 @@ export class SessionManager {
    * two go their separate ways from here, and the caller stops the source if it
    * is done with it. The new session inherits the source's working directory and
    * its engine-neutral settings (permission and sandbox mode, effort, spend cap,
-   * system prompts, extra directories), and nothing tied to the source engine
+   * system prompts, extra directories, `turnNote`), and nothing tied to the source engine
    * (model, tool allowlists written in its tool names, resume ids, profiles).
    *
    * The conversation travels as text in front of the new session's first message
@@ -5753,6 +5755,8 @@ export class SessionManager {
       addDir: source.config.addDir,
       mcpServers: source.config.mcpServers,
       fallbackEngines: source.config.fallbackEngines,
+      // As set; unset, the target engine's default applies, as on failover.
+      turnNote: source.config.turnNote,
     };
     // A session that reads only reads on the engine it hands off to too, whatever way its own
     // engine had; skipping permission checks is a writer's setting and stays behind.
