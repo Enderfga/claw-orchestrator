@@ -813,8 +813,13 @@ describe('MCP toolsets', () => {
 
   it('serve every tool unless CLAWO_MCP_TOOLS names some', () => {
     expect(selectMcpTools(undefined, registered)).toEqual({ names: new Set(registered), unknown: [] });
-    expect(selectMcpTools(' , ', registered).names.size).toBe(registered.length);
+    expect(selectMcpTools('  ', registered).names.size).toBe(registered.length);
     expect(selectMcpTools('@all', registered)).toEqual({ names: new Set(registered), unknown: [] });
+  });
+
+  it('select nothing from a value of separators only, so it fails closed', () => {
+    expect(selectMcpTools(',', registered)).toEqual({ names: new Set(), unknown: [] });
+    expect(selectMcpTools(' , ', registered)).toEqual({ names: new Set(), unknown: [] });
   });
 
   it('take toolsets and tool names together, and report each entry that names nothing', () => {
@@ -849,7 +854,7 @@ describe('MCP tool definitions', () => {
       ...(TOOL_ANNOTATIONS[t.name] ? { annotations: TOOL_ANNOTATIONS[t.name] } : {}),
     }));
     const size = (value: unknown) => JSON.stringify(value).length;
-    expect(size({ tools: served })).toBeLessThan(115_000);
+    expect(size({ tools: served })).toBeLessThan(117_500);
     expect(size(served.find((t) => t.name === 'session_start'))).toBeLessThan(24_500);
   });
 });

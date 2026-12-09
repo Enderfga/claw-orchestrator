@@ -298,7 +298,7 @@ Both are valid; host-level filtering keeps the config in one place, server-level
 | `@ultraapp`   | `ultraapp_*`                                                                                                                                                                                                                                                                                                     |
 | `@all`        | every tool                                                                                                                                                                                                                                                                                                       |
 
-Unset or empty, the server serves every tool. Each entry that names neither a tool nor a toolset gets a warning on stderr, even when the rest of the list matches, so a misspelt name does not drop a tool silently.
+Unset or blank, the server serves every tool; a value of separators only (`,`) serves none and warns, so an allowlist built from an empty list does not expose everything. Each entry that names neither a tool nor a toolset gets a warning on stderr, even when the rest of the list matches, so a misspelt name does not drop a tool silently.
 
 A reasonable minimum set for "let the model drive a single Claude Code session":
 

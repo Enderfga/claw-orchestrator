@@ -9,6 +9,9 @@
  * each with a summary of its fields, not the full shape: inline configs are the rare
  * path (presets are the common one, and HTTP refuses inline configs), and the full
  * shapes are in configs/engines/README.md and skills/references/multi-engine.md.
+ * Each still declares the fields it requires (a `required` key with no property is
+ * refused by some hosts' schema checks, Gemini's among them) and the caps on its
+ * lists, which a host that validates arguments against the schema applies.
  */
 
 import { EFFORT_LEVELS, ENGINE_TYPES } from './types.js';
@@ -20,6 +23,7 @@ export const ACP_AGENT_SCHEMA = {
     { type: 'string', description: 'Preset id, e.g. "kimi-code"' },
     {
       type: 'object',
+      properties: { name: { type: 'string' }, command: { type: 'string' } },
       required: ['name', 'command'],
       description:
         'Inline ACP config (local callers only): name, command (serves ACP on stdio), and optional commandEnv (env var that overrides command), args and env; configs/engines/README.md, "ACP agents".',
@@ -34,6 +38,7 @@ export const A2A_AGENT_SCHEMA = {
     { type: 'string', description: 'Preset id, or the agent URL, e.g. "https://agent.example.com"' },
     {
       type: 'object',
+      properties: { url: { type: 'string' } },
       required: ['url'],
       description:
         'Inline A2A config (local callers only): url (the agent\'s base or card URL), and optional name, tokenEnv (env var holding the token), skill and session (both need clawo\'s session extension); configs/engines/README.md, "A2A agents".',
@@ -44,6 +49,13 @@ export const A2A_AGENT_SCHEMA = {
 /** An inline custom-engine config (`CustomEngineConfig`), as the MCP tools take one. */
 export const CUSTOM_ENGINE_SCHEMA = {
   type: 'object',
+  properties: {
+    name: { type: 'string' },
+    bin: { type: 'string' },
+    args: { type: 'object' },
+    sanitizePatterns: { type: 'array', maxItems: 100, items: { type: 'string' } },
+    commands: { type: 'array', maxItems: 200 },
+  },
   required: ['name', 'bin', 'args'],
   description:
     'Inline custom-engine config, required when the corresponding engine is "custom" (local callers only): name, bin, args (CLI flag mappings), and optional binEnv, persistent, permissionModes, pricing, contextWindow, env, sanitizePatterns, commandStyle, commands; the fields are in skills/references/multi-engine.md, "CustomEngineConfig".',
@@ -167,7 +179,7 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
     type: 'array',
     items: { type: 'string' },
     description:
-      'Engines to move to, in order, when a turn hits a usage or rate limit (on Claude Code, after its other accounts): "engine", "engine:model", "acp:<preset>", "custom:<preset>" or "a2a:<preset|url>", e.g. ["codex", "agy:gemini-4-neon"]. The session keeps its name, directory and conversation and the message is sent again, at most once per engine; when every engine is spent the send fails with the last limit. An engine that could never take the session (its mcpServers, delegation or denied tools) fails the start, or is left out when it came from the defaults file. Not with worktree. coding_session_status and the send result list the moves (failovers).',
+      'Engines to move to, in order, when a turn hits a usage or rate limit (on Claude Code, after its other accounts): "engine", "engine:model", "acp:<preset>", "custom:<preset>" or "a2a:<preset|url>", e.g. ["codex", "agy:gemini-4-neon"]. The session keeps its name, directory and conversation and the message is sent again, at most once per engine; when every engine is spent the send fails with the last limit. An engine that could never take the session (its mcpServers, its delegation, or, when it denies tools, any engine but claude and grok, the only ones that keep tool lists) fails the start, or is left out when it came from the defaults file. A move to claude or grok keeps allowedTools and disallowedTools. Not with worktree. coding_session_status and the send result list the moves (failovers).',
   },
   orchestratorRoles: {
     type: 'object',

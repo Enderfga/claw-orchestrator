@@ -126,15 +126,16 @@ export interface McpToolSelection {
 
 /**
  * The tools a `CLAWO_MCP_TOOLS` value selects from `registered`: comma-separated
- * tool names and toolsets (`@core`, `@all`, …), combined. Unset or empty serves
- * every tool.
+ * tool names and toolsets (`@core`, `@all`, …), combined. Unset or blank serves
+ * every tool; a value of separators only (`,`) names no entry and selects nothing,
+ * so an allowlist joined from an empty list does not open up to every tool.
  */
 export function selectMcpTools(value: string | undefined, registered: readonly string[]): McpToolSelection {
+  if (!(value ?? '').trim()) return { names: new Set(registered), unknown: [] };
   const entries = (value ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  if (!entries.length) return { names: new Set(registered), unknown: [] };
   const known = new Set(registered);
   const names = new Set<string>();
   const unknown: string[] = [];

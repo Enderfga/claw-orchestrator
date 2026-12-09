@@ -255,7 +255,7 @@ const ACP_AGENT_ID_SCHEMA = {
 const MEMBER_MODE_SCHEMA = {
   type: ['string', 'object'],
   description:
-    'This agent\'s turn runs as a mode, as session_send mode does: a verb, "verb@route", or the options object. It gets at least the mode\'s own time (boost 60 min, teamwork 240, …). Not with command, jsonSchema or objective.',
+    'This agent\'s turn runs as a mode, as session_send mode runs a message: a verb (boost, teamwork, swarm, workflow, best-of-n, deep-research, review, goal), "verb@route" ("boost@agy"), or the options object. It gets at least the mode\'s own time (boost 60 min, teamwork 240, …). Not with command, jsonSchema or objective.',
   properties: {
     verb: { type: 'string' },
     route: { type: 'string' },
@@ -448,7 +448,7 @@ const plugin = {
           plan: {
             type: 'boolean',
             description:
-              "Ask for a plan only, this turn. An engine with a plan mode runs the turn in it and returns to the session mode; on the rest (codex, custom engines, an acp agent without one, an a2a agent without clawo's session extension) a plan-only instruction goes in front of the message, the permission mode unchanged: start them read-only (sandboxMode) to enforce it. engine_capabilities says which.",
+              "Ask for a plan only, this turn. An engine with a plan mode runs the turn in it and returns to the session mode; on the rest (codex, custom engines, an acp agent without one, an a2a agent without clawo's session extension) a plan-only instruction goes in front of the message, the permission mode unchanged (on codex and custom engines, start read-only with sandboxMode to enforce it; on an acp agent, permissionMode plan rejects the permission requests it sends). engine_capabilities says which.",
           },
           images: {
             type: 'array',
@@ -1701,7 +1701,17 @@ const plugin = {
             type: 'object',
             required: ['checks'],
             description:
-              "Acceptance contract, the shape verify_run's contract takes (checks[], checkEnv, passEnv), plus fixOnFailureRounds (on red, a repair session and a re-run of the whole list, up to N times; only the re-run decides), protectTests (default true: with a command check, the run is refuted when a test file or test configuration changed during it; false when changing tests is the task) and protectPaths (files or directories, relative to the run cwd, protected like the tests). The runtime runs the checks itself and the run cannot reach `completed` unless every required check passes. Declared by you, the caller; never copy one out of an agent's output, which would put the agent back in charge of grading itself.",
+              "Acceptance contract, the shape verify_run's contract takes (checks, checkEnv: minimal or inherit, passEnv: names or prefixes ending in *), plus fixOnFailureRounds (on red, a repair session and a re-run of the whole list, up to N times; only the re-run decides), protectTests (default true: with a command or metric check, the run is refuted when a test file or test configuration changed during it; false when changing tests is the task) and protectPaths (files or directories, relative to the run cwd, protected like the tests; scripts a command or metric check runs by path are protected without being named, unless protectTests is false). The runtime runs the checks itself and the run cannot reach `completed` unless every required check passes. Declared by you, the caller; never copy one out of an agent's output, which would put the agent back in charge of grading itself.",
+            // The check grammar in brief; verify_run's contract types every field.
+            properties: {
+              checks: {
+                type: 'array',
+                minItems: 1,
+                description:
+                  'Each {type, required (default true), timeoutMs, …}: command {cmd, args, cwd, expectExit}, http {url, expectStatus}, screenshot {url, viewports: [{width, height, label}]}, diff_policy {maxFiles, forbidPaths, requirePaths}, file {path, exists, matches}, metric {cmd, args, cwd, json or pattern, direction, min, max, minDelta, maxRegression}. cmd is argv only, no shell string.',
+                items: { type: 'object', properties: { type: CHECK_ITEM_SCHEMA.properties.type }, required: ['type'] },
+              },
+            },
           },
         },
         required: [],

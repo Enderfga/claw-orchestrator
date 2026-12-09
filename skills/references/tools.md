@@ -108,7 +108,9 @@ for one engine), as `clawo session-start` flags (`--debug-file`, `--betas`, `--s
 before.
 
 The inline-config branches of `customEngine`, `acpAgent` and `a2aAgent` are declared as one object
-each, with its fields named in the description rather than typed one by one. The full shapes are
+each, with its fields named in the description rather than typed one by one; the fields each
+requires, and the caps on a custom engine's `sanitizePatterns` (100) and `commands` (200), are
+still typed. The full shapes are
 in [multi-engine.md](./multi-engine.md#customengineconfig) (`CustomEngineConfig`) and
 [configs/engines/README.md](../../configs/engines/README.md) (ACP and A2A agents).
 
@@ -1529,9 +1531,9 @@ the evidence bundle, stored under `~/.claw-orchestrator/wf/<label>/evidence/`. A
 Without `baseSha`, `diff_policy` sees untracked files only. `verify_run` has no record of
 the tree before the work, so `protectTests` does not apply to it. It runs the checks once and
 spawns no repair session, so `fixOnFailureRounds` does not apply either. Its schema declares
-only what it applies (`id`, `checkEnv`, `passEnv`, `checks`); the check grammar is typed there,
-and `workflow_start` declares its `contract` as a plain object of the same shape plus
-`fixOnFailureRounds`, `protectTests` and `protectPaths`.
+only what it applies (`id`, `checkEnv`, `passEnv`, `checks`); the check grammar is typed there.
+`workflow_start` declares its `contract` with the check types and each one's fields in brief, and
+describes `checkEnv`, `passEnv`, `fixOnFailureRounds`, `protectTests` and `protectPaths` in text.
 
 ### The `contract` parameter
 

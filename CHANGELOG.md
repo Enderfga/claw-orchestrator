@@ -11,24 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `CLAWO_MCP_TOOLS` takes toolsets besides tool names: `@core`, `@modes`, `@messaging`, `@codex-app`, `@claude-cli`,
   `@autoloop`, `@ultraapp` and `@all`, alone or beside names (`@core,@modes,msg_send`). Unset, `clawo-mcp` still serves
-  every tool. Each entry that names neither a tool nor a toolset gets a warning on stderr, also when the rest of the list
-  matches.
+  every tool; a value of separators only (`,`) still serves none. Each entry that names neither a tool nor a toolset gets
+  a warning on stderr, also when the rest of the list matches.
 
 ### Changed
 
-- The tool definitions `clawo-mcp` serves are about 15% smaller (133,022 to 112,480 characters; `session_start` 29,316
-  to 23,520), with no tool renamed or removed:
+- The tool definitions `clawo-mcp` serves are about 13% smaller (133,022 to 115,377 characters; `session_start` 29,316
+  to 23,983), with no tool renamed or removed:
   - The MCP schema of `session_start` leaves out eleven operator settings: `debug`, `debugFile`, `otelLogUserPrompts`,
     `otelLogRawApiBodies`, `bedrockServiceTier`, `enablePromptCaching1H`, `excludeDynamicSystemPromptSections`,
     `betas`, `dangerouslyLoadDevelopmentChannels`, `systemPromptSnapshot` and `noSessionPersistence`. They are still
     `clawo session-start` flags, defaults-file keys and A2A session-extension fields, and a call that sends one is
     honoured as before.
   - The inline-config branches of `customEngine` (on `session_start`, `session_handoff`, council agents and the
-    autoloop roles), `acpAgent` and `a2aAgent` are declared as one object each, its fields named in the description;
-    the full shapes are in `multi-engine.md` and `configs/engines/README.md`. Preset ids are taken as before.
+    autoloop roles), `acpAgent` and `a2aAgent` are declared as one object each, its fields named in the description
+    and only the required fields and list caps typed; the full shapes are in `multi-engine.md` and
+    `configs/engines/README.md`. Preset ids are taken as before.
   - `verify_run`'s contract declares only what it applies (`id`, `checkEnv`, `passEnv`, `checks`). `workflow_start`'s
-    contract is a plain object whose description gives that shape plus `fixOnFailureRounds`, `protectTests` and
-    `protectPaths`.
+    contract names the check types and each one's fields in brief, and describes `checkEnv`, `passEnv`,
+    `fixOnFailureRounds`, `protectTests` and `protectPaths` in text.
   - Shorter descriptions for `engine`, `delegation`, `fallbackEngines`, `awaitBackground`, `workspaceLock` and `mode`
     on `session_start`, `effort` and `plan` on `session_send`, an agent's `mode` in fan-out, council and workflow, and
     the `*CustomEngineRef` fields of `autoloop_resume`. Every default, bound and refusal is kept; per-engine support
