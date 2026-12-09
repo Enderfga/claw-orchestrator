@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `CLAWO_MCP_TOOLS` takes toolsets besides tool names: `@core`, `@modes`, `@messaging`, `@codex-app`, `@claude-cli`,
+  `@autoloop`, `@ultraapp` and `@all`, alone or beside names (`@core,@modes,msg_send`). Unset, `clawo-mcp` still serves
+  every tool. Each entry that names neither a tool nor a toolset gets a warning on stderr, also when the rest of the list
+  matches.
+
+### Changed
+
+- The tool definitions `clawo-mcp` serves are about 15% smaller (133,022 to 112,480 characters; `session_start` 29,316
+  to 23,520), with no tool renamed or removed:
+  - The MCP schema of `session_start` leaves out eleven operator settings: `debug`, `debugFile`, `otelLogUserPrompts`,
+    `otelLogRawApiBodies`, `bedrockServiceTier`, `enablePromptCaching1H`, `excludeDynamicSystemPromptSections`,
+    `betas`, `dangerouslyLoadDevelopmentChannels`, `systemPromptSnapshot` and `noSessionPersistence`. They are still
+    `clawo session-start` flags, defaults-file keys and A2A session-extension fields, and a call that sends one is
+    honoured as before.
+  - The inline-config branches of `customEngine` (on `session_start`, `session_handoff`, council agents and the
+    autoloop roles), `acpAgent` and `a2aAgent` are declared as one object each, its fields named in the description;
+    the full shapes are in `multi-engine.md` and `configs/engines/README.md`. Preset ids are taken as before.
+  - `verify_run`'s contract declares only what it applies (`id`, `checkEnv`, `passEnv`, `checks`). `workflow_start`'s
+    contract is a plain object whose description gives that shape plus `fixOnFailureRounds`, `protectTests` and
+    `protectPaths`.
+  - Shorter descriptions for `engine`, `delegation`, `fallbackEngines`, `awaitBackground`, `workspaceLock` and `mode`
+    on `session_start`, `effort` and `plan` on `session_send`, an agent's `mode` in fan-out, council and workflow, and
+    the `*CustomEngineRef` fields of `autoloop_resume`. Every default, bound and refusal is kept; per-engine support
+    is read from `engine_capabilities`. `msg_inbox` and `msg_who` refer to `msg_send` for the agent they act as, and
+    `codex_goal_get`, `_pause`, `_resume` and `_clear` to `codex_goal_set` for the goal they return.
+
 ## [8.7.1] - 2026-12-09
 
 ### Fixed

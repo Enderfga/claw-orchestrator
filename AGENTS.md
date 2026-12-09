@@ -145,6 +145,7 @@ MCP server, an ACP agent or an A2A agent, with first-class OpenClaw plugin suppo
 | `bin/session-flags.ts`                | The session flags of `clawo session-start`, built from `session-params.ts`, and the engine shorthands (`--codex`, `--agy`, …)                                                                                                                                                                                                                                                                                                               |
 | `bin/session-send-output.ts`          | `clawo session-send` output, plain and `--stream` (text on stdout, tool activity on stderr, `--json` one line per event)                                                                                                                                                                                                                                                                                                                    |
 | `bin/mcp-server.ts`                   | MCP stdio entry (`clawo-mcp`) — serves the tools `src/index.ts` registers                                                                                                                                                                                                                                                                                                                                                                   |
+| `src/mcp-toolsets.ts`                 | The toolsets `CLAWO_MCP_TOOLS` takes besides tool names (`@core`, `@modes`, `@messaging`, `@codex-app`, `@claude-cli`, `@autoloop`, `@ultraapp`, `@all`), every tool in exactly one                                                                                                                                                                                                                                                         |
 | `src/mcp-progress.ts`                 | A tool's partial results (`session_send`: its turn) as MCP `notifications/progress` for a call that carries a `progressToken`                                                                                                                                                                                                                                                                                                               |
 | `bin/acp-server.ts`                   | ACP stdio entry (`clawo-acp` / `clawo acp`)                                                                                                                                                                                                                                                                                                                                                                                                 |
 
@@ -220,14 +221,16 @@ point the variable at `<dir>/node_modules/.bin/opencode`; without it that row is
 - **Strict TypeScript** — no `any` (eslint warns), full type annotations
 - **Lazy initialization** — SessionManager created on first tool call, not at plugin load
 - **Engine-agnostic** — all session engines implement `ISession` interface (types.ts)
-- **Adding a new tool** — register in `src/index.ts`, add it to `openclaw.plugin.json` `contracts.tools`
-  and give it MCP hints in `src/mcp-annotations.ts` (`tool-registration.test.ts` fails when any of the
-  three differ), document it in `skills/references/tools.md` and the annotation table in `mcp.md`,
+- **Adding a new tool** — register in `src/index.ts`, add it to `openclaw.plugin.json` `contracts.tools`,
+  give it MCP hints in `src/mcp-annotations.ts` and put it in one toolset in `src/mcp-toolsets.ts`
+  (`tool-registration.test.ts` fails when any of the four differ, and when the served definitions outgrow
+  their size budget), document it in `skills/references/tools.md` and the annotation and toolset tables in `mcp.md`,
   and update the tool count where it is quoted: `openclaw-tool-result-contract.test.ts`, `embedded-server-tools.test.ts`, README.md,
   `skills/SKILL.md`, `skills/references/tools.md`, `mcp.md`, `getting-started.md`, and this file
 - **Adding a session field** — add it to `src/session-params.ts` (and `SessionConfig` in `src/types.ts`); it is
   then an MCP `session_start` parameter, a `clawo session-start` flag and a `clawo config` key at once
-  (`cli-session-flags.test.ts` holds the three together). Document it in `skills/references/tools.md`
+  (`cli-session-flags.test.ts` holds the three together). An operator setting an agent does not choose per
+  session goes in `MCP_HIDDEN_SESSION_FIELDS`: a flag and a config key, left out of the MCP schema. Document it in `skills/references/tools.md`
 - **Legacy engines** — `gemini` and `cursor` stay in `ENGINE_TYPES` for existing callers; they are not
   offered in new surfaces (the ACP model selector hides them) and not documented as options
 

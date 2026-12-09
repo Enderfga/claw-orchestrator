@@ -18,9 +18,12 @@
  * after stopping the sessions it started.
  *
  * Environment variables read at startup:
- *   CLAWO_MCP_TOOLS         comma-separated allowlist of tool names. Unlisted
- *                            tools are not exposed. Useful when the host has a
- *                            tight tool budget (default: expose everything).
+ *   CLAWO_MCP_TOOLS         comma-separated allowlist of tool names and
+ *                            toolsets (@core, @modes, @messaging, @codex-app,
+ *                            @claude-cli, @autoloop, @ultraapp, @all; see
+ *                            src/mcp-toolsets.ts). Unlisted tools are not
+ *                            exposed. Useful when the host has a tight tool
+ *                            budget (default: expose everything).
  *   CLAWO_NO_EMBEDDED_SERVER set automatically; suppresses the plugin's HTTP
  *                            control-plane (port 18796) which is dead weight
  *                            for MCP-only deployments.
@@ -32,6 +35,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 
 import { TOOL_ANNOTATIONS } from '../src/mcp-annotations.js';
+import { MCP_TOOLSET_NAMES, selectMcpTools } from '../src/mcp-toolsets.js';
 import { progressUpdates } from '../src/mcp-progress.js';
 import type { ToolUpdate } from '../src/turn-stream.js';
 
@@ -88,20 +92,21 @@ const shim = {
 
 plugin.register(shim as unknown as Parameters<typeof plugin.register>[0]);
 
-const allowlist = (process.env.CLAWO_MCP_TOOLS ?? '').trim();
-const allowed = allowlist
-  ? new Set(
-      allowlist
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-    )
-  : null;
+const selection = selectMcpTools(
+  process.env.CLAWO_MCP_TOOLS,
+  captured.map((t) => t.name),
+);
+const tools = captured.filter((t) => selection.names.has(t.name));
 
-const tools = allowed ? captured.filter((t) => allowed.has(t.name)) : captured;
-
-if (allowed && tools.length === 0) {
-  log.warn(`CLAWO_MCP_TOOLS filter matched 0 tools. Captured: ${captured.map((t) => t.name).join(', ')}`);
+// Each entry that names nothing is reported, so a misspelt or removed name does not
+// drop a tool silently while the rest of the list still matches.
+for (const entry of selection.unknown) {
+  log.warn(`CLAWO_MCP_TOOLS: ${entry} is neither a tool nor a toolset (${MCP_TOOLSET_NAMES.join(', ')})`);
+}
+if (tools.length === 0) {
+  log.warn(
+    `CLAWO_MCP_TOOLS filter matched 0 tools. Toolsets: ${MCP_TOOLSET_NAMES.join(', ')}. Captured: ${captured.map((t) => t.name).join(', ')}`,
+  );
 }
 
 /**
