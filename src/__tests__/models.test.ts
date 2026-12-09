@@ -11,6 +11,7 @@ import {
   resolveProvider,
   getModelList,
   getContextWindow,
+  knownContextWindow,
   getModelPricing,
   overrideModelPricing,
   _resetPricingOverrides,
@@ -240,6 +241,13 @@ describe('getContextWindow', () => {
   it('returns 200k default for unknown models', () => {
     expect(getContextWindow('unknown-model')).toBe(200_000);
   });
+
+  it('knownContextWindow says when the window is only that default', () => {
+    expect(knownContextWindow('unknown-model')).toBeUndefined();
+    expect(knownContextWindow('anthropic/claude-sonnet-5-5')).toBe(1_000_000);
+    expect(knownContextWindow('claude-haiku-4-5')).toBe(200_000);
+    expect(knownContextWindow('unknown-model[1m]')).toBe(1_000_000);
+  });
 });
 
 describe("Claude Code's [1m] model suffix", () => {
@@ -276,8 +284,8 @@ describe('getModelPricing', () => {
   it('falls back to default model for unknown', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const p = getModelPricing('unknown-model');
-    // Should fall back to claude-sonnet-4-6
-    expect(p.input).toBe(3);
+    // Falls back to the current Sonnet, claude-sonnet-5-5
+    expect(p.input).toBe(2);
     warnSpy.mockRestore();
   });
 

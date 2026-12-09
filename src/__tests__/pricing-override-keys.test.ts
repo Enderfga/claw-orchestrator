@@ -87,7 +87,7 @@ describe('getModelPricing — the override table is consulted on every path', ()
 
   it('an unknown model still warns and still falls back to the default list price', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    expect(getModelPricing('totally-unknown-model')).toEqual(lookupModel('claude-sonnet-4-6')!.pricing);
+    expect(getModelPricing('totally-unknown-model')).toEqual(lookupModel('claude-sonnet-5-5')!.pricing);
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Unknown model "totally-unknown-model"'));
     warnSpy.mockRestore();
   });
@@ -226,7 +226,7 @@ describe('PersistentCustomSession pricing — the guard as shipped, not a copy o
   });
 
   it('a zeroing override on the engine default beats the engine rate when no model is named', () => {
-    overrideModelPricing({ 'claude-sonnet-4-6': { input: 0, output: 0, cached: 0 } });
+    overrideModelPricing({ 'claude-sonnet-5-5': { input: 0, output: 0, cached: 0 } });
     expect(rateOf(undefined)).toEqual({ inputPer1M: 0, outputPer1M: 0 });
   });
 
@@ -279,7 +279,7 @@ describe('PersistentCustomSession pricing — the guard as shipped, not a copy o
     // the engine rate was unreachable. That case still matters, so it is the
     // next test, under a name that says what it checks.
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    overrideModelPricing({ 'claude-sonnet-4-6': { input: 0, output: 0, cached: 0 } });
+    overrideModelPricing({ 'claude-sonnet-5-5': { input: 0, output: 0, cached: 0 } });
     expect(rateOf('my-cli-native')).toEqual({ inputPer1M: 12, outputPer1M: 60 });
     warnSpy.mockRestore();
   });
@@ -306,7 +306,7 @@ describe('PersistentCustomSession pricing — the guard as shipped, not a copy o
       model: 'my-cli-native',
       customEngine: { name: 'my-cli', bin: 'my-cli', args: {} },
     }).getCost().pricing;
-    expect(unpriced).toEqual({ inputPer1M: 3, outputPer1M: 15, cachedPer1M: 0.3 });
+    expect(unpriced).toEqual({ inputPer1M: 2, outputPer1M: 10, cachedPer1M: 0.1 });
     warnSpy.mockRestore();
   });
 
@@ -323,14 +323,14 @@ describe('PersistentCustomSession pricing — the guard as shipped, not a copy o
 describe('an empty model string means "no model", not a model named ""', () => {
   it('prices by the engine default and does not warn', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    expect(getModelPricing('')).toEqual({ input: 3, output: 15, cached: 0.3 });
+    expect(getModelPricing('')).toEqual({ input: 2, output: 10, cached: 0.1 });
     expect(warn).not.toHaveBeenCalled();
     warn.mockRestore();
   });
 
   it('cannot be reached by an override, so the schema rejects the key up front', () => {
     overrideModelPricing({ '': { input: 9, output: 9 } });
-    expect(getModelPricing('')).toEqual({ input: 3, output: 15, cached: 0.3 });
+    expect(getModelPricing('')).toEqual({ input: 2, output: 10, cached: 0.1 });
   });
 });
 

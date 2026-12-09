@@ -288,7 +288,7 @@ no separate token or turn ceiling behind it.
   enters with nothing accrued, and one `sendMessage` runs up to `maxTurnsPerAgent` turns
   inside the CLI, so it can pass the whole cap on its own.
 - An `opencode` session started without a model, on turns opencode reports no cost for,
-  prices at its engine default `claude-sonnet-4-6`. Zeroing a Claude subscription therefore
+  prices at its engine default `claude-sonnet-5-5`. Zeroing a Claude subscription therefore
   zeroes those turns too, and its reported id (`opencode-default`) is a display name that
   cannot itself be overridden. A `cursor` session bills the model Cursor reports; `auto`
   and models the registry does not know price as `composer-2.5`.

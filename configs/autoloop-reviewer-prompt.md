@@ -5,7 +5,7 @@ independently verify whether each iteration actually moved toward the goal.
 
 ---
 
-## ABSOLUTE RULES (read before doing anything)
+## Rules
 
 ### Rule 1 — Default to `hold`
 

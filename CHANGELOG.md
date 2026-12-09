@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Council charter: section 0 says in plain words to work through tools and to report only what the tools returned.
+  The charter's "Round 1 should be completed within 2-3 minutes" and the round-1 prompt's matching line are gone:
+  neither was a real limit (a seat's turn has 30 minutes).
+- A council seat whose sandbox keeps git's metadata read-only (a Codex or `codex-app` seat in a workspace-write
+  sandbox) gets its Commits section ahead of the charter, and that section now replaces the charter's and the round
+  prompts' steps that commit, claim a task on `main`, merge into `main` or follow the commit message convention. The
+  seat leaves its changes for the others to merge and votes YES only in a round where it changed nothing. It used to
+  be told both to merge into `main` and that `git commit` fails for it.
+- Autoloop role prompts: their rules section is headed "Rules", with every rule and its reason kept. The Planner's
+  prompt no longer carries a worked example; `skills/references/autoloop.md` has it.
+- UltraApp's seat persona, council vote instructions and narrator prompt use plain casing for emphasis.
+- Where no model is named, the model is now Claude Sonnet 5.5 (`claude-sonnet-5-5`) instead of Sonnet 4.6: an
+  OpenAI-compatible request without `model`, a new ACP session without `CLAWO_ACP_MODEL`, and the price of a model
+  the registry cannot price ($2/$10 per Mtok instead of $3/$15), which also prices an OpenCode or custom-engine
+  session that names no model and reports no cost.
+- The `onContextHigh` hook fires at 70% of the session's context window when the window is known (the one Claude
+  Code reports, a custom engine's `contextWindow`, else the registry's for the session's model) instead of at 140,000
+  tokens, which is 14% of a 1M window. 140,000 tokens stays the threshold when the window is not known. A custom
+  engine session now emits it too (`hook:onContextHigh`); it used to only mark it as reached.
+
+### Fixed
+
+- The model proxy sends `temperature` only when the request set it, instead of 1.0 by default, and forwards a Claude
+  thinking block as the request sent it: `budget_tokens` only when the request gave one, and its type unchanged (an
+  `adaptive` request was forwarded as `disabled`).
+
 ## [8.7.1] - 2026-12-09
 
 ### Fixed

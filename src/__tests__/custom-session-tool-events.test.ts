@@ -52,6 +52,40 @@ describe('PersistentCustomSession tool events', () => {
   });
 });
 
+describe('PersistentCustomSession onContextHigh', () => {
+  const run = (config: Partial<SessionConfig>, customEngine: Partial<CustomEngineConfig>, turns: number[]) => {
+    const session = new PersistentCustomSession({
+      name: 'custom-context',
+      cwd: process.cwd(),
+      permissionMode: 'acceptEdits',
+      ...config,
+      customEngine: { name: 'stream-json-cli', bin: 'node', persistent: true, args: {}, ...customEngine },
+    });
+    const fired: unknown[] = [];
+    session.on('hook:onContextHigh', (d: unknown) => fired.push(d));
+    const feed = (session as unknown as { _handlePersistentEvent(e: unknown): void })._handlePersistentEvent.bind(
+      session,
+    );
+    for (const tokens of turns) feed({ type: 'result', usage: { input_tokens: tokens, output_tokens: 0 } });
+    return fired;
+  };
+
+  it("fires once at 70% of the engine's configured context window", () => {
+    expect(run({}, { contextWindow: 400_000 }, [200_000, 90_000, 10_000])).toEqual([
+      { tokensUsed: 290_000, threshold: 280_000 },
+    ]);
+  });
+
+  it("takes the registry's window for the session's model", () => {
+    expect(run({ model: 'claude-sonnet-5-5' }, {}, [500_000])).toEqual([]);
+    expect(run({ model: 'claude-sonnet-5-5' }, {}, [710_000])).toEqual([{ tokensUsed: 710_000, threshold: 700_000 }]);
+  });
+
+  it('falls back to 140k tokens when the window is not known', () => {
+    expect(run({}, {}, [150_000])).toEqual([{ tokensUsed: 150_000, threshold: 140_000 }]);
+  });
+});
+
 function createMockProc() {
   const proc = new EventEmitter() as EventEmitter & {
     stdout: Readable;

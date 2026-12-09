@@ -1529,6 +1529,51 @@ describe('PersistentClaudeSession', () => {
     });
   });
 
+  describe('onContextHigh', () => {
+    const result = (prompt: number, window?: number) =>
+      mockProc.stdout.emit(
+        'data',
+        Buffer.from(
+          JSON.stringify({
+            type: 'result',
+            usage: { input_tokens: 2, output_tokens: 4, cache_read_input_tokens: prompt - 2 },
+            ...(window ? { modelUsage: { 'claude-opus-5-5': { contextWindow: window } } } : {}),
+          }) + '\n',
+        ),
+      );
+    const started = async (s: InstanceType<typeof PersistentClaudeSession>) => {
+      const fired: Array<{ tokensUsed: number; threshold: number }> = [];
+      s.on('hook:onContextHigh', (d: { tokensUsed: number; threshold: number }) => fired.push(d));
+      const startPromise = s.start();
+      emitInitEvent(mockProc);
+      await startPromise;
+      return fired;
+    };
+
+    it('fires at 70% of the context window the engine reports, once', async () => {
+      const fired = await started(session);
+      result(400_000, 1_000_000);
+      expect(fired).toEqual([]);
+      result(710_000, 1_000_000);
+      result(720_000, 1_000_000);
+      expect(fired).toEqual([{ tokensUsed: 710_000, threshold: 700_000 }]);
+    });
+
+    it("takes the registry's window for the session's model when the engine reports none", async () => {
+      const fired = await started(new PersistentClaudeSession(makeConfig({ model: 'claude-sonnet-5-5' })));
+      result(150_000);
+      expect(fired).toEqual([]);
+      result(710_000);
+      expect(fired).toEqual([{ tokensUsed: 710_000, threshold: 700_000 }]);
+    });
+
+    it('falls back to 140k tokens when the window is not known', async () => {
+      const fired = await started(new PersistentClaudeSession(makeConfig({ model: undefined })));
+      result(150_000);
+      expect(fired).toEqual([{ tokensUsed: 150_000, threshold: 140_000 }]);
+    });
+  });
+
   describe('getHistory()', () => {
     beforeEach(async () => {
       const startPromise = session.start();

@@ -476,7 +476,6 @@ This is Round 1, a **pure planning round**. All members work independently in pa
 - Do not write any business code
 - Do not repeatedly ls / glob / find to explore directories
 - Do not read any files outside your workspace
-- Do not spend more than 2-3 minutes on this round
 
 ## Consensus Vote
 
@@ -574,11 +573,14 @@ function buildSystemPrompt(
       '* **Review criteria**: Give a clear `[APPROVE]` or `[REQUEST_CHANGES]` with specific reasons.';
 
   // A seat whose sandbox keeps git's metadata out of reach (`councilCommitsForSeat`).
+  // It comes before the charter and replaces the charter's steps that write to
+  // git, which such a seat cannot follow; the other seats' charters have none of it.
   const commits = committedForSeat
-    ? "\n\n# Commits\n\nYour sandbox keeps git's metadata read-only, so `git commit` fails for you. Leave your changes in `{{workDir}}`: when your turn ends they are committed to `council/{{name}}` for you, where the other members can merge them."
+    ? "# Commits\n\nYour sandbox keeps git's metadata read-only, so `git commit` fails for you, and so does any git command that writes to the repository, such as merging into `main`. Leave your changes, `plan.md` included, in `{{workDir}}`: when your turn ends they are committed to `council/{{name}}` for you, where the other members can merge them. Where the charter below or a round prompt tells you to commit, claim a task on `main`, merge into `main` or follow the commit message convention, do this instead. See what the others merged with commands that write nothing, such as `git log main` and `git show main:plan.md`. Your changes reach `main` only when another member merges them in a later round, so vote `[CONSENSUS: YES]` only in a round where you changed nothing and `main` already delivers the task.\n\n"
     : '';
 
-  return (template + commits)
+  return template
+    .replace(/\{\{commits\}\}/g, commits)
     .replace(/\{\{reviewRules\}\}/g, reviewRules)
     .replace(/\{\{emoji\}\}/g, agent.emoji)
     .replace(/\{\{name\}\}/g, agent.name)

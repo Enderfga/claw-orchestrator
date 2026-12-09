@@ -284,7 +284,7 @@ export interface CustomEngineConfig {
 
   /**
    * Pricing per 1M tokens for a model the registry cannot price: an unregistered
-   * one, or none. Without it such a model is priced at the claude-sonnet-4-6 rate.
+   * one, or none. Without it such a model is priced at the claude-sonnet-5-5 rate.
    */
   pricing?: { input: number; output: number; cached?: number };
 
@@ -890,6 +890,13 @@ export interface SessionStats {
 
 export interface HookConfig {
   onToolError?: string;
+  /**
+   * Fires once (on Claude Code, again after a compaction or `/clear`) when a turn ends with the
+   * context past 70% of the session's context window — the window the engine
+   * reports, a custom engine's `contextWindow`, else the registry's for the
+   * session's model — or past 140,000 tokens when the window is not known.
+   * The session also emits `hook:onContextHigh` with `{ tokensUsed, threshold }`.
+   */
   onContextHigh?: string;
   onStop?: string;
   onTurnComplete?: string;

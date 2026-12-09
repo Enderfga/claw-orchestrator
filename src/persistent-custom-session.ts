@@ -37,13 +37,21 @@ import {
   type EngineCommand,
   getModelPricing as _getModelPricingBase,
 } from './types.js';
-import { resolveAlias, estimateTokens, hasOwnPricing, hasPricingOverride } from './models.js';
+import {
+  resolveAlias,
+  estimateTokens,
+  hasOwnPricing,
+  hasPricingOverride,
+  knownContextWindow,
+  FALLBACK_MODEL,
+} from './models.js';
 import { buildSanitizer } from './sanitize.js';
 import { resolveCustomEngine } from './engine-presets.js';
 import { customPlanMode } from './workspace-lock.js';
 import { withPlanInstruction } from './capability-fallbacks.js';
 
 import {
+  CONTEXT_HIGH_RATIO,
   CONTEXT_HIGH_THRESHOLD,
   MAX_HISTORY_ITEMS,
   DEFAULT_HISTORY_LIMIT,
@@ -66,7 +74,7 @@ function getModelPricing(model: string | undefined, engineConfig: CustomEngineCo
   if (engineConfig.pricing && !hasOwnPricing(model) && !hasPricingOverride(model)) {
     return engineConfig.pricing;
   }
-  return _getModelPricingBase(model, 'claude-sonnet-4-6');
+  return _getModelPricingBase(model, FALLBACK_MODEL);
 }
 
 /** The config's `commands` as engine commands; throws on a config that cannot take them. */
@@ -820,9 +828,15 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         this.emit(SESSION_EVENT.RESULT, event);
         this.emit(SESSION_EVENT.TURN_COMPLETE, event);
 
+        // Measured as contextPercent is (getStats), at CONTEXT_HIGH_RATIO of the
+        // window when it is known: the config's, else the registry's for the model.
         const totalTokens = this._stats.tokensIn + this._stats.tokensOut;
-        if (totalTokens > CONTEXT_HIGH_THRESHOLD && !this._contextHighFired) {
+        const window =
+          this.engineConfig.contextWindow ?? (this.options.model ? knownContextWindow(this.options.model) : undefined);
+        const threshold = window ? Math.round(window * CONTEXT_HIGH_RATIO) : CONTEXT_HIGH_THRESHOLD;
+        if (totalTokens > threshold && !this._contextHighFired) {
           this._contextHighFired = true;
+          this.emit('hook:onContextHigh', { tokensUsed: totalTokens, threshold });
         }
         break;
       }
