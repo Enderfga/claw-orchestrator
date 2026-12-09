@@ -43,6 +43,8 @@ import { AGY_NATIVE_MODES } from '../persistent-agy-session.js';
 import { CLAUDE_NATIVE_MODES } from '../persistent-session.js';
 import { CODEX_NATIVE_MODES } from '../persistent-codex-session.js';
 import { GROK_NATIVE_MODES } from '../persistent-grok-session.js';
+import { CODEBUDDY_ACP_NATIVE_MODES, CODEBUDDY_REVIEW_INSTRUCTION } from '../codebuddy-acp-extension.js';
+import { QODER_ACP_NATIVE_MODES, QODER_BATCH_INSTRUCTION } from '../qoder-acp-extension.js';
 import type { EngineQuota, SendOptions, SendResult, SessionConfig } from '../types.js';
 
 const ROOT = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'clawo-mode-runner-'));
@@ -270,6 +272,20 @@ describe('the native route', () => {
     await runMode(host, 'c', 'the auth change', {}, { verb: 'review', level: 'max' });
     expect((host.call('sendOwn')[2] as SendOptions).command).toBe('code-review max');
     await expect(runMode(host, 'c', 'x', {}, { verb: 'review', level: 'ultra' })).rejects.toThrow(/paid cloud/);
+  });
+
+  it("gives an entry's instruction after the task, and a review level only to an entry that takes one", async () => {
+    view('b', 'acp:codebuddy', { nativeModes: CODEBUDDY_ACP_NATIVE_MODES });
+    await runMode(host, 'b', 'the auth change', {}, 'review');
+    const [, message, options] = host.call('sendOwn') as [string, string, SendOptions];
+    expect(options.command).toBe('code-review');
+    expect(message).toBe(`the auth change\n\n${CODEBUDDY_REVIEW_INSTRUCTION}`);
+    host.calls = [];
+    view('q', 'acp:qoder', { nativeModes: QODER_ACP_NATIVE_MODES });
+    await runMode(host, 'q', 'add JSDoc to src/', {}, 'swarm');
+    const [, batchMessage, batchOptions] = host.call('sendOwn') as [string, string, SendOptions];
+    expect(batchOptions).toMatchObject({ command: 'batch', awaitBackground: true });
+    expect(batchMessage).toBe(`add JSDoc to src/\n\n${QODER_BATCH_INSTRUCTION}`);
   });
 
   it("runs Claude Code's workflow as a plain turn on a session started with ultracode", async () => {

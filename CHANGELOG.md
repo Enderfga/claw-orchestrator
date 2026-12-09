@@ -5,16 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [8.7.0] - 2026-12-09
 
 ### Added
 
 - Presets for four more Agent Client Protocol agents, run with `engine: 'acp'`: Qwen Code (`qwen-code`, `qwen --acp`),
   Qoder CLI (`qoder`, `qodercli --acp`), Tencent's CodeBuddy Code (`codebuddy`, `codebuddy --acp`) and MiniMax Code
-  (`minimax-code`, `mcode acp`). Qwen Code 0.29.7, Qoder CLI 1.1.108 and CodeBuddy Code 2.190.0 were run end to end:
-  a turn that edits a file, a second that remembers it, an interrupt and the turn after it, and a resumed session.
-  MiniMax Code 0.8.5 was run up to the model call, which needs MiniMax credits. None of the four reports tokens or
-  cost over ACP, so their sessions show $0. The `kimi-code` preset is verified again against Kimi Code 2.9.1.
+  (`minimax-code`, `mcode acp`). Each was run end to end through clawo on its own models (Qwen4 35B-A3B, Qoder's Auto,
+  CodeBuddy's Auto, MiniMax M3.1 Flash): a turn that edits a file, a turn that remembers it, an interrupt and the turn
+  after it, and a resumed session. The `kimi-code` preset was run the same way against Kimi Code 2.9.1 on K3.1 Pro.
+  MiniMax Code reports each turn's tokens; none of them reports cost over ACP, so their sessions show $0.
+- Qoder's and CodeBuddy's multi-agent commands as native modes: on `acp:qoder`, `deep-research` runs `/deep-research`
+  and `swarm` runs `/batch` (workers in git worktrees of their own, merged back); on `acp:codebuddy`, `review` runs
+  `/code-review`. All three were measured through clawo, natively and, for review, from another engine's session.
+  Qoder's deep research runs in the background and marks no end on its stream, so clawo reads the `output.json` the
+  run writes and returns the report rendered from it. `/batch` is told to finish its workers inside the turn, and
+  `/code-review` to report only (given no instruction, it applied the fix it found).
 
 ### Fixed
 

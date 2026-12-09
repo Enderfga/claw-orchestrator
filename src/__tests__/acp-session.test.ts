@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PersistentAcpSession } from '../persistent-acp-session.js';
+import '../qoder-acp-extension.js';
 import { validatePreset, resolveAcpAgent, resolveCustomEngine, _resetEnginePresetCache } from '../engine-presets.js';
 import { __rejectCustomEngineOverHttpForTest as rejectOverHttp } from '../embedded-server.js';
 import type { AcpAgentConfig, SessionConfig, TurnResult } from '../types.js';
@@ -244,6 +245,40 @@ describe('acp engine', () => {
     const again = await turn(s, 'again');
     expect(again.text).toMatch(/^echo:again turn=2 session=\S+ stale=1$/);
     expect(s.getStats()).toMatchObject({ turns: 2, turnsSucceeded: 1 });
+  });
+
+  it('counts a run a tool call launched that reports by a file, and gives its report as an engine turn', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-acp-run-'));
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-acp-'));
+    const s = new PersistentAcpSession({
+      name: 'acp-test',
+      cwd,
+      acpAgent: { ...agent(), extension: 'qoder' },
+    } as SessionConfig);
+    live.push(s);
+    await s.start();
+    const reports: string[] = [];
+    s.on('unsolicited_result', (r: { text: string }) => reports.push(r.text));
+    const launched = await turn(s, `LAUNCH_FILE_RUN:${dir}`);
+    expect(launched.text).toMatch(/^echo:LAUNCH_FILE_RUN/);
+    expect(s.pendingBackground()).toBe(1);
+    // Nothing reports while the run goes on.
+    await new Promise((r) => setTimeout(r, 2_500));
+    expect(s.pendingBackground()).toBe(1);
+    fs.writeFileSync(
+      path.join(dir, 'output.json'),
+      JSON.stringify({
+        runId: 'wf_1',
+        workflowName: 'deep-research',
+        status: 'completed',
+        result: { summary: 'the answer' },
+      }),
+    );
+    await expect.poll(() => s.pendingBackground(), { timeout: 6_000, interval: 50 }).toBe(0);
+    expect(reports).toEqual(['the answer\n\nQoder deep-research run wf_1 completed.']);
+    // The run reports once; the next turn is a plain one.
+    expect((await turn(s, 'again')).text).toMatch(/^echo:again turn=2/);
+    expect(s.pendingBackground()).toBe(0);
   });
 
   it('runs the agent under the launcher', async () => {

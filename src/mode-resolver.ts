@@ -52,6 +52,8 @@ import { GROK_NATIVE_MODES } from './persistent-grok-session.js';
 import { CURSOR_NATIVE_MODES } from './persistent-cursor-session.js';
 import { OPENCODE_NATIVE_MODES } from './persistent-opencode-session.js';
 import { GROK_ACP_NATIVE_MODES } from './grok-acp-extension.js';
+import { QODER_ACP_NATIVE_MODES } from './qoder-acp-extension.js';
+import { CODEBUDDY_ACP_NATIVE_MODES } from './codebuddy-acp-extension.js';
 
 /** The engine `auto` calls for a verb the session's own engine lacks natively. */
 export const AUTO_SOURCE: Readonly<Partial<Record<ModeVerb, string>>> = {
@@ -76,6 +78,8 @@ export const SOURCE_NATIVE_MODES: Readonly<Record<string, NativeModes>> = {
   cursor: CURSOR_NATIVE_MODES,
   opencode: OPENCODE_NATIVE_MODES,
   'acp:grok': GROK_ACP_NATIVE_MODES,
+  'acp:qoder': QODER_ACP_NATIVE_MODES,
+  'acp:codebuddy': CODEBUDDY_ACP_NATIVE_MODES,
 };
 
 /** The defaults file's `modes` key: a route, and clawo's engines, per verb. */
@@ -119,11 +123,15 @@ export function sourceKey(target: FallbackTarget): string {
   return target.engine === 'acp' && target.acpAgent ? `acp:${target.acpAgent}` : target.engine;
 }
 
-function routeFields(entry: NativeModeEntry): Pick<ModeRouteDecision, 'command' | 'setting' | 'rpc'> {
+function routeFields(
+  entry: NativeModeEntry,
+): Pick<ModeRouteDecision, 'command' | 'setting' | 'rpc' | 'levelArg' | 'instruction'> {
   return {
     ...(entry.command ? { command: entry.command } : {}),
     ...(entry.setting ? { setting: entry.setting } : {}),
     ...(entry.rpc ? { rpc: entry.rpc } : {}),
+    ...(entry.levelArg ? { levelArg: true } : {}),
+    ...(entry.instruction ? { instruction: entry.instruction } : {}),
   };
 }
 

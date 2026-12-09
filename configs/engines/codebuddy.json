@@ -12,6 +12,7 @@
     "name": "codebuddy",
     "command": "codebuddy",
     "commandEnv": "CODEBUDDY_BIN",
-    "args": ["--acp"]
+    "args": ["--acp"],
+    "extension": "codebuddy"
   }
 }

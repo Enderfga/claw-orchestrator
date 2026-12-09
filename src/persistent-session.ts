@@ -268,6 +268,7 @@ export const CLAUDE_NATIVE_MODES: NativeModes = {
   },
   review: {
     command: 'code-review',
+    levelArg: true,
     completes: 'turn',
     readOnlyOk: true,
     verified: true,

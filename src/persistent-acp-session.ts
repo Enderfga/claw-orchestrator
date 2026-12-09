@@ -99,6 +99,8 @@ const COMMANDS_WAIT_MS = 5_000;
  * out, rather than a run that stopped counting read as one that reported back.
  */
 const RUN_PAST_SEND_TIMEOUT_MS = 60_000;
+/** How often the files of runs that report by a file are read (`background.fromTool`). */
+const FILE_RUN_POLL_MS = 2_000;
 
 /** A turn's end as an agent extension reports it. */
 export interface AcpTurnEnd {
@@ -126,6 +128,34 @@ export interface AcpBackgroundLaunch {
   name: string;
   /** How long it counts without reporting back: the timeout of the command that launched it. */
   timeoutMs: number;
+}
+
+/**
+ * A run a finished tool call launched that reports back by a file it writes,
+ * not by a turn (Qoder's `Workflow` runs): `read` says whether it is over, and
+ * with what report.
+ */
+export interface AcpFileRun {
+  /** The agent's id for it. */
+  id: string;
+  /** Its name, for the log. */
+  name: string;
+  /** How long it counts without reporting back. */
+  timeoutMs: number;
+  /** Its outcome and report once it is over; undefined while it runs or its file is not whole yet. */
+  read(): { ok: boolean; report: string } | undefined;
+}
+
+/** A finished tool call's output as text: its content blocks' text, else its raw output. */
+export function toolOutputText(content: unknown, rawOutput: unknown): string {
+  const parts: string[] = [];
+  for (const block of Array.isArray(content) ? content : []) {
+    const inner = (block as { content?: { type?: unknown; text?: unknown } } | null)?.content;
+    if (inner?.type === 'text' && typeof inner.text === 'string') parts.push(inner.text);
+  }
+  if (parts.length) return parts.join('\n');
+  if (typeof rawOutput === 'string') return rawOutput;
+  return rawOutput === undefined || rawOutput === null ? '' : JSON.stringify(rawOutput);
 }
 
 /** A run the agent named while it goes on: the agent session it belongs to, and its id. */
@@ -189,6 +219,13 @@ export interface AcpExtension {
       since: number,
       cwd: string | undefined,
     ): Promise<NonNullable<AcpTurnEnd['usage']> | undefined>;
+    /**
+     * A run a finished tool call says it launched, read from the call's output,
+     * that reports by a file rather than a turn. It counts as the session's
+     * background work until it is over; its report is then the text of an engine
+     * turn, as a run's that reports back in a turn of the agent's.
+     */
+    fromTool?(output: string): AcpFileRun | undefined;
   };
   /** The modes the agent runs itself (`src/modes.ts`), as the session's `nativeModes`. */
   nativeModes?: NativeModes;
@@ -369,6 +406,12 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private runsReported = new Set<string>();
   /** Fires when the first of `runs` is out of time. */
   private runsTimer?: NodeJS.Timeout;
+  /** The session's runs that report by a file (`background.fromTool`), by id, while they count. */
+  private fileRuns = new Map<string, AcpFileRun>();
+  /** File runs the prompt in flight launched: counted once its reply is in. */
+  private turnFileRuns: AcpFileRun[] = [];
+  /** Reads the file runs' files while any counts. */
+  private fileRunsTimer?: NodeJS.Timeout;
   private readonly extension?: AcpExtension;
   /** Removes what the extension made for the process, once it has exited. */
   private disposeEnvironment?: () => void;
@@ -857,6 +900,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       for (const launch of this.extension?.background?.launched(text, this.turnText) ?? []) {
         this._runStarted(launch, this.turnRuns.shift(), options.timeout);
       }
+      for (const run of this.turnFileRuns.splice(0)) this._startFileRun(run, options.timeout);
       this._stats.turns++;
       if (ok) this._stats.turnsSucceeded++;
       this._stats.lastActivity = new Date().toISOString();
@@ -896,6 +940,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       this.promptPending = false;
       // Runs named during the prompt that its reply did not say it started.
       for (const id of this.turnRuns.splice(0)) this._placeRun(id);
+      // A file run a failed prompt launched still runs, and counts.
+      for (const run of this.turnFileRuns.splice(0)) this._startFileRun(run, options.timeout);
       this.turnFail = null;
       this.turnLive = undefined;
       // The wait for the runs it started, if any, begins here: their workers' spend is read from now.
@@ -1132,8 +1178,9 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         break;
       case 'agent_message_chunk':
         if (update.content.type === 'text') {
-          // With no prompt in flight, the agent is running a turn of its own.
-          if (this._isBusy || !this.extension) this.turnText += update.content.text;
+          // With no prompt in flight, the agent is running a turn of its own: its text is kept for that
+          // turn where the extension reports the turn's end, the only way such a turn comes out.
+          if (this._isBusy || !this.extension?.turnEnds) this.turnText += update.content.text;
           else this.engineText += update.content.text;
           this.emit(SESSION_EVENT.TEXT, update.content.text);
         }
@@ -1145,7 +1192,10 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         const prompt = (update.rawInput as { prompt?: unknown } | undefined)?.prompt;
         if (this.extension?.media && typeof prompt === 'string' && prompt)
           this.toolPrompts.set(update.toolCallId, prompt);
-        if (update.status === 'completed') this._noteMedia(update.toolCallId, update.rawOutput);
+        if (update.status === 'completed') {
+          this._noteMedia(update.toolCallId, update.rawOutput);
+          this._noteFileRun(update.content, update.rawOutput);
+        }
         // A call can be reported once, already over.
         if (update.status === 'completed' || update.status === 'failed') {
           this.emit(SESSION_EVENT.TOOL_RESULT, {
@@ -1158,7 +1208,10 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       }
       case 'tool_call_update':
         if (update.status === 'failed') this._stats.toolErrors++;
-        if (update.status === 'completed') this._noteMedia(update.toolCallId, update.rawOutput);
+        if (update.status === 'completed') {
+          this._noteMedia(update.toolCallId, update.rawOutput);
+          this._noteFileRun(update.content, update.rawOutput);
+        }
         if (update.status === 'completed' || update.status === 'failed') {
           this.emit(SESSION_EVENT.TOOL_RESULT, {
             id: update.toolCallId,
@@ -1244,6 +1297,19 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     this.engineUserText = '';
     const text = report || this.engineText || (ok ? '' : (end.error ?? `the turn stopped: ${end.stopReason}`));
     this.engineText = '';
+    const event = this._engineTurnEvent(text, ok);
+    const out = (): void => {
+      this.emit(SESSION_EVENT.UNSOLICITED_RESULT, { text, event });
+      // After the turn is out: whoever waits for the run has its text first.
+      if (run) this._runReported(run);
+    };
+    // The run's workers' spend, which the stream did not report, is in the session's before the turn is out.
+    if (run && this.extension?.background?.spent) void this._reconcileRunSpend().finally(out);
+    else out();
+  }
+
+  /** The result event of a turn the agent ran itself, kept in the session's history. */
+  private _engineTurnEvent(text: string, ok: boolean): StreamEvent {
     this._stats.lastActivity = new Date().toISOString();
     const event: StreamEvent = {
       type: 'result',
@@ -1254,14 +1320,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       session_id: this.sessionId,
     };
     this._addHistory({ time: this._stats.lastActivity, type: 'engine_turn', event });
-    const out = (): void => {
-      this.emit(SESSION_EVENT.UNSOLICITED_RESULT, { text, event });
-      // After the turn is out: whoever waits for the run has its text first.
-      if (run) this._runReported(run);
-    };
-    // The run's workers' spend, which the stream did not report, is in the session's before the turn is out.
-    if (run && this.extension?.background?.spent) void this._reconcileRunSpend().finally(out);
-    else out();
+    return event;
   }
 
   /**
@@ -1429,9 +1488,70 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     return this.expiredRuns;
   }
 
+  /** A finished tool call's output, read for a run that reports by a file (`background.fromTool`). */
+  private _noteFileRun(content: unknown, rawOutput: unknown): void {
+    const fromTool = this.extension?.background?.fromTool;
+    if (!fromTool) return;
+    const run = fromTool(toolOutputText(content, rawOutput));
+    if (!run) return;
+    const known =
+      this.fileRuns.has(run.id) || this.runsReported.has(run.id) || this.turnFileRuns.some((r) => r.id === run.id);
+    if (known) return;
+    if (this.promptPending) this.turnFileRuns.push(run);
+    else this._startFileRun(run);
+  }
+
+  /** A file run counts from here, and its file is read until it is over. */
+  private _startFileRun(run: AcpFileRun, sendTimeoutMs?: number): void {
+    if (this.fileRuns.has(run.id) || this.runsReported.has(run.id)) return;
+    this._runStarted({ name: run.name, timeoutMs: run.timeoutMs }, run.id, sendTimeoutMs);
+    this.fileRuns.set(run.id, run);
+    if (!this.fileRunsTimer) {
+      this.fileRunsTimer = setInterval(() => this._readFileRuns(), FILE_RUN_POLL_MS);
+      this.fileRunsTimer.unref?.();
+    }
+  }
+
+  /**
+   * Each file run that is over reports back as an engine turn with its report, as
+   * a run reporting back in a turn of the agent's does. Not while a prompt is in
+   * flight: its report waits for the next read, after the prompt. One that no
+   * longer counts (out of time, its process gone) is no longer read.
+   */
+  private _readFileRuns(): void {
+    if (!this._isBusy) {
+      for (const [id, run] of this.fileRuns) {
+        if (!this.runs.some((r) => r.id === id)) {
+          this.fileRuns.delete(id);
+          continue;
+        }
+        let state: ReturnType<AcpFileRun['read']>;
+        try {
+          state = run.read();
+        } catch {
+          state = undefined;
+        }
+        if (!state) continue;
+        this.fileRuns.delete(id);
+        const event = this._engineTurnEvent(state.report, state.ok);
+        this.emit(SESSION_EVENT.UNSOLICITED_RESULT, { text: state.report, event });
+        this._runReported(id);
+      }
+    }
+    if (!this.fileRuns.size) this._stopFileRuns();
+  }
+
+  private _stopFileRuns(): void {
+    clearInterval(this.fileRunsTimer);
+    this.fileRunsTimer = undefined;
+    this.fileRuns.clear();
+  }
+
   /** The agent process ended, and the runs in it with it. */
   private _endRuns(): void {
     this.turnRuns = [];
+    this.turnFileRuns = [];
+    this._stopFileRuns();
     this.expiredRuns = 0;
     if (this.runs.length === 0) return;
     this.runs = [];

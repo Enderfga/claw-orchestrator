@@ -12,6 +12,7 @@
     "name": "minimax-code",
     "command": "mcode",
     "commandEnv": "MCODE_BIN",
-    "args": ["acp"]
+    "args": ["acp"],
+    "usage": "turn"
   }
 }

@@ -258,6 +258,9 @@ end to end is `verified: false`, and only an explicit route takes it:
 | `grok`                      | `goal`          | `/goal`                                                      | yes, on 2.0.13  | no        |
 | `acp:grok`                  | `deep-research` | `/deep-research <query>`, in the background                  | yes, on 2.0.13  | no        |
 | `acp:grok`                  | `workflow`      | `/workflow <name>`, in the background                        | no              | no        |
+| `acp:qoder`                 | `deep-research` | `/deep-research`, a workflow in the background               | yes, on 1.1.108 | no        |
+| `acp:qoder`                 | `swarm`         | `/batch`, workers in worktrees, merged inside the turn       | yes, on 1.1.108 | no        |
+| `acp:codebuddy`             | `review`        | `/code-review`, told to report only                          | yes, on 2.190.0 | no        |
 | `cursor` (Cursor CLI build) | `best-of-n`     | `/best-of-n`, in worktrees under `~/.cursor`                 | no              | no        |
 | `cursor` (Cursor CLI build) | `review`        | `/multi-model-review`                                        | no              | yes       |
 | `cursor` (Cursor CLI build) | `goal`          | `/goal`                                                      | no              | no        |
@@ -270,10 +273,15 @@ starts in the background has ended. OpenCode 2's `/review` was measured in a ses
 only reads, where it runs under clawo's read-only agent (no shell: it reads the files). grok's ACP `/deep-research`
 was measured end to end on 2.0.13 — the launch, the report, the file the report is in and grok's record of its spend;
 it and `/workflow` are marked `spendAtEnd`, their workers' spend seen only when the run reports back, so `auto` takes
-neither for a session with a spend cap over it. Claude Code's `/deep-research` stays unverified: its launch, and a stop
+neither for a session with a spend cap over it. Qoder's `/deep-research` launches a workflow whose end its stream does
+not mark; clawo reads the `output.json` the run writes into its transcript directory (under `.qoder/` in the project)
+and gives the report rendered from its result. Qoder reports no spend over ACP, so that entry is `spendAtEnd` too.
+Qoder's `/batch` splits a change among workers in git worktrees of their own and merges their branches; clawo tells it
+to finish its workers inside the turn, which it did on every run measured. CodeBuddy's `/code-review` applied the fix
+it found when given no instruction, so clawo tells it to report only. Claude Code's `/deep-research` stays unverified: its launch, and a stop
 at the CLI's own spend cap, were measured on 2.1.337, a full run was not. An ephemeral Codex session or `codex-app`
 thread (`noSessionPersistence`) has no native review (nor `codex-app` its goal): the reviewer writes no rollout to
-bill. OpenCode 1, custom engines, A2A agents and other ACP agents have none. How each engine runs them is in
+bill. OpenCode 1, custom engines, A2A agents and the other ACP agents have none. How each engine runs them is in
 [multi-engine.md](./multi-engine.md#modes-on-each-engine).
 
 **How each route runs.**

@@ -12,6 +12,7 @@
     "name": "qoder",
     "command": "qodercli",
     "commandEnv": "QODER_BIN",
-    "args": ["--acp"]
+    "args": ["--acp"],
+    "extension": "qoder"
   }
 }

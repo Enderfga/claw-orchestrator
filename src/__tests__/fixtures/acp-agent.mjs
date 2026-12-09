@@ -8,6 +8,8 @@
 //   REFUSE      end the turn with stopReason "refusal"
 //   SLOW        wait 3 s before answering
 //   CRASH       exit the process mid-turn
+//   LAUNCH_FILE_RUN:<dir>  a finished `Workflow` call saying it launched a run that writes into <dir>, as
+//               Qoder CLI 1.1.108 answers `/deep-research`
 //   HOLD        write "held", then wait for session/cancel and end the turn with stopReason "cancelled";
 //               with ASK_AFTER_CANCEL it asks for a permission after the cancel, the answer's kind in the reply
 // FIXTURE_LOAD=0 removes the loadSession capability; FIXTURE_NO_USAGE=1 drops usage.
@@ -86,6 +88,25 @@ const app = acp
         });
       }
       return { stopReason: 'cancelled' };
+    }
+
+    const fileRun = /LAUNCH_FILE_RUN:(\S+)/.exec(text);
+    if (fileRun) {
+      await emit({ sessionUpdate: 'tool_call', toolCallId: 'wf', title: 'Workflow', kind: 'think', status: 'pending' });
+      await emit({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'wf',
+        status: 'completed',
+        content: [
+          {
+            type: 'content',
+            content: {
+              type: 'text',
+              text: `Workflow launched in background. Task ID: wf-test\nSummary: a run\nTranscript dir: ${fileRun[1]}`,
+            },
+          },
+        ],
+      });
     }
 
     let answer = '';

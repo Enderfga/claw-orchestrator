@@ -356,7 +356,7 @@ function quotaEngineOf(source: string): string {
 /** The command a native or source route runs, with what the mode's options add to it. */
 function commandFor(decision: ModeRouteDecision, opts: ModeOptions): string | undefined {
   if (!decision.command) return undefined;
-  if (opts.verb === 'review' && decision.command === 'code-review') return `code-review ${opts.level ?? 'high'}`;
+  if (opts.verb === 'review' && decision.levelArg) return `${decision.command} ${opts.level ?? 'high'}`;
   if (opts.verb === 'workflow' && typeof opts.workflow === 'string' && opts.workflow.trim()) {
     return `${decision.command} ${opts.workflow.trim()}`;
   }
@@ -722,7 +722,8 @@ async function runOnSession(
   const command = commandFor(decision, opts);
   // A writing mode under a contract tells its agent what the runtime checks and what it may not change.
   const checked = opts.contract && !view.readOnly ? normalizeContract(opts.contract) : undefined;
-  const asked = checked ? message + contractNote(checked) : message;
+  const noted = checked ? message + contractNote(checked) : message;
+  const asked = decision.instruction ? `${noted}\n\n${decision.instruction}` : noted;
   const text = decision.setting === 'ultracode' ? workflowMessage(asked, opts) : asked;
   const sendOptions: SendOptions = {
     ...(options.effort ? { effort: options.effort } : {}),

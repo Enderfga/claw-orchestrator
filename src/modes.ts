@@ -96,6 +96,13 @@ export interface NativeModeEntry {
   setting?: 'ultracode';
   /** An RPC instead of a command (Codex's review). */
   rpc?: 'review';
+  /** The review level is the command's argument (Claude Code's `/code-review <level>`). */
+  levelArg?: boolean;
+  /**
+   * What clawo adds after the task, for the command to run as the entry says
+   * (Qoder's `/batch`, told to finish its workers inside the turn).
+   */
+  instruction?: string;
   /** `background`: the turn returns at once and the work reports back later; the runner waits for it. */
   completes: 'turn' | 'background';
   /** It can run in a read-only session without writing outside clawo's sandbox. */
@@ -124,6 +131,9 @@ export interface ModeRouteDecision {
   command?: string;
   setting?: 'ultracode';
   rpc?: 'review';
+  /** The entry's `levelArg` and `instruction`, for `native` and `source`. */
+  levelArg?: boolean;
+  instruction?: string;
   /** The clawo template, for `clawo`. */
   template?: string;
   reason: string;
