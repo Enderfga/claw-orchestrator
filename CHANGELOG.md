@@ -7,8 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Presets for four more Agent Client Protocol agents, run with `engine: 'acp'`: Qwen Code (`qwen-code`, `qwen --acp`),
+  Qoder CLI (`qoder`, `qodercli --acp`), Tencent's CodeBuddy Code (`codebuddy`, `codebuddy --acp`) and MiniMax Code
+  (`minimax-code`, `mcode acp`). Qwen Code 0.29.7, Qoder CLI 1.1.108 and CodeBuddy Code 2.190.0 were run end to end:
+  a turn that edits a file, a second that remembers it, an interrupt and the turn after it, and a resumed session.
+  MiniMax Code 0.8.5 was run up to the model call, which needs MiniMax credits. None of the four reports tokens or
+  cost over ACP, so their sessions show $0. The `kimi-code` preset is verified again against Kimi Code 2.9.1.
+
 ### Fixed
 
+- An ACP agent still settling from a cancel no longer fails the next turn: a prompt it ends `cancelled` at once,
+  having done nothing and with no cancel from clawo, is sent again after a short wait. CodeBuddy Code 2.190.0 ends
+  every prompt sent within about half a second of a cancel that way, so the send after an interrupt failed.
 - `autoloop_stop` now reports an accurate diagnostic (`Autoloop run '<id>' is not running in this process; nothing was stopped. If the run is detached (unfinished, and no live process holds it), workflow_cancel ends it as cancelled without running anything.`) instead of `Run not found` when a persisted autoloop run exists in the run store without a live handle in the current process, without mutating durable state.
 
 ## [8.6.0] - 2026-12-08

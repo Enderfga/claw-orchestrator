@@ -1,0 +1,17 @@
+{
+  "id": "minimax-code",
+  "tier": "community",
+  "description": "MiniMax Code (`mcode`), served over the Agent Client Protocol (`mcode acp`). Start with engine 'acp'.",
+  "provenance": {
+    "maintainer": "Enderfga",
+    "verifiedAgainst": "0.8.5",
+    "verifiedOn": "2026-12-09",
+    "sourceUrl": "https://github.com/MiniMax-AI/minimax-code"
+  },
+  "acp": {
+    "name": "minimax-code",
+    "command": "mcode",
+    "commandEnv": "MCODE_BIN",
+    "args": ["acp"]
+  }
+}

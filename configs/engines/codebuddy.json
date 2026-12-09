@@ -1,0 +1,17 @@
+{
+  "id": "codebuddy",
+  "tier": "community",
+  "description": "Tencent's CodeBuddy Code, served over the Agent Client Protocol (`codebuddy --acp`). Start with engine 'acp'.",
+  "provenance": {
+    "maintainer": "Enderfga",
+    "verifiedAgainst": "2.190.0",
+    "verifiedOn": "2026-12-09",
+    "sourceUrl": "https://www.codebuddy.ai/docs/cli/cli-reference"
+  },
+  "acp": {
+    "name": "codebuddy",
+    "command": "codebuddy",
+    "commandEnv": "CODEBUDDY_BIN",
+    "args": ["--acp"]
+  }
+}

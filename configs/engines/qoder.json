@@ -1,0 +1,17 @@
+{
+  "id": "qoder",
+  "tier": "community",
+  "description": "Qoder CLI (`qodercli`), served over the Agent Client Protocol (`qodercli --acp`). Start with engine 'acp'.",
+  "provenance": {
+    "maintainer": "Enderfga",
+    "verifiedAgainst": "1.1.108",
+    "verifiedOn": "2026-12-09",
+    "sourceUrl": "https://docs.qoder.com/cli/using-cli"
+  },
+  "acp": {
+    "name": "qoder",
+    "command": "qodercli",
+    "commandEnv": "QODER_BIN",
+    "args": ["--acp"]
+  }
+}

@@ -230,6 +230,22 @@ describe('acp engine', () => {
     expect((await turn(s, 'again')).text).toMatch(/^echo:again turn=2 session=/);
   });
 
+  it('sends a prompt again that an agent still settling from a cancel ended at once, doing nothing', async () => {
+    const s = await open({ permissionMode: 'bypassPermissions' }, { FIXTURE_STALE_CANCEL_MS: '300' });
+    let held = false;
+    s.on('text', (t: string) => {
+      if (t === 'held') held = true;
+    });
+    const running = turn(s, 'HOLD');
+    await expect.poll(() => held, { timeout: 5_000, interval: 10 }).toBe(true);
+    expect(s.interruptRun()).toBe(true);
+    await expect(running).rejects.toThrow(/stopped the turn: cancelled/);
+    // Sent at once after the cancel, it ends `cancelled` with nothing done; sent again, it runs.
+    const again = await turn(s, 'again');
+    expect(again.text).toMatch(/^echo:again turn=2 session=\S+ stale=1$/);
+    expect(s.getStats()).toMatchObject({ turns: 2, turnsSucceeded: 1 });
+  });
+
   it('runs the agent under the launcher', async () => {
     const marker = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-acp-l-')), 'launched');
     const launcher = ['/bin/sh', '-c', `touch ${marker}; exec "$@"`, 'launcher'];

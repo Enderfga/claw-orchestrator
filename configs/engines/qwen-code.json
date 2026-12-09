@@ -1,0 +1,17 @@
+{
+  "id": "qwen-code",
+  "tier": "community",
+  "description": "Alibaba's Qwen Code CLI, served over the Agent Client Protocol (`qwen --acp`). Start with engine 'acp'.",
+  "provenance": {
+    "maintainer": "Enderfga",
+    "verifiedAgainst": "0.29.7",
+    "verifiedOn": "2026-12-09",
+    "sourceUrl": "https://github.com/QwenLM/qwen-code"
+  },
+  "acp": {
+    "name": "qwen-code",
+    "command": "qwen",
+    "commandEnv": "QWEN_BIN",
+    "args": ["--acp"]
+  }
+}

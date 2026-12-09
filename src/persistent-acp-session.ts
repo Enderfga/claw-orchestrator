@@ -72,6 +72,22 @@ import { generatedMediaFields, type GrokMedia } from './grok-cli.js';
 import type { NativeModes } from './modes.js';
 
 const DEFAULT_TURN_TIMEOUT_MS = 600_000;
+/**
+ * The waits before a prompt is sent again that the agent ended `cancelled` with
+ * nothing done and no cancel of this client's: an agent still settling from the
+ * previous turn's cancel. Measured on CodeBuddy Code 2.190.0, whose every prompt
+ * within about half a second of a cancel ends at once `cancelled`, and runs
+ * normally after 0.5 s.
+ */
+const STALE_CANCEL_WAITS_MS = [500, 1_500, 3_000];
+/** The updates that say the agent worked on the prompt in flight. */
+const TURN_WORK_UPDATES = new Set([
+  'agent_message_chunk',
+  'agent_thought_chunk',
+  'tool_call',
+  'tool_call_update',
+  'plan',
+]);
 /** How long a mode, model or effort change may take the agent. */
 const SETTING_TIMEOUT_MS = 30_000;
 /** How long `listCommands` waits for the agent's first command list. */
@@ -311,6 +327,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private promptPending = false;
   /** `interruptRun` was asked to stop the turn in flight. */
   private cancelAsked = false;
+  /** Text, thoughts and tool calls the agent has reported for the turn in flight. */
+  private turnWork = 0;
   /** The turn in flight's usage, as the agent's extension reported it before the prompt answered. */
   private turnUsage?: AcpTurnEnd['usage'];
   /** While a prompt is in flight, for `liveSpend`: the session's cost when it was sent. */
@@ -808,10 +826,20 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         }, options.timeout || DEFAULT_TURN_TIMEOUT_MS);
       });
       this.promptPending = true;
-      const response = await Promise.race([
-        conn.agent.request(acp.methods.agent.session.prompt, { sessionId, prompt: [{ type: 'text', text }] }),
-        aborted,
-      ]);
+      let response: acp.PromptResponse;
+      for (let attempt = 0; ; attempt++) {
+        this.turnWork = 0;
+        response = await Promise.race([
+          conn.agent.request(acp.methods.agent.session.prompt, { sessionId, prompt: [{ type: 'text', text }] }),
+          aborted,
+        ]);
+        // Ended `cancelled` with nothing done, and nobody here cancelled it: the agent was still
+        // settling from a cancel, so the same prompt goes again once it has.
+        const stale = response.stopReason === 'cancelled' && !this.cancelAsked && this.turnWork === 0;
+        if (!stale || attempt >= STALE_CANCEL_WAITS_MS.length) break;
+        await Promise.race([new Promise((r) => setTimeout(r, STALE_CANCEL_WAITS_MS[attempt])), aborted]);
+        if (this.cancelAsked) break;
+      }
       // An agent that reports each turn's own usage there has it added up; else it is the session's totals.
       if (response.usage && this.agent.usage === 'turn') {
         const u = response.usage;
@@ -1094,6 +1122,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     const update = params.update;
     this._stats.lastActivity = new Date().toISOString();
     if (this._absorbState(update as unknown as Record<string, unknown>)) return;
+    if (this._isBusy && TURN_WORK_UPDATES.has(update.sessionUpdate)) this.turnWork++;
     switch (update.sessionUpdate) {
       case 'user_message_chunk':
         // A turn the agent starts itself for a finished run opens with the run's notice as the user's message.

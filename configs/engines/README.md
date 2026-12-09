@@ -15,14 +15,18 @@ blocks:
 The `id` is lower-case kebab-case, 3–40 characters, and the filename must match it.
 `clawo engines` lists what is bundled:
 
-| Preset      | Block    | Runs                 |
-| ----------- | -------- | -------------------- |
-| `zcode`     | `engine` | `zcode-claw-adapter` |
-| `kimi-code` | `acp`    | `kimi acp`           |
-| `dsh`       | `acp`    | `dsh --profile acp`  |
-| `grok`      | `acp`    | `grok agent stdio`   |
-| `cursor`    | `acp`    | `cursor-agent acp`   |
-| `agy-acp`   | `acp`    | `agy acp`            |
+| Preset         | Block    | Runs                 |
+| -------------- | -------- | -------------------- |
+| `zcode`        | `engine` | `zcode-claw-adapter` |
+| `kimi-code`    | `acp`    | `kimi acp`           |
+| `minimax-code` | `acp`    | `mcode acp`          |
+| `qwen-code`    | `acp`    | `qwen --acp`         |
+| `qoder`        | `acp`    | `qodercli --acp`     |
+| `codebuddy`    | `acp`    | `codebuddy --acp`    |
+| `dsh`          | `acp`    | `dsh --profile acp`  |
+| `grok`         | `acp`    | `grok agent stdio`   |
+| `cursor`       | `acp`    | `cursor-agent acp`   |
+| `agy-acp`      | `acp`    | `agy acp`            |
 
 These are **community** entries. This project validates their schema and ships
 them; it does not claim they work. What stands behind a preset is its
