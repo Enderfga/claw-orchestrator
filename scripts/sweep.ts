@@ -92,6 +92,37 @@ import {
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+/**
+ * An option list read by trying each option-shaped string the binary holds: a
+ * run that the CLI rejects at once when the option is not declared, and that
+ * does nothing else (no model turn) when it is.
+ */
+interface OptionProbe {
+  /** The arguments a candidate is tried with. */
+  argv: (flag: string) => string[];
+  /** The CLI's answer to an undeclared option. */
+  unknown: (flag: string, output: string) => boolean;
+  /** An option's argument, from the CLI's answer to it given none (`<turns>`). */
+  placeholder?: (flag: string, output: string) => string | undefined;
+}
+
+/**
+ * Claude Code in print mode with no input: an undeclared option fails with
+ * `unknown option '--x'`, one that takes a value with `option '--x <v>'
+ * argument missing`, any other with "Input must be provided" (or its own check)
+ * — before any turn. Measured on 2.1.340.
+ */
+const CLAUDE_OPTION_PROBE: OptionProbe = {
+  argv: (flag) => ['-p', flag],
+  unknown: (flag, output) => output.includes(`unknown option '${flag}'`),
+  placeholder: (flag, output) => {
+    const at = output.indexOf(`option '${flag} `);
+    if (at < 0) return undefined;
+    const rest = output.slice(at + flag.length + 9);
+    return rest.slice(0, rest.indexOf("'"));
+  },
+};
+
 // ─── Engine table ───────────────────────────────────────────────────────────
 
 interface Engine {
@@ -150,7 +181,7 @@ interface Engine {
    * commander program in its shipped JavaScript, from `anchor` to its first
    * subcommand. `file` maps the resolved binary to the file that holds it.
    */
-  optionList?: { file: (binPath: string) => string; anchor: string };
+  optionList?: { file: (binPath: string) => string; anchor: string } | { probe: OptionProbe };
   /**
    * The engine's own slash commands (on codex, the app-server's RPC methods),
    * reviewed against `slashCommands` and `unlistedSlashCommands` in
@@ -208,8 +239,9 @@ const ENGINES: Engine[] = [
     session: { file: 'persistent-session.js', cls: 'PersistentClaudeSession' },
     liveCwd: 'repo',
     modules: 'claude',
-    // A Bun single-file build: the JavaScript is embedded in the binary.
-    optionList: { file: (bin) => bin, anchor: '.name("claude")' },
+    // A Bun single-file build whose JavaScript is compiled to bytecode since 2.1.338: the program's
+    // declarations are not in the binary as text, so each option-shaped string in it is tried.
+    optionList: { probe: CLAUDE_OPTION_PROBE },
     slashCommands: claudeSlashCommands,
   },
   {
@@ -277,6 +309,11 @@ const ENGINES: Engine[] = [
           what: "listed grok's bundled skills",
         },
       }),
+    // grok's own `/goal` is print mode's built-in. The ACP listing leaves it out once grok no longer
+    // syncs the account's managed `goal` skill ("goal disabled for this account", measured on 2.0.13
+    // and 2.0.15), while `-p '/goal …'` still runs a goal to `goal_ended`; and print mode lists its
+    // commands only in a model turn. `/goal status` is answered there with no turn.
+    modeCommands: grokPrintGoal,
     // The grok ACP preset's modes (`acp:grok`) run on the same `grok agent stdio`.
     modeSessions: [
       {
@@ -737,6 +774,84 @@ function readAt(file: string, offset: number, length: number): string {
 type OptionScan = { source: string; declared: Map<string, string> } | { error: string };
 
 /**
+ * Option-shaped strings in a file: what a CLI may declare, and much it only
+ * mentions. A compiled binary keeps its strings end to end in one pool, so an
+ * option is often followed at once by the next string: one followed by a capital
+ * letter is cut there; one followed by a lowercase word cannot be told apart from
+ * it, and is found only through --help or the review file.
+ */
+function optionCandidates(file: string): Set<string> {
+  const found = new Set<string>();
+  const re = /(?<![\w-])--[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?![a-z0-9-])/g;
+  const fd = fs.openSync(file, 'r');
+  try {
+    const chunk = Buffer.alloc(8 << 20);
+    let pos = 0;
+    let carry = '';
+    for (;;) {
+      const n = fs.readSync(fd, chunk, 0, chunk.length, pos);
+      if (n <= 0) break;
+      pos += n;
+      const text = carry + chunk.toString('latin1', 0, n);
+      for (const m of text.matchAll(re)) found.add(m[0]);
+      carry = text.slice(-128);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return found;
+}
+
+/**
+ * The options a compiled CLI declares, by trying each candidate the binary
+ * holds in a scratch config directory and project. The probe must tell a known
+ * option from a made-up one, or the scan reports an error, not "nothing hidden".
+ */
+async function probeOptionList(
+  e: Engine,
+  probe: OptionProbe,
+  bin: string,
+  helpFlags: Set<string>,
+): Promise<OptionScan> {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), `sweep-${e.id}-options-`));
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: path.join(scratch, 'config') };
+  const tryFlag = async (flag: string): Promise<{ declared: boolean; placeholder?: string }> => {
+    const r = await run(bin, probe.argv(flag), { cwd: scratch, env, timeoutMs: 30_000 });
+    const output = r.out + r.err;
+    return { declared: !probe.unknown(flag, output), placeholder: probe.placeholder?.(flag, output) };
+  };
+  try {
+    const made = `--sweep-not-an-option-${process.pid}`;
+    const known = [...helpFlags].find((f) => f !== '--help' && f !== '--version');
+    if ((await tryFlag(made)).declared || !known || !(await tryFlag(known)).declared) {
+      return { error: `the option probe of ${bin} cannot tell a declared option from a made-up one` };
+    }
+    const pool = optionCandidates(bin);
+    // The pool must yield what --help lists, or the scan is blind and says so.
+    const seen = [...helpFlags].filter((f) => pool.has(f)).length;
+    if (seen < helpFlags.size * 0.8) {
+      return { error: `only ${seen} of the ${helpFlags.size} options --help lists are among ${bin}'s strings` };
+    }
+    const reviewed = Object.keys(reviewedFor(e.id).flags ?? {}).filter((f) => f.startsWith('--'));
+    const candidates = [...new Set([...pool, ...reviewed])].filter((f) => !helpFlags.has(f));
+    const declared = new Map<string, string>();
+    for (const f of helpFlags) declared.set(f, '');
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < candidates.length) {
+        const flag = candidates[next++];
+        const r = await tryFlag(flag);
+        if (r.declared) declared.set(flag, r.placeholder ?? '');
+      }
+    };
+    await Promise.all(Array.from({ length: 8 }, worker));
+    return { source: `${bin} (${candidates.length} candidates tried)`, declared };
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/**
  * The options the CLI's commander program declares, hidden ones included.
  * A scan that finds nothing, or finds options that do not cover what --help
  * lists, says so instead of reporting "nothing hidden".
@@ -745,6 +860,7 @@ async function scanOptionList(e: Engine, helpFlags: Set<string>): Promise<Option
   const spec = e.optionList!;
   const bin = await resolveBin(e.bin);
   if (!bin) return { error: `\`${e.bin}\` not found on PATH` };
+  if ('probe' in spec) return probeOptionList(e, spec.probe, bin, helpFlags);
   const file = spec.file(bin);
   if (!fs.existsSync(file)) return { error: `${file} does not exist` };
   const at = offsetInFile(file, spec.anchor);
@@ -989,6 +1105,35 @@ function grokListingEnv(scratch: string): NodeJS.ProcessEnv {
   for (const source of ['CLAUDE', 'CURSOR', 'CODEX'])
     for (const kind of ['SKILLS', 'MCPS', 'HOOKS', 'AGENTS', 'RULES']) env[`GROK_${source}_${kind}_ENABLED`] = '0';
   return env;
+}
+
+/**
+ * Whether grok's print mode still has `/goal`: it answers `/goal status` itself,
+ * with no model turn (no `usage` event), where a command it lacks would go to
+ * the model as text. Free, so it runs with --no-live.
+ */
+async function grokPrintGoal(e: Engine): Promise<CommandListing> {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-grok-goal-'));
+  try {
+    const r = await run(e.bin, ['-p', '--output-format', 'streaming-json', '--cwd', scratch, '/goal status'], {
+      cwd: scratch,
+      env: grokListingEnv(scratch),
+      timeoutMs: 60_000,
+    });
+    const events = r.out
+      .split('\n')
+      .map((l) => safeJson(l))
+      .filter((m): m is Record<string, unknown> => !!m && typeof m === 'object');
+    const turn = events.some((m) => m.type === 'usage');
+    const answered = events.some((m) => m.type === 'text' && /\bgoal\b/i.test(String(m.data ?? '')));
+    return {
+      source: "`grok -p '/goal status'` answered without a model turn",
+      commands: answered && !turn ? [{ name: 'goal' }] : [],
+      literalPrefix: '/',
+    };
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
 }
 
 function grokHomeIn(scratch: string): string {

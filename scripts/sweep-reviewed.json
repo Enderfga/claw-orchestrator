@@ -96,7 +96,10 @@
       "--thinking-display": "skip: how thinking text appears in the stream; the wrapper reads thinking as it arrives",
       "--watch-artifact": "skip: subscribes the session to a claude.ai artifact's versions and comments, an account feature outside the session's working directory",
       "--watch-artifact-no-autoreact": "skip: see --watch-artifact",
-      "--workload": "skip: billing-header attribution tag for SDK daemons"
+      "--workload": "skip: billing-header attribution tag for SDK daemons",
+      "--checkout-stand-in": "skip: a host starting the CLI in a folder that stands in for a checkout (with --project-config-root there); clawo starts the engine in the project or in a worktree of its own",
+      "--stand-in-rules-from-checkout": "skip: the deny rules of a --checkout-stand-in folder; clawo uses no stand-in folder",
+      "--ignore-persisted-trust": "skip: no saved workspace trust counts in the process (self-hosted runners, the VS Code extension); clawo runs print mode, which asks for no workspace trust"
     },
     "commands": {
       "accept-program": "skip: lets Claude Code run a program that moved or was newly installed (git, bwrap), a trust decision for the person on the machine",
@@ -205,7 +208,9 @@
       "--strict-config": "skip: would fail sessions on unrelated drift in the user's config.toml",
       "--thread-source": "skip: analytics classification only",
       "--trust": "skip: saves trust for every later run (multi-engine.md, project trust)",
-      "--worktree": "skip: edits land in ~/.codex/worktrees, not the session cwd that contracts and evidence read"
+      "--worktree": "skip: edits land in ~/.codex/worktrees, not the session cwd that contracts and evidence read",
+      "--cloud": "skip: opens the session on Codex Cloud, where the task runs in OpenAI's environment rather than in the session's directory; clawo's sessions work where they are started",
+      "--env": "skip: the saved Codex Cloud environment for --cloud"
     },
     "commands": {
       "agents": "skip: interactive agent command center (TUI)",
@@ -223,7 +228,6 @@
       "doctor": "skip: installation diagnostics, not a session",
       "sandbox": "skip: runs one command in codex's sandbox, not an agent turn; sandboxMode maps to codex's own sandbox",
       "debug": "skip: debugging tools (prompt-input, models), used by hand to verify wrappers",
-      "apply": "skip: applies a Codex Cloud diff; local sessions write the cwd directly",
       "resume": "skip: interactive TUI resume; headless resume is `exec resume`",
       "queue": "skip: queues input to a running interactive session; sessions send directly, codex-app steers",
       "archive": "skip: housekeeping of the user's codex history",
@@ -232,7 +236,6 @@
       "migrate-nfs-db": "skip: one-time SQLite migration",
       "unarchive": "skip: housekeeping of the user's codex history",
       "fork": "skip: interactive TUI fork; headless fork is `exec fork` (forkSession)",
-      "cloud": "skip: Codex Cloud task browser (TUI, experimental)",
       "exec-server": "skip: experimental standalone exec-server service",
       "features": "skip: inspects feature flags; sessions set them with codexFeatures"
     },
@@ -498,7 +501,6 @@
       "create-workflow": "support: bundled skill, runs as a turn through session_command or turnCommand; the workflow it writes launches on the grok ACP preset, since a one-shot session refuses workflow launches",
       "deep-research": "support: on the grok ACP preset, where the report arrives as an engine turn; refused in the one-shot wrapper because the exit stops the run (bare usage line stays local)",
       "feedback": "skip: sends the session to xAI, and bare it opens a form (listed needsHuman, send refused)",
-      "goal": "support: nativeGoal adapter (GrokGoalSession) and session_command; status|pause|clear are local",
       "hooks-add": "support: local command via session_command",
       "hooks-list": "support: local command via session_command",
       "hooks-remove": "support: local command via session_command",
@@ -606,7 +608,8 @@
       "learn-traces": "support: a bundled workflow, launched on the grok ACP preset, refused in one-shot (workflows are recognised from ACP _x.ai/commands/list) (listed by the stock Grok CLI 1.0.x; the unified Grok CLI does not bundle it)",
       "loop": "support: on the grok ACP preset only (fires arrive as engine turns); refused in the one-shot wrapper because the job dies with the process (listed by the stock Grok CLI 1.0.x; the unified Grok CLI does not bundle it)",
       "pr-babysit": "support: bundled skill, runs as a turn through session_command or turnCommand; one check per call in a one-shot session, the recurring form (/loop 5m /pr-babysit check) on the grok ACP preset (listed by the stock Grok CLI 1.0.x; the unified Grok CLI does not bundle it)",
-      "review": "support: bundled skill, runs as a turn through session_command or turnCommand; a reviewer subagent against the branch, within the turn (listed by the stock Grok CLI 1.0.x; the unified Grok CLI does not bundle it)"
+      "review": "support: bundled skill, runs as a turn through session_command or turnCommand; a reviewer subagent against the branch, within the turn (listed by the stock Grok CLI 1.0.x; the unified Grok CLI does not bundle it)",
+      "goal": "support: nativeGoal adapter (GrokGoalSession) and session_command; status|pause|clear are local; print mode only since 2.0.13 (the ACP listing leaves it out), checked by `/goal status` answered locally"
     }
   },
   "opencode": {

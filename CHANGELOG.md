@@ -22,6 +22,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run writes and returns the report rendered from it. `/batch` is told to finish its workers inside the turn, and
   `/code-review` to report only (given no instruction, it applied the fix it found).
 
+### Changed
+
+- Tested against Claude Code 2.1.340, Codex 0.175.0, Antigravity 1.5.27, the unified Grok CLI 2.0.15 and OpenCode 2
+  2.5.0, with one live turn each except Codex (its account was at its weekly usage limit); the `agy-acp` and `grok`
+  presets are verified against agy 1.5.27 and grok 2.0.15.
+- From Codex 0.175.0, a `codexConfig` key outside the keys Codex already had is refused by Codex itself and fails the
+  turn; set it in `config.toml` or a `codexProfile`, or use `codex-app`.
+- The weekly sweep finds Claude Code's hidden options again: its binary holds bytecode since 2.1.339, so each
+  option-shaped string in it is tried in print mode with no input. grok's `/goal`, which its ACP listing no longer
+  shows, is checked in print mode, where it still runs.
+
 ### Fixed
 
 - An ACP agent still settling from a cancel no longer fails the next turn: a prompt it ends `cancelled` at once,
