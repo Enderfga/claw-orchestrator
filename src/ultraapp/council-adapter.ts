@@ -61,6 +61,8 @@ export interface CouncilSynthResult {
   worktreePath?: string;
   reason?: string;
   rounds: number;
+  /** What the council's seats spent, when it ran. */
+  costUsd?: number;
 }
 
 export function composeCouncilPrompt(spec: AppSpec): string {
@@ -115,6 +117,7 @@ export async function runCouncilSynth(args: CouncilSynthArgs): Promise<CouncilSy
   }
 
   const rounds = session.responses.length > 0 ? Math.max(...session.responses.map((r) => r.round)) : 0;
+  const spent = typeof session.costUsd === 'number' ? { costUsd: session.costUsd } : {};
 
   // Council's lifecycle on success is: round-with-all-YES → status='awaiting_user'
   // (waiting for the human-review tools council_review/council_accept). For
@@ -129,14 +132,15 @@ export async function runCouncilSynth(args: CouncilSynthArgs): Promise<CouncilSy
         ok: false,
         reason: `council reached max rounds (${rounds}) without consensus`,
         rounds,
+        ...spent,
       };
     }
-    return { ok: false, reason: `council ended in status '${session.status}'`, rounds };
+    return { ok: false, reason: `council ended in status '${session.status}'`, rounds, ...spent };
   }
 
   const codebaseDir = args.codebaseDir ?? path.join(args.runDir, 'versions', 'v1', 'codebase');
   await snapshotMainBranch(projectDir, codebaseDir);
-  return { ok: true, worktreePath: codebaseDir, rounds };
+  return { ok: true, worktreePath: codebaseDir, rounds, ...spent };
 }
 
 function buildCouncilConfig(projectDir: string, slug: string): CouncilConfig {

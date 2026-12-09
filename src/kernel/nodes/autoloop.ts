@@ -19,6 +19,7 @@ import type { AutoloopRoleBindings, AutoloopRoleName, AutoloopState } from '../.
 import type { AutoloopForumTarget } from '../../autoloop/forum-bridge.js';
 import { AUTOLOOP_FORUM_ROLES, autoloopForumName, runForum } from '../forum.js';
 import { EFFORT_LEVELS, ENGINE_TYPES, type EffortLevel, type EngineType } from '../../types.js';
+import { readRunLedger } from '../../run-ledger.js';
 import {
   MAX_PENDING_CHAT,
   MAX_PENDING_CHAT_BYTES,
@@ -313,10 +314,27 @@ function steerTaker(
   };
 }
 
+/**
+ * What this attempt's roles spent: their turns are in the ledger under the run's
+ * id (the dispatcher stamps it on every send), so the run's cost counts them as
+ * any other node's do. Read once, as the attempt ends; best-effort, 0 on a read
+ * error, since the attempt is over whatever happens here.
+ */
+function autoloopAttemptSpend(ctx: NodeContext, since: number): number {
+  try {
+    const rows = readRunLedger({ parent: ctx.runId, since, limit: Number.MAX_SAFE_INTEGER }, ctx.logger);
+    const total = rows.reduce((sum, row) => sum + (row.costUsd || 0), 0);
+    return Math.round(total * 10000) / 10000;
+  } catch {
+    return 0;
+  }
+}
+
 export function makeAutoloopExecutor(deps: AutoloopNodeDeps) {
   return async function executeAutoloopNode(node: NodeSpec, ctx: NodeContext): Promise<NodeResult> {
     const spec = node as AutoloopNode;
     const readyKey = ctx.tag ?? ctx.runId;
+    const attemptStartedAt = Date.now();
     let handle: AutoloopHandle;
     let restoredInput: AutoloopInputSnapshot | undefined;
     let forum: AutoloopForumTarget;
@@ -419,6 +437,7 @@ export function makeAutoloopExecutor(deps: AutoloopNodeDeps) {
       output: `autoloop ${status} at iter ${handle.runner.state.iter}`,
       error: status === 'crashed' ? (handle.runner.state.status_reason ?? 'autoloop crashed') : undefined,
       data,
+      costUsd: autoloopAttemptSpend(ctx, attemptStartedAt),
     };
   };
 }
