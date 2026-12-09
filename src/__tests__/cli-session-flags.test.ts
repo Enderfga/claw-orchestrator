@@ -6,7 +6,7 @@
  * that each flag sets the field it names with the field's type, and that an
  * engine is picked one way at a time.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -14,7 +14,9 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import plugin from '../index.js';
-import { SESSION_START_PROPERTIES } from '../session-params.js';
+import { CONFIG_FIELDS } from '../clawo-config.js';
+import { SessionManager } from '../session-manager.js';
+import { MCP_HIDDEN_SESSION_FIELDS, SESSION_START_PROPERTIES } from '../session-params.js';
 import {
   addEngineFlags,
   addSessionFlags,
@@ -24,18 +26,29 @@ import {
   sessionBody,
 } from '../../bin/session-flags.js';
 
-function sessionStartProperties(): Record<string, unknown> {
-  const tools: Array<{ name: string; parameters: { properties: Record<string, unknown> } }> = [];
+interface SessionStartTool {
+  name: string;
+  parameters: { properties: Record<string, unknown> };
+  execute: (id: string, args: Record<string, unknown>) => Promise<unknown>;
+}
+
+function sessionStartTool(): { tool: SessionStartTool; stop: () => void } {
+  const tools: SessionStartTool[] = [];
+  const services: Array<{ stop: () => void }> = [];
   const api = {
     pluginConfig: {},
     logger: { info: () => {}, error: () => {}, warn: () => {} },
-    registerTool: (def: (typeof tools)[number]) => tools.push(def),
+    registerTool: (def: SessionStartTool) => tools.push(def),
     on: () => {},
     registerHttpRoute: () => {},
-    registerService: () => {},
+    registerService: (def: { stop: () => void }) => services.push(def),
   };
   (plugin as unknown as { register: (api: unknown) => void }).register(api);
-  return tools.find((t) => t.name === 'session_start')!.parameters.properties;
+  return { tool: tools.find((t) => t.name === 'session_start')!, stop: () => services[0]?.stop() };
+}
+
+function sessionStartProperties(): Record<string, unknown> {
+  return sessionStartTool().tool.parameters.properties;
 }
 
 /** Parse argv the way `clawo session-start` does. */
@@ -47,11 +60,43 @@ function parse(argv: string[]): Record<string, unknown> {
 
 describe('the session flags', () => {
   it('are the session_start fields: every field a flag, or listed as not one, and no flag without a field', () => {
-    const tool = Object.keys(sessionStartProperties());
-    expect(tool).toEqual(Object.keys(SESSION_START_PROPERTIES));
+    const fields = Object.keys(SESSION_START_PROPERTIES);
+    // The MCP schema is the same list less the operator settings it leaves out.
+    expect(Object.keys(sessionStartProperties())).toEqual(fields.filter((f) => !MCP_HIDDEN_SESSION_FIELDS.has(f)));
     const flagged = new Set(SESSION_FLAGS.map((f) => f.field));
-    expect(tool.filter((f) => !flagged.has(f) && !(f in NOT_FLAGS))).toEqual([]);
-    expect([...flagged].filter((f) => !tool.includes(f))).toEqual([]);
+    expect(fields.filter((f) => !flagged.has(f) && !(f in NOT_FLAGS))).toEqual([]);
+    expect([...flagged].filter((f) => !fields.includes(f))).toEqual([]);
+  });
+
+  it('keep the operator settings the MCP schema leaves out: flags, defaults-file keys, and honoured when sent', async () => {
+    expect(MCP_HIDDEN_SESSION_FIELDS.size).toBeGreaterThan(0);
+    const flagged = new Set(SESSION_FLAGS.map((f) => f.field));
+    for (const field of MCP_HIDDEN_SESSION_FIELDS) {
+      expect(SESSION_START_PROPERTIES[field], field).toBeDefined();
+      expect(flagged.has(field), field).toBe(true);
+      expect(CONFIG_FIELDS, field).toContain(field);
+    }
+
+    const start = vi.spyOn(SessionManager.prototype, 'startSession').mockResolvedValue({ name: 's' } as never);
+    const saved = process.env.CLAWO_NO_EMBEDDED_SERVER;
+    process.env.CLAWO_NO_EMBEDDED_SERVER = '1';
+    const { tool, stop } = sessionStartTool();
+    try {
+      await tool.execute('t', {
+        name: 's',
+        debugFile: '/tmp/clawo-debug.log',
+        betas: ['b1'],
+        noSessionPersistence: true,
+      });
+      expect(start).toHaveBeenCalledWith(
+        expect.objectContaining({ debugFile: '/tmp/clawo-debug.log', betas: ['b1'], noSessionPersistence: true }),
+      );
+    } finally {
+      stop();
+      start.mockRestore();
+      if (saved === undefined) delete process.env.CLAWO_NO_EMBEDDED_SERVER;
+      else process.env.CLAWO_NO_EMBEDDED_SERVER = saved;
+    }
   });
 
   it('set the field they name, with its type', () => {

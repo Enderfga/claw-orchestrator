@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session's setting. Ledger rows of turns that carried it have `turnNote: true`.
 - A workflow `agent` or `map` node's turn is told the end of the node's attempt when that comes before the turn's own
   timeout.
+- `CLAWO_MCP_TOOLS` takes toolsets besides tool names: `@core`, `@modes`, `@messaging`, `@codex-app`, `@claude-cli`,
+  `@autoloop`, `@ultraapp` and `@all`, alone or beside names (`@core,@modes,msg_send`). Unset, `clawo-mcp` still serves
+  every tool; a value of separators only (`,`) still serves none. Each entry that names neither a tool nor a toolset gets
+  a warning on stderr, also when the rest of the list matches.
 
 ### Changed
 
@@ -32,6 +36,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compaction summaries and info commands keep 5 minutes (`AUX_TIMEOUT_MS`). On Antigravity a turn that leaves a
   background task running (a dev server) returns at agy's own deadline, now about 30 minutes in; give such a send a
   shorter `timeout`.
+- The tool definitions `clawo-mcp` serves are about 13% smaller (133,022 to 115,377 characters; `session_start` 29,316
+  to 23,983), with no tool renamed or removed:
+  - The MCP schema of `session_start` leaves out eleven operator settings: `debug`, `debugFile`, `otelLogUserPrompts`,
+    `otelLogRawApiBodies`, `bedrockServiceTier`, `enablePromptCaching1H`, `excludeDynamicSystemPromptSections`,
+    `betas`, `dangerouslyLoadDevelopmentChannels`, `systemPromptSnapshot` and `noSessionPersistence`. They are still
+    `clawo session-start` flags, defaults-file keys and A2A session-extension fields, and a call that sends one is
+    honoured as before.
+  - The inline-config branches of `customEngine` (on `session_start`, `session_handoff`, council agents and the
+    autoloop roles), `acpAgent` and `a2aAgent` are declared as one object each, its fields named in the description
+    and only the required fields and list caps typed; the full shapes are in `multi-engine.md` and
+    `configs/engines/README.md`. Preset ids are taken as before.
+  - `verify_run`'s contract declares only what it applies (`id`, `checkEnv`, `passEnv`, `checks`). `workflow_start`'s
+    contract names the check types and each one's fields in brief, and describes `checkEnv`, `passEnv`,
+    `fixOnFailureRounds`, `protectTests` and `protectPaths` in text.
+  - Shorter descriptions for `engine`, `delegation`, `fallbackEngines`, `awaitBackground`, `workspaceLock` and `mode`
+    on `session_start`, `effort` and `plan` on `session_send`, an agent's `mode` in fan-out, council and workflow, and
+    the `*CustomEngineRef` fields of `autoloop_resume`. Every default, bound and refusal is kept; per-engine support
+    is read from `engine_capabilities`. `msg_inbox` and `msg_who` refer to `msg_send` for the agent they act as, and
+    `codex_goal_get`, `_pause`, `_resume` and `_clear` to `codex_goal_set` for the goal they return.
 
 ### Fixed
 

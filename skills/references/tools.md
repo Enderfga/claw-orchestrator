@@ -99,6 +99,22 @@ else the value applies.
 | `bedrockServiceTier`                 | `'default'` \| `'flex'` \| `'priority'`                                                                                           | AWS Bedrock service tier (sets `ANTHROPIC_BEDROCK_SERVICE_TIER`); only effective when routing through Bedrock                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `effort`                             | `'low'` \| `'medium'` \| `'high'` \| `'xhigh'` \| `'max'` \| `'ultra'` \| `'auto'`                                                | Reasoning effort level. Engines do not share one ladder: Claude Code takes up to `max` (`--effort`; `ultra` is sent as `max`), Codex (`codex`, `codex-app`) adds `ultra`, Grok stops at `xhigh`, Antigravity at `high`, Cursor writes it into the model id (`<model>-<effort>`, or the nearest lower effort Cursor lists for that model; the `auto` model is left as it is), and OpenCode forwards the level to its provider unvalidated. A level above an engine's ceiling clamps rather than being dropped. `auto` leaves the level to the engine. `acp` sets it through the agent's thought-level config option (agy-acp, grok) and refuses a level the agent does not offer, or any level on an agent with no such option.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 
+The MCP schema of `session_start` leaves out eleven operator settings that an orchestrating agent
+does not choose per session: `debug`, `debugFile`, `otelLogUserPrompts`, `otelLogRawApiBodies`,
+`bedrockServiceTier`, `enablePromptCaching1H`, `excludeDynamicSystemPromptSections`, `betas`,
+`dangerouslyLoadDevelopmentChannels`, `systemPromptSnapshot` and `noSessionPersistence`. Set them
+in the defaults file (`clawo config set defaults.<field> <value>`, or `engines.<engine>.<field>`
+for one engine), as `clawo session-start` flags (`--debug-file`, `--betas`, `--skip-persistence`,
+…), or as fields of clawo's A2A session extension. A call that sends one anyway is honoured as
+before.
+
+The inline-config branches of `customEngine`, `acpAgent` and `a2aAgent` are declared as one object
+each, with its fields named in the description rather than typed one by one; the fields each
+requires, and the caps on a custom engine's `sanitizePatterns` (100) and `commands` (200), are
+still typed. The full shapes are
+in [multi-engine.md](./multi-engine.md#customengineconfig) (`CustomEngineConfig`) and
+[configs/engines/README.md](../../configs/engines/README.md) (ACP and A2A agents).
+
 ### `session_send`
 
 Send a message and get the response.
@@ -1515,7 +1531,10 @@ the evidence bundle, stored under `~/.claw-orchestrator/wf/<label>/evidence/`. A
 
 Without `baseSha`, `diff_policy` sees untracked files only. `verify_run` has no record of
 the tree before the work, so `protectTests` does not apply to it. It runs the checks once and
-spawns no repair session, so `fixOnFailureRounds` does not apply either.
+spawns no repair session, so `fixOnFailureRounds` does not apply either. Its schema declares
+only what it applies (`id`, `checkEnv`, `passEnv`, `checks`); the check grammar is typed there.
+`workflow_start` declares its `contract` with the check types and each one's fields in brief, and
+describes `checkEnv`, `passEnv`, `fixOnFailureRounds`, `protectTests` and `protectPaths` in text.
 
 ### The `contract` parameter
 

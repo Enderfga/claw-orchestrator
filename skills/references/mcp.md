@@ -268,7 +268,7 @@ Hosts deliberately do not forward your full shell environment to MCP subprocesse
 | `OPENAI_API_KEY`             | Codex engine                                                               |
 | `GEMINI_API_KEY`             | Multi-model proxy (Gemini models)                                          |
 | `GATEWAY_URL`, `GATEWAY_KEY` | Routing through an OpenClaw / Anthropic-style gateway                      |
-| `CLAWO_MCP_TOOLS`            | Comma-separated allowlist of tool names; unlisted tools are not advertised |
+| `CLAWO_MCP_TOOLS`            | Comma-separated tool names and toolsets; unlisted tools are not advertised |
 | `CLAWO_NO_EMBEDDED_SERVER`   | `1` suppresses port 18796 binding. `clawo-mcp` sets it when it is unset    |
 
 The engines themselves (`claude`, `codex`, `agy`, `grok`, `opencode`, and any ACP agent you start with `engine: 'acp'`, such as `kimi` or `dsh`) must also be installed and authenticated on the host machine — `clawo-mcp` spawns them as subprocesses, it does not bundle them.
@@ -284,6 +284,21 @@ CLAWO_MCP_TOOLS="session_start,session_send,session_stop,council_start,council_s
 ```
 
 Both are valid; host-level filtering keeps the config in one place, server-level filtering hides tools before the host even sees them.
+
+`CLAWO_MCP_TOOLS` also takes toolsets, named with `@`, alone or beside tool names (`@core,@modes,msg_send`). Every tool is in exactly one toolset:
+
+| Toolset       | Tools                                                                                                                                                                                                                                                                                                            |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@core`       | `session_start`, `session_send`, `session_handoff`, `session_stop`, `session_list`, `sessions_overview`, `coding_session_status`, `session_grep`, `session_compact`, `session_update_tools`, `session_switch_model`, `session_command`, `engine_quota`, `engine_capabilities`, `session_aside`, `session_rewind` |
+| `@modes`      | `fanout_*`, `workflow_*`, `verify_run`, `council_*`, `ultraplan_*`, `ultrareview_*`                                                                                                                                                                                                                              |
+| `@messaging`  | `msg_send`, `msg_inbox`, `msg_who`, `session_send_to`, `session_inbox`, `session_deliver_inbox`, `team_list`, `team_send`                                                                                                                                                                                        |
+| `@codex-app`  | `codex_*`: codex-app's goal and thread tools, `codex_resume` and `codex_review`                                                                                                                                                                                                                                  |
+| `@claude-cli` | `claude_goal_*`, `claude_agents_list`, `plugin_details`, `project_purge`, `coding_agents_list`                                                                                                                                                                                                                   |
+| `@autoloop`   | `autoloop_*`                                                                                                                                                                                                                                                                                                     |
+| `@ultraapp`   | `ultraapp_*`                                                                                                                                                                                                                                                                                                     |
+| `@all`        | every tool                                                                                                                                                                                                                                                                                                       |
+
+Unset or blank, the server serves every tool; a value of separators only (`,`) serves none and warns, so an allowlist built from an empty list does not expose everything. Each entry that names neither a tool nor a toolset gets a warning on stderr, even when the rest of the list matches, so a misspelt name does not drop a tool silently.
 
 A reasonable minimum set for "let the model drive a single Claude Code session":
 
@@ -331,7 +346,7 @@ Every registered tool has an entry. A hint that is not set takes the MCP default
 
 **Tool list comes back empty**
 
-- `CLAWO_MCP_TOOLS` filter is set to names that don't exist. Stderr prints a warning that lists every available tool name; correct the filter from that list, or drop it to expose everything.
+- `CLAWO_MCP_TOOLS` filter is set to names that don't exist. Stderr prints a warning for each entry that names neither a tool nor a toolset, and, when nothing matched, one that lists every toolset and tool name; correct the filter from those, or drop it to expose everything.
 
 **Port 18796 in use error**
 
