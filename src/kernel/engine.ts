@@ -293,6 +293,13 @@ export interface NodeContext {
    */
   timeoutMs?: number;
   /**
+   * When this attempt's `timeoutMs` runs out (epoch ms): the attempt's start
+   * plus its timeout. A node hands it to its agent's turn (`SendOptions.deadlineAt`),
+   * so the turn is told the time it really has, the session's start and its wait
+   * for the workspace taken off.
+   */
+  deadlineAt?: number;
+  /**
    * What is left of the run's `maxBudgetUsd` when this attempt starts; undefined
    * without a cap. A node gives its sessions no more than this.
    */
@@ -2467,7 +2474,7 @@ export class RunKernel extends EventEmitter {
         cwd: txn.record.cwd,
         ...(txn.record.parentSession ? { parentSession: txn.record.parentSession } : {}),
         attempt,
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs, deadlineAt: Date.now() + Math.min(timeoutMs, MAX_TIMER_MS) } : {}),
         ...(txn.record.spec.maxBudgetUsd !== undefined
           ? { budgetUsd: Math.max(0, txn.record.spec.maxBudgetUsd - (txn.record.costUsd ?? 0)) }
           : {}),

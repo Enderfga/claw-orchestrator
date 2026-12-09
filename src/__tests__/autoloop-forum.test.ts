@@ -13,6 +13,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { TURN_NOTE_RE } from '../turn-limits.js';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -600,7 +601,8 @@ class MockSession extends EventEmitter implements ISession {
     message: string | unknown[],
     options?: SessionSendOptions,
   ): Promise<TurnResult | { requestId: number; sent: boolean }> {
-    this.sendCalls.push(typeof message === 'string' ? message : JSON.stringify(message));
+    // The turn's limits note (turn-limits.test.ts) is left out of what the session records.
+    this.sendCalls.push(typeof message === 'string' ? message.replace(TURN_NOTE_RE, '') : JSON.stringify(message));
     if (options?.waitForComplete === false) return { requestId: 1, sent: true };
     return { text: 'ack', event: { type: 'result', result: 'ok' } };
   }

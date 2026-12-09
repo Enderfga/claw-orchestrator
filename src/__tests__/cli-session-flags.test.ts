@@ -105,6 +105,9 @@ describe('the session flags', () => {
       turnCommand: '/boost',
     });
     expect(() => sessionBody(parse(['--max-turns', 'lots']))).toThrow(/needs a number/);
+    // On by default, so the flag also takes `false`.
+    expect(sessionBody(parse(['--turn-note', 'false'])).turnNote).toBe(false);
+    expect(sessionBody(parse(['--turn-note'])).turnNote).toBe(true);
   });
 
   it('read a JSON value from @<file> or stdin (-), so a credential in it need not be an argument', () => {

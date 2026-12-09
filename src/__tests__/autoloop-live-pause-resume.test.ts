@@ -4,6 +4,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { TURN_NOTE_RE } from '../turn-limits.js';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -63,9 +64,11 @@ class MockSession extends EventEmitter implements ISession {
     this._isPaused = false;
   }
   async send(
-    message: string | unknown[],
+    sent: string | unknown[],
     options?: SessionSendOptions,
   ): Promise<TurnResult | { requestId: number; sent: boolean }> {
+    // The turn's limits note (turn-limits.test.ts) is left out of what the session records.
+    const message = typeof sent === 'string' ? sent.replace(TURN_NOTE_RE, '') : sent;
     this.sendCalls.push({ message, options });
     if (options?.waitForComplete === false) return { requestId: 1, sent: true };
     if (this.sendImplementation) return await this.sendImplementation(message, options);

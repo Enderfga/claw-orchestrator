@@ -62,6 +62,8 @@ const OVERRIDES: Record<string, Partial<SessionFlag>> = {
   mode: { kind: 'jsonOrString', spec: '--mode <verb[@route]|json>' },
   orchestratorRoles: { kind: 'kv' },
   delegation: { kind: 'jsonOrBool', spec: '--delegation [json]' },
+  // On by default: `--turn-note false` turns it off.
+  turnNote: { spec: '--turn-note [bool]' },
 };
 
 function kebab(field: string): string {

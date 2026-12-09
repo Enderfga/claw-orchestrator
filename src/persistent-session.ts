@@ -68,6 +68,7 @@ import {
   SESSION_READY_TIMEOUT_MS,
   SESSION_READY_FALLBACK_MS,
   TURN_TIMEOUT_MS,
+  AUX_TIMEOUT_MS,
   COMPACT_TIMEOUT_MS,
   STOP_SIGKILL_DELAY_MS,
   SESSION_EVENT,
@@ -1917,7 +1918,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    * turn does; what it spends is in the next result's running cost.
    */
   async askAside(question: string, opts: { timeout?: number } = {}): Promise<AsideOutcome> {
-    const r = await this._control('side_question', { question }, opts.timeout ?? TURN_TIMEOUT_MS);
+    const r = await this._control('side_question', { question }, opts.timeout ?? AUX_TIMEOUT_MS);
     const text = r && typeof r === 'object' ? (r as Record<string, unknown>).response : undefined;
     if (typeof text !== 'string') throw new Error('the side question got no answer');
     return { text };

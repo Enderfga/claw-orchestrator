@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { TURN_NOTE_RE } from '../turn-limits.js';
 import { EventEmitter } from 'node:events';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -91,9 +92,11 @@ class MockSession extends EventEmitter implements ISession {
   }
 
   async send(
-    message: string | unknown[],
+    sent: string | unknown[],
     options?: SessionSendOptions,
   ): Promise<TurnResult | { requestId: number; sent: boolean }> {
+    // The turn's limits note (turn-limits.test.ts) is left out of what the session records.
+    const message = typeof sent === 'string' ? sent.replace(TURN_NOTE_RE, '') : sent;
     this.sendCalls.push({ message, options });
     if (options?.waitForComplete === false) {
       return { requestId: 1, sent: true };
@@ -725,7 +728,7 @@ describe('SessionManager', () => {
 
       // Replace send() with a slow, instrumented version that logs entry/exit.
       mock.send = async (message) => {
-        const tag = String(message);
+        const tag = String(message).replace(TURN_NOTE_RE, '');
         log.push(`enter:${tag}`);
         // Yield to the event loop so any concurrent caller would race here
         // if no mutex was holding them off.
@@ -755,7 +758,7 @@ describe('SessionManager', () => {
           failedOnce = true;
           throw new Error('boom');
         }
-        return { text: `ok:${message}`, event: { type: 'result' } };
+        return { text: `ok:${String(message).replace(TURN_NOTE_RE, '')}`, event: { type: 'result' } };
       };
 
       await expect(mgr.sendMessage('recover-test', 'first')).rejects.toThrow('boom');

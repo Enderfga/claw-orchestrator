@@ -12,6 +12,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
+import { TURN_NOTE_RE } from '../turn-limits.js';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -86,7 +87,8 @@ class BackgroundSession extends EventEmitter implements ISession {
     return false;
   }
   async send(message: string | unknown[], options?: SessionSendOptions): Promise<TurnResult> {
-    const text = String(message);
+    // The turn's limits note (turn-limits.test.ts) is left out of what the session records.
+    const text = String(message).replace(TURN_NOTE_RE, '');
     this.sends.push({ message: text, options });
     this.turns++;
     this.costUsd += 0.5;

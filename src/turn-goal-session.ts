@@ -39,6 +39,7 @@ import { EventEmitter } from 'node:events';
 import { SESSION_EVENT } from './constants.js';
 import { classifyClaudeError } from './claude-goal-session.js';
 import type { GoalSession, GoalSnapshot, GoalStatus } from './kernel/nodes/goal.js';
+import { withTurnLimitsNote } from './turn-limits.js';
 import type { EngineType } from './types.js';
 
 /** Engines whose goals this adapter runs: one turn per send, and no goal loop of their own. */
@@ -178,6 +179,11 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
     /** The engine's own resumable conversation id, once it has one. */
     private readonly resumeId: () => string | undefined,
     private readonly open: TurnGoalOpen = {},
+    /**
+     * `limitsNote`: each turn's message ends with the time its turn's limit ends
+     * (src/turn-limits.ts), as a send's does; the session's `turnNote`.
+     */
+    private readonly opts: { limitsNote?: boolean } = {},
   ) {
     super();
     this._tokensAtOpen = this._sessionTokens();
@@ -357,7 +363,11 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
     }
     this._turnActive = true;
     this._turnStartedAt = Date.now();
-    void this.host.send(text, { waitForComplete: true, timeout: TURN_GOAL_TURN_TIMEOUT_MS }).then(
+    const now = this._turnStartedAt;
+    const sent = this.opts.limitsNote
+      ? withTurnLimitsNote(text, { now, endsAt: now + TURN_GOAL_TURN_TIMEOUT_MS })
+      : text;
+    void this.host.send(sent, { waitForComplete: true, timeout: TURN_GOAL_TURN_TIMEOUT_MS }).then(
       (r) => this._turnEnded(epoch, r, undefined),
       (err: unknown) => this._turnEnded(epoch, undefined, err),
     );

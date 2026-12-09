@@ -353,6 +353,19 @@ function quotaEngineOf(source: string): string {
   return target.engine === 'acp' && target.acpAgent ? (ACP_PRESET_QUOTA[target.acpAgent] ?? source) : target.engine;
 }
 
+/**
+ * The verbs whose command takes a free-text task: a native or source turn of one carries its limits
+ * note inside the command's argument (`SendOptions.limitsNote`). Not review (structured arguments),
+ * deep-research (a research query) or goal (an objective a judge reads).
+ */
+const LIMITS_NOTE_VERBS: ReadonlySet<ModeVerb> = new Set<ModeVerb>([
+  'boost',
+  'teamwork',
+  'swarm',
+  'workflow',
+  'best-of-n',
+]);
+
 /** The command a native or source route runs, with what the mode's options add to it. */
 function commandFor(decision: ModeRouteDecision, opts: ModeOptions): string | undefined {
   if (!decision.command) return undefined;
@@ -733,6 +746,9 @@ async function runOnSession(
     ...(options.onEvent ? { onEvent: options.onEvent } : {}),
     ...(options.taskKind ? { taskKind: options.taskKind } : {}),
     ...(command ? { command } : {}),
+    ...(LIMITS_NOTE_VERBS.has(opts.verb) ? { limitsNote: true } : {}),
+    // The time of the work the send belongs to (a workflow node's attempt) holds the mode's turn too.
+    ...(options.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
     timeout: timeoutMs,
     awaitBackground: true,
   };

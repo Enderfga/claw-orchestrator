@@ -340,6 +340,8 @@ export function failoverConfig(config: SessionConfig, target: FallbackTarget): P
     // Resolved for the engine each send runs on, so it carries to any.
     mode: config.mode,
     awaitBackground: config.awaitBackground,
+    // As set; its default is decided for the engine each turn goes to.
+    turnNote: config.turnNote,
   };
   // A session that reads only reads on the engine it moves to too: its read-only way
   // (plan mode, say) may be one the new engine lacks.

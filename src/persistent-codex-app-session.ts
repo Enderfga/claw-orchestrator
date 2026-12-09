@@ -65,7 +65,13 @@ import type {
   StreamCallbacks,
 } from './types.js';
 import { getModelPricing, resolveAlias, getContextWindow } from './models.js';
-import { SESSION_EVENT, MAX_HISTORY_ITEMS, DEFAULT_HISTORY_LIMIT, TURN_TIMEOUT_MS } from './constants.js';
+import {
+  SESSION_EVENT,
+  MAX_HISTORY_ITEMS,
+  DEFAULT_HISTORY_LIMIT,
+  TURN_TIMEOUT_MS,
+  AUX_TIMEOUT_MS,
+} from './constants.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { CODEX_NATIVE_MODES, codexReasoningEffort } from './persistent-codex-session.js';
 import type { NativeModes } from './modes.js';
@@ -1046,7 +1052,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   }
 
   private async _runTurn(input: unknown[], options: SessionSendOptions): Promise<TurnResult> {
-    const timeout = options.timeout || 600_000;
+    const timeout = options.timeout || TURN_TIMEOUT_MS;
     const unforward = this._forwardStream(options.callbacks);
     try {
       const id = await this._startTurn(this._turnStartParams(input, options));
@@ -1846,7 +1852,10 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     opts: { timeout?: number; callbacks?: StreamCallbacks } = {},
   ): Promise<CommandOutcome> {
     if (!this._isReady || !this.threadId) throw new Error('Session not ready. Call start() first.');
+    // A command that runs a model turn (`review`, `init`, `implement`, a skill) gets a turn's default;
+    // an info call and `shell`, the shorter one of work that is not an agent turn.
     const timeout = opts.timeout || TURN_TIMEOUT_MS;
+    const auxTimeout = opts.timeout || AUX_TIMEOUT_MS;
     switch (name) {
       case 'rollout': {
         const file = this._rolloutFile ?? findCodexRollout(this.threadId);
@@ -1895,7 +1904,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
         return { name, ok: true, text: 'added to the thread history; the next turn reads it', startedTurn: false };
       }
       case 'shell':
-        return this._runShell(args, timeout);
+        return this._runShell(args, auxTimeout);
       case 'turn':
         return this._turnSettings(args);
       case 'implement':
@@ -1906,7 +1915,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       cwd: this.options.cwd,
       threadId: this.threadId,
       sandboxPolicy: this._execSandboxPolicy(),
-      timeoutMs: timeout,
+      timeoutMs: auxTimeout,
     });
     // `skills roots` changed where skills are read from.
     if (name === 'skills' && args?.trim()) this._skills = undefined;
@@ -2167,7 +2176,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
           prompt: question,
           ...(inFlight ? { allowInProgressTurn: true } : {}),
         },
-        opts.timeout || TURN_TIMEOUT_MS,
+        opts.timeout || AUX_TIMEOUT_MS,
         (id) => (sampleId = id),
       )) as typeof resp;
     } catch (err) {
