@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.7.1] - 2026-12-09
+
+### Fixed
+
+- Antigravity's weekly allowance refusal ("Individual quota reached. … Resets in 111h1m51s.") is read as a usage
+  limit, so `fallbackEngines` moves the session to the next engine; its reset time, written as one run of units,
+  is read too, so the engine is set aside until then rather than for an hour (#205, thanks @TechDaDev).
+
 ## [8.7.0] - 2026-12-09
 
 ### Added

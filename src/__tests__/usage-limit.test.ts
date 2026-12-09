@@ -138,6 +138,11 @@ describe('classifyUsageLimit', () => {
   it("reads agy's, Cursor's, OpenCode's and ACP agents' limits", () => {
     const cases: Array<[Parameters<typeof classifyUsageLimit>[0], string, 'usage' | 'rate']> = [
       ['agy', 'You have exhausted your quota on this model.', 'usage'],
+      [
+        'agy',
+        'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 111h1m51s.',
+        'usage',
+      ],
       ['agy', "Your organization's prepaid balance is insufficient. Contact your administrator to add funds.", 'usage'],
       ['agy', 'RESOURCE_EXHAUSTED: Resource has been exhausted (e.g. check quota).', 'rate'],
       ['agy', 'Error 429: RATE_LIMIT_EXCEEDED', 'rate'],
@@ -164,10 +169,14 @@ describe('classifyUsageLimit', () => {
       ['acp', 'Monthly spending limit reached', 'usage'],
     );
     for (const [engine, text, kind] of cases) expect(classifyUsageLimit(engine, { text })?.kind, text).toBe(kind);
-    expect(classifyUsageLimit('opencode', { text: cases[7][1], now: NOW })?.resetsAt).toBe(
+    // agy's weekly allowance names when it lifts as one run of units (issue #205).
+    expect(classifyUsageLimit('agy', { text: cases[1][1], now: NOW })?.resetsAt).toBe(
+      new Date(NOW + (111 * 3600 + 60 + 51) * 1000).toISOString(),
+    );
+    expect(classifyUsageLimit('opencode', { text: cases[8][1], now: NOW })?.resetsAt).toBe(
       new Date(NOW + 2_500).toISOString(),
     );
-    expect(classifyUsageLimit('acp', { text: cases[10][1], now: NOW })?.resetsAt).toBe(
+    expect(classifyUsageLimit('acp', { text: cases[11][1], now: NOW })?.resetsAt).toBe(
       new Date(NOW + 1_000).toISOString(),
     );
   });
@@ -182,6 +191,7 @@ describe('classifyUsageLimit', () => {
       // EDQUOT as Linux words it, and as macOS does.
       'failed to write file: Disk quota exceeded (os error 122)',
       'Disc quota exceeded (os error 69)',
+      'Disk quota reached for /var/tmp',
       // Limits of something other than the account, in engines' and tools' words.
       'OS file watch limit reached',
       'Tool call limit reached',
@@ -214,6 +224,8 @@ describe('parseResetTime', () => {
     expect(parseResetTime('try again in 4 days 2 hours 3 minutes', NOW)).toBe(
       new Date(NOW + 4 * 86_400_000 + 2 * 3_600_000 + 3 * 60_000).toISOString(),
     );
+    expect(parseResetTime('Resets in 111h1m51s.', NOW)).toBe(new Date(NOW + 399_711_000).toISOString());
+    expect(parseResetTime('Resets in 4m30s', NOW)).toBe(new Date(NOW + 270_000).toISOString());
     expect(parseResetTime('limit resets at 2026-12-03T07:03:24Z', NOW)).toBe('2026-12-03T07:03:24.000Z');
     const early = new Date(NOW);
     early.setHours(0, 30, 0, 0);

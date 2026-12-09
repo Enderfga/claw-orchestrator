@@ -26,7 +26,10 @@
  *    error as `lastError`.
  *  - Antigravity (agy): "You have exhausted your quota on this model.",
  *    "Your organization's prepaid balance is insufficient…", gRPC
- *    `RESOURCE_EXHAUSTED`, HTTP 429, `RATE_LIMIT_EXCEEDED` (strings of agy 1.5.19).
+ *    `RESOURCE_EXHAUSTED`, HTTP 429, `RATE_LIMIT_EXCEEDED` (strings of agy 1.5.19),
+ *    and its plan's weekly allowance: "Individual quota reached. Please upgrade
+ *    your subscription to increase your limits. Resets in 111h1m51s." (agy
+ *    1.5.27, reported in issue #205).
  *  - Grok Build: a refused turn ends with
  *    `{"type":"error","message":"You’ve reached your free Grok Build usage limit for now. …"}`
  *    and exit 1 (captured on 1.0.92); grok's log has the API's own words,
@@ -102,7 +105,7 @@ const USAGE_RE = new RegExp(
     '\\b(?:weekly|daily|monthly|session|hourly|5-hour|opus|sonnet) limit\\b', // Claude Code "5-hour limit reached"
     'free[ _-]?usage[ _-]?exhausted', // grok's API
     'exhausted your (?:quota|capacity)', // agy, Gemini
-    '(?<!dis[ck] )quota (?:exceeded|exhausted)', // codex, Gemini; not EDQUOT's "Disc quota exceeded" (macOS) or "Disk quota exceeded" (Linux)
+    '(?<!dis[ck] )quota (?:exceeded|exhausted|reached)', // codex, Gemini, agy's "Individual quota reached"; not EDQUOT's "Disc quota exceeded" (macOS) or "Disk quota exceeded" (Linux)
     'insufficient_quota|exceeded your current quota', // OpenAI through OpenCode / ACP
     'out of credits|insufficient credits|credit balance is too low|prepaid balance is insufficient',
     'spend (?:cap|limit)', // codex "You hit your spend cap"
@@ -174,7 +177,8 @@ function duration(text: string): number | undefined {
  * When the limit lifts, from the engine's words: an epoch after `|` (older
  * Claude Code), an ISO time, codex's "try again at Dec 1st, 2026 3:00 PM" or
  * "try again at 3:00 PM" (local time, as codex prints it), or a span — "try
- * again in 5 minutes", "resets in 2h 30m", "retry after 30s".
+ * again in 5 minutes", "resets in 2h 30m", agy's "Resets in 111h1m51s",
+ * "retry after 30s".
  */
 export function parseResetTime(text: string, now = Date.now()): string | undefined {
   const epoch = /limit reached\|(\d{10,13})\b/i.exec(text);
@@ -203,7 +207,7 @@ export function parseResetTime(text: string, now = Date.now()): string | undefin
     return at.toISOString();
   }
   const span =
-    /\b(?:try again|retry|resets?|available again)\s+(?:in|after)\s+((?:\d+(?:\.\d+)?\s*[a-z]+(?:,?\s+(?:and\s+)?|\b))+)/i.exec(
+    /\b(?:try again|retry|resets?|available again)\s+(?:in|after)\s+((?:\d+(?:\.\d+)?\s*[a-z]+(?:,?\s+(?:and\s+)?|\b|(?=\d)))+)/i.exec(
       text,
     );
   if (span) {
