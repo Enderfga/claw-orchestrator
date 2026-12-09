@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A Claude turn that stops at its `maxTurns` limit (a fan-out agent at `maxTurnsPerAgent`, for one) now reports `the turn reached its max-turns limit (N) and stopped before it finished` as its error, instead of the progress the turn had streamed, which stays in `output`. With `fallbackEngines`, that progress no longer moves the session to its next engine when it happens to mention a usage or rate limit.
+
 ## [8.7.1] - 2026-12-09
 
 ### Fixed

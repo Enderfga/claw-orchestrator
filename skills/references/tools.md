@@ -138,7 +138,8 @@ executor's included, and `orchestration` is `{ executor, rounds, tasks: [{ task,
 `localCommand: true` marks an answer the engine gave itself, an info command that ran no model: it is not
 a turn, so it has no run-ledger row and is not carried by a handoff. A turn that failed
 has `ok: false` and `error` set: the engine reported an error result, or its process exited before the turn
-finished (`the claude process exited with code 1 before the turn finished`), in which case `output` keeps
+finished (`the claude process exited with code 1 before the turn finished`), or a Claude turn stopped at its
+`maxTurns` limit (`the turn reached its max-turns limit (30) and stopped before it finished`), in which case `output` keeps
 whatever it had streamed. `usage` is
 `{ tokensIn, tokensOut, costUsd }` for this turn alone — what it added to the session's running totals, which
 `coding_session_status` reports. `permissionDenials` lists the tool

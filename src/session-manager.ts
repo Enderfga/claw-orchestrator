@@ -306,6 +306,17 @@ function readsOnly(config: Partial<SessionConfig>): boolean {
 }
 
 /**
+ * The error of a turn the engine stopped at its turn limit (`maxTurns`, the limit the session passed). Claude
+ * Code ends such a turn with a result event of subtype `error_max_turns` and no `result` text, so without this
+ * the error would be the progress the turn had streamed: it reads as if that were the failure, and a usage
+ * limit it happens to mention would move the session to its next engine.
+ */
+function turnLimitError(event: Record<string, unknown>, maxTurns?: number): string | undefined {
+  if (event.subtype !== 'error_max_turns') return undefined;
+  return `the turn reached its max-turns limit${maxTurns ? ` (${maxTurns})` : ''} and stopped before it finished`;
+}
+
+/**
  * The configuration a session starts with on `target` when it moves there at a
  * usage limit: what it keeps, with a planner's read-only way left to the engine
  * it moves to, which makes it read-only in its own way, as when the session started.
@@ -2946,7 +2957,9 @@ export class SessionManager {
           // the session's own counter instead (see `_recordRunTurn`).
           const evt = (result as { event?: Record<string, unknown> }).event;
           if (evt?.is_error) {
-            turnError = String((evt.result as string) || result.text || 'turn failed');
+            turnError = String(
+              (evt.result as string) || turnLimitError(evt, managed.config.maxTurns) || result.text || 'turn failed',
+            );
           } else if (evt?.stop_reason === 'process_exit') {
             // A long-running engine process that dies mid-turn resolves the send
             // with whatever it had streamed and no result event. That is an
@@ -7428,7 +7441,7 @@ export class SessionManager {
       const r = outcome.result as { text?: unknown; event?: Record<string, unknown> } | undefined;
       event = r?.event;
       if (!event?.is_error) return undefined;
-      text = String(event.result || r?.text || '');
+      text = String(event.result || turnLimitError(event, managed.config.maxTurns) || r?.text || '');
     }
     return classifyUsageLimit(this._engineOf(managed), { text, event, session: managed.session, since });
   }
