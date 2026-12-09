@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `args.resume`, and close child stdin (`stdio: ['ignore', 'pipe', 'pipe']`) so CLIs that check for piped stdin do not
   hang.
 
+### Fixed
+
+- A Claude turn that stops at its `maxTurns` limit (a fan-out agent at `maxTurnsPerAgent`, for one) now reports
+  `the turn reached its max-turns limit (N) and stopped before it finished` as its error, instead of the progress the
+  turn had streamed, which stays in `output`. With `fallbackEngines`, that progress no longer moves the session to its
+  next engine when it happens to mention a usage or rate limit (#204, thanks @ajmtrz).
+
 ## [8.8.0] - 2026-12-09
 
 ### Added

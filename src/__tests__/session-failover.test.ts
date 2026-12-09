@@ -49,8 +49,11 @@ const GROK_LIMIT =
 const CODEX_LIMIT =
   "You've hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at Dec 1st, 2026 3:00 PM.";
 
-/** What an engine does with a message: a reply, `throw` (a refusal thrown, as grok and codex do), or a Claude-style refused result. */
-type Behaviour = (message: string) => string | { throw: string } | { refuse: string };
+/**
+ * What an engine does with a message: a reply, `throw` (a refusal thrown, as grok and codex do), a Claude-style
+ * refused result, or a Claude-style turn stopped at its max-turns limit, after streaming `maxTurns` as its text.
+ */
+type Behaviour = (message: string) => string | { throw: string } | { refuse: string } | { maxTurns: string };
 
 let behaviour: Record<string, Behaviour>;
 let failStart: Set<string>;
@@ -115,6 +118,12 @@ class FakeSession extends EventEmitter implements ISession {
           api_error_status: 429,
           result: out.refuse,
         },
+      };
+    }
+    if (typeof out === 'object' && 'maxTurns' in out) {
+      return {
+        text: out.maxTurns,
+        event: { type: 'result', subtype: 'error_max_turns', is_error: true, num_turns: 31 },
       };
     }
     this.ok++;
@@ -553,6 +562,16 @@ describe('a session with fallbackEngines', () => {
       to: 'codex',
       reason: "You've hit your weekly limit",
     });
+  });
+
+  it('stays on Claude Code when a turn stopped at its max-turns limit, whatever the turn had written', async () => {
+    await start({ engine: 'claude', model: 'opus', fallbackEngines: ['codex'], maxTurns: 30 });
+    behaviour.claude = () => ({ maxTurns: 'Read the usage limit section of the paper; checking the tables next.' });
+    const r = await mgr.sendMessage('s', 'q');
+    expect(r.failovers).toBeUndefined();
+    expect(r.error).toBe('the turn reached its max-turns limit (30) and stopped before it finished');
+    expect(r.output).toBe('Read the usage limit section of the paper; checking the tables next.');
+    expect(mgr.getStatus('s').engine).toBe('claude');
   });
 
   it('sends a message once per engine, and fails with the last limit when every engine is spent', async () => {
