@@ -36,8 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compaction summaries and info commands keep 5 minutes (`AUX_TIMEOUT_MS`). On Antigravity a turn that leaves a
   background task running (a dev server) returns at agy's own deadline, now about 30 minutes in; give such a send a
   shorter `timeout`.
-- The tool definitions `clawo-mcp` serves are about 13% smaller (133,022 to 115,377 characters; `session_start` 29,316
-  to 23,983), with no tool renamed or removed:
+- The tool definitions `clawo-mcp` serves are about 13% smaller (133,012 to 115,710 characters; `session_start` 29,316
+  to 24,208, with the new `turnNote` field), with no tool renamed or removed:
   - The MCP schema of `session_start` leaves out eleven operator settings: `debug`, `debugFile`, `otelLogUserPrompts`,
     `otelLogRawApiBodies`, `bedrockServiceTier`, `enablePromptCaching1H`, `excludeDynamicSystemPromptSections`,
     `betas`, `dangerouslyLoadDevelopmentChannels`, `systemPromptSnapshot` and `noSessionPersistence`. They are still
@@ -83,6 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Autoloop runs and UltraApp builds report what their agents spent: their run row in `clawo runs --by workflow` and
+  the run's `costUsd` showed $0, although each turn was in the ledger.
 - `session_command run` with no timeout no longer hands every command the send default: Claude Code's control
   commands are back on 15 seconds, and Codex's info calls on 5 minutes.
 - The model proxy sends `temperature` only when the request set it, instead of 1.0 by default, and forwards a Claude
