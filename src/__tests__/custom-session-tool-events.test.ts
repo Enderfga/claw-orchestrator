@@ -392,3 +392,86 @@ describe('PersistentCustomSession — read-only', () => {
     expect(mockSpawn).not.toHaveBeenCalled();
   });
 });
+
+// One-shot CLIs in the pi-coding-agent / Step Code JSONL format emit `session`,
+// `message_end` (with assistant content and token usage) and `tool_execution_*`,
+// and continue the conversation when `--resume` is mapped.
+describe('PersistentCustomSession — one-shot session JSONL and resume', () => {
+  beforeEach(() => mockSpawn.mockReset());
+
+  const stepLike: CustomEngineConfig = {
+    name: 'step-code',
+    bin: 'step',
+    args: { print: '-p', outputFormat: '--mode', outputFormatValue: 'json', resume: '--resume' },
+  };
+
+  it('captures session id, text, tool counts and token usage, and resumes on the next send', async () => {
+    const proc1 = createMockProc();
+    const proc2 = createMockProc();
+    mockSpawn.mockReturnValueOnce(proc1).mockReturnValueOnce(proc2);
+
+    const session = new PersistentCustomSession({
+      name: 's',
+      cwd: process.cwd(),
+      customEngine: stepLike,
+      appendSystemPrompt: 'RULES',
+    });
+    await session.start();
+
+    const turn1 = session.send('first', { waitForComplete: true });
+    setTimeout(() => {
+      proc1.stdout.push(JSON.stringify({ type: 'session', id: 'sess-real-1' }) + '\n');
+      proc1.stdout.push(
+        JSON.stringify({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'write_file' }) + '\n',
+      );
+      proc1.stdout.push(JSON.stringify({ type: 'tool_execution_end', toolCallId: 't1', isError: false }) + '\n');
+      proc1.stdout.push(JSON.stringify({ type: 'tool_execution_start', toolCallId: 't2', toolName: 'bash' }) + '\n');
+      proc1.stdout.push(JSON.stringify({ type: 'tool_execution_end', toolCallId: 't2', isError: true }) + '\n');
+      proc1.stdout.push(
+        JSON.stringify({
+          type: 'message_end',
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: 'OK' }],
+            usage: { input: 10, output: 5, cacheRead: 200, cacheWrite: 30 },
+          },
+        }) + '\n',
+      );
+      proc1.stdout.push(null);
+      setTimeout(() => proc1.emit('close', 0), 5);
+    }, 5);
+    const r1 = await turn1;
+    expect(r1.text).toBe('OK');
+    expect(session.sessionId).toBe('sess-real-1');
+    expect(session.getStats()).toMatchObject({
+      tokensIn: 40,
+      tokensOut: 5,
+      cachedTokens: 200,
+      toolCalls: 2,
+      toolErrors: 1,
+      tokensEstimated: false,
+    });
+    // Turn 1 never passes the synthetic local id to `--resume`, and prepends appendSystemPrompt.
+    expect(mockSpawn.mock.calls[0][1]).toEqual(['-p', 'RULES\n\n---\n\nfirst', '--mode', 'json']);
+
+    const turn2 = session.send('second', { waitForComplete: true });
+    setTimeout(() => {
+      proc2.stdout.push(
+        JSON.stringify({
+          type: 'message_end',
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: 'REMEMBERED' }],
+            usage: { input: 6, output: 4, cacheRead: 250, cacheWrite: 0 },
+          },
+        }) + '\n',
+      );
+      proc2.stdout.push(null);
+      setTimeout(() => proc2.emit('close', 0), 5);
+    }, 5);
+    const r2 = await turn2;
+    expect(r2.text).toBe('REMEMBERED');
+    // Turn 2 resumes with the CLI's real session id and does not resend appendSystemPrompt.
+    expect(mockSpawn.mock.calls[1][1]).toEqual(['-p', 'second', '--mode', 'json', '--resume', 'sess-real-1']);
+  });
+});

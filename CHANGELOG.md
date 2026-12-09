@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Bundled community presets for ByteDance's TRAE CLI (`traecli` — `traecli acp serve`, verified against 0.221.0, with
+  per-turn token usage and native `review` mode via `/review`) and StepFun's Step Code (`step-code` — `step -p --mode
+  json`, verified against 0.1.9).
+- One-shot `custom` sessions now parse `session`, `message_end`, `tool_execution_start` and `tool_execution_end` JSONL
+  events (the pi-coding-agent / Step Code event format), resume across sends when the CLI reports a session id and maps
+  `args.resume`, and close child stdin (`stdio: ['ignore', 'pipe', 'pipe']`) so CLIs that check for piped stdin do not
+  hang.
+
 ## [8.8.0] - 2026-12-09
 
 ### Added

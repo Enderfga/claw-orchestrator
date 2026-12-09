@@ -152,6 +152,8 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   private _history: Array<{ time: string; type: string; event: unknown }> = [];
 
   public sessionId?: string;
+  /** Session id reported by the CLI (or passed via `resumeSessionId`); distinct from the synthetic one-shot id. */
+  private _cliSessionId?: string;
   private _stats = {
     turns: 0,
     turnsSucceeded: 0,
@@ -192,6 +194,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       ...config,
       permissionMode: config.permissionMode || 'acceptEdits',
     };
+    if (config.resumeSessionId) this._cliSessionId = config.resumeSessionId;
     if (this.engineConfig.persistent) {
       this.compactDetailed = async (summary) => {
         const r = (await this.compact(summary)) as TurnResult;
@@ -560,14 +563,21 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     const a = this.engineConfig.args;
     const args: string[] = [];
 
-    // Print mode + message. Nothing carries over between sends, so instructions
-    // the CLI has no flag for lead every message.
-    const prompt = a.appendSystemPrompt ? message : this._withAppendedInstructions(message);
+    // Resume across sends when the CLI reported a real session id (or caller passed resumeSessionId).
+    const resumeId = this._cliSessionId;
+    const resuming = !!(resumeId && a.resume);
+
+    // Print mode + message. Without resume, nothing carries over between sends,
+    // so instructions the CLI has no flag for lead every message.
+    const prompt = a.appendSystemPrompt || resuming ? message : this._withAppendedInstructions(message);
     if (a.print) args.push(a.print);
     args.push(prompt);
 
     // Output format
     if (a.outputFormat && a.outputFormatValue) args.push(a.outputFormat, a.outputFormatValue);
+
+    // Resume
+    if (resuming) args.push(a.resume!, resumeId!);
 
     // Permission mode
     this._appendPermissionArgs(args);
@@ -620,7 +630,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         launcher: this.options.launcher,
         cwd: this.options.cwd,
         env: spawnEnv,
-        stdio: ['pipe', 'pipe', 'pipe'],
+        stdio: ['ignore', 'pipe', 'pipe'],
       });
       this.currentProc = proc;
       this.oneShotProcs.track(proc);
@@ -879,7 +889,17 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
     switch (type) {
       case 'system':
-        if (event.session_id) this.sessionId = String(event.session_id);
+        if (event.session_id) {
+          this.sessionId = String(event.session_id);
+          this._cliSessionId = this.sessionId;
+        }
+        break;
+
+      case 'session':
+        if (event.id) {
+          this.sessionId = String(event.id);
+          this._cliSessionId = this.sessionId;
+        }
         break;
 
       case 'user':
@@ -921,7 +941,44 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         break;
       }
 
+      case 'message_end': {
+        const msg = event.message as Record<string, unknown> | undefined;
+        if (!msg || msg.role !== 'assistant') break;
+        const contentArr = msg.content as Array<{ type: string; text?: string }> | undefined;
+        if (Array.isArray(contentArr)) {
+          for (const block of contentArr) {
+            if (block.type === 'text' && block.text) {
+              resultText.value += block.text;
+              try {
+                options.callbacks?.onText?.(block.text);
+              } catch {
+                /* ignore */
+              }
+              this.emit(SESSION_EVENT.TEXT, block.text);
+            }
+          }
+        }
+        const usage = msg.usage as Record<string, number> | undefined;
+        if (usage) {
+          const input = (usage.input || 0) + (usage.cacheWrite || 0);
+          const output = usage.output || 0;
+          const cached = usage.cacheRead || 0;
+          if (input || output || cached) {
+            this._stats.tokensIn += input;
+            this._stats.tokensOut += output;
+            this._stats.cachedTokens += cached;
+            this._updateCost();
+            markUsageReceived();
+          }
+        }
+        if (msg.stopReason === 'error' && msg.errorMessage) {
+          this.emit(SESSION_EVENT.LOG, `[${this.engineConfig.name}-error] ${String(msg.errorMessage)}`);
+        }
+        break;
+      }
+
       case 'tool_use':
+      case 'tool_execution_start':
         this._stats.toolCalls++;
         try {
           options.callbacks?.onToolUse?.(event);
@@ -932,12 +989,13 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         break;
 
       case 'tool_result':
+      case 'tool_execution_end':
         try {
           options.callbacks?.onToolResult?.(event);
         } catch {
           /* ignore */
         }
-        if (event.is_error) this._stats.toolErrors++;
+        if (event.is_error || event.isError) this._stats.toolErrors++;
         this.emit(SESSION_EVENT.TOOL_RESULT, event);
         break;
 

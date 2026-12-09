@@ -1,0 +1,45 @@
+{
+  "id": "step-code",
+  "tier": "community",
+  "description": "StepFun's Step Code CLI (`step`), run non-interactively in JSON event mode (`step -p --mode json`). Start with engine 'custom'.",
+  "provenance": {
+    "maintainer": "Enderfga",
+    "verifiedAgainst": "0.1.9",
+    "verifiedOn": "2026-12-09",
+    "sourceUrl": "https://github.com/stepfun-ai/Step-Code"
+  },
+  "engine": {
+    "name": "step-code",
+    "bin": "step",
+    "binEnv": "STEP_BIN",
+    "persistent": false,
+    "contextWindow": 200000,
+    "args": {
+      "print": "-p",
+      "outputFormat": "--mode",
+      "outputFormatValue": "json",
+      "permissionMode": "--non-interactive-approval",
+      "model": "--model",
+      "resume": "--resume",
+      "systemPrompt": "--system-prompt",
+      "appendSystemPrompt": "--append-system-prompt",
+      "effort": "--thinking",
+      "workspace": "--cwd",
+      "extra": [
+        "--no-update-check",
+        "--approval-mode",
+        "confirm",
+        "--non-interactive-denial",
+        "continue",
+        "--exclude-tools",
+        "clarify_user"
+      ]
+    },
+    "permissionModes": {
+      "default": "deny",
+      "plan": "deny",
+      "acceptEdits": "allow",
+      "bypassPermissions": "allow"
+    }
+  }
+}

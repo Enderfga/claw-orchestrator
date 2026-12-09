@@ -306,6 +306,7 @@ end to end is `verified: false`, and only an explicit route takes it:
 | `acp:qoder`                 | `deep-research` | `/deep-research`, a workflow in the background               | yes, on 1.1.108 | no        |
 | `acp:qoder`                 | `swarm`         | `/batch`, workers in worktrees, merged inside the turn       | yes, on 1.1.108 | no        |
 | `acp:codebuddy`             | `review`        | `/code-review`, told to report only                          | yes, on 2.190.0 | no        |
+| `acp:traecli`               | `review`        | `/review`, told to report only                               | yes, on 0.221.0 | no        |
 | `cursor` (Cursor CLI build) | `best-of-n`     | `/best-of-n`, in worktrees under `~/.cursor`                 | no              | no        |
 | `cursor` (Cursor CLI build) | `review`        | `/multi-model-review`                                        | no              | yes       |
 | `cursor` (Cursor CLI build) | `goal`          | `/goal`                                                      | no              | no        |

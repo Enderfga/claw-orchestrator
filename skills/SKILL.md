@@ -129,8 +129,8 @@ fanout_status({ id }); // results[i].output, .outputFile (the whole answer), .ti
 | `grok`      | `grok -p`                    | Per-message spawn     | xAI Grok Build; engine-reported cost, resumable session                                                         |
 | `cursor`    | `cursor-agent -p`            | Per-message spawn     | Cursor Agent; one subscription's Composer, Claude, GPT, Grok and Gemini models                                  |
 | `opencode`  | `opencode run`               | Per-message spawn     | Provider-agnostic (`provider/model`); an OpenCode 2 session holds a private server for steers and commands      |
-| `acp`       | the agent's own command      | Persistent subprocess | Any Agent Client Protocol agent, named by `acpAgent` (presets: `kimi-code`, `qwen-code`, `qoder`, `codebuddy`, `minimax-code`, `dsh`, `grok`, `cursor`, `agy-acp`) |
-| `custom`    | yours (`CustomEngineConfig`) | Either (`persistent`) | Any other coding CLI, described by a config or a bundled preset                                                 |
+| `acp`       | the agent's own command      | Persistent subprocess | Any Agent Client Protocol agent, named by `acpAgent` (presets: `kimi-code`, `qwen-code`, `qoder`, `codebuddy`, `traecli`, `minimax-code`, `dsh`, `grok`, `cursor`, `agy-acp`) |
+| `custom`    | yours (`CustomEngineConfig`) | Either (`persistent`) | Any other coding CLI, described by a config or a bundled preset (`step-code`, `zcode`)                          |
 
 ## Core Workflow
 

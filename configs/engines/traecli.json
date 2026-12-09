@@ -1,0 +1,19 @@
+{
+  "id": "traecli",
+  "tier": "community",
+  "description": "ByteDance's TRAE CLI (`traecli`), served over the Agent Client Protocol (`traecli acp serve`). Start with engine 'acp'.",
+  "provenance": {
+    "maintainer": "Enderfga",
+    "verifiedAgainst": "0.221.0",
+    "verifiedOn": "2026-12-09",
+    "sourceUrl": "https://docs.trae.cn/cli"
+  },
+  "acp": {
+    "name": "traecli",
+    "command": "traecli",
+    "commandEnv": "TRAECLI_BIN",
+    "args": ["acp", "serve"],
+    "usage": "turn",
+    "extension": "traecli"
+  }
+}

@@ -54,6 +54,7 @@ import { OPENCODE_NATIVE_MODES } from './persistent-opencode-session.js';
 import { GROK_ACP_NATIVE_MODES } from './grok-acp-extension.js';
 import { QODER_ACP_NATIVE_MODES } from './qoder-acp-extension.js';
 import { CODEBUDDY_ACP_NATIVE_MODES } from './codebuddy-acp-extension.js';
+import { TRAECLI_ACP_NATIVE_MODES } from './traecli-acp-extension.js';
 
 /** The engine `auto` calls for a verb the session's own engine lacks natively. */
 export const AUTO_SOURCE: Readonly<Partial<Record<ModeVerb, string>>> = {
@@ -80,6 +81,7 @@ export const SOURCE_NATIVE_MODES: Readonly<Record<string, NativeModes>> = {
   'acp:grok': GROK_ACP_NATIVE_MODES,
   'acp:qoder': QODER_ACP_NATIVE_MODES,
   'acp:codebuddy': CODEBUDDY_ACP_NATIVE_MODES,
+  'acp:traecli': TRAECLI_ACP_NATIVE_MODES,
 };
 
 /** The defaults file's `modes` key: a route, and clawo's engines, per verb. */

@@ -44,6 +44,7 @@ import { CLAUDE_NATIVE_MODES } from '../persistent-session.js';
 import { CODEX_NATIVE_MODES } from '../persistent-codex-session.js';
 import { GROK_NATIVE_MODES } from '../persistent-grok-session.js';
 import { CODEBUDDY_ACP_NATIVE_MODES, CODEBUDDY_REVIEW_INSTRUCTION } from '../codebuddy-acp-extension.js';
+import { TRAECLI_ACP_NATIVE_MODES, TRAECLI_REVIEW_INSTRUCTION } from '../traecli-acp-extension.js';
 import { QODER_ACP_NATIVE_MODES, QODER_BATCH_INSTRUCTION } from '../qoder-acp-extension.js';
 import type { EngineQuota, SendOptions, SendResult, SessionConfig } from '../types.js';
 
@@ -286,6 +287,12 @@ describe('the native route', () => {
     const [, batchMessage, batchOptions] = host.call('sendOwn') as [string, string, SendOptions];
     expect(batchOptions).toMatchObject({ command: 'batch', awaitBackground: true });
     expect(batchMessage).toBe(`add JSDoc to src/\n\n${QODER_BATCH_INSTRUCTION}`);
+    host.calls = [];
+    view('t', 'acp:traecli', { nativeModes: TRAECLI_ACP_NATIVE_MODES });
+    await runMode(host, 't', 'the auth change', {}, 'review');
+    const [, traeMessage, traeOptions] = host.call('sendOwn') as [string, string, SendOptions];
+    expect(traeOptions.command).toBe('review');
+    expect(traeMessage).toBe(`the auth change\n\n${TRAECLI_REVIEW_INSTRUCTION}`);
   });
 
   it("runs Claude Code's workflow as a plain turn on a session started with ultracode", async () => {

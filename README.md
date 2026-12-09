@@ -159,8 +159,8 @@ engine, so one dropdown switches between Claude, Codex, Antigravity and Grok mod
 | Grok Build  | `grok`         | 1.0.104, 2.0.15 (the unified build)                                                                                                                                        |
 | Cursor      | `cursor-agent` | 2026.12.04, and the unified Grok CLI 2.0.15 under that name                                                                                                                |
 | OpenCode    | `opencode`     | 1.19.6, 2.5.0                                                                                                                                                              |
-| ACP agent   | any            | Kimi Code 2.9.1, Qwen Code 0.29.7, Qoder CLI 1.1.108, CodeBuddy Code 2.190.0, MiniMax Code 0.8.5, dsh 0.2.1-rc.2, Grok Build 2.0.15, Cursor 2026.12.04, Antigravity 1.5.27 |
-| Custom CLI  | any            | —                                                                                                                                                                          |
+| ACP agent   | any            | Kimi Code 2.9.1, Qwen Code 0.29.7, Qoder CLI 1.1.108, CodeBuddy Code 2.190.0, TRAE CLI 0.221.0, MiniMax Code 0.8.5, dsh 0.2.1-rc.2, Grok Build 2.0.15, Cursor 2026.12.04, Antigravity 1.5.27 |
+| Custom CLI  | any            | Step Code 0.1.9 (`step-code`), ZCode (`zcode`), or any `CustomEngineConfig`                                                                                                                  |
 | A2A agent   | any            | A2A 1.0, JSON-RPC binding (`@a2a-js/sdk` 1.3.0 and its samples)                                                                                                            |
 
 An agent that serves the Agent Client Protocol on stdio runs as

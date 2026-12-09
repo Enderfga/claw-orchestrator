@@ -18,11 +18,13 @@ The `id` is lower-case kebab-case, 3–40 characters, and the filename must matc
 | Preset         | Block    | Runs                 |
 | -------------- | -------- | -------------------- |
 | `zcode`        | `engine` | `zcode-claw-adapter` |
+| `step-code`    | `engine` | `step -p --mode json` |
 | `kimi-code`    | `acp`    | `kimi acp`           |
 | `minimax-code` | `acp`    | `mcode acp`          |
 | `qwen-code`    | `acp`    | `qwen --acp`         |
 | `qoder`        | `acp`    | `qodercli --acp`     |
 | `codebuddy`    | `acp`    | `codebuddy --acp`    |
+| `traecli`      | `acp`    | `traecli acp serve`  |
 | `dsh`          | `acp`    | `dsh --profile acp`  |
 | `grok`         | `acp`    | `grok agent stdio`   |
 | `cursor`       | `acp`    | `cursor-agent acp`   |
