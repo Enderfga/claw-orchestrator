@@ -55,11 +55,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the `*CustomEngineRef` fields of `autoloop_resume`. Every default, bound and refusal is kept; per-engine support
     is read from `engine_capabilities`. `msg_inbox` and `msg_who` refer to `msg_send` for the agent they act as, and
     `codex_goal_get`, `_pause`, `_resume` and `_clear` to `codex_goal_set` for the goal they return.
+- Council charter: section 0 says in plain words to work through tools and to report only what the tools returned.
+  The charter's "Round 1 should be completed within 2-3 minutes" and the round-1 prompt's matching line are gone:
+  neither was a real limit (a seat's turn has 30 minutes).
+- A council seat whose sandbox keeps git's metadata read-only (a Codex or `codex-app` seat in a workspace-write
+  sandbox) gets its Commits section ahead of the charter, and that section now replaces the charter's and the round
+  prompts' steps that commit, pull, claim a task on `main`, merge into `main` or follow the commit message convention.
+  It used to be told both to merge into `main` and that `git commit` fails for it. The other seats' charters now name
+  its branch and tell them to review and merge it when they integrate, and the seat votes YES only in a round where it
+  changed nothing, `plan.md` included, and `main` holds its work. In a council where no seat can merge, the seats are
+  told that their branches are what the council delivers and vote on the branches instead of on `main`.
+- Autoloop role prompts: their rules section is headed "Rules", with every rule and its reason kept. The Planner's
+  prompt no longer carries a worked example; `skills/references/autoloop.md` has it.
+- UltraApp's seat persona, council vote instructions and narrator prompt use plain casing for emphasis.
+- Where no model is named, the model is now Claude Sonnet 5.5 (`claude-sonnet-5-5`) instead of Sonnet 4.6: an
+  OpenAI-compatible request without `model`, a new ACP session without `CLAWO_ACP_MODEL`, and the price of a model
+  the registry cannot price ($2/$10 per Mtok instead of $3/$15), which also prices an OpenCode or custom-engine
+  session that names no model and reports no cost.
+- The `onContextHigh` hook fires at 70% of the session's context window when the window is known (the one Claude
+  Code reports, a custom engine's `contextWindow`, else the registry's for the session's model) instead of at 140,000
+  tokens, which is 14% of a 1M window. 140,000 tokens stays the threshold when the window is not known. A Claude
+  session in proxy mode takes the registry's window for the model it proxies, not the window the CLI reports for the
+  `opus` it is told it runs. A custom engine session now emits it too (`hook:onContextHigh`), measured on the prompt of
+  the turn's last request; it used to only mark it as reached, on the session's summed tokens.
+- A custom engine's `pricing` prices a session that names no model even when `pricingOverrides` has an entry for
+  `claude-sonnet-5-5`, the model such a session otherwise falls back to; that entry used to take precedence.
 
 ### Fixed
 
 - `session_command run` with no timeout no longer hands every command the send default: Claude Code's control
   commands are back on 15 seconds, and Codex's info calls on 5 minutes.
+- The model proxy sends `temperature` only when the request set it, instead of 1.0 by default, and forwards a Claude
+  thinking block as the request sent it: `budget_tokens` only when the request gave one, and its type unchanged (an
+  `adaptive` request was forwarded as `disabled`).
 
 ## [8.7.1] - 2026-12-09
 
@@ -345,7 +373,6 @@ command>` for swarm workers, and `executor.engines` with `<executor-task engine 
 - Parallel fan-out agents and goal agents in a run each get an even share of what is left of the run's budget,
   rather than each being capped at all of it.
 
-||||||| 155da20
 ## [8.5.0] - 2026-12-07
 
 ### Added

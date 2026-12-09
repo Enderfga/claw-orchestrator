@@ -828,13 +828,20 @@ export function resolveProvider(model: string): { provider: ProviderName; apiMod
 const ONE_M_SUFFIX = /\[1m\]$/i;
 
 export function getContextWindow(model: string): number {
+  return knownContextWindow(model) ?? 200_000;
+}
+
+/**
+ * The context window of a model the registry knows, or of one whose `[1m]`
+ * suffix names it; undefined for any other, where getContextWindow() assumes 200,000.
+ */
+export function knownContextWindow(model: string): number | undefined {
   const clean = model.replace(/^(anthropic|openai|openai-codex|google|gemini|agy|cursor|grok|xai)\//g, '');
   const bare = resolveAlias(clean.replace(ONE_M_SUFFIX, ''));
   // agy names a model with its thinking effort (gemini-4-hydrogen-high): the window is the base model's.
   // Unfound, it fell back to 200,000 and a conversation at 19 % of a million read as 95 % full.
   const known = lookupModel(bare) ?? lookupModel(bare.replace(/-(low|medium|high|xhigh)$/, ''));
-  const window = known?.contextWindow ?? 200_000;
-  return ONE_M_SUFFIX.test(clean) ? Math.max(window, 1_000_000) : window;
+  return ONE_M_SUFFIX.test(clean) ? Math.max(known?.contextWindow ?? 0, 1_000_000) : known?.contextWindow;
 }
 
 /**
@@ -884,8 +891,15 @@ export function gatewayModelPricing(model: string): ModelPricing {
   return { input: 0, output: 0 };
 }
 
-/** Get pricing for a model. Falls back to sonnet pricing for unknown models. */
-export function getModelPricing(model?: string, defaultModel = 'claude-sonnet-4-6'): ModelPricing {
+/**
+ * The model a fallback position names: the price of a model the registry cannot
+ * price, the context window of a Claude session with no model, and the model of
+ * an OpenAI-compatible request or an ACP session that names none. The current Sonnet.
+ */
+export const FALLBACK_MODEL = 'claude-sonnet-5-5';
+
+/** Get pricing for a model. Falls back to FALLBACK_MODEL's pricing for unknown models. */
+export function getModelPricing(model?: string, defaultModel = FALLBACK_MODEL): ModelPricing {
   // No model means "the engine default" — which still goes through the override
   // map, exactly like an explicit one. `||` and not `??`: an empty string is a
   // missing model, not a model named "", and callers do pass one (`session_start`
@@ -902,7 +916,7 @@ export function getModelPricing(model?: string, defaultModel = 'claude-sonnet-4-
  * this to tell "the user set 0" from "the registry had nothing", which the
  * returned rate cannot express: both are zero.
  */
-export function hasPricingOverride(model?: string, defaultModel = 'claude-sonnet-4-6'): boolean {
+export function hasPricingOverride(model?: string, defaultModel = FALLBACK_MODEL): boolean {
   return _pricingOverrides.has(pricingKey(model || defaultModel));
 }
 

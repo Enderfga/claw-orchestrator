@@ -37,13 +37,21 @@ import {
   type EngineCommand,
   getModelPricing as _getModelPricingBase,
 } from './types.js';
-import { resolveAlias, estimateTokens, hasOwnPricing, hasPricingOverride } from './models.js';
+import {
+  resolveAlias,
+  estimateTokens,
+  hasOwnPricing,
+  hasPricingOverride,
+  knownContextWindow,
+  FALLBACK_MODEL,
+} from './models.js';
 import { buildSanitizer } from './sanitize.js';
 import { resolveCustomEngine } from './engine-presets.js';
 import { customPlanMode } from './workspace-lock.js';
 import { withPlanInstruction } from './capability-fallbacks.js';
 
 import {
+  CONTEXT_HIGH_RATIO,
   CONTEXT_HIGH_THRESHOLD,
   MAX_HISTORY_ITEMS,
   DEFAULT_HISTORY_LIMIT,
@@ -59,14 +67,22 @@ import {
 
 function getModelPricing(model: string | undefined, engineConfig: CustomEngineConfig) {
   // The engine's own rate is for a model the registry cannot price: an
-  // unregistered one, or none at all (the CLI runs its own default). A
-  // user-configured override still wins, including one on the default model a
-  // session with no model falls back to: an all-zero subscription rate must not
-  // be replaced by the engine's dearer one.
-  if (engineConfig.pricing && !hasOwnPricing(model) && !hasPricingOverride(model)) {
+  // unregistered one, or none at all (the CLI runs its own default). An override
+  // on the model the session names still wins: an all-zero subscription rate
+  // must not be replaced by the engine's dearer one. One on FALLBACK_MODEL does
+  // not, for a session that names no model: it prices that model, not whatever
+  // this CLI runs by default, which the engine's rate is for.
+  if (engineConfig.pricing && !hasOwnPricing(model) && !(model && hasPricingOverride(model))) {
     return engineConfig.pricing;
   }
-  return _getModelPricingBase(model, 'claude-sonnet-4-6');
+  return _getModelPricingBase(model, FALLBACK_MODEL);
+}
+
+/** A request's prompt in tokens: its input, cached reads and cache writes (0 without usage). */
+function promptTokens(usage: Record<string, unknown> | undefined): number {
+  if (!usage) return 0;
+  const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+  return num(usage.input_tokens) + num(usage.cache_read_input_tokens) + num(usage.cache_creation_input_tokens);
 }
 
 /** The config's `commands` as engine commands; throws on a config that cannot take them. */
@@ -116,6 +132,8 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   private _rl: readline.Interface | null = null;
   private _streamCallbacks: StreamCallbacks | null = null;
   private _contextHighFired = false;
+  /** Prompt of the turn in flight's latest request, from its `assistant` event (0 until one reports usage). */
+  private _turnRequestPromptTokens = 0;
   /** Set when `appendSystemPrompt` has no flag and must lead the first message. */
   private _instructionsPending = false;
 
@@ -753,8 +771,14 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         this.emit(SESSION_EVENT.USER_ECHO, event);
         break;
 
-      case 'assistant':
+      case 'assistant': {
         this.emit(SESSION_EVENT.ASSISTANT, event);
+        // Each request's own usage: its prompt is the context's size. A subagent's
+        // request (`parent_tool_use_id`) measures the subagent's context, not this one.
+        const prompt = promptTokens(event.message?.usage);
+        if (prompt > 0 && !(event as Record<string, unknown>).parent_tool_use_id) {
+          this._turnRequestPromptTokens = prompt;
+        }
         if (event.message?.content && Array.isArray(event.message.content)) {
           for (const block of event.message.content) {
             if (block.type === 'tool_use') {
@@ -775,6 +799,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
           }
         }
         break;
+      }
 
       case 'tool_use':
         this._stats.toolCalls++;
@@ -820,9 +845,19 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         this.emit(SESSION_EVENT.RESULT, event);
         this.emit(SESSION_EVENT.TURN_COMPLETE, event);
 
-        const totalTokens = this._stats.tokensIn + this._stats.tokensOut;
-        if (totalTokens > CONTEXT_HIGH_THRESHOLD && !this._contextHighFired) {
+        // The context is the prompt of the turn's last request, as on the claude
+        // engine; the result's own prompt figures stand in when no request reported
+        // usage. Not the session's summed tokens, which count the replayed history
+        // once per turn. It fires at CONTEXT_HIGH_RATIO of the window when it is
+        // known: the config's, else the registry's for the model.
+        const contextTokens = this._turnRequestPromptTokens || promptTokens(usage);
+        this._turnRequestPromptTokens = 0;
+        const window =
+          this.engineConfig.contextWindow ?? (this.options.model ? knownContextWindow(this.options.model) : undefined);
+        const threshold = window ? Math.round(window * CONTEXT_HIGH_RATIO) : CONTEXT_HIGH_THRESHOLD;
+        if (contextTokens > threshold && !this._contextHighFired) {
           this._contextHighFired = true;
+          this.emit('hook:onContextHigh', { tokensUsed: contextTokens, threshold });
         }
         break;
       }

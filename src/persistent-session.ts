@@ -37,6 +37,8 @@ import {
 import {
   resolveAlias,
   getContextWindow,
+  knownContextWindow,
+  FALLBACK_MODEL,
   isClaudeModel,
   claudeGatewayMode,
   gatewayModelPricing,
@@ -62,6 +64,7 @@ import type { NativeModes } from './modes.js';
 import { TextJoiner } from './turn-stream.js';
 
 import {
+  CONTEXT_HIGH_RATIO,
   CONTEXT_HIGH_THRESHOLD,
   MAX_HISTORY_ITEMS,
   DEFAULT_HISTORY_LIMIT,
@@ -1387,9 +1390,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         // conversation it stays near zero and this hook never fires however
         // full the context gets.
         const contextTokens = this._lastTurnPromptTokens;
-        if (contextTokens > CONTEXT_HIGH_THRESHOLD && !this._contextHighFired) {
+        const threshold = this._contextHighThreshold();
+        if (contextTokens > threshold && !this._contextHighFired) {
           this._contextHighFired = true;
-          this._fireHook('onContextHigh', { tokensUsed: contextTokens, threshold: CONTEXT_HIGH_THRESHOLD });
+          this._fireHook('onContextHigh', { tokensUsed: contextTokens, threshold });
         }
         const stopReason = (event as Record<string, unknown>).stop_reason;
         if (stopReason === 'error' || stopReason === 'rate_limit') {
@@ -2813,8 +2817,13 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    * Preferring it over the registry closes the gap the registry keeps drifting
    * into, and matches what the codex-app session already does with
    * `tokenUsage.modelContextWindow`.
+   *
+   * Not in proxy mode: the CLI is told it runs `opus` there, so the window it
+   * reports is Opus's, not the proxied model's (1M against o3's 200k), and the
+   * registry's window for the model asked for is the better figure.
    */
   private _captureContextWindow(modelUsage: unknown): void {
+    if (this._realModel) return;
     if (!modelUsage || typeof modelUsage !== 'object') return;
     for (const entry of Object.values(modelUsage as Record<string, unknown>)) {
       const w = (entry as Record<string, unknown> | null)?.contextWindow;
@@ -2840,10 +2849,20 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _contextPercent(): number {
     if (this._lastTurnPromptTokens <= 0) return 0;
     const window =
-      this._engineContextWindow ??
-      getContextWindow(this.options.resolvedModel || this.options.model || 'claude-sonnet-4-6');
+      this._engineContextWindow ?? getContextWindow(this.options.resolvedModel || this.options.model || FALLBACK_MODEL);
     if (!window) return 0;
     return Math.min(100, Math.round((this._lastTurnPromptTokens / window) * 100));
+  }
+
+  /**
+   * The prompt size at which onContextHigh fires: CONTEXT_HIGH_RATIO of the
+   * context window when it is known (the engine's report, else the registry's
+   * for the session's model), CONTEXT_HIGH_THRESHOLD tokens otherwise.
+   */
+  private _contextHighThreshold(): number {
+    const model = this.options.resolvedModel || this.options.model;
+    const window = this._engineContextWindow ?? (model ? knownContextWindow(model) : undefined);
+    return window ? Math.round(window * CONTEXT_HIGH_RATIO) : CONTEXT_HIGH_THRESHOLD;
   }
 
   /** A non-Claude model served by the caller's own gateway (`CLAWO_CLAUDE_GATEWAY`). */

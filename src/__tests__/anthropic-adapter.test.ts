@@ -209,6 +209,31 @@ describe('convertAnthropicToOpenAI', () => {
     expect(result.messages[0].tool_call_id).toBe('tool_1');
     expect(result.messages[0].content).toBe('Sunny, 72F');
   });
+
+  it('sends temperature only when the caller set it', () => {
+    const base: AnthropicRequest = { model: 'gpt-4o', max_tokens: 4096, messages: [{ role: 'user', content: 'Hi' }] };
+    const unset = convertAnthropicToOpenAI(base);
+    expect(unset).not.toHaveProperty('temperature');
+    expect(convertAnthropicToOpenAI({ ...base, temperature: 0.2 }).temperature).toBe(0.2);
+    expect(convertAnthropicToOpenAI({ ...base, temperature: 0 }).temperature).toBe(0);
+  });
+
+  it('sends a thinking budget only when the caller gave one, and keeps its thinking type', () => {
+    const base: AnthropicRequest = {
+      model: 'claude-sonnet-5-5',
+      max_tokens: 8192,
+      messages: [{ role: 'user', content: 'Hi' }],
+    };
+    expect(convertAnthropicToOpenAI({ ...base, thinking: { type: 'enabled' } }).thinking).toEqual({ type: 'enabled' });
+    expect(convertAnthropicToOpenAI({ ...base, thinking: { type: 'adaptive' } }).thinking).toEqual({
+      type: 'adaptive',
+    });
+    expect(convertAnthropicToOpenAI({ ...base, thinking: { type: 'enabled', budget_tokens: 2048 } }).thinking).toEqual({
+      type: 'enabled',
+      budget_tokens: 2048,
+    });
+    expect(convertAnthropicToOpenAI(base)).not.toHaveProperty('thinking');
+  });
 });
 
 // ─── convertOpenAIToAnthropic ───────────────────────────────────────────────

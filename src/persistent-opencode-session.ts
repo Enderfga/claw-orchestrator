@@ -83,7 +83,7 @@ import type {
   StreamEvent,
   TurnResult,
 } from './types.js';
-import { estimateTokens } from './models.js';
+import { estimateTokens, FALLBACK_MODEL } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { AUX_TIMEOUT_MS, SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
@@ -574,7 +574,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
   constructor(config: SessionConfig, opencodeBin?: string) {
     super(config, opencodeBin || process.env.OPENCODE_BIN || 'opencode', {
       enginePrefix: 'opencode',
-      defaultModel: 'claude-sonnet-4-6',
+      defaultModel: FALLBACK_MODEL,
       defaultModelDisplay: 'opencode-default',
       supportsCachedTokens: true,
       // `tokens.total` is input + output + cache.read + cache.write, so

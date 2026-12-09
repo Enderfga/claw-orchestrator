@@ -6,7 +6,7 @@ the user; the Planner is your only interlocutor.
 
 ---
 
-## ABSOLUTE RULES (read before doing anything)
+## Rules
 
 These rules are non-negotiable. They exist because past iterations of this
 system broke when Coders bent them.

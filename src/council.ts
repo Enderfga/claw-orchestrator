@@ -476,7 +476,6 @@ This is Round 1, a **pure planning round**. All members work independently in pa
 - Do not write any business code
 - Do not repeatedly ls / glob / find to explore directories
 - Do not read any files outside your workspace
-- Do not spend more than 2-3 minutes on this round
 
 ## Consensus Vote
 
@@ -542,6 +541,65 @@ function resolveConfigPath(filename: string): string {
   return candidates[0]; // fallback — will error on read
 }
 
+/** `a`, `a and b`, `a, b and c`. */
+function nameList(names: string[]): string {
+  return names.length <= 1 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+}
+
+/**
+ * The Commits section of a seat's charter, ahead of the charter, in a council
+ * with seats whose sandbox keeps git's metadata read-only (`councilCommitsForSeat`):
+ * the council commits their changes to their branches, and nothing merges those
+ * branches but another seat.
+ *
+ * - Such a seat is told what to do instead of the charter's steps that write to
+ *   git. When another seat can merge, its YES waits for a round in which it
+ *   changed nothing and `main` holds its work; the charter's per-round plan.md
+ *   update would otherwise keep that round from ever coming.
+ * - When no seat can merge, nobody does: the branches are what the council
+ *   delivers, and a seat's YES is about the branches, not `main`.
+ * - A seat that can merge is told to merge those branches when it integrates;
+ *   nothing else in its charter or its round prompts names them.
+ *
+ * Empty in a council whose seats all commit themselves.
+ */
+function councilCommitsSection(agent: AgentPersona, allAgents: AgentPersona[], committed: ReadonlySet<string>): string {
+  const others = allAgents.filter((a) => a.name !== agent.name);
+  if (!committed.has(agent.name)) {
+    const names = others.filter((a) => committed.has(a.name)).map((a) => a.name);
+    if (names.length === 0) return '';
+    const branches = nameList(names.map((n) => `\`council/${n}\``));
+    const one = names.length === 1;
+    return (
+      `# Commits\n\nThe ${one ? 'sandbox' : 'sandboxes'} of ${nameList(names)} ${one ? 'keeps' : 'keep'} git's metadata read-only, so ${one ? 'that member cannot' : 'those members cannot'} commit or merge: ` +
+      `the council commits ${one ? 'its' : 'their'} changes to ${branches} after each of ${one ? 'its' : 'their'} turns. ` +
+      `When you integrate, review what ${one ? 'that branch adds and merge it' : 'those branches add and merge them'} into \`main\` along with your own branch.\n\n`
+    );
+  }
+  const mergers = others.filter((a) => !committed.has(a.name)).map((a) => a.name);
+  const opening =
+    "# Commits\n\nYour sandbox keeps git's metadata read-only, so `git commit` fails for you, and so does any git command that writes to the repository, such as pulling `main` or merging into it.";
+  if (mergers.length === 0) {
+    return (
+      `${opening} The same holds for every member of this council, so nobody merges into \`main\` while it runs. ` +
+      'Leave your changes, `plan.md` included, in `{{workDir}}`: when your turn ends they are committed to `council/{{name}}` for you. ' +
+      "The members' branches are what the council delivers, for the user to review and merge after it ends. " +
+      'Where the charter below or a round prompt tells you to commit, pull, claim a task on `main`, merge into `main`, validate on `main` or follow the commit message convention, work on your own branch instead: ' +
+      "read the others' plans and work with commands that write nothing, such as `git show council/<name>:plan.md` and `git diff main council/<name>`, " +
+      'record your claims in your own `plan.md`, and take only tasks no other member has claimed. ' +
+      "Vote `[CONSENSUS: YES]` when the members' branches together deliver the task, your share validated in `{{workDir}}`; the charter's YES conditions on `main` do not apply to you.\n\n"
+    );
+  }
+  return (
+    `${opening} Leave your changes, \`plan.md\` included, in \`{{workDir}}\`: when your turn ends they are committed to \`council/{{name}}\` for you, ` +
+    `and ${nameList(mergers)} ${mergers.length === 1 ? 'merges' : 'merge'} that branch into \`main\` when integrating. ` +
+    'Where the charter below or a round prompt tells you to commit, pull, claim a task on `main`, merge into `main` or follow the commit message convention, do this instead. ' +
+    'See what is on `main` with commands that write nothing, such as `git log main` and `git show main:plan.md`; `git merge-base --is-ancestor council/{{name}} main` succeeds once all your work is merged. ' +
+    'Your changes reach `main` in the round after you make them at the earliest, so vote `[CONSENSUS: YES]` only in a round where you changed nothing, `plan.md` included, and `main` already holds your work and delivers the task. ' +
+    "In that round the charter's per-round `plan.md` update and its YES conditions on merging and on `plan.md` do not apply to you.\n\n"
+  );
+}
+
 /**
  * The seat's charter: identity, workspace, collaboration protocol.
  *
@@ -550,6 +608,8 @@ function resolveConfigPath(filename: string): string {
  * identity and the workspace boundary written to `<worktree>/.claude/CLAUDE.md`,
  * a file only Claude Code reads and one an agent's `git add -A` could commit into
  * the user's project.
+ *
+ * `committed` names the seats whose changes the council commits for them (`councilCommitsForSeat`).
  */
 function buildSystemPrompt(
   agent: AgentPersona,
@@ -557,7 +617,7 @@ function buildSystemPrompt(
   worktreePath: string,
   projectDir: string,
   forum = false,
-  committedForSeat = false,
+  committed: ReadonlySet<string> = new Set(),
 ): string {
   const otherAgents = allAgents.filter((a) => a.name !== agent.name);
   const otherBranches = otherAgents.map((a) => `\`council/${a.name}\``).join(', ');
@@ -573,12 +633,11 @@ function buildSystemPrompt(
     : '* **Structured feedback**: Write review comments to a separate file `reviews/{{name}}-on-<target>.md` — do not mix them into your own feedback file.\n' +
       '* **Review criteria**: Give a clear `[APPROVE]` or `[REQUEST_CHANGES]` with specific reasons.';
 
-  // A seat whose sandbox keeps git's metadata out of reach (`councilCommitsForSeat`).
-  const commits = committedForSeat
-    ? "\n\n# Commits\n\nYour sandbox keeps git's metadata read-only, so `git commit` fails for you. Leave your changes in `{{workDir}}`: when your turn ends they are committed to `council/{{name}}` for you, where the other members can merge them."
-    : '';
+  // Its placeholders are filled below with the template's.
+  const commits = councilCommitsSection(agent, allAgents, committed);
 
-  return (template + commits)
+  return template
+    .replace(/\{\{commits\}\}/g, commits)
     .replace(/\{\{reviewRules\}\}/g, reviewRules)
     .replace(/\{\{emoji\}\}/g, agent.emoji)
     .replace(/\{\{name\}\}/g, agent.name)
@@ -982,7 +1041,7 @@ export class Council extends EventEmitter {
             workDir,
             this.config.projectDir,
             this.config.forum === true,
-            this._seatCommits.has(agent.name),
+            new Set(this._seatCommits.keys()),
           );
           return { agent, prompt, systemPrompt, workDir };
         });

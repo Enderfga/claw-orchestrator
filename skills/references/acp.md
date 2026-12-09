@@ -57,7 +57,7 @@ and `-`, starting with a letter or `_`, as for any session.
 
 | Env var                       | Default             | Meaning                                                                                         |
 | ----------------------------- | ------------------- | ----------------------------------------------------------------------------------------------- |
-| `CLAWO_ACP_MODEL`             | `claude-sonnet-4-6` | Model (and therefore engine) for a new session                                                  |
+| `CLAWO_ACP_MODEL`             | `claude-sonnet-5-5` | Model (and therefore engine) for a new session                                                  |
 | `CLAWO_ACP_PERMISSION`        | `acceptEdits`       | `plan` \| `acceptEdits` \| `bypassPermissions`; an unrecognised value is ignored with a warning |
 | `OPENCLAW_SERVE_MAX_SESSIONS` | `32`                | Maximum number of engine sessions running at once                                               |
 | `OPENCLAW_SERVE_TTL_MINUTES`  | `60`                | Idle minutes before an engine session is stopped                                                |
