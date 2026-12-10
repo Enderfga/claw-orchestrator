@@ -283,6 +283,13 @@ export interface CustomEngineConfig {
   permissionModes?: Record<string, string>;
 
   /**
+   * Maps effort levels to the CLI's values for `args.effort`, e.g.
+   * { ultra: 'max' }. With it, a level it leaves out is not passed; without
+   * it, the level goes as named.
+   */
+  effortValues?: Partial<Record<EffortLevel, string>>;
+
+  /**
    * Pricing per 1M tokens for a model the registry cannot price: an unregistered
    * one, or none. Without it such a model is priced at the claude-sonnet-5-5 rate.
    */

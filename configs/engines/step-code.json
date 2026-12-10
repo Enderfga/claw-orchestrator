@@ -1,11 +1,11 @@
 {
   "id": "step-code",
   "tier": "community",
-  "description": "StepFun's Step Code CLI (`step`), run non-interactively in JSON event mode (`step -p --mode json`). Start with engine 'custom'.",
+  "description": "StepFun's Step Code CLI (`step`), run non-interactively in JSON event mode (`step -p --mode json`). It uses the login `step login` stored; with a StepFun open-platform key instead, set STEP_API_KEY and STEP_BASE_URL=https://api.stepfun.com (the default endpoint serves Step Plan subscriptions only). Start with engine 'custom'.",
   "provenance": {
     "maintainer": "Enderfga",
     "verifiedAgainst": "0.1.9",
-    "verifiedOn": "2026-12-09",
+    "verifiedOn": "2026-12-10",
     "sourceUrl": "https://github.com/stepfun-ai/Step-Code"
   },
   "engine": {
@@ -40,6 +40,14 @@
       "plan": "deny",
       "acceptEdits": "allow",
       "bypassPermissions": "allow"
+    },
+    "effortValues": {
+      "low": "low",
+      "medium": "medium",
+      "high": "high",
+      "xhigh": "xhigh",
+      "max": "max",
+      "ultra": "max"
     }
   }
 }

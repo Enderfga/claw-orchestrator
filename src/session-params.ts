@@ -58,7 +58,7 @@ export const CUSTOM_ENGINE_SCHEMA = {
   },
   required: ['name', 'bin', 'args'],
   description:
-    'Inline custom-engine config, required when the corresponding engine is "custom" (local callers only): name, bin, args (CLI flag mappings), and optional binEnv, persistent, permissionModes, pricing, contextWindow, env, sanitizePatterns, commandStyle, commands; the fields are in skills/references/multi-engine.md, "CustomEngineConfig".',
+    'Inline custom-engine config, required when the corresponding engine is "custom" (local callers only): name, bin, args (CLI flag mappings), and optional binEnv, persistent, permissionModes, effortValues, pricing, contextWindow, env, sanitizePatterns, commandStyle, commands; the fields are in skills/references/multi-engine.md, "CustomEngineConfig".',
 } as const;
 
 export const CUSTOM_ENGINE_OR_PRESET_SCHEMA = {

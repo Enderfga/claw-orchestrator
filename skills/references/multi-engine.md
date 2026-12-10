@@ -44,7 +44,7 @@ The `gemini` engine is legacy: still wired for existing callers, not documented 
 | `opencode`  | one `opencode run` per send         | `--session <id>`                                                        | opencode's own `step_finish` cost (registry estimate when none)        |
 | `acp`       | one long-running agent process      | one ACP session; `session/resume` or `session/load` on restart          | what the agent reports (estimated from `pricing` when it reports none) |
 | `a2a`       | none here: a remote agent over HTTP | the agent's A2A context (`contextId`), sent with every message          | what the agent reports; estimated from the text when it reports none   |
-| `custom`    | persistent, or one process per send | persistent: the live process (`args.resume` on restart); one-shot: none | registry price × reported tokens (see `pricing` below)                 |
+| `custom`    | persistent, or one process per send | persistent: the live process (`args.resume` on restart); one-shot: `args.resume` with the session id the CLI reported | the CLI's own cost when it reports one, else registry price × reported tokens (see `pricing` below) |
 
 ## Supported Engines
 
@@ -1394,6 +1394,13 @@ needs an adapter binary in its author's package, with the preset pointing `bin`
 at it — as the `zcode` preset does with `zcode-claw-adapter`. An agent that serves
 ACP needs no adapter: its preset names the command.
 
+The `step-code` preset runs StepFun's Step Code on its own login (`step login`, a Step Plan), or on a StepFun
+open-platform key: `STEP_API_KEY` with `STEP_BASE_URL=https://api.stepfun.com`, since the default endpoint
+serves Step Plan subscriptions only (measured on 0.1.9 with `step-5-preview`). A cost Step reports itself is
+taken as reported; Step's catalog has no price for the platform models, so their turns are priced at the
+fallback rate (see `pricing` in the custom engine fields below). Each send resumes the conversation by the session id Step reports, and
+`effort: 'ultra'` runs as `--thinking max`. `STEP_BIN` overrides the command.
+
 Over HTTP — which includes the `clawo` CLI — a custom engine or an ACP agent may be
 given **only** as a preset id. An inline config names a binary and its arguments and
 is refused there; a preset id cannot introduce either, so it is the same class as
@@ -1659,7 +1666,7 @@ Two protocol modes:
 - **Persistent** (`persistent: true`) — long-running subprocess with stream-json I/O over stdin/stdout (like Claude Code). It keeps the conversation; `args.resume` passes `resumeSessionId` when a session is restarted
 - **One-shot** (`persistent: false`, default) — new process spawned per `send()`, with the message on the command line right after `args.print`. Nothing carries over between sends. On Windows, a CLI that runs through `cmd.exe` (an npm `.cmd` shim) cannot take a message containing a newline or an unbalanced double quote this way; use persistent mode
 
-`appendSystemPrompt` goes through `args.appendSystemPrompt` when the config maps it. Without that flag it is put at the top of the first message of a conversation: every message in one-shot mode, the first one in persistent mode unless the session resumed through `args.resume`.
+`appendSystemPrompt` goes through `args.appendSystemPrompt` when the config maps it. Without that flag it is put at the top of the first message of a conversation: in one-shot mode every message, or only the first when the config maps `args.resume` and the CLI reports its session id, so later sends resume that conversation; in persistent mode the first one unless the session resumed through `args.resume`.
 
 `sandboxMode: 'read-only'` needs both `args.permissionMode` and `permissionModes.plan`, the CLI's read-only or plan value. A read-only session runs that value whatever its `permissionMode`, and never gets `args.skipPermissions`. Without them the CLI is never run writable: a persistent session refuses to start, and a one-shot session refuses every send. With both, `permissionMode: 'plan'` makes a session read-only as well: its turns do not wait for the workspace, and an orchestrated session's planner on the engine is held to reading that way.
 
@@ -1675,6 +1682,7 @@ Two protocol modes:
 | `persistent`       | boolean  |          | `true` = persistent subprocess, `false` = one-shot (default) |
 | `args`             | object   | yes      | CLI flag mappings (see below)                                |
 | `permissionModes`  | object   |          | Maps OpenClaw mode names to CLI-specific values              |
+| `effortValues`     | object   |          | Maps effort levels to the CLI's values for `args.effort`; a level it leaves out is not passed |
 | `pricing`          | object   |          | `{ input, output, cached? }` per 1M tokens (see below)       |
 | `contextWindow`    | number   |          | Context window size (default: 200,000)                       |
 | `env`              | object   |          | Extra environment variables for the CLI process              |

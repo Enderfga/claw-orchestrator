@@ -154,6 +154,12 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   public sessionId?: string;
   /** Session id reported by the CLI (or passed via `resumeSessionId`); distinct from the synthetic one-shot id. */
   private _cliSessionId?: string;
+  /** A one-shot send has carried the instructions the CLI has no flag for into the conversation it resumes. */
+  private _instructionsSent = false;
+  /** The prompt of the last request a one-shot turn reported (input, cache reads and writes): the context's size. */
+  private _lastPromptTokens = 0;
+  /** Cost the CLI reported itself, and the tokens it covers, which are then not priced again. */
+  private _reported = { costUsd: 0, tokensIn: 0, tokensOut: 0, cachedTokens: 0 };
   private _stats = {
     turns: 0,
     turnsSucceeded: 0,
@@ -324,8 +330,9 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     this._appendSkipPermissionsArg(args);
 
     // Effort
-    if (this.options.effort && this.options.effort !== 'auto' && a.effort) {
-      args.push(a.effort, this.options.effort);
+    const effort = a.effort ? this._effortValue() : undefined;
+    if (effort) {
+      args.push(a.effort!, effort);
     }
 
     // Extra static args
@@ -568,8 +575,10 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     const resuming = !!(resumeId && a.resume);
 
     // Print mode + message. Without resume, nothing carries over between sends,
-    // so instructions the CLI has no flag for lead every message.
-    const prompt = a.appendSystemPrompt || resuming ? message : this._withAppendedInstructions(message);
+    // so instructions the CLI has no flag for lead every message; a resumed
+    // conversation has them once this session's first send carried them.
+    const carry = !a.appendSystemPrompt && !(resuming && this._instructionsSent);
+    const prompt = carry ? this._withAppendedInstructions(message) : message;
     if (a.print) args.push(a.print);
     args.push(prompt);
 
@@ -602,8 +611,9 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     }
 
     // Effort
-    if (this.options.effort && this.options.effort !== 'auto' && a.effort) {
-      args.push(a.effort, this.options.effort);
+    const effort = a.effort ? this._effortValue() : undefined;
+    if (effort) {
+      args.push(a.effort!, effort);
     }
 
     // Workspace
@@ -687,7 +697,9 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         const ok = code === 0;
         this._stats.turns++;
         if (ok) this._stats.turnsSucceeded++;
+        if (ok && carry) this._instructionsSent = true;
         this._stats.lastActivity = now;
+        if (ok) this._checkContextHigh(this._lastPromptTokens);
 
         if (!gotUsageFromEvents && resultText.value.length > 0) {
           this._stats.tokensIn += estimateTokens(prompt);
@@ -862,13 +874,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         // known: the config's, else the registry's for the model.
         const contextTokens = this._turnRequestPromptTokens || promptTokens(usage);
         this._turnRequestPromptTokens = 0;
-        const window =
-          this.engineConfig.contextWindow ?? (this.options.model ? knownContextWindow(this.options.model) : undefined);
-        const threshold = window ? Math.round(window * CONTEXT_HIGH_RATIO) : CONTEXT_HIGH_THRESHOLD;
-        if (contextTokens > threshold && !this._contextHighFired) {
-          this._contextHighFired = true;
-          this.emit('hook:onContextHigh', { tokensUsed: contextTokens, threshold });
-        }
+        this._checkContextHigh(contextTokens);
         break;
       }
 
@@ -958,15 +964,28 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
             }
           }
         }
-        const usage = msg.usage as Record<string, number> | undefined;
+        // pi-coding-agent's usage: `input` is the uncached part of the prompt, beside
+        // `cacheRead` and `cacheWrite`; `tokensIn` counts the whole prompt, as on the
+        // other engines, with the cached reads in `cachedTokens`. A cost the CLI
+        // priced itself (`cost.total`, 0 for a model its catalog has no price for)
+        // is taken as reported.
+        const usage = msg.usage as (Record<string, number> & { cost?: { total?: number } }) | undefined;
         if (usage) {
-          const input = (usage.input || 0) + (usage.cacheWrite || 0);
-          const output = usage.output || 0;
           const cached = usage.cacheRead || 0;
-          if (input || output || cached) {
+          const input = (usage.input || 0) + cached + (usage.cacheWrite || 0);
+          const output = usage.output || 0;
+          if (input || output) {
             this._stats.tokensIn += input;
             this._stats.tokensOut += output;
             this._stats.cachedTokens += cached;
+            this._lastPromptTokens = input;
+            const reported = usage.cost?.total;
+            if (typeof reported === 'number' && Number.isFinite(reported) && reported > 0) {
+              this._reported.costUsd += reported;
+              this._reported.tokensIn += input;
+              this._reported.tokensOut += output;
+              this._reported.cachedTokens += cached;
+            }
             this._updateCost();
             markUsageReceived();
           }
@@ -1129,7 +1148,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       lastActivity: this._stats.lastActivity,
       contextPercent: this.engineConfig.persistent
         ? Math.min(100, Math.round(((this._stats.tokensIn + this._stats.tokensOut) / ctxWindow) * 100))
-        : 0,
+        : Math.min(100, Math.round((this._lastPromptTokens / ctxWindow) * 100)),
       retries: 0,
       tokensEstimated: this._stats.tokensEstimated,
       sessionId: this.sessionId,
@@ -1306,10 +1325,38 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   private _updateCost(): void {
     const pricing = getModelPricing(this.options.model, this.engineConfig);
     const cachedPrice = pricing.cached ?? 0;
-    const nonCachedIn = Math.max(0, this._stats.tokensIn - this._stats.cachedTokens);
+    // What the CLI priced itself counts as reported; the rest is priced here.
+    const cachedTokens = Math.max(0, this._stats.cachedTokens - this._reported.cachedTokens);
+    const tokensIn = Math.max(0, this._stats.tokensIn - this._reported.tokensIn);
+    const tokensOut = Math.max(0, this._stats.tokensOut - this._reported.tokensOut);
+    const nonCachedIn = Math.max(0, tokensIn - cachedTokens);
     this._stats.costUsd =
+      this._reported.costUsd +
       (nonCachedIn / 1_000_000) * pricing.input +
-      (this._stats.cachedTokens / 1_000_000) * cachedPrice +
-      (this._stats.tokensOut / 1_000_000) * pricing.output;
+      (cachedTokens / 1_000_000) * cachedPrice +
+      (tokensOut / 1_000_000) * pricing.output;
+  }
+
+  /**
+   * The CLI's value for the session's effort: the config's `effortValues` entry
+   * when it maps levels (a level it leaves out is not passed), else the level as
+   * named; none for `auto`.
+   */
+  private _effortValue(): string | undefined {
+    const level = this.options.effort;
+    if (!level || level === 'auto') return undefined;
+    const values = this.engineConfig.effortValues;
+    return values ? values[level] || undefined : level;
+  }
+
+  /** onContextHigh, once per session, when a turn's prompt passes CONTEXT_HIGH_RATIO of the known window. */
+  private _checkContextHigh(contextTokens: number): void {
+    const window =
+      this.engineConfig.contextWindow ?? (this.options.model ? knownContextWindow(this.options.model) : undefined);
+    const threshold = window ? Math.round(window * CONTEXT_HIGH_RATIO) : CONTEXT_HIGH_THRESHOLD;
+    if (contextTokens > threshold && !this._contextHighFired) {
+      this._contextHighFired = true;
+      this.emit('hook:onContextHigh', { tokensUsed: contextTokens, threshold });
+    }
   }
 }

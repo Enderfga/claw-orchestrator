@@ -1227,6 +1227,9 @@ function validateAutoloopCustomEngine(role: AutoloopRoleName, config: CustomEngi
   if (raw.permissionModes !== undefined && !isStringRecord(raw.permissionModes)) {
     throw new Error(`${label} custom engine config.permissionModes must contain only string values`);
   }
+  if (raw.effortValues !== undefined && !isStringRecord(raw.effortValues)) {
+    throw new Error(`${label} custom engine config.effortValues must contain only string values`);
+  }
   if (
     raw.sanitizePatterns !== undefined &&
     (!Array.isArray(raw.sanitizePatterns) || raw.sanitizePatterns.some((entry) => typeof entry !== 'string'))

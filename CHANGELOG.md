@@ -9,13 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Bundled community presets for ByteDance's TRAE CLI (`traecli` — `traecli acp serve`, verified against 0.221.0, with
-  per-turn token usage and native `review` mode via `/review`) and StepFun's Step Code (`step-code` — `step -p --mode
-  json`, verified against 0.1.9).
-- One-shot `custom` sessions now parse `session`, `message_end`, `tool_execution_start` and `tool_execution_end` JSONL
-  events (the pi-coding-agent / Step Code event format), resume across sends when the CLI reports a session id and maps
-  `args.resume`, and close child stdin (`stdio: ['ignore', 'pipe', 'pipe']`) so CLIs that check for piped stdin do not
-  hang.
+- Bundled community presets for ByteDance's TRAE CLI (`traecli`: `traecli acp serve`, verified against 0.221.0, with
+  per-turn token usage and its `/review` as the native `review` mode) and StepFun's Step Code (`step-code`:
+  `step -p --mode json`, verified against 0.1.9 on `step-5-preview`). Step Code runs on a `step login`, or on a StepFun
+  open-platform key with `STEP_API_KEY` and `STEP_BASE_URL=https://api.stepfun.com`.
+- One-shot `custom` sessions read the pi-coding-agent event format Step Code writes (`session`, `message_end`,
+  `tool_execution_start`, `tool_execution_end`). Its token counts follow the other engines (the prompt's cached reads
+  are in `tokensIn` and in `cachedTokens`), a cost the CLI reports itself is taken as reported, and `contextPercent` is
+  the last request's prompt over the window, with `onContextHigh` firing at 70% of it.
+- A one-shot `custom` session whose config maps `args.resume` continues the conversation on every send, by the session
+  id the CLI reported (or `resumeSessionId`), and puts instructions the CLI has no flag for into its first send only.
+- `effortValues` on a custom engine config maps effort levels to the CLI's values for `args.effort` (`step-code`:
+  `ultra` runs as `max`); a level it leaves out is not passed.
+- One-shot `custom` processes start with stdin closed, so a CLI that waits for input on a piped stdin no longer runs
+  until the send times out.
 
 ### Fixed
 

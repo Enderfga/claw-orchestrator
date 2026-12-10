@@ -444,7 +444,8 @@ describe('PersistentCustomSession — one-shot session JSONL and resume', () => 
     expect(r1.text).toBe('OK');
     expect(session.sessionId).toBe('sess-real-1');
     expect(session.getStats()).toMatchObject({
-      tokensIn: 40,
+      // The whole prompt, as on the other engines: input, cached reads and cache writes.
+      tokensIn: 240,
       tokensOut: 5,
       cachedTokens: 200,
       toolCalls: 2,
@@ -473,5 +474,94 @@ describe('PersistentCustomSession — one-shot session JSONL and resume', () => 
     expect(r2.text).toBe('REMEMBERED');
     // Turn 2 resumes with the CLI's real session id and does not resend appendSystemPrompt.
     expect(mockSpawn.mock.calls[1][1]).toEqual(['-p', 'second', '--mode', 'json', '--resume', 'sess-real-1']);
+  });
+
+  /** One one-shot turn of `session` that emits `events` and exits 0. */
+  async function turn(session: InstanceType<typeof PersistentCustomSession>, text: string, events: unknown[]) {
+    const proc = createMockProc();
+    mockSpawn.mockReturnValueOnce(proc);
+    const sent = session.send(text, { waitForComplete: true });
+    setTimeout(() => {
+      for (const e of events) proc.stdout.push(JSON.stringify(e) + '\n');
+      proc.stdout.push(null);
+      setTimeout(() => proc.emit('close', 0), 5);
+    }, 5);
+    return sent;
+  }
+  const reply = (usage: Record<string, unknown>) => ({
+    type: 'message_end',
+    message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage },
+  });
+
+  it('takes a cost the CLI priced itself, and prices only what it did not', async () => {
+    const session = new PersistentCustomSession({
+      name: 's',
+      cwd: process.cwd(),
+      customEngine: { ...stepLike, pricing: { input: 1, output: 10 } },
+    });
+    await session.start();
+    await turn(session, 'a', [reply({ input: 1000, output: 100, cacheRead: 0, cacheWrite: 0, cost: { total: 0.5 } })]);
+    expect(session.getStats().costUsd).toBeCloseTo(0.5, 6);
+    // A model the CLI has no price for reports 0: priced at the config's rate.
+    await turn(session, 'b', [reply({ input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } })]);
+    expect(session.getStats().costUsd).toBeCloseTo(1.5, 6);
+  });
+
+  it("measures the context as the last request's prompt over the window, and fires onContextHigh once", async () => {
+    const session = new PersistentCustomSession({
+      name: 's',
+      cwd: process.cwd(),
+      customEngine: { ...stepLike, contextWindow: 1000 },
+    });
+    await session.start();
+    const high: unknown[] = [];
+    session.on('hook:onContextHigh', (e: unknown) => high.push(e));
+    await turn(session, 'a', [reply({ input: 50, output: 5, cacheRead: 100, cacheWrite: 0 })]);
+    expect(session.getStats().contextPercent).toBe(15);
+    expect(high).toEqual([]);
+    await turn(session, 'b', [
+      reply({ input: 10, output: 5, cacheRead: 300, cacheWrite: 0 }),
+      reply({ input: 20, output: 5, cacheRead: 700, cacheWrite: 30 }),
+    ]);
+    expect(session.getStats().contextPercent).toBe(75);
+    expect(high).toEqual([{ tokensUsed: 750, threshold: 700 }]);
+    await turn(session, 'c', [reply({ input: 20, output: 5, cacheRead: 800, cacheWrite: 0 })]);
+    expect(high).toHaveLength(1);
+  });
+
+  it('puts the instructions into the first send of a resumed conversation, and only that one', async () => {
+    const session = new PersistentCustomSession({
+      name: 's',
+      cwd: process.cwd(),
+      customEngine: stepLike,
+      appendSystemPrompt: 'RULES',
+      resumeSessionId: 'old-1',
+    });
+    await session.start();
+    await turn(session, 'first', [reply({ input: 1, output: 1 })]);
+    expect(mockSpawn.mock.calls[0][1]).toEqual(['-p', 'RULES\n\n---\n\nfirst', '--mode', 'json', '--resume', 'old-1']);
+    await turn(session, 'second', [reply({ input: 1, output: 1 })]);
+    expect(mockSpawn.mock.calls[1][1]).toEqual(['-p', 'second', '--mode', 'json', '--resume', 'old-1']);
+  });
+
+  it('passes the effort through effortValues, and leaves out a level the map does not name', async () => {
+    const config: CustomEngineConfig = {
+      ...stepLike,
+      args: { ...stepLike.args, effort: '--thinking' },
+      effortValues: { high: 'high', ultra: 'max' },
+    };
+    for (const [effort, expected] of [
+      ['ultra', ['--thinking', 'max']],
+      ['high', ['--thinking', 'high']],
+      ['low', []],
+    ] as const) {
+      mockSpawn.mockReset();
+      const session = new PersistentCustomSession({ name: 's', cwd: process.cwd(), customEngine: config, effort });
+      await session.start();
+      await turn(session, 'go', [reply({ input: 1, output: 1 })]);
+      const argv = mockSpawn.mock.calls[0][1] as string[];
+      const at = argv.indexOf('--thinking');
+      expect(at < 0 ? [] : argv.slice(at, at + 2)).toEqual(expected);
+    }
   });
 });
