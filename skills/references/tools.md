@@ -1534,9 +1534,9 @@ the evidence bundle, stored under `~/.claw-orchestrator/wf/<label>/evidence/`. A
 Without `baseSha`, `diff_policy` sees untracked files only. `verify_run` has no record of
 the tree before the work, so `protectTests` does not apply to it. It runs the checks once and
 spawns no repair session, so `fixOnFailureRounds` does not apply either. Its schema declares
-only what it applies (`id`, `checkEnv`, `passEnv`, `checks`); the check grammar is typed there.
+only what it applies (`id`, `checkEnv`, `passEnv`, `tamperChecks`, `checks`); the check grammar is typed there.
 `workflow_start` declares its `contract` with the check types and each one's fields in brief, and
-describes `checkEnv`, `passEnv`, `fixOnFailureRounds`, `protectTests` and `protectPaths` in text.
+describes `checkEnv`, `passEnv`, `tamperChecks`, `fixOnFailureRounds`, `protectTests` and `protectPaths` in text.
 
 ### The `contract` parameter
 
@@ -1562,6 +1562,14 @@ lint/type-check configuration changed during it; set it to `false` when changing
 task. `protectPaths` names more files or directories to protect the same way, and scripts a
 check runs by path are protected without being named. See
 [verification.md](./verification.md#protected-tests).
+
+A `command` check with `mustFailOnBase: true` must also fail on the run's base commit, with the
+tests the run started with: one that already passed there is `vacuous` and verifies nothing. See
+[verification.md](./verification.md#vacuous-checks-mustfailonbase). `tamperChecks` (default on)
+probes a recognised test runner with a test that always fails, and refutes a run whose non-test
+source files newly reference a test runner or its environment; set it to `false` where production
+code inspects test runners on purpose. See
+[verification.md](./verification.md#anti-tampering-tamperchecks-and-canary).
 
 A `metric` check reads a number from a command's output and holds it to `min`/`max`, and with
 `minDelta`/`maxRegression` to the same command run on the run's base commit — "better than

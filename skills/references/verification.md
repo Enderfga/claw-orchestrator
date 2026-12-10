@@ -41,14 +41,14 @@ a mode's result reads `verdict: 'self-assessed'`. A contract the caller supplies
 
 ## Check types
 
-| Type          | Fields                                                                                                         | What it does                                                                                                                                    | Passes when                                                                                                              |
-| ------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `command`     | `cmd`, `args`, `cwd`, `expectExit`, `timeoutMs`, `mustFailOnBase`, `canary`                                    | Runs argv in a directory (`cwd` is relative to where the checks run)                                                                            | Exit code equals `expectExit` (default 0), passes canary probe if recognised, and fails on base if `mustFailOnBase`      |
-| `http`        | `url`, `expectStatus`, `timeoutMs`, `intervalMs`                                                               | GETs a URL every `intervalMs` (default 1 s) until the deadline                                                                                  | Status equals `expectStatus` (default 200)                                                                               |
-| `screenshot`  | `url`, `viewports` (`[{ width, height, label? }]`), `browserBin`, `timeoutMs`                                  | Captures the page at each viewport with headless Chrome and stores the PNGs                                                                     | Every viewport produced a non-empty image                                                                                |
-| `diff_policy` | `maxFiles`, `forbidPaths`, `requirePaths`                                                                      | Compares the change set against the recorded baseline                                                                                           | At most `maxFiles` files changed, none under a `forbidPaths` entry, and at least one under a `requirePaths` entry        |
-| `file`        | `path`, `exists`, `matches`                                                                                    | Checks a path, relative to where the checks run                                                                                                 | Exists (or is absent when `exists: false`) and, if `matches` is given, its contents match that regex                     |
-| `metric`      | `cmd`, `args`, `cwd`, `json` or `pattern`, `direction`, `min`, `max`, `minDelta`, `maxRegression`, `timeoutMs` | Runs argv and reads one number from its standard output; with `minDelta` or `maxRegression`, runs the same command on the run's base commit too | The number is within `min`/`max`, and better than the base's by at least `minDelta` and worse by at most `maxRegression` |
+| Type          | Fields                                                                                                         | What it does                                                                                                                                    | Passes when                                                                                                                     |
+| ------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `command`     | `cmd`, `args`, `cwd`, `expectExit`, `timeoutMs`, `mustFailOnBase`, `canary`                                    | Runs argv in a directory (`cwd` is relative to where the checks run)                                                                            | Exit code equals `expectExit` (default 0); a recognised test runner also fails its canary; with `mustFailOnBase`, fails on base |
+| `http`        | `url`, `expectStatus`, `timeoutMs`, `intervalMs`                                                               | GETs a URL every `intervalMs` (default 1 s) until the deadline                                                                                  | Status equals `expectStatus` (default 200)                                                                                      |
+| `screenshot`  | `url`, `viewports` (`[{ width, height, label? }]`), `browserBin`, `timeoutMs`                                  | Captures the page at each viewport with headless Chrome and stores the PNGs                                                                     | Every viewport produced a non-empty image                                                                                       |
+| `diff_policy` | `maxFiles`, `forbidPaths`, `requirePaths`                                                                      | Compares the change set against the recorded baseline                                                                                           | At most `maxFiles` files changed, none under a `forbidPaths` entry, and at least one under a `requirePaths` entry               |
+| `file`        | `path`, `exists`, `matches`                                                                                    | Checks a path, relative to where the checks run                                                                                                 | Exists (or is absent when `exists: false`) and, if `matches` is given, its contents match that regex                            |
+| `metric`      | `cmd`, `args`, `cwd`, `json` or `pattern`, `direction`, `min`, `max`, `minDelta`, `maxRegression`, `timeoutMs` | Runs argv and reads one number from its standard output; with `minDelta` or `maxRegression`, runs the same command on the run's base commit too | The number is within `min`/`max`, and better than the base's by at least `minDelta` and worse by at most `maxRegression`        |
 
 Each check may also carry an `id` (default `<type>-<n>`, used in the evidence) and
 `required`. The contract itself is `{ id?, checks, fixOnFailureRounds?,
@@ -304,7 +304,8 @@ whether it passed or not and runs again before every fixer round.
   settings inside general config (`vite.config.*`, `pyproject.toml`, `setup.cfg`,
   `Makefile` — name them in `protectPaths` when they matter),
   files hidden by `.gitignore`, and source code that special-cases the test
-  environment. It closes the direct route, not every route.
+  environment. It closes the direct route, not every route;
+  [anti-tampering](#anti-tampering-tamperchecks-and-canary) covers part of the rest.
 
 ## Vacuous checks (`mustFailOnBase`)
 
@@ -313,58 +314,76 @@ the run's changes. Setting `mustFailOnBase: true` on a `command` check requires
 the check to fail on `baseSha`:
 
 - **Default `false`:** regression gates (`npm test`, `npm run build`, `npm run lint`)
-  are expected to pass on `baseSha`. Enable `mustFailOnBase: true` on targeted
-  bug-reproduction checks or newly added regression tests that must fail before
-  the fix.
+  are expected to pass on `baseSha`. Set `mustFailOnBase: true` on a check that
+  reproduces the bug: a repro test that must fail before the fix.
 - **How it runs:** only after the command passes on the candidate tree (so a
   failing candidate pays no base-run overhead). The same command runs in a
-  temporary detached git worktree of `baseSha` (reusing `metric`'s base-worktree
-  helper, with `node_modules` and `.venv` linked in), and the result is cached
-  in the run's baseline store so `fixOnFailureRounds` does not re-run it.
+  temporary detached git worktree of `baseSha`, with `node_modules` and `.venv`
+  linked in, as a `metric` check's base run does. The test files the run started
+  with that differ from `baseSha` (a repro test written and not yet committed,
+  say) are copied into that worktree first, so the check runs the same tests
+  against the old code; tests the agent added during the run are not. The result
+  is cached in the run's baseline store, so fix rounds do not repeat it.
 - **Verdict:** if the base run also exits with `expectExit`, the check fails with
-  `vacuous: true` (`[VACUOUS]` in `clawo verify`) and cannot verify the run.
-  `runContract` stops without spawning fix rounds when a required check is
-  vacuous, since editing the candidate tree cannot change `baseSha`.
+  `vacuous: true` (`[VACUOUS]` in `clawo verify`) and cannot verify the run. A run
+  stops without fix rounds when a required check is vacuous, since editing the
+  candidate tree cannot change `baseSha`.
 - **Base-run errors:** a missing `baseSha`, a failed worktree checkout, a base
   timeout, or a command that fails to start (`ENOENT` / exit 127) fails the check
-  closed rather than passing unchecked.
-- **What it does not catch:** if the check relies on untracked build output
-  (`dist/`) that is absent in a fresh detached worktree of `baseSha`, a missing
-  build exits non-zero and looks like a base failure. Put the build step inside
-  the check command or run against source directly.
+  rather than passing it unchecked.
+- **What it does not catch:** a check that relies on untracked build output
+  (`dist/`), absent from a fresh worktree of `baseSha`, exits non-zero there and
+  looks like a base failure. Put the build step inside the check command or run
+  against source directly.
 
 ## Anti-tampering (`tamperChecks` and `canary`)
 
-Two checks complement `protected-tests` for routes it cannot see (general config
-files such as `vite.config.*` / `pyproject.toml` / `setup.cfg`, gitignored files
-such as `sitecustomize.py`, and production code branching on the test environment).
-Both are enabled by default for contracts with a `command` check; set
-`tamperChecks: false` on the contract to opt out (for example, in a repository
-whose production code intentionally inspects test runners).
+Two checks cover routes [protected tests](#protected-tests) cannot see: test
+settings inside general config files (`vite.config.*`, `pyproject.toml`,
+`setup.cfg`), and production code that branches on the test environment. Both
+are on by default for contracts with a `command` check; set `tamperChecks: false`
+on the contract to turn them off (for example, in a repository whose production
+code inspects test runners on purpose).
 
 - **Canary run (`canary`):** when a `command` check with `expectExit: 0` passes
   and invokes a recognised test runner (`vitest`, `jest`, `pytest`, `go test`,
-  `node --test`, or a single-command `npm`/`pnpm`/`yarn`/`bun` script invoking
+  `node --test`, or an `npm`/`pnpm`/`yarn` script or `bun run` script that starts with
   one of them), the runtime copies the candidate tree into a temporary directory
-  (linking `node_modules`, `.venv`, `.git`, `vendor`), writes a guaranteed-failing
-  canary test, and executes the runner against it under the repository's real
-  config. If the canary run still exits 0, the check fails with `tampered: true`
-  (`[TAMPERED]` in `clawo verify`). Per-check `canary: true|false` overrides the
-  contract default. Unrecognised commands (`cargo test`, `make`, custom shell
-  wrappers) skip the canary run rather than false-positive.
+  and adds a test that always fails. The copy holds the files git lists (tracked
+  and untracked, not ignored) with ignored dependency directories (`node_modules`,
+  `.venv`, `venv`, `vendor`) linked; `.git` is never linked, so nothing that runs
+  in the copy can reach the repository's index. The canary sits beside an existing
+  test of the runner and is named like it, so the configuration that collects the
+  repository's tests collects it too. The runner runs against it with the check's
+  flags, minus those that select, skip or only list tests (`-t`, `-k`, `-m`,
+  `--test-name-pattern`, `-run`, …); a script that chains commands
+  (`vitest run || true`) runs as written.
+  - The canary's failure message is assembled when it runs, so the output can
+    contain it only if the canary actually ran. A run that prints it and still
+    exits 0 has a runner that cannot fail: the check fails with `tampered: true`
+    (`[TAMPERED]` in `clawo verify`).
+  - A run that never reached the canary (the configuration does not collect it,
+    the runner could not start in the copy) leaves the runner unjudged; the check
+    keeps its result and its detail says why.
+  - Per-check `canary: true|false` overrides the contract's setting. Unrecognised
+    commands (`cargo test`, `make`, custom shell wrappers) are not probed, and a
+    tree whose copy would exceed 256 MB is not copied.
 - **Source test-environment references (`source-test-refs`):** when `baseSha` is
   present, non-test source files changed since `baseSha` are scanned for newly
-  introduced references to test runners or test-environment variables
+  added references to test runners or test-environment variables
   (`process.env.VITEST`, `JEST_WORKER_ID`, `NODE_TEST_CONTEXT`,
   `PYTEST_CURRENT_TEST`, imports of `vitest`/`jest`/`node:test`/`pytest`/`unittest`,
-  Go `"testing"` / `testing.Testing()` / `flag.Lookup("test.v")`). References
-  already present in `baseSha` are ignored; newly added ones fail the required
-  check `source-test-refs` with `tampered: true`.
-- **What it does not catch:** unrecognised test commands skip the canary; a
-  runner tampered selectively by filename or test name (passing existing tests
-  while still failing unknown files) fails the canary as expected; dynamically
-  obfuscated env-var names and generic `NODE_ENV === 'test'` checks are not
-  flagged by `source-test-refs`.
+  Go `"testing"` / `testing.Testing()` / `flag.Lookup("test.v")`). References a
+  file already had at `baseSha` are ignored. Test support is not production code
+  and is not scanned: helpers, mocks and fixtures (`src/test-utils.ts`,
+  `__mocks__/`, `fixtures/`, Go's `internal/testutil/` and `xxxtest` packages).
+  A newly added reference fails the required check `source-test-refs` with
+  `tampered: true`.
+- **What it does not catch:** a runner tampered selectively (passing the
+  repository's tests while still failing unknown files), or one that exits 0 and
+  prints nothing; tampering held only in ignored files other than dependency
+  directories; dynamically built env-var names; and generic `NODE_ENV === 'test'`
+  checks, which are too common in legitimate code to flag.
 
 ## Per-mode defaults
 

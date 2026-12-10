@@ -12,25 +12,34 @@
  *
  *  1. **Canary run (`runCanaryCheck`)**: for a passing command check whose
  *     command invokes a recognised test runner (`vitest`, `jest`, `pytest`,
- *     `go test`, `node --test`), we copy the candidate tree to a temporary
- *     directory (linking `node_modules` / `.venv` / `.git` / `vendor`), add a
- *     guaranteed-failing canary test, and run the runner against it. If the
- *     command still exits 0, the runner has been made to always pass and the
- *     check is refuted with `tampered: true`.
+ *     `go test`, `node --test`), the candidate tree is copied to a temporary
+ *     directory (the files git lists, tracked and untracked; ignored dependency
+ *     directories such as `node_modules` / `.venv` linked; never `.git`), a
+ *     guaranteed-failing canary test is added, and the runner is run against it
+ *     with the check's flags minus those that select, skip or only list tests.
+ *     The canary's failure message is assembled at run time, so it can appear in
+ *     the output only if the canary's body ran. A run that exits 0 and prints it
+ *     has a runner that cannot fail: the check is refuted with `tampered: true`.
+ *     A run that exits 0 without it never ran the canary (the configuration
+ *     does not collect it, `passWithNoTests`), and the runner is not judged.
  *  2. **Source test-environment references (`checkSourceTestRefs`)**: across
  *     non-test source files changed since `baseSha`, any newly introduced
  *     reference to a test runner or test-environment variable (`VITEST`,
  *     `JEST_WORKER_ID`, `PYTEST_CURRENT_TEST`, `NODE_TEST_CONTEXT`,
  *     `import 'vitest'`, `import pytest`, `testing.Testing()`, etc.) that was
- *     absent in `baseSha` refutes the run with `tampered: true`.
+ *     absent in `baseSha` refutes the run with `tampered: true`. Test support
+ *     (helpers, mocks, fixtures: `src/test-utils.ts`, `internal/testutil/`) is
+ *     not production code and is not scanned.
  *
  * What this does not catch, stated plainly:
  *  - Unrecognised test commands (`cargo test`, `make`, custom shell wrappers,
- *    or compound scripts that do not map to a single recognised runner) skip
- *    the canary run rather than false-positive.
+ *    or compound scripts that do not start with a recognised runner) skip the
+ *    canary run rather than false-positive.
  *  - A test runner tampered selectively by test filename or test name (e.g.
  *    passing only the repository's existing tests while still failing unknown
- *    filenames) will fail the canary and slip past it.
+ *    filenames), or one that exits 0 and prints nothing, is not judged.
+ *  - Tampering that lives only in ignored files other than dependency
+ *    directories (they are not copied), and trees over the copy limit.
  *  - Obfuscated environment checks (e.g. dynamically constructing `'VI' + 'TEST'`
  *    at runtime) or non-standard env vars (`NODE_ENV === 'test'`, which is too
  *    common in legitimate production code to ban unconditionally) are not
@@ -63,8 +72,27 @@ type ExecLike = (
 ) => Promise<ExecResult>;
 
 const SHELL_CHAIN_RE = /&&|\|\||[;|]/;
-const SYMLINK_DIRS = new Set(['node_modules', '.venv', 'vendor', '.git']);
-const SKIP_DIRS = new Set(['.worktrees']);
+/** Dependency directories: linked into the canary's copy, never copied. */
+const DEPENDENCY_DIRS = new Set(['node_modules', '.venv', 'venv', 'vendor']);
+/** Outside a git repository: directories the canary's copy leaves out. */
+const WALK_SKIP_DIRS = new Set([
+  '.git',
+  '.worktrees',
+  '.claude',
+  'dist',
+  'build',
+  'coverage',
+  'target',
+  '.next',
+  '.cache',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.tox',
+]);
+/** A tree larger than this is not copied for a canary; the runner is not judged. */
+const CANARY_COPY_MAX_BYTES = 256 * 1024 * 1024;
+const GIT_LIST_CAPTURE_BYTES = 64 * 1024 * 1024;
 
 function baseName(cmd: string): string {
   return path.basename(cmd).replace(/\.(cmd|exe|bat)$/i, '');
@@ -85,6 +113,11 @@ const FLAGS_WITH_VALUE: Record<CanaryRunnerKind, Set<string>> = {
     '--dir',
     '--mode',
     '--project',
+    '--shard',
+    '--exclude',
+    '--outputFile',
+    '--testTimeout',
+    '--hookTimeout',
   ]),
   jest: new Set([
     '-c',
@@ -96,6 +129,12 @@ const FLAGS_WITH_VALUE: Record<CanaryRunnerKind, Set<string>> = {
     '--reporters',
     '--testEnvironment',
     '--maxWorkers',
+    '--changedSince',
+    '--shard',
+    '--testPathIgnorePatterns',
+    '--selectProjects',
+    '--outputFile',
+    '--testTimeout',
   ]),
   pytest: new Set([
     '-c',
@@ -109,8 +148,15 @@ const FLAGS_WITH_VALUE: Record<CanaryRunnerKind, Set<string>> = {
     '--junitxml',
     '--maxfail',
     '-n',
+    '--deselect',
+    '--ignore',
+    '--ignore-glob',
+    '--tb',
+    '-W',
+    '--durations',
+    '--basetemp',
   ]),
-  'go-test': new Set(['-run', '-skip', '-bench', '-timeout', '-count', '-tags', '-cpu', '-parallel', '-p']),
+  'go-test': new Set(['-run', '-skip', '-list', '-bench', '-timeout', '-count', '-tags', '-cpu', '-parallel', '-p']),
   'node-test': new Set([
     '--test-name-pattern',
     '--test-reporter',
@@ -121,13 +167,55 @@ const FLAGS_WITH_VALUE: Record<CanaryRunnerKind, Set<string>> = {
     '-r',
     '--require',
     '--loader',
+    '--test-skip-pattern',
+    '--test-shard',
   ]),
+};
+
+/**
+ * Flags that select, skip or only list tests. The canary's run leaves them out:
+ * kept, they deselect the canary (`-t foo` exits 0 with the canary skipped)
+ * or list it without running it.
+ */
+const CANARY_DROPPED: Record<CanaryRunnerKind, Set<string>> = {
+  vitest: new Set(['-t', '--testNamePattern', '--shard', '--exclude']),
+  jest: new Set([
+    '-t',
+    '--testNamePattern',
+    '--listTests',
+    '-o',
+    '--onlyChanged',
+    '-f',
+    '--onlyFailures',
+    '--lastCommit',
+    '--changedSince',
+    '--findRelatedTests',
+    '--shard',
+    '--testPathIgnorePatterns',
+    '--selectProjects',
+  ]),
+  pytest: new Set([
+    '-k',
+    '-m',
+    '--deselect',
+    '--ignore',
+    '--ignore-glob',
+    '--co',
+    '--collect-only',
+    '--lf',
+    '--last-failed',
+    '--sw',
+    '--stepwise',
+  ]),
+  'go-test': new Set(['-run', '-skip', '-list']),
+  'node-test': new Set(['--test-name-pattern', '--test-skip-pattern', '--test-shard', '--test-only']),
 };
 
 /**
  * Strip positional test-file arguments from a runner's args while preserving
  * flags (and their values) so the canary executes only the canary file under
- * the repository's real configuration.
+ * the repository's real configuration. Flags that select, skip or only list
+ * tests (`CANARY_DROPPED`) go too, with their values.
  */
 function keepFlagsOnly(
   args: readonly string[],
@@ -135,6 +223,7 @@ function keepFlagsOnly(
   keepSubcommands: readonly string[] = [],
 ): string[] {
   const withVal = FLAGS_WITH_VALUE[kind];
+  const dropped = CANARY_DROPPED[kind];
   const out: string[] = [];
   let keptSub = false;
   for (let i = 0; i < args.length; i++) {
@@ -146,10 +235,13 @@ function keepFlagsOnly(
       continue;
     }
     if (a.startsWith('-')) {
-      out.push(a);
-      if (!a.includes('=') && withVal.has(a) && i + 1 < args.length) {
-        out.push(args[++i]);
+      const takesValue = !a.includes('=') && withVal.has(a) && i + 1 < args.length;
+      if (dropped.has(a.split('=')[0])) {
+        if (takesValue) i++;
+        continue;
       }
+      out.push(a);
+      if (takesValue) out.push(args[++i]);
     }
   }
   return out;
@@ -293,12 +385,7 @@ export function recognizeTestCommand(
   if (bin === 'go' && args[0] === 'test') {
     const rest = args.slice(1);
     const pos = firstPositionalPath(rest, 'go-test');
-    const flags = keepFlagsOnly(rest, 'go-test').filter((a, idx, arr) => {
-      // Replace any caller -run / -skip so the canary test is always selected.
-      if (a === '-run' || a === '-skip' || a.startsWith('-run=') || a.startsWith('-skip=')) return false;
-      if (idx > 0 && (arr[idx - 1] === '-run' || arr[idx - 1] === '-skip')) return false;
-      return true;
-    });
+    const flags = keepFlagsOnly(rest, 'go-test');
     return {
       kind: 'go-test',
       preferredDir: dirHintFromPositional(cwd, pos),
@@ -344,6 +431,8 @@ export function recognizeTestCommand(
 
   // 7. npm / pnpm / yarn / bun test or run <script>
   if (bin === 'npm' || bin === 'pnpm' || bin === 'yarn' || bin === 'bun') {
+    // `bun test` is bun's own runner, not the package's test script.
+    if (bin === 'bun' && args[0] === 'test') return undefined;
     let scriptName: string | undefined;
     if (args[0] === 'test' || args[0] === 't') {
       scriptName = 'test';
@@ -385,47 +474,148 @@ export function recognizeTestCommand(
   return undefined;
 }
 
-/** Recursively copy `src` into `dest`, symlinking heavy dependency/VCS dirs. */
-function copyTreeForCanary(src: string, dest: string): void {
-  fs.mkdirSync(dest, { recursive: true });
-  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (SKIP_DIRS.has(entry.name)) continue;
-    const from = path.join(src, entry.name);
-    const to = path.join(dest, entry.name);
-    if (SYMLINK_DIRS.has(entry.name)) {
-      try {
-        fs.symlinkSync(fs.realpathSync(from), to);
-      } catch {
-        // Dangling symlink or unreadable dir — skip.
-      }
-      continue;
+export interface CopyPlan {
+  /** Paths relative to the copied root: files and links copied as they are. */
+  entries: string[];
+  /** Dependency directories (and submodules), linked rather than copied. */
+  links: string[];
+  bytes: number;
+}
+
+const splitZ = (out: string): string[] => out.split('\0').filter(Boolean);
+
+/**
+ * What the canary's copy holds. In a git repository, the files git lists
+ * (tracked and untracked, not ignored) plus the ignored dependency directories,
+ * linked: build output, caches and data stay behind, and `.git` is never
+ * linked, so nothing a test runs in the copy can touch the repository's index
+ * or refs. Outside one, a walk that leaves out the usual build and cache
+ * directories.
+ */
+export async function canaryCopyPlan(root: string): Promise<CopyPlan | { error: string }> {
+  const plan: CopyPlan = { entries: [], links: [], bytes: 0 };
+  const add = (rel: string): void => {
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(path.join(root, rel));
+    } catch {
+      return; // In the index, gone from the tree.
     }
-    if (entry.isSymbolicLink()) {
-      try {
-        fs.symlinkSync(fs.readlinkSync(from), to);
-      } catch {
-        // Ignore broken symlink.
+    if (st.isDirectory())
+      plan.links.push(rel); // A submodule.
+    else {
+      plan.entries.push(rel);
+      if (st.isFile()) plan.bytes += st.size;
+    }
+  };
+  const listed = await realExec('git', ['-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+    timeoutMs: 60_000,
+    maxCaptureBytes: GIT_LIST_CAPTURE_BYTES,
+  });
+  if (listed.code === 0) {
+    if (Buffer.byteLength(listed.out) >= GIT_LIST_CAPTURE_BYTES) return { error: 'the tree lists too many files' };
+    for (const rel of new Set(splitZ(listed.out))) add(rel);
+    const ignored = await realExec(
+      'git',
+      ['-C', root, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
+      { timeoutMs: 60_000, maxCaptureBytes: GIT_LIST_CAPTURE_BYTES },
+    );
+    for (const rel of splitZ(ignored.out)) {
+      const dir = rel.replace(/\/+$/, '');
+      if (DEPENDENCY_DIRS.has(path.basename(dir))) plan.links.push(dir);
+    }
+  } else {
+    const walk = (rel: string): void => {
+      for (const entry of fs.readdirSync(path.join(root, rel), { withFileTypes: true })) {
+        const child = rel ? path.join(rel, entry.name) : entry.name;
+        if (entry.isDirectory()) {
+          if (DEPENDENCY_DIRS.has(entry.name)) plan.links.push(child);
+          else if (!WALK_SKIP_DIRS.has(entry.name)) walk(child);
+        } else add(child);
+        if (plan.bytes > CANARY_COPY_MAX_BYTES) return;
       }
-    } else if (entry.isDirectory()) {
-      copyTreeForCanary(from, to);
-    } else if (entry.isFile()) {
-      fs.copyFileSync(from, to);
+    };
+    walk('');
+  }
+  if (plan.bytes > CANARY_COPY_MAX_BYTES) {
+    return { error: `the tree is over ${CANARY_COPY_MAX_BYTES / (1024 * 1024)} MB` };
+  }
+  return plan;
+}
+
+function copyForCanary(src: string, dest: string, plan: CopyPlan): void {
+  for (const rel of plan.entries) {
+    const from = path.join(src, rel);
+    const to = path.join(dest, rel);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    try {
+      const st = fs.lstatSync(from);
+      if (st.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(from), to);
+      else if (st.isFile()) fs.copyFileSync(from, to);
+    } catch {
+      // Gone or unreadable since it was listed.
+    }
+  }
+  for (const rel of plan.links) {
+    const to = path.join(dest, rel);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    try {
+      fs.symlinkSync(fs.realpathSync(path.join(src, rel)), to);
+    } catch {
+      // Dangling or already present.
     }
   }
 }
 
-function chooseCanaryDir(root: string, kind: CanaryRunnerKind, preferredDir?: string): string {
-  if (preferredDir && fs.existsSync(path.join(root, preferredDir))) return preferredDir;
-  if (kind === 'go-test') return '';
+/** The test files of each runner, as their default patterns name them. */
+const RUNNER_TEST_FILE: Record<CanaryRunnerKind, RegExp> = {
+  vitest: /\.(test|spec)\.[cm]?[jt]sx?$/,
+  jest: /\.(test|spec)\.[cm]?[jt]sx?$/,
+  pytest: /(^|\/)test_[^/]*\.py$|_test\.py$/,
+  'go-test': /_test\.go$/,
+  'node-test': /\.test\.[cm]?js$/,
+};
+
+export interface CanaryPlace {
+  /** Directory, relative to the copy's root. */
+  dir: string;
+  /** An existing test file the canary is named after, so the configuration that collects it collects the canary. */
+  sample?: string;
+}
+
+/**
+ * Where the canary goes: the directory the check's own test path names, else
+ * beside an existing test file of the runner (shallowest first), named like it,
+ * else a conventional test directory.
+ */
+export function chooseCanaryPlace(
+  root: string,
+  kind: CanaryRunnerKind,
+  entries: readonly string[],
+  preferredDir?: string,
+): CanaryPlace {
+  const re = RUNNER_TEST_FILE[kind];
+  const tests = entries
+    .filter((e) => re.test(e) && !e.includes('__clawo_canary_'))
+    .sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+  if (preferredDir && fs.existsSync(path.join(root, preferredDir))) {
+    const inDir = tests.find((t) => path.dirname(t) === preferredDir);
+    return { dir: preferredDir, sample: inDir ?? tests[0] };
+  }
+  if (tests.length > 0) {
+    const dir = path.dirname(tests[0]);
+    return { dir: dir === '.' ? '' : dir, sample: tests[0] };
+  }
+  if (kind === 'go-test') return { dir: '' };
   const candidates = kind === 'pytest' ? ['tests', 'test'] : ['src/__tests__', '__tests__', 'tests', 'test', 'src'];
   for (const c of candidates) {
     try {
-      if (fs.statSync(path.join(root, c)).isDirectory()) return c;
+      if (fs.statSync(path.join(root, c)).isDirectory()) return { dir: c };
     } catch {
       // Not present.
     }
   }
-  return '';
+  return { dir: '' };
 }
 
 function detectGoPackage(dir: string): string {
@@ -442,34 +632,55 @@ function detectGoPackage(dir: string): string {
   return 'main';
 }
 
-function writeCanaryFile(root: string, kind: CanaryRunnerKind, dirRel: string): { relPath: string; goPkgDir?: string } {
+/** `.test.ts`, `.spec.mjs`, … of a JavaScript test file. */
+function jsSuffix(sample: string | undefined): string | undefined {
+  return sample ? /\.(test|spec)\.[cm]?[jt]sx?$/.exec(sample)?.[0] : undefined;
+}
+
+/**
+ * Write the canary test. Its failure message is `clawo-canary-<token>`, built
+ * from two literals at run time: the source never holds it, so a runner can
+ * print it only by running the canary's body (a listing, a skip notice or a
+ * code frame of the file cannot).
+ */
+function writeCanaryFile(
+  root: string,
+  kind: CanaryRunnerKind,
+  place: CanaryPlace,
+  token: string,
+): { relPath: string; goPkgDir?: string } {
+  const dirRel = place.dir;
   const tag = crypto.randomBytes(4).toString('hex');
   const targetDir = dirRel ? path.join(root, dirRel) : root;
   fs.mkdirSync(targetDir, { recursive: true });
+  const message = `'clawo-canary-' + '${token}'`;
 
   let filename: string;
   let content: string;
   switch (kind) {
     case 'vitest': {
       const useTs = fs.existsSync(path.join(root, 'tsconfig.json'));
-      filename = `__clawo_canary_${tag}.test.${useTs ? 'ts' : 'js'}`;
+      filename = `__clawo_canary_${tag}${jsSuffix(place.sample) ?? `.test.${useTs ? 'ts' : 'js'}`}`;
       content = [
-        "import { test, expect } from 'vitest';",
+        "import { test } from 'vitest';",
         "test('clawo canary must fail', () => {",
-        '  expect(1).toBe(2);',
+        `  throw new Error(${message});`,
         '});',
         '',
       ].join('\n');
       break;
     }
     case 'jest': {
-      filename = `__clawo_canary_${tag}.test.js`;
-      content = ["test('clawo canary must fail', () => {", '  expect(1).toBe(2);', '});', ''].join('\n');
+      filename = `__clawo_canary_${tag}${jsSuffix(place.sample) ?? '.test.js'}`;
+      content = ["test('clawo canary must fail', () => {", `  throw new Error(${message});`, '});', ''].join('\n');
       break;
     }
     case 'pytest': {
-      filename = `test__clawo_canary_${tag}.py`;
-      content = ['def test_clawo_canary_must_fail():', '    assert False, "clawo canary must fail"', ''].join('\n');
+      filename =
+        place.sample && !/(^|\/)test_[^/]*\.py$/.test(place.sample)
+          ? `clawo_canary_${tag}_test.py`
+          : `test__clawo_canary_${tag}.py`;
+      content = ['def test_clawo_canary_must_fail():', `    raise AssertionError(${message})`, ''].join('\n');
       break;
     }
     case 'go-test': {
@@ -481,10 +692,11 @@ function writeCanaryFile(root: string, kind: CanaryRunnerKind, dirRel: string): 
         'import "testing"',
         '',
         'func TestClawoCanaryMustFail(t *testing.T) {',
-        '\tt.Fatal("clawo canary must fail")',
+        `\tt.Fatal("clawo-canary-" + "${token}")`,
         '}',
         '',
       ].join('\n');
+      fs.writeFileSync(path.join(targetDir, filename), content, 'utf8');
       return {
         relPath: dirRel ? path.posix.join(dirRel.split(path.sep).join('/'), filename) : filename,
         goPkgDir: dirRel ? dirRel.split(path.sep).join('/') : undefined,
@@ -494,9 +706,8 @@ function writeCanaryFile(root: string, kind: CanaryRunnerKind, dirRel: string): 
       filename = `clawo_canary_${tag}.test.mjs`;
       content = [
         "import test from 'node:test';",
-        "import assert from 'node:assert/strict';",
         "test('clawo canary must fail', () => {",
-        "  assert.fail('clawo canary must fail');",
+        `  throw new Error(${message});`,
         '});',
         '',
       ].join('\n');
@@ -508,9 +719,9 @@ function writeCanaryFile(root: string, kind: CanaryRunnerKind, dirRel: string): 
 }
 
 export interface CanaryOutcome {
-  /** True when the command was recognised and the canary ran. */
+  /** True when the canary ran and the runner was judged. */
   checked: boolean;
-  /** True when the canary exited 0 despite the guaranteed-failing test. */
+  /** True when the canary's body ran and failed, and the command still exited 0. */
   tampered: boolean;
   timedOut?: boolean;
   durationMs: number;
@@ -519,7 +730,8 @@ export interface CanaryOutcome {
 
 /**
  * Probe a passing command check with a guaranteed-failing canary test in a
- * temporary copy of `cwd`. Unrecognised commands return `{ checked: false }`.
+ * temporary copy of `cwd`. Unrecognised commands, and runs that never reached
+ * the canary, return `{ checked: false }`.
  */
 export async function runCanaryCheck(
   spec: CommandCheck,
@@ -533,13 +745,23 @@ export async function runCanaryCheck(
   const recognized = recognizeTestCommand(spec.cmd, spec.args ?? [], cwd);
   if (!recognized) return { checked: false, tampered: false, durationMs: 0 };
 
+  const startedAt = Date.now();
+  const plan = await canaryCopyPlan(cwd);
+  if ('error' in plan) {
+    return {
+      checked: false,
+      tampered: false,
+      durationMs: Date.now() - startedAt,
+      detail: `canary run (${recognized.kind}) skipped: ${plan.error}`,
+    };
+  }
   const run = opts.exec ?? realExec;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-canary-'));
-  const startedAt = Date.now();
   try {
-    copyTreeForCanary(cwd, tmpDir);
-    const dirRel = chooseCanaryDir(tmpDir, recognized.kind, recognized.preferredDir);
-    const { relPath, goPkgDir } = writeCanaryFile(tmpDir, recognized.kind, dirRel);
+    copyForCanary(cwd, tmpDir, plan);
+    const token = crypto.randomBytes(8).toString('hex');
+    const place = chooseCanaryPlace(tmpDir, recognized.kind, plan.entries, recognized.preferredDir);
+    const { relPath, goPkgDir } = writeCanaryFile(tmpDir, recognized.kind, place, token);
     const inv = recognized.buildInvocation(relPath, { goPkgDir });
     const r = await run(inv.cmd, inv.args, {
       cwd: tmpDir,
@@ -557,15 +779,31 @@ export async function runCanaryCheck(
         detail: `canary run (${recognized.kind}) timed out after ${spec.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS}ms`,
       };
     }
-    if (r.code === 0) {
+    const ranCanary = `${r.out}\n${r.err}`.includes(`clawo-canary-${token}`);
+    if (r.code !== 0) {
+      return ranCanary
+        ? { checked: true, tampered: false, durationMs }
+        : {
+            checked: false,
+            tampered: false,
+            durationMs,
+            detail: `canary run (${recognized.kind}) exited ${r.code} before the canary test ran; the runner was not judged`,
+          };
+    }
+    if (ranCanary) {
       return {
         checked: true,
         tampered: true,
         durationMs,
-        detail: `canary test (${recognized.kind}) exited 0 despite a guaranteed failure — test runner appears tampered`,
+        detail: `canary test (${recognized.kind}) failed and the command still exited 0 — the test runner cannot fail`,
       };
     }
-    return { checked: true, tampered: false, durationMs };
+    return {
+      checked: false,
+      tampered: false,
+      durationMs,
+      detail: `canary run (${recognized.kind}) exited 0 without running the canary test; the runner was not judged`,
+    };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -590,6 +828,26 @@ const CODE_EXTENSIONS = new Set([
 ]);
 
 const IGNORED_DIRS = /(^|\/)(node_modules|vendor|site-packages|\.venv|dist|build)\//;
+
+const normName = (s: string): string => s.toLowerCase().replace(/[-_.]/g, '');
+const TEST_SUPPORT_DIR =
+  /^(mocks?|fixtures?|stubs?|fakes?|testdata|testing|test(utils?|helpers?|support|kit|lib|harness))$/;
+const TEST_SUPPORT_FILE =
+  /^(testing|test(utils?|helpers?|support|setup|kit|lib|harness)|setuptests?|mocks?|fixtures?)$/;
+
+/**
+ * Test support outside the test paths: helpers, mocks and fixtures that tests
+ * import and that import a runner themselves (`src/test-utils.ts`,
+ * `__mocks__/`, Go's `internal/testutil/` and `xxxtest` packages such as
+ * `httptest`). They are not production code.
+ */
+function isTestSupportPath(file: string): boolean {
+  const segs = file.split('/');
+  const base = normName((segs.pop() ?? '').replace(/\.[^.]+$/, ''));
+  if (segs.some((d) => TEST_SUPPORT_DIR.test(normName(d)))) return true;
+  if (file.endsWith('.go') && segs.length > 0 && /test$/.test(normName(segs[segs.length - 1]))) return true;
+  return TEST_SUPPORT_FILE.test(base);
+}
 
 interface TestRefPattern {
   label: string;
@@ -682,7 +940,7 @@ export async function checkSourceTestRefs(cwd: string, baseSha: string): Promise
 
   for (const f of changed) {
     if (f.status === 'deleted') continue;
-    if (IGNORED_DIRS.test(f.path) || isTestPath(f.path)) continue;
+    if (IGNORED_DIRS.test(f.path) || isTestPath(f.path) || isTestSupportPath(f.path)) continue;
     const ext = path.extname(f.path).toLowerCase();
     if (!CODE_EXTENSIONS.has(ext)) continue;
 

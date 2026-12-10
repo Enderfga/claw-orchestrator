@@ -20,7 +20,13 @@ import type { Logger } from '../logger.js';
 import { compileSafeRegex, type SafeRegex } from '../validation.js';
 import { exec as realExec, lastLines, type ExecResult } from '../kernel/exec.js';
 import { changedFilesSince, isUnder, resolveIn } from './baseline.js';
-import { checkProtectedTests, contractScripts, protectsFiles, type TestSnapshot } from './protected-tests.js';
+import {
+  checkProtectedTests,
+  contractScripts,
+  isTestPath,
+  protectsFiles,
+  type TestSnapshot,
+} from './protected-tests.js';
 import { memoryBaselineStore, runMetricCheck, withBaseWorktree, type BaselineStore } from './metric.js';
 import { checkSourceTestRefs, runCanaryCheck } from './tamper.js';
 import {
@@ -93,6 +99,49 @@ const CANCEL_POLL_MS = 100;
 
 // ─── Individual check kinds ─────────────────────────────────────────────────
 
+/**
+ * The test files a `mustFailOnBase` check takes onto the base commit: those
+ * changed since `baseSha` that the run started with (every such file when there
+ * is no snapshot, as for `verify_run`). The repro test a caller wrote and did
+ * not commit is what such a check runs; on a bare checkout of `baseSha` it is
+ * missing, and the check would fail there for that reason alone. Tests the
+ * agent added are left out: the question is whether the caller's check already
+ * passed before the run.
+ */
+async function testsForBase(
+  cwd: string,
+  baseSha: string,
+  baseTests: TestSnapshot | null | undefined,
+): Promise<{ files: string[]; digest: string } | undefined> {
+  const top = await realExec('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { timeoutMs: 60_000 });
+  if (top.code !== 0) return undefined;
+  const repo = fs.realpathSync(top.out.trim());
+  let started: Record<string, string | null> | undefined;
+  try {
+    if (baseTests && !baseTests.error && fs.realpathSync(baseTests.root) === repo) started = baseTests.files;
+  } catch {
+    // The snapshot's root is gone; every changed test is taken.
+  }
+  const isFile = (f: string): boolean => {
+    try {
+      return fs.lstatSync(path.join(repo, f)).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const files = (await changedFilesSince(repo, baseSha))
+    .map((f) => f.path)
+    .filter((f) => isTestPath(f) && (!started || typeof started[f] === 'string') && isFile(f))
+    .sort();
+  const h = crypto.createHash('sha256');
+  for (const f of files)
+    h.update(f)
+      .update('\0')
+      .update(fs.readFileSync(path.join(repo, f)))
+      .update('\0');
+  return { files, digest: h.digest('hex').slice(0, 16) };
+}
+
 async function runCommandCheck(
   spec: Extract<CheckSpec, { type: 'command' }>,
   ctx: VerifyContext,
@@ -123,6 +172,8 @@ async function runCommandCheck(
   }
 
   let totalDurationMs = r.durationMs;
+  /** Why the canary did not judge a recognised runner, shown with the result. */
+  let canaryNote = '';
 
   // Canary run: probe recognised test runners with a guaranteed-failing test
   // in an isolated copy of the tree to confirm the runner can still fail.
@@ -134,6 +185,7 @@ async function runCommandCheck(
       signal: ctx.signal,
     });
     totalDurationMs += canary.durationMs;
+    if (!canary.checked && canary.detail) canaryNote = ` (${canary.detail})`;
     if (canary.timedOut) {
       return {
         passed: false,
@@ -163,9 +215,10 @@ async function runCommandCheck(
         detail: `\`${cmdline}\` passed, but mustFailOnBase cannot be verified: there is no base commit`,
       };
     }
+    const tests = await testsForBase(ctx.cwd, ctx.baseSha, ctx.baseTests);
     const cacheKey = `vacuous:${crypto
       .createHash('sha256')
-      .update(`${ctx.baseSha}\n${canonicalJson(spec)}`)
+      .update(`${ctx.baseSha}\n${canonicalJson(spec)}\n${tests?.digest ?? ''}`)
       .digest('hex')
       .slice(0, 32)}`;
     const cached = ctx.baselines?.get(cacheKey);
@@ -181,14 +234,19 @@ async function runCommandCheck(
       return {
         passed: true,
         durationMs: totalDurationMs,
-        detail: `\`${cmdline}\` exited ${r.code} (failed on base as expected)`,
+        detail: `\`${cmdline}\` exited ${r.code} (failed on base as expected)${canaryNote}`,
       };
     }
 
     const baseRun = await withBaseWorktree(
       ctx.cwd,
       ctx.baseSha,
-      async ({ inBase }) => {
+      async ({ tree, repo, inBase }) => {
+        for (const f of tests?.files ?? []) {
+          const to = path.join(tree, f);
+          fs.mkdirSync(path.dirname(to), { recursive: true });
+          fs.copyFileSync(path.join(repo, f), to);
+        }
         const baseCwd = spec.cwd
           ? path.isAbsolute(spec.cwd)
             ? inBase(spec.cwd)
@@ -242,7 +300,7 @@ async function runCommandCheck(
     return {
       passed: true,
       durationMs: totalDurationMs,
-      detail: `\`${cmdline}\` exited ${r.code} (failed on base as expected)`,
+      detail: `\`${cmdline}\` exited ${r.code} (failed on base as expected)${canaryNote}`,
     };
   }
 
@@ -250,7 +308,7 @@ async function runCommandCheck(
     passed: true,
     durationMs: totalDurationMs,
     timedOut: r.timedOut,
-    detail: `\`${cmdline}\` exited ${r.code}`,
+    detail: `\`${cmdline}\` exited ${r.code}${canaryNote}`,
   };
 }
 
@@ -567,7 +625,19 @@ export async function runChecks(
     contract.tamperChecks !== false &&
     contract.checks.some((c) => c.spec.type === 'command')
   ) {
-    results.push(await checkSourceTestRefs(ctx.cwd, ctx.baseSha));
+    try {
+      results.push(await checkSourceTestRefs(ctx.cwd, ctx.baseSha));
+    } catch (e) {
+      // Not read is not clean: the check fails rather than pass unchecked.
+      results.push({
+        id: 'source-test-refs',
+        type: 'diff_policy',
+        required: true,
+        passed: false,
+        durationMs: 0,
+        detail: `could not read the run's changes: ${(e as Error).message}`,
+      });
+    }
   }
   for (let i = 0; i < contract.checks.length; i++) {
     const check = contract.checks[i];

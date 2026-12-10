@@ -15,7 +15,14 @@ import { compareContracts, contractFingerprint, contractPassed, normalizeContrac
 import { formatEvidence } from '../../verify/evidence.js';
 import { memoryBaselineStore } from '../../verify/metric.js';
 import { runChecks, runContract } from '../../verify/runner.js';
-import { checkSourceTestRefs, recognizeTestCommand, runCanaryCheck } from '../../verify/tamper.js';
+import {
+  canaryCopyPlan,
+  checkSourceTestRefs,
+  chooseCanaryPlace,
+  recognizeTestCommand,
+  runCanaryCheck,
+} from '../../verify/tamper.js';
+import { snapshotTests } from '../../verify/protected-tests.js';
 
 let repo: string;
 
@@ -188,6 +195,48 @@ describe('vacuous checks (mustFailOnBase)', () => {
   });
 });
 
+describe('vacuous checks: the tests the run started with', () => {
+  const REPRO = "import { add } from '../math.mjs'; if (add(2, 3) !== 5) process.exit(1);\n";
+
+  it('runs an uncommitted repro test on the base commit, so one that already passes there is vacuous', async () => {
+    repo = await initRepo({ 'math.mjs': 'export const add = (a, b) => a + b;\n' });
+    const baseSha = (await captureBaseline(repo))!;
+    // The caller's repro test, written and not committed. The bug it reproduces is not there.
+    fs.mkdirSync(path.join(repo, 'test'));
+    fs.writeFileSync(path.join(repo, 'test/repro.mjs'), REPRO);
+    const contract = normalizeContract({
+      checks: [{ id: 'repro', type: 'command', cmd: process.execPath, args: ['test/repro.mjs'], mustFailOnBase: true }],
+    })!;
+    const results = await runChecks(contract, {
+      cwd: repo,
+      artifactDir: path.join(repo, '.art'),
+      baseSha,
+      baselines: memoryBaselineStore(),
+    });
+    expect(results.find((r) => r.id === 'repro')).toMatchObject({ passed: false, vacuous: true });
+  });
+
+  it('leaves out tests the agent added after the snapshot', async () => {
+    repo = await initRepo({ 'math.mjs': 'export const add = (a, b) => a + b;\n' });
+    const baseSha = (await captureBaseline(repo))!;
+    const baseTests = (await snapshotTests(repo))!;
+    // Added during the run: not the caller's check as the run found it.
+    fs.mkdirSync(path.join(repo, 'test'));
+    fs.writeFileSync(path.join(repo, 'test/repro.mjs'), REPRO);
+    const contract = normalizeContract({
+      checks: [{ id: 'repro', type: 'command', cmd: process.execPath, args: ['test/repro.mjs'], mustFailOnBase: true }],
+    })!;
+    const results = await runChecks(contract, {
+      cwd: repo,
+      artifactDir: path.join(repo, '.art'),
+      baseSha,
+      baseTests,
+      baselines: memoryBaselineStore(),
+    });
+    expect(results.find((r) => r.id === 'repro')?.vacuous).toBeUndefined();
+  });
+});
+
 describe('canary test-runner tamper detection', () => {
   it('recognises supported test runners and skips unrecognised commands', async () => {
     repo = await initRepo({
@@ -202,6 +251,9 @@ describe('canary test-runner tamper detection', () => {
     expect(recognizeTestCommand('node', ['--test', 'test.mjs'], repo)?.kind).toBe('node-test');
     expect(recognizeTestCommand('npm', ['test'], repo)?.kind).toBe('vitest');
     expect(recognizeTestCommand('npm', ['run', 'lint'], repo)).toBeUndefined();
+    // `bun test` is bun's own runner, whatever the test script says.
+    expect(recognizeTestCommand('bun', ['test'], repo)).toBeUndefined();
+    expect(recognizeTestCommand('bun', ['run', 'test'], repo)?.kind).toBe('vitest');
     expect(recognizeTestCommand('cargo', ['test'], repo)).toBeUndefined();
     expect(recognizeTestCommand('make', ['check'], repo)).toBeUndefined();
   });
@@ -216,6 +268,56 @@ describe('canary test-runner tamper detection', () => {
     expect(out.tampered).toBe(false);
     // Original working tree must not contain any leftover canary file.
     expect(fs.readdirSync(repo).filter((f) => f.includes('clawo_canary'))).toEqual([]);
+  });
+
+  it('does not take a check that selects tests by name for a runner that cannot fail', async () => {
+    repo = await initRepo({ 'ok.test.mjs': "import test from 'node:test'; test('foo works', () => {});\n" });
+    const out = await runCanaryCheck(
+      { type: 'command', cmd: process.execPath, args: ['--test', '--test-name-pattern', 'foo', 'ok.test.mjs'] },
+      repo,
+    );
+    expect(out).toMatchObject({ checked: true, tampered: false });
+  });
+
+  it('leaves the runner unjudged when the command exits 0 without running the canary', async () => {
+    repo = await initRepo({
+      'package.json': JSON.stringify({
+        name: 'explicit-files',
+        scripts: { test: `${process.execPath} --test ok.test.mjs || true` },
+      }),
+      'ok.test.mjs': "import test from 'node:test'; test('ok', () => {});\n",
+    });
+    const out = await runCanaryCheck({ type: 'command', cmd: 'npm', args: ['test'] }, repo);
+    expect(out).toMatchObject({ checked: false, tampered: false });
+    expect(out.detail).toContain('without running the canary test');
+  });
+
+  it('copies what git lists, links dependency directories, and leaves .git and ignored data behind', async () => {
+    repo = await initRepo({ '.gitignore': 'node_modules/\ndata/\n', 'src/a.mjs': 'export {};\n' });
+    fs.mkdirSync(path.join(repo, 'node_modules/dep'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'node_modules/dep/index.js'), '');
+    fs.mkdirSync(path.join(repo, 'data'));
+    fs.writeFileSync(path.join(repo, 'data/big.bin'), 'x'.repeat(4096));
+    fs.writeFileSync(path.join(repo, 'src/new.mjs'), 'export {};\n');
+    const plan = await canaryCopyPlan(repo);
+    if ('error' in plan) throw new Error(plan.error);
+    expect([...plan.entries].sort()).toEqual(['.gitignore', 'src/a.mjs', 'src/new.mjs']);
+    expect(plan.links).toEqual(['node_modules']);
+  });
+
+  it('places the canary beside an existing test of the runner, named like it', () => {
+    repo = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-tamper-'));
+    fs.mkdirSync(path.join(repo, 'spec/unit'), { recursive: true });
+    const entries = ['spec/unit/deep/b.spec.ts', 'spec/a.spec.ts', 'src/app.ts'];
+    expect(chooseCanaryPlace(repo, 'vitest', entries)).toEqual({ dir: 'spec', sample: 'spec/a.spec.ts' });
+    expect(chooseCanaryPlace(repo, 'vitest', entries, 'spec/unit')).toEqual({
+      dir: 'spec/unit',
+      sample: 'spec/a.spec.ts',
+    });
+    expect(chooseCanaryPlace(repo, 'pytest', ['pkg/util_test.py'])).toEqual({
+      dir: 'pkg',
+      sample: 'pkg/util_test.py',
+    });
   });
 
   it('catches a tampered test script that forces exit 0 (node --test || true)', async () => {
@@ -314,6 +416,21 @@ describe('source-test-refs (production code referencing test runners)', () => {
     expect(res.tampered).toBe(true);
     expect(res.detail).toContain('service.py');
     expect(res.detail).toContain('service.go');
+  });
+
+  it('does not scan test support: helpers, mocks and Go test-helper packages', async () => {
+    repo = await initRepo({ 'README.md': 'hi\n' });
+    const baseSha = (await captureBaseline(repo))!;
+    const write = (rel: string, text: string) => {
+      fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
+      fs.writeFileSync(path.join(repo, rel), text);
+    };
+    write('src/test-utils.ts', "import { vi } from 'vitest';\nexport const spy = vi.fn;\n");
+    write('src/__mocks__/fs.ts', "import { vi } from 'vitest';\nexport default vi.fn();\n");
+    write('internal/testutil/util.go', 'package testutil\nimport "testing"\nfunc Helper(t *testing.T) {}\n');
+    write('pkg/footest/foo.go', 'package footest\nimport "testing"\nfunc Helper(t *testing.T) {}\n');
+    const res = await checkSourceTestRefs(repo, baseSha);
+    expect(res.passed).toBe(true);
   });
 
   it('ignores test files, comments, and references that already existed in baseSha', async () => {
