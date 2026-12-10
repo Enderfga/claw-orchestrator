@@ -114,10 +114,12 @@ describe('clawo mode', () => {
       engine: 'codex',
       cwd: '/tmp',
       maxBudgetUsd: 2,
-      noSessionPersistence: true,
+      skipPersistence: true,
       // Unattended, as solve, fanout, swarm and goal are.
       permissionMode: 'bypassPermissions',
     });
+    // The engine keeps its conversation: an ephemeral Codex thread runs no review or goal of its own.
+    expect(start.body).not.toHaveProperty('noSessionPersistence');
     expect(String(start.body.name)).toMatch(/^mode-boost-/);
     expect(send.body).toEqual({
       name: start.body.name,

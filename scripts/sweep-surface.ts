@@ -322,6 +322,11 @@ export interface DeclaredModes {
 
 /** The app-server method an entry's `rpc` runs as, where the listing names RPC methods (codex). */
 export const MODE_RPC_METHODS: Readonly<Record<string, string>> = { review: 'review/start' };
+/**
+ * What a verb with neither a command, an RPC nor a setting runs as on an engine listed by its
+ * app-server methods: codex-app's goal is the thread's own (`thread/goal/set`).
+ */
+export const MODE_VERB_METHODS: Readonly<Record<string, string>> = { goal: 'thread/goal/set' };
 
 export interface NativeModeReview {
   /** Verified entries whose command (or RPC method) the listing shows. */
@@ -354,7 +359,13 @@ export function reviewNativeModes(
     const who = wrappers.length > 1 ? `${wrapper} ` : '';
     for (const [verb, entry] of Object.entries(modes ?? {})) {
       if (!entry) continue;
-      const method = opts.rpcMethods && entry.rpc !== undefined ? MODE_RPC_METHODS[entry.rpc] : undefined;
+      const method = !opts.rpcMethods
+        ? undefined
+        : entry.rpc !== undefined
+          ? MODE_RPC_METHODS[entry.rpc]
+          : !entry.command && !entry.setting
+            ? MODE_VERB_METHODS[verb]
+            : undefined;
       const runsAs = method ?? (entry.command ? bare(entry.command) : undefined);
       const shown = method ?? (runsAs ? `/${runsAs}` : undefined);
       if (!entry.verified) {

@@ -289,7 +289,12 @@ interface PendingRequest {
 /** The modes codex-app runs itself: Codex's review, and the thread's own goal (`thread/goal/*`). */
 export const CODEX_APP_NATIVE_MODES: NativeModes = {
   ...CODEX_NATIVE_MODES,
-  goal: { completes: 'turn', readOnlyOk: false, verified: false, note: "the thread's own goal (thread/goal/set)" },
+  goal: {
+    completes: 'turn',
+    readOnlyOk: false,
+    verified: true,
+    note: "the thread's own goal (thread/goal/set); measured on 0.175.0",
+  },
 };
 
 export class PersistentCodexAppServerSession extends EventEmitter implements ISession {

@@ -267,7 +267,9 @@ Wraps the `codex exec` subcommand. Each `send()` spawns a new process. Tested wi
   (`codex-app` reads them from the `imageGeneration` item, with the revised prompt). It uses the
   account's image-generation allowance. An animated GIF needs Codex's `image_generation_animation` feature,
   under development and off by default: `codexFeatures: { enable: ['image_generation_animation'] }` (both Codex
-  engines pass it as `--enable`).
+  engines pass it as `--enable`). With it the tool saves the frames as one image (a 3×3 sheet on 0.175.0), and
+  that sheet is what `images` lists; the agent cuts it into the GIF in the working directory with its shell, so a
+  session that may not run commands gets the sheet only.
 - **Through a short-lived app-server.** What `codex exec` cannot do runs on a `codex app-server` started for the
   job, with the session's `codexConfig`, `codexFeatures` and effort, that loads the thread (`thread/resume`) and
   is stopped when the job ends; the next `codex exec resume` goes on from what it left in the rollout. While a job

@@ -157,6 +157,26 @@ describe('selectCandidate', () => {
     const empty = await selectCandidate(args({ candidates: [] }));
     expect(empty.winner).toBeUndefined();
   });
+
+  it('counts the agents that failed or left no branch beside the candidates', async () => {
+    // Two agents ran; one failed before it left a branch.
+    const one = await selectCandidate(
+      args({ candidates: [cands[0]], agents: 2, contract, scores: { a: [result('tests', true)] } }),
+    );
+    expect(one.reason).toBe(
+      'the only candidate, and it passed the contract; 1 of the 2 agents failed or left no branch',
+    );
+    const none = await selectCandidate(
+      args({
+        agents: 4,
+        contract,
+        scores: { a: [result('tests', false)], b: [result('tests', false)], c: [result('tests', false)] },
+      }),
+    );
+    expect(none.reason).toBe(
+      'none of the 3 candidates passed the contract; 1 of the 4 agents failed or left no branch',
+    );
+  });
 });
 
 // ─── A fan-out in worktrees, and a verifier that lands the winner ───────────

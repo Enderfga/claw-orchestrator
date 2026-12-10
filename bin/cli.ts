@@ -425,7 +425,9 @@ addAgentFlags(
     ...(fromE?.acpAgent && !picked.acpAgent ? { acpAgent: fromE.acpAgent } : {}),
     ...(fromE?.a2aAgent && !picked.a2aAgent ? { a2aAgent: fromE.a2aAgent } : {}),
     ...(opts.maxBudget ? { maxBudgetUsd: parseFloat(opts.maxBudget) } : {}),
-    noSessionPersistence: true,
+    // Kept out of the server's registry only, as a delegate child is: the engine keeps its
+    // conversation. An ephemeral Codex thread runs neither its review nor its goal.
+    skipPersistence: true,
   });
   if (!started.ok) return fail(started.error);
   // Ctrl-C (or a kill) stops the session before the CLI exits, and with it what the mode started
@@ -633,7 +635,8 @@ delegateCmd
       name,
       cwd: path.resolve(opts.cwd),
       ...(engine ? engineBody(engine) : {}),
-      noSessionPersistence: true,
+      // Out of the registry only, as in `clawo mode`: the engine keeps its conversation.
+      skipPersistence: true,
     });
     if (started.ok === false) return fail(started.error);
     try {

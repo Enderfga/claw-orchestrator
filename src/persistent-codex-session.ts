@@ -196,7 +196,7 @@ export const CODEX_NATIVE_MODES: NativeModes = {
     completes: 'turn',
     readOnlyOk: true,
     verified: true,
-    note: 'review/start; its review turns measured on 0.172.0',
+    note: 'review/start; its review turns measured on 0.172.0, as a mode on 0.175.0',
   },
 };
 

@@ -350,6 +350,7 @@ async function pickAndLand(
 
   const selection: CandidateSelection = await selectCandidate({
     candidates,
+    agents: results.length,
     ...(contract ? { contract } : {}),
     ...(spec.select?.metric ? { metric: spec.select.metric } : {}),
     ...(judges.length && !spent ? { judges } : {}),

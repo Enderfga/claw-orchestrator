@@ -155,8 +155,9 @@ describe('clawo delegate outside a session', () => {
       engine: 'codex',
       model: 'gpt-5.5',
       cwd: ROOT,
-      noSessionPersistence: true,
+      skipPersistence: true,
     });
+    expect(requests[0].body).not.toHaveProperty('noSessionPersistence');
     expect(requests[1].body).toEqual({ name, message: 'review it', command: '/fast', awaitBackground: true });
     expect(requests[2].body).toEqual({ name });
     // The server's own token, not a session's.

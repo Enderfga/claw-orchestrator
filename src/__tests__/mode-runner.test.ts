@@ -42,6 +42,7 @@ type View = import('../mode-runner.js').ModeSessionView;
 import { AGY_NATIVE_MODES } from '../persistent-agy-session.js';
 import { CLAUDE_NATIVE_MODES } from '../persistent-session.js';
 import { CODEX_NATIVE_MODES } from '../persistent-codex-session.js';
+import { CODEX_APP_NATIVE_MODES } from '../persistent-codex-app-session.js';
 import { GROK_NATIVE_MODES } from '../persistent-grok-session.js';
 import { CODEBUDDY_ACP_NATIVE_MODES, CODEBUDDY_REVIEW_INSTRUCTION } from '../codebuddy-acp-extension.js';
 import { TRAECLI_ACP_NATIVE_MODES, TRAECLI_REVIEW_INSTRUCTION } from '../traecli-acp-extension.js';
@@ -159,11 +160,13 @@ class FakeHost implements Host {
   nodeOutput(_runId: string, nodeId: string) {
     return this.outputs[nodeId];
   }
+  /** The run ledger's rows for the run, by agent. */
+  members: import('../modes.js').ModeMember[] = [
+    { name: 'run-1-work', engine: 'codex', tokensIn: 10, tokensOut: 2, costUsd: 0.5 },
+    { name: 'run-1-answer', engine: 'claude', tokensIn: 5, tokensOut: 1, costUsd: 0.25 },
+  ];
   runMembers() {
-    return [
-      { name: 'run-1-work', engine: 'codex', tokensIn: 10, tokensOut: 2, costUsd: 0.5 },
-      { name: 'run-1-answer', engine: 'claude', tokensIn: 5, tokensOut: 1, costUsd: 0.25 },
-    ];
+    return this.members;
   }
   /** How each live child's agent runs, by name, as `checkAgent` reads it. */
   agentsOf = new Map<string, import('../mode-runner.js').ModeCheckAgent>();
@@ -687,6 +690,39 @@ describe('a goal', () => {
     // With no message, the node's own output.
     host.run = { state: 'completed', outcome: 'unverified', costUsd: 0 };
     expect((await runMode(host, 'g', 'x', {}, 'goal')).output).toBe('goal complete: 1200 tokens, 40s');
+  });
+  it("lists a goal's agent, whose turns are not ledger rows, with its engine, model and spend", async () => {
+    view('cx', 'codex-app', { nativeModes: CODEX_APP_NATIVE_MODES });
+    host.members = [];
+    host.run = {
+      state: 'completed',
+      outcome: 'unverified',
+      costUsd: 0.4453,
+      nodes: {
+        goal: {
+          id: 'goal',
+          kind: 'goal',
+          data: { engine: 'codex-app', model: 'gpt-6.2-astra', tokensUsed: 38693, costUsd: 0.4453 },
+        },
+      } as never,
+    };
+    const out = await runMode(host, 'cx', 'make the tests pass', {}, 'goal@native');
+    expect(out.mode?.members).toEqual([
+      {
+        name: 'cx',
+        engine: 'codex-app',
+        model: 'gpt-6.2-astra',
+        role: 'goal',
+        tokensIn: 0,
+        tokensOut: 0,
+        costUsd: 0.4453,
+      },
+    ]);
+    // A goal whose rows the ledger has is not listed twice.
+    host.members = [{ name: 'run-1-goal', engine: 'agy', role: 'goal', tokensIn: 3, tokensOut: 1, costUsd: 0.1 }];
+    view('g', 'agy');
+    const again = await runMode(host, 'g', 'x', {}, 'goal');
+    expect(again.mode?.members).toEqual(host.members);
   });
 });
 

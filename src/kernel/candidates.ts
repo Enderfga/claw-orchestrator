@@ -301,6 +301,8 @@ export interface Selection {
 export interface SelectArgs {
   /** In the fan-out's order. */
   candidates: Candidate[];
+  /** How many agents the fan-out ran, those that failed or left no branch included; default the candidates. */
+  agents?: number;
   contract?: AcceptanceContract;
   /** The metric check to rank by, by id; default the contract's first metric check. */
   metric?: string;
@@ -341,6 +343,9 @@ export async function selectCandidate(args: SelectArgs): Promise<Selection> {
   const list = (): CandidateReport[] => args.candidates.map((c) => reports.get(c.agent)!);
   let pool = [...args.candidates];
   const total = pool.length;
+  const ran = Math.max(args.agents ?? total, total);
+  /** The agents that are not candidates, said beside a count of the candidates. */
+  const without = ran > total ? `; ${ran - total} of the ${ran} agents failed or left no branch` : '';
   let costUsd = 0;
   const done = (c: Candidate, decidedBy: Selection['decidedBy'], reason: string): Selection => ({
     winner: c.agent,
@@ -381,14 +386,20 @@ export async function selectCandidate(args: SelectArgs): Promise<Selection> {
     pool = pool.filter((c) => reports.get(c.agent)!.passed === true);
     if (pool.length === 0) {
       return {
-        reason: `none of the ${total} candidates passed the contract`,
+        reason: `none of the ${total} candidates passed the contract${without}`,
         decidedBy: 'none',
         candidates: list(),
         costUsd,
       };
     }
     if (pool.length === 1) {
-      return done(pool[0], 'contract', `the only one of ${total} candidates that passed the contract`);
+      return done(
+        pool[0],
+        'contract',
+        total === 1
+          ? `the only candidate, and it passed the contract${without}`
+          : `the only one of ${total} candidates that passed the contract${without}`,
+      );
     }
   }
 

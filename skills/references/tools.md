@@ -166,8 +166,10 @@ denied still ends as a success. See [sessions.md](./sessions.md) on what "succee
 not mean. `images` lists the images the engine generated in this turn as `{ path, revisedPrompt? }`,
 with `path` a file on the machine running the orchestrator, and `videos` the videos (MP4) the same way;
 each is present only when there was at least one. Codex (`codex` and `codex-app`) generates images when
-asked for one (an animated GIF with `codexFeatures: { enable: ['image_generation_animation'] }`), and
-Antigravity (`agy`) with its `generate_image` tool; grok and
+asked for one, and with `codexFeatures: { enable: ['image_generation_animation'] }` the frames of an
+animation as one sheet, which `images` lists; its agent cuts the sheet into the GIF in the working
+directory with its shell, and the reply names the GIF. Antigravity (`agy`) generates images with its
+`generate_image` tool; grok and
 Cursor generate images and videos (on the unified Grok CLI, also through the `grok` and `cursor` ACP
 presets), when the account has them. `revisedPrompt` is the prompt the engine's tool was given. The reply
 may name copies of the files; these lists are the files the tools saved.

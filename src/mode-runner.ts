@@ -1073,7 +1073,9 @@ export async function runAsWorkflow(
   }
 
   const runId = record.runId;
-  const members = host.runMembers(runId, startedAt);
+  const ledgerMembers = host.runMembers(runId, startedAt);
+  const members =
+    opts.verb === 'goal' ? [...ledgerMembers, ...goalAgents(record, ledgerMembers, decision, name)] : ledgerMembers;
   // Counted in the session's tree through the run's link to it (`parentSession`), not charged here.
   const costUsd = record.costUsd ?? members.reduce((n, m) => n + m.costUsd, 0);
   // A goal's answer is its agent's last message; the node's own output is a status line.
@@ -1139,6 +1141,37 @@ export async function runAsWorkflow(
     ...(structured !== undefined ? { structuredOutput: structured } : {}),
     mode,
   };
+}
+
+/**
+ * The agent of each goal node, with what its thread spent: a goal's turns are not ledger rows (the
+ * run's outcome row counts a goal as one), so the ledger has none of its own. Its judges' turns are.
+ * A goal reports one token total, not input and output apart, so its tokens are left at 0.
+ */
+function goalAgents(
+  record: RunRecord,
+  have: readonly ModeMember[],
+  decision: ModeRouteDecision,
+  session: string,
+): ModeMember[] {
+  if (have.some((m) => m.role === 'goal')) return [];
+  const out: ModeMember[] = [];
+  for (const node of Object.values(record.nodes ?? {})) {
+    if (node?.kind !== 'goal') continue;
+    const d = node.data as { engine?: unknown; model?: unknown; costUsd?: unknown } | undefined;
+    if (typeof d?.engine !== 'string') continue;
+    out.push({
+      // The engine's own goal runs on the session; clawo's on an agent of the run's.
+      name: decision.kind === 'native' ? session : `${record.runId}-${node.id}`,
+      engine: d.engine,
+      ...(typeof d.model === 'string' ? { model: d.model } : {}),
+      role: 'goal',
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: typeof d.costUsd === 'number' ? Math.round(d.costUsd * 10000) / 10000 : 0,
+    });
+  }
+  return out;
 }
 
 /**

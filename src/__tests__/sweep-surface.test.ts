@@ -411,11 +411,20 @@ describe('reviewNativeModes', () => {
       { wrapper: 'codex', modes: CODEX_NATIVE_MODES },
       { wrapper: 'codex-app', modes: CODEX_APP_NATIVE_MODES },
     ];
-    const r = reviewNativeModes(wrappers, ['thread/start', 'review/start'], { rpcMethods: true });
-    expect(r.present).toEqual(['codex review (review/start)', 'codex-app review (review/start)']);
-    expect(r.unverified).toEqual(['codex-app goal (nothing to list)']);
+    const r = reviewNativeModes(wrappers, ['thread/start', 'review/start', 'thread/goal/set'], { rpcMethods: true });
+    expect(r.present).toEqual([
+      'codex review (review/start)',
+      'codex-app review (review/start)',
+      // The thread's own goal, run by its app-server method.
+      'codex-app goal (thread/goal/set)',
+    ]);
+    expect(r.unverified).toEqual([]);
     const gone = reviewNativeModes(wrappers, ['thread/start'], { rpcMethods: true });
-    expect(gone.missing).toEqual(['codex review (review/start)', 'codex-app review (review/start)']);
+    expect(gone.missing).toEqual([
+      'codex review (review/start)',
+      'codex-app review (review/start)',
+      'codex-app goal (thread/goal/set)',
+    ]);
     // An RPC the sweep knows no method for is not passed: it is reported as not checked.
     const unknown = reviewNativeModes(
       [{ wrapper: 'codex', modes: { review: { rpc: 'critique', verified: true } } }],
