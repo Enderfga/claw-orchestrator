@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.10.1] - 2026-12-10
+
+### Fixed
+
+- `clawo mode` and `clawo delegate` (run outside a session) keep the engine's conversation and leave out only the
+  server's session registry, as a delegate child does. They had started an ephemeral session, and an ephemeral Codex
+  thread runs neither its review nor its goal: `clawo mode review --codex` took clawo's route instead of Codex's own
+  review, and `goal@native` on `codex-app` was refused.
+- A goal's agent is listed among a mode's `members` with its engine, model and spend. A goal's turns are counted in
+  the run's outcome row rather than as ledger rows, so the list was empty.
+- The reason a best-of-n verifier gives for its pick counts the agents that failed or left no branch beside the
+  candidates, instead of reading "the only one of 1 candidates" when two agents ran and one failed.
+
+### Changed
+
+- `codex-app`'s native `goal` (route `native`) is marked verified, measured on Codex 0.175.0; the weekly sweep checks
+  it as the app-server method `thread/goal/set`.
+- Codex's animated GIF is documented as measured on 0.175.0: the image tool saves the frames as one sheet, which
+  `images` lists, and the agent cuts it into the GIF in the working directory.
+
 ## [8.10.0] - 2026-12-10
 
 ### Added
