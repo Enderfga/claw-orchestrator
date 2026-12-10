@@ -357,7 +357,10 @@ gated on exit code, HTTP probes, headless-Chrome screenshots, diff policy, file 
 run carrying a contract cannot reach `completed` unless every required check passes; a run
 without one completes as `unverified`, which says nothing checked it rather than claiming
 success. Every attempt writes an evidence bundle — verdict, per-check output tails, the patch
-(created files included), screenshots — readable later with `clawo verify <runId>`.
+(created files included), screenshots — readable later with `clawo verify <runId>`. A test
+runner made unable to fail, or production code that checks for the test environment, refutes
+the run (`tamperChecks`, on by default); a repro check marked `mustFailOnBase` that already
+passes on the base commit is reported vacuous.
 
 Contracts come from the caller or a mode default, never from agent output: an agent that
 writes its own acceptance criteria is grading itself. UltraApp ships one on by default;
