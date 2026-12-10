@@ -235,7 +235,7 @@ export function formatEvidence(bundle: EvidenceBundle): string {
   }
   lines.push('');
   for (const r of bundle.results) {
-    const mark = r.passed ? 'PASS' : r.required ? 'FAIL' : 'warn';
+    const mark = r.passed ? 'PASS' : r.vacuous ? 'VACUOUS' : r.tampered ? 'TAMPERED' : r.required ? 'FAIL' : 'warn';
     lines.push(`  [${mark}] ${r.id} (${r.type})  ${r.detail}`);
     if (!r.passed && r.tail) for (const l of failureLines(r.tail)) lines.push(`         │ ${l}`);
     if (r.artifacts?.length) lines.push(`         artifacts: ${r.artifacts.join(', ')}`);

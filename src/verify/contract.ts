@@ -26,6 +26,19 @@ export interface CommandCheck {
   timeoutMs?: number;
   /** Exit code that counts as pass. Default 0. */
   expectExit?: number;
+  /**
+   * Require this check to fail on the run's base commit. Default false:
+   * regression gates (`npm test`, `npm run build`) are expected to pass on
+   * base, whereas a bug-reproduction check that already passes on base is
+   * vacuous and proves nothing about the run's changes.
+   */
+  mustFailOnBase?: boolean;
+  /**
+   * Override the contract's `tamperChecks` setting for this check's canary run.
+   * When enabled and the command is a recognised test runner, a guaranteed-failing
+   * canary test is run in a temporary copy of the tree to confirm the runner can fail.
+   */
+  canary?: boolean;
 }
 
 export interface HttpCheck {
@@ -143,6 +156,16 @@ export interface AcceptanceContract {
   checkEnv?: 'inherit' | 'minimal';
   /** Variables a minimal environment passes as well: names, or prefixes ending in `*` (`AWS_*`). */
   passEnv?: string[];
+  /**
+   * Guard against tampered test runners and test-environment branches in
+   * production code (see `tamper.ts`). On by default for contracts with a
+   * command check: recognised test runners are probed with a failing canary
+   * test in a temporary copy, and changed non-test source files are checked
+   * for newly added references to test runners or test-environment variables.
+   * Set `false` for repositories whose production code legitimately imports
+   * or inspects test runners.
+   */
+  tamperChecks?: boolean;
 }
 
 export interface CheckResult {
@@ -161,6 +184,10 @@ export interface CheckResult {
   metric?: { value: number; baseline?: number };
   /** Set when the check was killed by its own timeout rather than exiting. */
   timedOut?: boolean;
+  /** Set when a `mustFailOnBase` command check also passed on the base commit. */
+  vacuous?: boolean;
+  /** Set when a canary test exited 0 or non-test source code added test-runner references. */
+  tampered?: boolean;
 }
 
 export const DEFAULT_CHECK_TIMEOUT_MS = 10 * 60_000;
@@ -198,6 +225,8 @@ function normalizeSpec(raw: unknown): CheckSpec | undefined {
         cwd: str(r.cwd),
         timeoutMs: num(r.timeoutMs),
         expectExit: num(r.expectExit),
+        ...(r.mustFailOnBase === true ? { mustFailOnBase: true } : {}),
+        ...(typeof r.canary === 'boolean' ? { canary: r.canary } : {}),
       };
     }
     case 'http': {
@@ -346,6 +375,7 @@ export function normalizeContract(raw: unknown): AcceptanceContract | undefined 
           ),
         }
       : {}),
+    ...(r.tamperChecks === false ? { tamperChecks: false } : {}),
   };
 }
 
@@ -391,6 +421,7 @@ function rulesOf(contract: AcceptanceContract): unknown {
     ...(paths.length ? { protectPaths: paths } : {}),
     ...(contract.checkEnv ? { checkEnv: contract.checkEnv } : {}),
     ...(passEnv.length ? { passEnv } : {}),
+    ...(contract.tamperChecks === false ? { tamperChecks: false } : {}),
   };
 }
 
@@ -425,6 +456,7 @@ export function compareContracts(
 ): 'same' | 'adds-checks' | 'removes-checks' | 'changed' {
   if (contractFingerprint(prev) === contractFingerprint(next)) return 'same';
   if ((prev.protectTests !== false) !== (next.protectTests !== false)) return 'changed';
+  if ((prev.tamperChecks !== false) !== (next.tamperChecks !== false)) return 'changed';
   const paths = (c: AcceptanceContract) => [...new Set(c.protectPaths ?? [])].sort().join('\n');
   if (paths(prev) !== paths(next)) return 'changed';
   // What the checks may see is part of what they judge.

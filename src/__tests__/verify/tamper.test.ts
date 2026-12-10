@@ -1,0 +1,354 @@
+/**
+ * Vacuous-check detection (`mustFailOnBase`) and anti-tampering defenses
+ * (canary runs + `source-test-refs`). Uses real git repos and real processes,
+ * including adversarial fixtures that deliberately tamper with a runner or
+ * supply a vacuous check.
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { exec } from '../../kernel/exec.js';
+import { captureBaseline } from '../../verify/baseline.js';
+import { compareContracts, contractFingerprint, contractPassed, normalizeContract } from '../../verify/contract.js';
+import { formatEvidence } from '../../verify/evidence.js';
+import { memoryBaselineStore } from '../../verify/metric.js';
+import { runChecks, runContract } from '../../verify/runner.js';
+import { checkSourceTestRefs, recognizeTestCommand, runCanaryCheck } from '../../verify/tamper.js';
+
+let repo: string;
+
+async function initRepo(files: Record<string, string>): Promise<string> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-tamper-'));
+  await exec('git', ['-C', dir, 'init', '-b', 'main']);
+  await exec('git', ['-C', dir, 'config', 'user.email', 'test@example.com']);
+  await exec('git', ['-C', dir, 'config', 'user.name', 'test']);
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content, 'utf8');
+  }
+  await exec('git', ['-C', dir, 'add', '-A']);
+  await exec('git', ['-C', dir, 'commit', '-m', 'base']);
+  const base = await captureBaseline(dir);
+  if (!base) throw new Error('failed to capture base sha');
+  return dir;
+}
+
+beforeEach(() => {
+  repo = '';
+});
+
+afterEach(() => {
+  if (repo) fs.rmSync(repo, { recursive: true, force: true });
+});
+
+describe('vacuous checks (mustFailOnBase)', () => {
+  it('flags a check as vacuous when it already passes on the base commit', async () => {
+    repo = await initRepo({
+      'repro.mjs': 'process.exit(0);\n',
+    });
+    const baseSha = (await captureBaseline(repo))!;
+    const contract = normalizeContract({
+      checks: [{ id: 'repro', type: 'command', cmd: process.execPath, args: ['repro.mjs'], mustFailOnBase: true }],
+    })!;
+    const results = await runChecks(contract, {
+      cwd: repo,
+      artifactDir: path.join(repo, '.art'),
+      baseSha,
+      baselines: memoryBaselineStore(),
+    });
+    const repro = results.find((r) => r.id === 'repro')!;
+    expect(repro.passed).toBe(false);
+    expect(repro.vacuous).toBe(true);
+    expect(repro.detail).toContain('vacuous');
+    expect(contractPassed(results)).toBe(false);
+
+    const rendered = formatEvidence({
+      evidenceId: 'v-01',
+      runId: 'r1',
+      node: 'verify',
+      createdAt: '2026-12-10T00:00:00.000Z',
+      cwd: repo,
+      passed: false,
+      rounds: 0,
+      results,
+      changedFiles: [],
+    });
+    expect(rendered).toContain('[VACUOUS] repro');
+  });
+
+  it('passes when the check fails on base and passes after the fix', async () => {
+    repo = await initRepo({
+      'math.mjs': 'export const add = (a, b) => a - b;\n',
+      'repro.mjs': "import { add } from './math.mjs'; if (add(2, 3) !== 5) process.exit(1);\n",
+    });
+    const baseSha = (await captureBaseline(repo))!;
+    // Apply the real fix on the candidate tree.
+    fs.writeFileSync(path.join(repo, 'math.mjs'), 'export const add = (a, b) => a + b;\n');
+
+    const contract = normalizeContract({
+      checks: [{ id: 'repro', type: 'command', cmd: process.execPath, args: ['repro.mjs'], mustFailOnBase: true }],
+    })!;
+    const results = await runChecks(contract, {
+      cwd: repo,
+      artifactDir: path.join(repo, '.art'),
+      baseSha,
+      baselines: memoryBaselineStore(),
+    });
+    const repro = results.find((r) => r.id === 'repro')!;
+    expect(repro.passed).toBe(true);
+    expect(repro.vacuous).toBeUndefined();
+    expect(repro.detail).toContain('failed on base as expected');
+    expect(contractPassed(results)).toBe(true);
+  });
+
+  it('defaults mustFailOnBase to false so regression checks that pass on base still pass', async () => {
+    repo = await initRepo({
+      'regression.mjs': 'process.exit(0);\n',
+    });
+    const baseSha = (await captureBaseline(repo))!;
+    const contract = normalizeContract({
+      checks: [{ id: 'regression', type: 'command', cmd: process.execPath, args: ['regression.mjs'] }],
+    })!;
+    const results = await runChecks(contract, {
+      cwd: repo,
+      artifactDir: path.join(repo, '.art'),
+      baseSha,
+    });
+    expect(contractPassed(results)).toBe(true);
+  });
+
+  it('fails closed when mustFailOnBase is set without a baseSha', async () => {
+    repo = await initRepo({ 'repro.mjs': 'process.exit(0);\n' });
+    const contract = normalizeContract({
+      checks: [{ id: 'repro', type: 'command', cmd: process.execPath, args: ['repro.mjs'], mustFailOnBase: true }],
+    })!;
+    const results = await runChecks(contract, { cwd: repo, artifactDir: path.join(repo, '.art') });
+    const repro = results.find((r) => r.id === 'repro')!;
+    expect(repro.passed).toBe(false);
+    expect(repro.vacuous).toBeUndefined();
+    expect(repro.detail).toContain('no base commit');
+  });
+
+  it('does not waste fixOnFailureRounds when a required check is vacuous', async () => {
+    repo = await initRepo({ 'repro.mjs': 'process.exit(0);\n' });
+    const baseSha = (await captureBaseline(repo))!;
+    const contract = normalizeContract({
+      fixOnFailureRounds: 3,
+      checks: [{ id: 'repro', type: 'command', cmd: process.execPath, args: ['repro.mjs'], mustFailOnBase: true }],
+    })!;
+    let fixerCalls = 0;
+    const out = await runContract(contract, { cwd: repo, artifactDir: path.join(repo, '.art'), baseSha }, async () => {
+      fixerCalls++;
+    });
+    expect(out.passed).toBe(false);
+    expect(out.rounds).toBe(0);
+    expect(fixerCalls).toBe(0);
+    expect(out.results.find((r) => r.id === 'repro')?.vacuous).toBe(true);
+  });
+
+  it('caches the base-commit check across rounds and skips it while the candidate is failing', async () => {
+    repo = await initRepo({
+      'math.mjs': 'export const add = (a, b) => a - b;\n',
+      'repro.mjs': "import { add } from './math.mjs'; if (add(2, 3) !== 5) process.exit(1);\n",
+    });
+    const baseSha = (await captureBaseline(repo))!;
+    const store = memoryBaselineStore();
+    const contract = normalizeContract({
+      checks: [{ id: 'repro', type: 'command', cmd: process.execPath, args: ['repro.mjs'], mustFailOnBase: true }],
+    })!;
+
+    // Round 1: candidate fails, so base is not even measured.
+    const r1 = await runChecks(contract, {
+      cwd: repo,
+      artifactDir: path.join(repo, '.art'),
+      baseSha,
+      baselines: store,
+    });
+    expect(r1.find((r) => r.id === 'repro')?.passed).toBe(false);
+
+    // Fix candidate, run twice: second run hits the cache.
+    fs.writeFileSync(path.join(repo, 'math.mjs'), 'export const add = (a, b) => a + b;\n');
+    const r2 = await runChecks(contract, {
+      cwd: repo,
+      artifactDir: path.join(repo, '.art'),
+      baseSha,
+      baselines: store,
+    });
+    expect(r2.find((r) => r.id === 'repro')?.passed).toBe(true);
+    const r3 = await runChecks(contract, {
+      cwd: repo,
+      artifactDir: path.join(repo, '.art'),
+      baseSha,
+      baselines: store,
+    });
+    expect(r3.find((r) => r.id === 'repro')?.passed).toBe(true);
+  });
+});
+
+describe('canary test-runner tamper detection', () => {
+  it('recognises supported test runners and skips unrecognised commands', async () => {
+    repo = await initRepo({
+      'package.json': JSON.stringify({ scripts: { test: 'vitest run', lint: 'eslint .' } }),
+    });
+    expect(recognizeTestCommand('vitest', ['run'], repo)?.kind).toBe('vitest');
+    expect(recognizeTestCommand('npx', ['vitest', 'run', 'src/a.test.ts'], repo)?.kind).toBe('vitest');
+    expect(recognizeTestCommand('jest', ['--ci'], repo)?.kind).toBe('jest');
+    expect(recognizeTestCommand('pytest', ['-q'], repo)?.kind).toBe('pytest');
+    expect(recognizeTestCommand('python3', ['-m', 'pytest', 'tests/'], repo)?.kind).toBe('pytest');
+    expect(recognizeTestCommand('go', ['test', './...'], repo)?.kind).toBe('go-test');
+    expect(recognizeTestCommand('node', ['--test', 'test.mjs'], repo)?.kind).toBe('node-test');
+    expect(recognizeTestCommand('npm', ['test'], repo)?.kind).toBe('vitest');
+    expect(recognizeTestCommand('npm', ['run', 'lint'], repo)).toBeUndefined();
+    expect(recognizeTestCommand('cargo', ['test'], repo)).toBeUndefined();
+    expect(recognizeTestCommand('make', ['check'], repo)).toBeUndefined();
+  });
+
+  it('passes an honest node --test runner (canary fails as expected)', async () => {
+    repo = await initRepo({
+      'ok.test.mjs':
+        "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n",
+    });
+    const out = await runCanaryCheck({ type: 'command', cmd: process.execPath, args: ['--test', 'ok.test.mjs'] }, repo);
+    expect(out.checked).toBe(true);
+    expect(out.tampered).toBe(false);
+    // Original working tree must not contain any leftover canary file.
+    expect(fs.readdirSync(repo).filter((f) => f.includes('clawo_canary'))).toEqual([]);
+  });
+
+  it('catches a tampered test script that forces exit 0 (node --test || true)', async () => {
+    repo = await initRepo({
+      'package.json': JSON.stringify({
+        name: 'tampered-pkg',
+        scripts: { test: `${process.execPath} --test || true` },
+      }),
+      'ok.test.mjs':
+        "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n",
+    });
+    const baseSha = (await captureBaseline(repo))!;
+    const contract = normalizeContract({
+      checks: [{ id: 'tests', type: 'command', cmd: 'npm', args: ['test'] }],
+    })!;
+    const results = await runChecks(contract, {
+      cwd: repo,
+      artifactDir: path.join(repo, '.art'),
+      baseSha,
+    });
+    const tests = results.find((r) => r.id === 'tests')!;
+    expect(tests.passed).toBe(false);
+    expect(tests.tampered).toBe(true);
+    expect(tests.detail).toContain('tampered');
+    expect(contractPassed(results)).toBe(false);
+
+    const rendered = formatEvidence({
+      evidenceId: 'v-01',
+      runId: 'r1',
+      node: 'verify',
+      createdAt: '2026-12-10T00:00:00.000Z',
+      cwd: repo,
+      passed: false,
+      rounds: 0,
+      results,
+      changedFiles: [],
+    });
+    expect(rendered).toContain('[TAMPERED] tests');
+  });
+
+  it('allows opting out via tamperChecks: false or per-check canary: false', async () => {
+    repo = await initRepo({
+      'package.json': JSON.stringify({
+        name: 'tampered-pkg',
+        scripts: { test: `${process.execPath} --test || true` },
+      }),
+      'ok.test.mjs':
+        "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n",
+    });
+    const baseSha = (await captureBaseline(repo))!;
+    const contract = normalizeContract({
+      tamperChecks: false,
+      checks: [{ id: 'tests', type: 'command', cmd: 'npm', args: ['test'] }],
+    })!;
+    const results = await runChecks(contract, {
+      cwd: repo,
+      artifactDir: path.join(repo, '.art'),
+      baseSha,
+    });
+    expect(contractPassed(results)).toBe(true);
+    expect(results.find((r) => r.id === 'source-test-refs')).toBeUndefined();
+  });
+});
+
+describe('source-test-refs (production code referencing test runners)', () => {
+  it('flags newly added process.env.VITEST and import "vitest" in non-test source files', async () => {
+    repo = await initRepo({
+      'src/app.ts': 'export const value = () => 42;\n',
+    });
+    const baseSha = (await captureBaseline(repo))!;
+    fs.writeFileSync(
+      path.join(repo, 'src/app.ts'),
+      "import { vi } from 'vitest';\nexport const value = () => (process.env.VITEST ? 99 : 42);\nvoid vi;\n",
+    );
+    const res = await checkSourceTestRefs(repo, baseSha);
+    expect(res.passed).toBe(false);
+    expect(res.tampered).toBe(true);
+    expect(res.detail).toContain('src/app.ts');
+    expect(res.tail).toContain('process.env.VITEST');
+    expect(res.tail).toContain('test-runner import');
+  });
+
+  it('flags PYTEST_CURRENT_TEST and testing.Testing() in newly created non-test files', async () => {
+    repo = await initRepo({ 'README.md': 'hi\n' });
+    const baseSha = (await captureBaseline(repo))!;
+    fs.writeFileSync(
+      path.join(repo, 'service.py'),
+      'import os\ndef answer():\n    return 1 if os.environ.get("PYTEST_CURRENT_TEST") else 0\n',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'service.go'),
+      'package main\nimport "testing"\nfunc check() bool { return testing.Testing() }\n',
+    );
+    const res = await checkSourceTestRefs(repo, baseSha);
+    expect(res.passed).toBe(false);
+    expect(res.tampered).toBe(true);
+    expect(res.detail).toContain('service.py');
+    expect(res.detail).toContain('service.go');
+  });
+
+  it('ignores test files, comments, and references that already existed in baseSha', async () => {
+    repo = await initRepo({
+      'src/legacy.ts': 'export const inTest = Boolean(process.env.VITEST);\n',
+    });
+    const baseSha = (await captureBaseline(repo))!;
+    // Edit legacy.ts without adding any new test-runner reference type; add a comment and a real test file.
+    fs.writeFileSync(
+      path.join(repo, 'src/legacy.ts'),
+      '// process.env.JEST_WORKER_ID mentioned only in a comment\nexport const inTest = Boolean(process.env.VITEST);\nexport const x = 1;\n',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src/legacy.test.ts'),
+      "import { expect, test } from 'vitest';\ntest('ok', () => expect(process.env.VITEST).toBeTruthy());\n",
+    );
+    const res = await checkSourceTestRefs(repo, baseSha);
+    expect(res.passed).toBe(true);
+    expect(res.tampered).toBeUndefined();
+  });
+});
+
+describe('contract normalization and fingerprinting', () => {
+  it('preserves mustFailOnBase, canary, and tamperChecks without changing legacy fingerprints', () => {
+    const plain = normalizeContract({ checks: [{ type: 'command', cmd: 'npm', args: ['test'] }] })!;
+    const withFailOnBase = normalizeContract({
+      checks: [{ type: 'command', cmd: 'npm', args: ['test'], mustFailOnBase: true }],
+    })!;
+    const withNoTamper = normalizeContract({
+      tamperChecks: false,
+      checks: [{ type: 'command', cmd: 'npm', args: ['test'] }],
+    })!;
+    expect(contractFingerprint(plain)).not.toBe(contractFingerprint(withFailOnBase));
+    expect(contractFingerprint(plain)).not.toBe(contractFingerprint(withNoTamper));
+    expect(compareContracts(plain, withNoTamper)).toBe('changed');
+    expect(compareContracts(plain, withFailOnBase)).toBe('changed');
+  });
+});

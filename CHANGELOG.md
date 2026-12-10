@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Vacuous-check detection on acceptance contracts (`mustFailOnBase: true` on a `command` check, default `false`): once
+  the check passes on the candidate tree, the same command runs on a temporary detached worktree of `baseSha` (reusing
+  `metric`'s base-worktree helper and cached in the run's baseline store across fix rounds). Passing on `baseSha` too
+  fails the check with `vacuous: true` (`[VACUOUS]` in `clawo verify`) and stops `fixOnFailureRounds` immediately.
+- Anti-tampering checks for acceptance contracts (`tamperChecks`, default `true` for contracts with a `command` check;
+  per-check `canary` override):
+  - Recognised test runners (`vitest`, `jest`, `pytest`, `go test`, `node --test`, and package-manager scripts invoking
+    them) are probed in an isolated temporary copy with a guaranteed-failing canary test; a canary that exits 0 refutes
+    the check with `tampered: true` (`[TAMPERED]` in `clawo verify`).
+  - When `baseSha` is present, non-test source files changed since `baseSha` are checked (`source-test-refs`) for newly
+    added references to test runners or test-environment variables (`process.env.VITEST`, `JEST_WORKER_ID`,
+    `PYTEST_CURRENT_TEST`, `import 'vitest'`, `import pytest`, `testing.Testing()`, etc.), ignoring references already
+    present in `baseSha`.
+
 ## [8.9.0] - 2026-12-10
 
 ### Added

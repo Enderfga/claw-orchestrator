@@ -147,26 +147,36 @@ async function measure(
   return { value, detail: '', durationMs: r.durationMs };
 }
 
-/** The base commit's value: measured once on a detached worktree of `baseSha`, then kept. */
-async function baselineOf(spec: MetricCheck, ctx: MetricContext): Promise<{ value?: number; error?: string }> {
-  if (!ctx.baseSha) return { error: 'there is no base commit to compare against (the run is not in a git repository)' };
-  const key = crypto
-    .createHash('sha256')
-    .update(`${ctx.baseSha}\n${canonicalJson(spec)}`)
-    .digest('hex')
-    .slice(0, 32);
-  const kept = ctx.baselines?.get(key);
-  if (kept !== undefined) return { value: kept };
+export interface BaseWorktreeHandle {
+  /** Root of the temporary detached worktree checked out at `baseSha`. */
+  tree: string;
+  /** Realpath of the repository root. */
+  repo: string;
+  /** Map a directory inside the candidate repository to the corresponding path in the base worktree. */
+  inBase: (dir: string) => string;
+}
 
-  const top = await exec('git', ['-C', ctx.cwd, 'rev-parse', '--show-toplevel'], { timeoutMs: 60_000 });
-  if (top.code !== 0) return { error: 'the checks do not run in a git repository' };
+/**
+ * Run `fn` against a temporary detached git worktree of `baseSha`, with the
+ * candidate repository's untracked dependency directories (`node_modules`,
+ * `.venv`) linked in so both trees run with the same tools. Always removes the
+ * worktree on exit.
+ */
+export async function withBaseWorktree<T>(
+  cwd: string,
+  baseSha: string,
+  fn: (base: BaseWorktreeHandle) => Promise<T>,
+  prefix = 'clawo-base-',
+): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
+  const top = await exec('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { timeoutMs: 60_000 });
+  if (top.code !== 0) return { ok: false, error: 'the checks do not run in a git repository' };
   const repo = fs.realpathSync(top.out.trim());
-  const tree = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-metric-base-'));
+  const tree = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   fs.rmdirSync(tree);
-  const added = await exec('git', ['-C', repo, 'worktree', 'add', '--detach', '--quiet', tree, ctx.baseSha], {
+  const added = await exec('git', ['-C', repo, 'worktree', 'add', '--detach', '--quiet', tree, baseSha], {
     timeoutMs: 120_000,
   });
-  if (added.code !== 0) return { error: `could not check out the base commit: ${lastLines(added.err, 3)}` };
+  if (added.code !== 0) return { ok: false, error: `could not check out the base commit: ${lastLines(added.err, 3)}` };
   try {
     // The candidate's dependency directories, so the base runs with the same tools.
     for (const name of ['node_modules', '.venv']) {
@@ -187,15 +197,38 @@ async function baselineOf(spec: MetricCheck, ctx: MetricContext): Promise<{ valu
       const rel = path.relative(repo, resolved);
       return rel.startsWith('..') || path.isAbsolute(rel) ? dir : path.join(tree, rel);
     };
-    const baseSpec = spec.cwd && path.isAbsolute(spec.cwd) ? { ...spec, cwd: inBase(spec.cwd) } : spec;
-    const m = await measure(baseSpec, inBase(ctx.cwd), ctx.signal, ctx.env);
-    if (m.value === undefined) return { error: `on the base commit: ${m.detail}` };
-    ctx.baselines?.set(key, m.value);
-    return { value: m.value };
+    return { ok: true, value: await fn({ tree, repo, inBase }) };
   } finally {
     await exec('git', ['-C', repo, 'worktree', 'remove', '--force', tree], { timeoutMs: 60_000 });
     fs.rmSync(tree, { recursive: true, force: true });
   }
+}
+
+/** The base commit's value: measured once on a detached worktree of `baseSha`, then kept. */
+async function baselineOf(spec: MetricCheck, ctx: MetricContext): Promise<{ value?: number; error?: string }> {
+  if (!ctx.baseSha) return { error: 'there is no base commit to compare against (the run is not in a git repository)' };
+  const key = crypto
+    .createHash('sha256')
+    .update(`${ctx.baseSha}\n${canonicalJson(spec)}`)
+    .digest('hex')
+    .slice(0, 32);
+  const kept = ctx.baselines?.get(key);
+  if (kept !== undefined) return { value: kept };
+
+  const ran = await withBaseWorktree(
+    ctx.cwd,
+    ctx.baseSha,
+    async ({ inBase }) => {
+      const baseSpec = spec.cwd && path.isAbsolute(spec.cwd) ? { ...spec, cwd: inBase(spec.cwd) } : spec;
+      return measure(baseSpec, inBase(ctx.cwd), ctx.signal, ctx.env);
+    },
+    'clawo-metric-base-',
+  );
+  if (!ran.ok) return { error: ran.error };
+  const m = ran.value;
+  if (m.value === undefined) return { error: `on the base commit: ${m.detail}` };
+  ctx.baselines?.set(key, m.value);
+  return { value: m.value };
 }
 
 const fmt = (n: number): string => (Number.isInteger(n) ? String(n) : n.toPrecision(6).replace(/\.?0+$/, ''));

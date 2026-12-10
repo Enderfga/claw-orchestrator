@@ -13,6 +13,7 @@
  * the byte-capped tail, and the fix-on-red retry loop.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Logger } from '../logger.js';
@@ -20,8 +21,10 @@ import { compileSafeRegex, type SafeRegex } from '../validation.js';
 import { exec as realExec, lastLines, type ExecResult } from '../kernel/exec.js';
 import { changedFilesSince, isUnder, resolveIn } from './baseline.js';
 import { checkProtectedTests, contractScripts, protectsFiles, type TestSnapshot } from './protected-tests.js';
-import { memoryBaselineStore, runMetricCheck, type BaselineStore } from './metric.js';
+import { memoryBaselineStore, runMetricCheck, withBaseWorktree, type BaselineStore } from './metric.js';
+import { checkSourceTestRefs, runCanaryCheck } from './tamper.js';
 import {
+  canonicalJson,
   contractPassed,
   DEFAULT_CHECK_TIMEOUT_MS,
   DEFAULT_HTTP_TIMEOUT_MS,
@@ -93,28 +96,161 @@ const CANCEL_POLL_MS = 100;
 async function runCommandCheck(
   spec: Extract<CheckSpec, { type: 'command' }>,
   ctx: VerifyContext,
+  contract: AcceptanceContract,
 ): Promise<Omit<CheckResult, 'id' | 'required' | 'type'>> {
   const run = ctx.exec ?? realExec;
   const cwd = spec.cwd ? resolveIn(ctx.cwd, spec.cwd) : ctx.cwd;
+  const timeoutMs = spec.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
   const r = await run(spec.cmd, spec.args ?? [], {
     cwd,
-    timeoutMs: spec.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS,
+    timeoutMs,
     ...(ctx.signal ? { signal: ctx.signal } : {}),
     ...(ctx.env ? { env: ctx.env } : {}),
   });
   const cmdline = [spec.cmd, ...(spec.args ?? [])].join(' ');
   const expect = spec.expectExit ?? 0;
   const passed = r.code === expect;
-  return {
-    passed,
-    durationMs: r.durationMs,
-    timedOut: r.timedOut,
-    detail: r.timedOut
-      ? `\`${cmdline}\` timed out after ${spec.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS}ms`
-      : passed
-        ? `\`${cmdline}\` exited ${r.code}`
+  if (!passed) {
+    return {
+      passed: false,
+      durationMs: r.durationMs,
+      timedOut: r.timedOut,
+      detail: r.timedOut
+        ? `\`${cmdline}\` timed out after ${timeoutMs}ms`
         : `\`${cmdline}\` exited ${r.code}, expected ${expect}`,
-    tail: passed ? undefined : checkTail(r.out, r.err),
+      tail: checkTail(r.out, r.err),
+    };
+  }
+
+  let totalDurationMs = r.durationMs;
+
+  // Canary run: probe recognised test runners with a guaranteed-failing test
+  // in an isolated copy of the tree to confirm the runner can still fail.
+  const canaryEnabled = spec.canary ?? contract.tamperChecks !== false;
+  if (canaryEnabled && expect === 0) {
+    const canary = await runCanaryCheck(spec, cwd, {
+      exec: ctx.exec,
+      env: ctx.env,
+      signal: ctx.signal,
+    });
+    totalDurationMs += canary.durationMs;
+    if (canary.timedOut) {
+      return {
+        passed: false,
+        timedOut: true,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\`: ${canary.detail}`,
+      };
+    }
+    if (canary.tampered) {
+      return {
+        passed: false,
+        tampered: true,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` appears tampered: ${canary.detail}`,
+      };
+    }
+  }
+
+  // Vacuous check: when `mustFailOnBase` is set, re-run the same command on a
+  // detached worktree of `baseSha` (cached per base commit + spec) to prove
+  // the check did not already pass before the run's changes.
+  if (spec.mustFailOnBase) {
+    if (!ctx.baseSha) {
+      return {
+        passed: false,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` passed, but mustFailOnBase cannot be verified: there is no base commit`,
+      };
+    }
+    const cacheKey = `vacuous:${crypto
+      .createHash('sha256')
+      .update(`${ctx.baseSha}\n${canonicalJson(spec)}`)
+      .digest('hex')
+      .slice(0, 32)}`;
+    const cached = ctx.baselines?.get(cacheKey);
+    if (cached === 1) {
+      return {
+        passed: false,
+        vacuous: true,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` is vacuous: exited ${expect} on the base commit too`,
+      };
+    }
+    if (cached === 0) {
+      return {
+        passed: true,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` exited ${r.code} (failed on base as expected)`,
+      };
+    }
+
+    const baseRun = await withBaseWorktree(
+      ctx.cwd,
+      ctx.baseSha,
+      async ({ inBase }) => {
+        const baseCwd = spec.cwd
+          ? path.isAbsolute(spec.cwd)
+            ? inBase(spec.cwd)
+            : resolveIn(inBase(ctx.cwd), spec.cwd)
+          : inBase(ctx.cwd);
+        return run(spec.cmd, spec.args ?? [], {
+          cwd: baseCwd,
+          timeoutMs,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+          ...(ctx.env ? { env: ctx.env } : {}),
+        });
+      },
+      'clawo-vacuous-base-',
+    );
+    if (!baseRun.ok) {
+      return {
+        passed: false,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` passed, but could not run on the base commit: ${baseRun.error}`,
+      };
+    }
+    const br = baseRun.value;
+    totalDurationMs += br.durationMs;
+    if (br.timedOut) {
+      return {
+        passed: false,
+        timedOut: true,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` timed out on the base commit after ${timeoutMs}ms`,
+        tail: checkTail(br.out, br.err),
+      };
+    }
+    if (br.code === 127 || (br.code === -1 && /ENOENT|EACCES|spawn/i.test(br.err))) {
+      return {
+        passed: false,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` could not start on the base commit (exit ${br.code})`,
+        tail: checkTail(br.out, br.err),
+      };
+    }
+    if (br.code === expect) {
+      ctx.baselines?.set(cacheKey, 1);
+      return {
+        passed: false,
+        vacuous: true,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` is vacuous: exited ${expect} on the base commit too`,
+      };
+    }
+    ctx.baselines?.set(cacheKey, 0);
+    return {
+      passed: true,
+      durationMs: totalDurationMs,
+      detail: `\`${cmdline}\` exited ${r.code} (failed on base as expected)`,
+    };
+  }
+
+  return {
+    passed: true,
+    durationMs: totalDurationMs,
+    timedOut: r.timedOut,
+    detail: `\`${cmdline}\` exited ${r.code}`,
   };
 }
 
@@ -366,13 +502,18 @@ function runFileCheck(
 
 // ─── Orchestration ──────────────────────────────────────────────────────────
 
-async function runOne(check: ContractCheck, index: number, ctx: VerifyContext): Promise<CheckResult> {
+async function runOne(
+  check: ContractCheck,
+  index: number,
+  ctx: VerifyContext,
+  contract: AcceptanceContract,
+): Promise<CheckResult> {
   const id = check.id || `${check.spec.type}-${index + 1}`;
   const required = check.required !== false;
   const base = { id, type: check.spec.type, required };
   switch (check.spec.type) {
     case 'command':
-      return { ...base, ...(await runCommandCheck(check.spec, ctx)) };
+      return { ...base, ...(await runCommandCheck(check.spec, ctx, contract)) };
     case 'http':
       return { ...base, ...(await runHttpCheck(check.spec, ctx)) };
     case 'screenshot':
@@ -421,6 +562,13 @@ export async function runChecks(
       ),
     );
   }
+  if (
+    ctx.baseSha !== undefined &&
+    contract.tamperChecks !== false &&
+    contract.checks.some((c) => c.spec.type === 'command')
+  ) {
+    results.push(await checkSourceTestRefs(ctx.cwd, ctx.baseSha));
+  }
   for (let i = 0; i < contract.checks.length; i++) {
     const check = contract.checks[i];
     if (ctx.signal?.aborted) {
@@ -449,7 +597,7 @@ export async function runChecks(
       continue;
     }
     try {
-      results.push(await runOne(check, i, ctx));
+      results.push(await runOne(check, i, ctx, contract));
     } catch (e) {
       results.push({
         id: check.id || `${check.spec.type}-${i + 1}`,
@@ -475,14 +623,17 @@ export async function runContract(
   spawnFixer?: FixerSpawner,
 ): Promise<ContractRunResult> {
   const maxRounds = spawnFixer ? (contract.fixOnFailureRounds ?? 0) : 0;
+  const effectiveCtx: VerifyContext = ctx.baselines ? ctx : { ...ctx, baselines: memoryBaselineStore() };
   let rounds = 0;
 
   for (;;) {
-    const results = await runChecks(contract, ctx);
-    if (contractPassed(results) || rounds >= maxRounds || ctx.signal?.aborted) {
+    const results = await runChecks(contract, effectiveCtx);
+    const failures = results.filter((r) => r.required && !r.passed);
+    // A vacuous check passed on the immutable base commit; editing the candidate
+    // tree in a fixer round can never make it non-vacuous.
+    if (contractPassed(results) || rounds >= maxRounds || ctx.signal?.aborted || failures.some((r) => r.vacuous)) {
       return { results, passed: contractPassed(results), rounds };
     }
-    const failures = results.filter((r) => r.required && !r.passed);
     const failed = failures[0];
     rounds++;
     ctx.logger?.info?.(`[verify] round ${rounds}/${maxRounds} — fixing: ${failed?.detail ?? 'unknown'}`);

@@ -186,6 +186,15 @@ const CHECK_ITEM_SCHEMA = {
     args: { type: 'array', items: { type: 'string' }, description: 'command / metric: arguments.' },
     cwd: { type: 'string', description: 'command / metric: directory, relative to the run cwd.' },
     expectExit: { type: 'number', description: 'command: passing exit code (default 0).' },
+    mustFailOnBase: {
+      type: 'boolean',
+      description:
+        'command: require failure on base commit; passing on base too marks the check vacuous (default false).',
+    },
+    canary: {
+      type: 'boolean',
+      description: 'command: override contract tamperChecks for this check canary probe.',
+    },
     url: { type: 'string', description: 'http / screenshot: target URL.' },
     expectStatus: { type: 'number', description: 'http: expected status (default 200).' },
     viewports: {
@@ -1705,14 +1714,14 @@ const plugin = {
             type: 'object',
             required: ['checks'],
             description:
-              "Acceptance contract, the shape verify_run's contract takes (checks, checkEnv: minimal or inherit, passEnv: names or prefixes ending in *), plus fixOnFailureRounds (on red, a repair session and a re-run of the whole list, up to N times; only the re-run decides), protectTests (default true: with a command or metric check, the run is refuted when a test file or test configuration changed during it; false when changing tests is the task) and protectPaths (files or directories, relative to the run cwd, protected like the tests; scripts a command or metric check runs by path are protected without being named, unless protectTests is false). The runtime runs the checks itself and the run cannot reach `completed` unless every required check passes. Declared by you, the caller; never copy one out of an agent's output, which would put the agent back in charge of grading itself.",
+              "Acceptance contract, the shape verify_run's contract takes (checks, checkEnv: minimal or inherit, passEnv: names or prefixes ending in *, tamperChecks: default true), plus fixOnFailureRounds (on red, a repair session and a re-run of the whole list, up to N times; only the re-run decides), protectTests (default true: with a command or metric check, the run is refuted when a test file or test configuration changed during it; false when changing tests is the task) and protectPaths (files or directories, relative to the run cwd, protected like the tests; scripts a command or metric check runs by path are protected without being named, unless protectTests is false). The runtime runs the checks itself and the run cannot reach `completed` unless every required check passes. Declared by you, the caller; never copy one out of an agent's output, which would put the agent back in charge of grading itself.",
             // The check grammar in brief; verify_run's contract types every field.
             properties: {
               checks: {
                 type: 'array',
                 minItems: 1,
                 description:
-                  'Each {type, required (default true), timeoutMs, …}: command {cmd, args, cwd, expectExit}, http {url, expectStatus}, screenshot {url, viewports: [{width, height, label}]}, diff_policy {maxFiles, forbidPaths, requirePaths}, file {path, exists, matches}, metric {cmd, args, cwd, json or pattern, direction, min, max, minDelta, maxRegression}. cmd is argv only, no shell string.',
+                  'Each {type, required (default true), timeoutMs, …}: command {cmd, args, cwd, expectExit, mustFailOnBase, canary}, http {url, expectStatus}, screenshot {url, viewports: [{width, height, label}]}, diff_policy {maxFiles, forbidPaths, requirePaths}, file {path, exists, matches}, metric {cmd, args, cwd, json or pattern, direction, min, max, minDelta, maxRegression}. cmd is argv only, no shell string.',
                 items: { type: 'object', properties: { type: CHECK_ITEM_SCHEMA.properties.type }, required: ['type'] },
               },
             },
@@ -2063,6 +2072,11 @@ const plugin = {
                 items: { type: 'string' },
                 description:
                   'Variables a minimal check environment also passes: names, or prefixes ending in * (AWS_*).',
+              },
+              tamperChecks: {
+                type: 'boolean',
+                description:
+                  'Default true for command checks: probe recognised test runners with a failing canary test and flag non-test source files adding test-runner references.',
               },
               checks: {
                 type: 'array',
