@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own rollout because its response reports none) and StepFun's Step Code (`step-code`:
   `step -p --mode json`, verified against 0.1.9 on `step-5-preview`). Step Code runs on a `step login`, or on a StepFun
   open-platform key with `STEP_API_KEY` and `STEP_BASE_URL=https://api.stepfun.com`.
+- Antigravity's generated images come back on the send result as `images`: agy's `generate_image` tool saves each in
+  the conversation's folder without naming it in any event, so the folder is compared before and after the turn
+  (measured on 1.5.27). `engine_capabilities` lists agy's `media`.
+- One-shot `custom` sessions read ZCode's `--output-format stream-json` (`model.streaming`, `tool.updated`,
+  `session.updated` and the `result` line with `sessionId` and `response`).
 - One-shot `custom` sessions read the pi-coding-agent event format Step Code writes (`session`, `message_end`,
   `tool_execution_start`, `tool_execution_end`). Its token counts follow the other engines (the prompt's cached reads
   are in `tokensIn` and in `cachedTokens`), a cost the CLI reports itself is taken as reported, and `contextPercent` is
@@ -26,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ultra` runs as `max`); a level it leaves out is not passed.
 - One-shot `custom` processes start with stdin closed, so a CLI that waits for input on a piped stdin no longer runs
   until the send times out.
+
+### Changed
+
+- The `zcode` preset runs Z.ai's ZCode CLI itself (`zcode --prompt … --output-format stream-json`, its command-line
+  release, verified against 4.2.0 with CLI 0.18.4), one process per send, resumed by the session id it reports, with
+  `--mode` for the permission mode. The adapter it went through calls an app-server method that current ZCode no
+  longer has.
 
 ### Fixed
 

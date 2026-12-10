@@ -17,7 +17,7 @@ The `id` is lower-case kebab-case, 3–40 characters, and the filename must matc
 
 | Preset         | Block    | Runs                 |
 | -------------- | -------- | -------------------- |
-| `zcode`        | `engine` | `zcode-claw-adapter` |
+| `zcode`        | `engine` | `zcode --prompt …`   |
 | `step-code`    | `engine` | `step -p --mode json` |
 | `kimi-code`    | `acp`    | `kimi acp`           |
 | `minimax-code` | `acp`    | `mcode acp`          |
@@ -41,9 +41,7 @@ not hold; see
 A preset never contains protocol translation. If the CLI speaks its own wire
 format rather than something `CustomEngineConfig` can already describe, the
 adapter belongs in your own package as a binary, and the preset points `bin` at
-it. The `zcode` preset is an example: its `bin` is `zcode-claw-adapter`, an
-adapter published from its maintainer's own repository. An agent that serves ACP
-needs no adapter.
+it. An agent that serves ACP needs no adapter.
 
 Contribution steps, the smoke script, and the full field reference are in
 [CONTRIBUTING.md](https://github.com/Enderfga/claw-orchestrator/blob/main/CONTRIBUTING.md#contributing-an-engine).

@@ -954,3 +954,45 @@ describe('the read-only note names what the model has', () => {
     bad.stop();
   });
 });
+
+describe('generated images', () => {
+  let home: string;
+  let savedHome: string | undefined;
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-images-'));
+    savedHome = process.env.HOME;
+    process.env.HOME = home;
+  });
+  afterEach(() => {
+    process.env.HOME = savedHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it("returns the images the turn's generate_image saved in the conversation's folder, and none it found there", async () => {
+    const folder = path.join(home, '.gemini', 'antigravity-cli', 'brain', CONV);
+    fs.mkdirSync(path.join(folder, '.system_generated'), { recursive: true });
+    // From an earlier turn: there before this one starts.
+    fs.writeFileSync(path.join(folder, 'earlier_1796000000000.jpg'), 'x');
+    const made = path.join(folder, 'blue_square_1796866881997.jpg');
+    const s = await started({ resumeSessionId: CONV });
+    mockSpawn.mockImplementation(() => {
+      const proc = mockProcess();
+      setTimeout(() => {
+        // The image-generator subagent writes the image while the turn runs; a screenshot under
+        // .system_generated is not an image the turn generated.
+        fs.writeFileSync(made, 'jpg');
+        fs.writeFileSync(path.join(folder, '.system_generated', 'shot.png'), 'png');
+        for (const l of turn('Generated it.').lines) proc.stdout.push(`${JSON.stringify(l)}\n`);
+        proc.stdout.push(null);
+        proc.emit('close', 0);
+      }, 5);
+      return proc;
+    });
+    const r = (await s.send('Draw a blue square.', { waitForComplete: true })) as { event: Record<string, unknown> };
+    expect(r.event.generated_images).toEqual([{ path: made }]);
+    script(turn('ok'));
+    const again = (await s.send('Say ok.', { waitForComplete: true })) as { event: Record<string, unknown> };
+    expect(again.event.generated_images).toBeUndefined();
+    expect(s.mediaGeneration.images).toMatch(/generate_image/);
+  });
+});

@@ -1023,13 +1023,73 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         if (usage) {
           this._stats.tokensIn += usage.input_tokens || usage.inputTokens || usage.prompt_tokens || 0;
           this._stats.tokensOut += usage.output_tokens || usage.outputTokens || usage.completion_tokens || 0;
-          const cached = (usage.cache_read_input_tokens as number) || (usage.cached_tokens as number) || 0;
+          const cached =
+            (usage.cache_read_input_tokens as number) ||
+            (usage.cached_tokens as number) ||
+            (usage.cacheReadTokens as number) ||
+            0;
           if (cached) this._stats.cachedTokens += cached;
           this._updateCost();
           markUsageReceived();
         }
         const resultStr = event.result as string | undefined;
         if (resultStr && !resultText.value) resultText.value = resultStr;
+        // ZCode's result line: its answer in `response`, the session in `sessionId`.
+        if (typeof event.response === 'string' && !resultText.value) resultText.value = event.response;
+        if (typeof event.sessionId === 'string' && event.sessionId) {
+          this.sessionId = event.sessionId;
+          this._cliSessionId = event.sessionId;
+        }
+        break;
+      }
+
+      // ZCode's `--output-format stream-json` (CLI 0.18.4): `{ type, payload, sessionId }` per line.
+      case 'model.streaming': {
+        const payload = event.payload as { kind?: string; delta?: string } | undefined;
+        if (payload?.kind === 'text_delta' && payload.delta) {
+          try {
+            options.callbacks?.onText?.(payload.delta);
+          } catch {
+            /* ignore */
+          }
+          this.emit(SESSION_EVENT.TEXT, payload.delta);
+        }
+        break;
+      }
+
+      case 'session.updated': {
+        // Each model request's usage, as it ends: its prompt (cached reads and writes included) is the context.
+        const usage = (event.payload as { usage?: Record<string, number> } | undefined)?.usage;
+        if (usage && typeof usage.inputTokens === 'number' && usage.inputTokens > 0) {
+          this._lastPromptTokens = usage.inputTokens;
+        }
+        break;
+      }
+
+      case 'tool.updated': {
+        const payload = event.payload as
+          | { toolName?: string; input?: unknown; kind?: string; result?: { success?: boolean } }
+          | undefined;
+        if (!payload) break;
+        // One call goes `scheduled` (with its input), `started`, `result`; a `batch` sums a parallel group.
+        if (payload.kind === 'scheduled' && payload.toolName) {
+          this._stats.toolCalls++;
+          const toolEvent = { tool: { name: payload.toolName, input: payload.input } };
+          try {
+            options.callbacks?.onToolUse?.(toolEvent);
+          } catch {
+            /* ignore */
+          }
+          this.emit(SESSION_EVENT.TOOL_USE, toolEvent);
+        } else if (payload.kind === 'result' && payload.result) {
+          if (payload.result.success === false) this._stats.toolErrors++;
+          try {
+            options.callbacks?.onToolResult?.(event);
+          } catch {
+            /* ignore */
+          }
+          this.emit(SESSION_EVENT.TOOL_RESULT, event);
+        }
         break;
       }
 

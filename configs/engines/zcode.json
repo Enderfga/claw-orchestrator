@@ -1,24 +1,27 @@
 {
   "id": "zcode",
   "tier": "community",
-  "description": "ZCode app-server support through the community-maintained Claw adapter.",
+  "description": "Z.ai's ZCode CLI (`zcode`), run headless (`zcode --prompt … --output-format stream-json`). Install its command-line release, then sign in with `zcode login` (Z.AI or BigModel) or add a provider in ~/.zcode/v2/provider_config.json; the session's model is the one that file selects. Start with engine 'custom'.",
   "provenance": {
-    "maintainer": "bwndlct",
-    "verifiedAgainst": "ZCode 0.16.5",
-    "verifiedOn": "2026-09-03",
-    "sourceUrl": "https://github.com/bwndlct/zcode-claw-adapter",
-    "smokeUrl": "https://gist.github.com/bwndlct/e57e719ff43db87c7b0f80622d3f15f0"
+    "maintainer": "Enderfga",
+    "verifiedAgainst": "4.2.0 (CLI 0.18.4)",
+    "verifiedOn": "2026-12-10",
+    "sourceUrl": "https://github.com/zai-org/ZCode"
   },
   "engine": {
     "name": "zcode",
-    "bin": "zcode-claw-adapter",
-    "binEnv": "ZCODE_CLAW_ADAPTER_BIN",
-    "persistent": true,
+    "bin": "zcode",
+    "binEnv": "ZCODE_BIN",
+    "persistent": false,
     "contextWindow": 200000,
     "args": {
+      "print": "--prompt",
+      "outputFormat": "--output-format",
+      "outputFormatValue": "stream-json",
+      "permissionMode": "--mode",
       "resume": "--resume",
-      "model": "--model",
-      "permissionMode": "--mode"
+      "workspace": "--cwd",
+      "extra": ["--no-color", "--disallowed-tools", "AskUserQuestion EnterPlanMode ExitPlanMode"]
     },
     "permissionModes": {
       "plan": "plan",

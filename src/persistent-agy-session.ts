@@ -44,6 +44,7 @@ import type {
   CompactOutcome,
   EffortLevel,
   EngineCommand,
+  GeneratedImage,
   ModelPricing,
   SessionConfig,
   SessionSendOptions,
@@ -502,6 +503,9 @@ export class PersistentAgySession extends BaseOneShotSession {
   readonly nativeJsonSchema = true;
   readonly readOnlyMode = 'agy plan mode (--mode plan)';
   readonly nativeModes = AGY_NATIVE_MODES;
+  readonly mediaGeneration = {
+    images: "agy's generate_image tool (its image-generator subagent), each image read from the conversation's folder",
+  } as const;
 
   /** The model agy reported on the last turn's `init` event. */
   private _reportedModel: string | undefined;
@@ -822,6 +826,34 @@ export class PersistentAgySession extends BaseOneShotSession {
     return model;
   }
 
+  /**
+   * Images agy's `generate_image` tool saved for this conversation, with their
+   * modification times. Its `image-generator` subagent writes each one into the
+   * conversation's brain folder (`<brain>/<conversation>/<name>_<ms>.jpg`,
+   * measured on 1.5.27) and no event names the file; the agent then copies it
+   * wherever it was asked. Diffing the folder around a turn gives the turn's
+   * images. Empty until the conversation id is known.
+   */
+  private _generatedImages(brainDir = agyBrainDir()): Map<string, number> {
+    const found = new Map<string, number>();
+    if (!this.agyConversationId) return found;
+    const dir = path.join(brainDir, this.agyConversationId);
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (!/\.(png|jpe?g|webp|gif)$/i.test(name)) continue;
+        const file = path.join(dir, name);
+        try {
+          found.set(file, fs.statSync(file).mtimeMs);
+        } catch {
+          // Gone between the listing and the stat.
+        }
+      }
+    } catch {
+      // No folder yet.
+    }
+    return found;
+  }
+
   private _buildArgs(text: string, timeoutMs: number, turn: AgyTurnOptions = {}): string[] {
     // stream-json gives the conversation id up front, progress events while the
     // turn runs, and a final `result` carrying the answer plus real token usage.
@@ -1113,6 +1145,7 @@ export class PersistentAgySession extends BaseOneShotSession {
       let firstOwnStep: number | undefined;
 
       const startedAt = Date.now();
+      const imagesBefore = this._generatedImages();
       const proc = spawnEngine(this.engineBin, args, {
         launcher: this.options.launcher,
         cwd: this.options.cwd,
@@ -1453,6 +1486,12 @@ export class PersistentAgySession extends BaseOneShotSession {
         // session_send `plan`: the plan is the answer; approving it is the next message.
         const replyText = options.plan && plan?.text.trim() ? plan.text.replace(/\n$/, '') : text;
 
+        // The images this turn generated: new in the conversation's folder since it started.
+        const images = [...this._generatedImages(brainDir)]
+          .filter(([file, mtime]) => !imagesBefore.has(file) && mtime >= startedAt - 1_000)
+          .sort((a, b) => a[1] - b[1])
+          .map(([file]): GeneratedImage => ({ path: file }));
+
         const permissionDenials = [...new Set([...deniedActions, ...extractAgyToolPermissionDenials(turnLog ?? '')])];
         // Named back to the agent only when the name is a plain identifier.
         const echoableDenials = permissionDenials.filter((name) => AGY_ECHOABLE_TOOL_NAME_RE.test(name));
@@ -1470,6 +1509,7 @@ export class PersistentAgySession extends BaseOneShotSession {
           ...(expanded.length ? { expanded_commands: expanded } : {}),
           ...(this._reportedModel ? { model: this._reportedModel } : {}),
           ...(plan ? { plan } : {}),
+          ...(images.length ? { generated_images: images } : {}),
           ...(members && members.conversations > 0
             ? {
                 member_usage: {

@@ -96,9 +96,7 @@ resume flag. Your contribution is one JSON file in `configs/engines/`. No code.
 **B — adapter in your package, preset here.** Your CLI speaks its own wire
 protocol. Write the translation as a binary in *your own* npm package and point
 the preset's `bin` at it. Keeping it there is what lets this project ship the
-preset without owning a protocol it cannot test; the `zcode` preset is the
-existing example of that split (its `bin` is `zcode-claw-adapter`, published from
-its maintainer's own repository).
+preset without owning a protocol it cannot test.
 
 **C — an ACP agent.** Your CLI serves the Agent Client Protocol on stdio (as
 `kimi acp` and `dsh --profile acp` do). The preset carries an `acp` block —

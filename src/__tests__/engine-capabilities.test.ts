@@ -250,7 +250,7 @@ describe('engine_capabilities', () => {
     expect(of('codex').media).toEqual({ images: expect.stringMatching(/image_generation_animation/) });
     expect(of('codex-app').media?.images).toBeTruthy();
     expect(of('claude')).not.toHaveProperty('media');
-    expect(of('agy')).not.toHaveProperty('media');
+    expect(of('agy').media).toEqual({ images: expect.stringMatching(/generate_image/) });
   });
 
   it('reads Grok', () => {

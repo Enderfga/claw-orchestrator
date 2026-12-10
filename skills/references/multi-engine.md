@@ -452,9 +452,13 @@ await manager.codexGoal('codex-goal-task', { action: 'set', objective: 'build a 
 
 Wraps Google's **Antigravity CLI** (`agy`) — the successor to Gemini CLI (consumer
 Gemini CLI tiers stopped serving 2026-06-18). Each `send()` spawns a new process
-in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.25**.
+in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.27**.
 
 - One-shot execution per message (no persistent subprocess)
+- **Images**: agy's `generate_image` tool (its `image-generator` subagent) saves each image in the
+  conversation's folder (`~/.gemini/antigravity-cli/brain/<conversation>/<name>_<ms>.jpg`, measured on 1.5.27)
+  and no event names the file, so the folder is compared before and after the turn; the send result returns the
+  new ones as `images`. agy has no video tool.
 - **Structured output and real usage** — `--output-format stream-json` emits an
   `init` event with the conversation id and the model the run is on, progress
   events, and a final `result` with the response. A turn's usage is the sum of its
@@ -1391,8 +1395,7 @@ was verified against (`provenance.maintainer`, `provenance.verifiedAgainst`,
 
 A preset never carries protocol translation. A CLI speaking its own wire format
 needs an adapter binary in its author's package, with the preset pointing `bin`
-at it — as the `zcode` preset does with `zcode-claw-adapter`. An agent that serves
-ACP needs no adapter: its preset names the command.
+at it. An agent that serves ACP needs no adapter: its preset names the command.
 
 The `step-code` preset runs StepFun's Step Code on its own login (`step login`, a Step Plan), or on a StepFun
 open-platform key: `STEP_API_KEY` with `STEP_BASE_URL=https://api.stepfun.com`, since the default endpoint
@@ -1400,6 +1403,16 @@ serves Step Plan subscriptions only (measured on 0.1.9 with `step-5-preview`). A
 taken as reported; Step's catalog has no price for the platform models, so their turns are priced at the
 fallback rate (see `pricing` in the custom engine fields below). Each send resumes the conversation by the session id Step reports, and
 `effort: 'ultra'` runs as `--thinking max`. `STEP_BIN` overrides the command.
+
+The `zcode` preset runs Z.ai's ZCode CLI headless (`zcode --prompt … --output-format stream-json`), one process
+per send, resumed by the `sess_…` id its result line reports. Z.ai publishes ZCode as a desktop app; the CLI is
+its command-line release, built from the open-source repository (`pnpm build:zcode` in `zai-org/ZCode`) and
+installed by the `install.sh` that build writes (`~/.local/bin/zcode`). It signs in with `zcode login` (Z.AI or
+BigModel), or runs any provider in `~/.zcode/v2/provider_config.json` (`anthropic-messages`,
+`openai-chat-completions`, …); the model is the one that file selects, so the session's `model` is not passed.
+Its events (`model.streaming`, `tool.updated`, `session.updated`, `result`) give the reply, tool calls, each
+request's prompt for `contextPercent`, and the turn's usage; `permissionMode` maps to `--mode` (read-only is
+`plan`). Measured on 4.2.0 (CLI 0.18.4). `ZCODE_BIN` overrides the command.
 
 Over HTTP — which includes the `clawo` CLI — a custom engine or an ACP agent may be
 given **only** as a preset id. An inline config names a binary and its arguments and

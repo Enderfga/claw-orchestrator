@@ -166,7 +166,8 @@ denied still ends as a success. See [sessions.md](./sessions.md) on what "succee
 not mean. `images` lists the images the engine generated in this turn as `{ path, revisedPrompt? }`,
 with `path` a file on the machine running the orchestrator, and `videos` the videos (MP4) the same way;
 each is present only when there was at least one. Codex (`codex` and `codex-app`) generates images when
-asked for one (an animated GIF with `codexFeatures: { enable: ['image_generation_animation'] }`); grok and
+asked for one (an animated GIF with `codexFeatures: { enable: ['image_generation_animation'] }`), and
+Antigravity (`agy`) with its `generate_image` tool; grok and
 Cursor generate images and videos (on the unified Grok CLI, also through the `grok` and `cursor` ACP
 presets), when the account has them. `revisedPrompt` is the prompt the engine's tool was given. The reply
 may name copies of the files; these lists are the files the tools saved.
@@ -431,7 +432,7 @@ delegationChannels }] }`:
 - `perSendModel`, `liveModelSwitch`, `liveEffortSwitch`, `images`, `nativeGoal`, `midTurnSteering`
   (`deliverMidTurn`), `resume`, `fork` (`forkSession`), `contextBreakdown`: booleans.
 - `media`: what the engine generates itself and returns as files on `session_send`'s `images` and `videos`:
-  `{ images?, videos? }`, each saying how (Codex: images, and animated GIFs behind a feature; grok and Cursor:
+  `{ images?, videos? }`, each saying how (Codex: images, and animated GIFs behind a feature; agy: images; grok and Cursor:
   images and videos; an ACP agent whose extension reads its media tools). Absent where it generates none.
 - `messagesMidTurn`: how a message from another agent reaches a session of the engine while it is in a turn:
   `steer` (into the turn), `hook` (agy and `codex`: the engine's own hook hands it over before a model call or

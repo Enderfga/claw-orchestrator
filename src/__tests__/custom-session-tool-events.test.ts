@@ -564,4 +564,62 @@ describe('PersistentCustomSession — one-shot session JSONL and resume', () => 
       expect(at < 0 ? [] : argv.slice(at, at + 2)).toEqual(expected);
     }
   });
+
+  it("reads ZCode's stream-json: the answer, the session to resume, tool calls, usage and the context", async () => {
+    const zcode: CustomEngineConfig = {
+      name: 'zcode',
+      bin: 'zcode',
+      contextWindow: 200_000,
+      args: {
+        print: '--prompt',
+        outputFormat: '--output-format',
+        outputFormatValue: 'stream-json',
+        resume: '--resume',
+      },
+    };
+    const session = new PersistentCustomSession({ name: 'z', cwd: process.cwd(), customEngine: zcode });
+    await session.start();
+    const ev = (type: string, payload: Record<string, unknown>) => ({ type, payload, sessionId: 'sess_1' });
+    const uses: unknown[] = [];
+    session.on(SESSION_EVENT.TOOL_USE, (e: unknown) => uses.push(e));
+    const r = await turn(session, 'write it', [
+      ev('model.streaming', { kind: 'text_delta', delta: 'Writing' }),
+      ev('tool.updated', {
+        kind: 'scheduled',
+        toolCallId: 't1',
+        toolName: 'Bash',
+        input: { command: 'printf ORCA > note.txt' },
+      }),
+      ev('tool.updated', { kind: 'started', toolCallId: 't1', toolName: 'Bash' }),
+      ev('tool.updated', { kind: 'result', toolCallId: 't1', result: { success: false, content: 'denied' } }),
+      ev('tool.updated', { kind: 'batch', toolCallIds: ['t1'], successCount: 0, errorCount: 1 }),
+      ev('session.updated', { usage: { inputTokens: 40_000, outputTokens: 20, cacheReadTokens: 30_000 } }),
+      {
+        type: 'result',
+        sessionId: 'sess_1',
+        response: 'DONE',
+        usage: { inputTokens: 60_000, outputTokens: 50, cacheReadTokens: 30_000, cacheWriteTokens: 0 },
+      },
+    ]);
+    expect(r.text).toBe('DONE');
+    expect(session.sessionId).toBe('sess_1');
+    expect(uses).toEqual([{ tool: { name: 'Bash', input: { command: 'printf ORCA > note.txt' } } }]);
+    expect(session.getStats()).toMatchObject({
+      toolCalls: 1,
+      toolErrors: 1,
+      tokensIn: 60_000,
+      tokensOut: 50,
+      cachedTokens: 30_000,
+      contextPercent: 20,
+    });
+    await turn(session, 'again', [{ type: 'result', sessionId: 'sess_1', response: 'ok' }]);
+    expect(mockSpawn.mock.calls.at(-1)![1]).toEqual([
+      '--prompt',
+      'again',
+      '--output-format',
+      'stream-json',
+      '--resume',
+      'sess_1',
+    ]);
+  });
 });

@@ -1117,8 +1117,8 @@ export interface SendResult {
    * Images the engine generated during this turn, as files on this machine.
    * Present only when there was at least one. Codex generates them with its
    * built-in image generation (an animated GIF with its `image_generation_animation`
-   * feature), and the grok and cursor engines on the unified Grok CLI with its
-   * image tool; the reply text may name the same files, or copies of them, but
+   * feature), agy with its `generate_image` tool, and the grok and cursor engines
+   * on the unified Grok CLI with its image tool; the reply text may name the same files, or copies of them, but
    * this list is the one to read.
    */
   images?: GeneratedImage[];
