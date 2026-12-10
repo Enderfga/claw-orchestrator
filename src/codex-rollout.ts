@@ -293,6 +293,51 @@ export class CodexRolloutTail {
 }
 
 /**
+ * What the review threads forked from `threadId` since `sinceMs` used, summed:
+ * the rollouts whose first line names `"subagent":"review"` and
+ * `"forked_from_id":"<threadId>"`. TRAE CLI, built on Codex, runs its `/review`
+ * as such a thread and leaves its tokens out of the turn's usage (0.221.0); it
+ * writes no `parent_thread_id`. Only the two newest day directories are read,
+ * and only files written since `sinceMs`; undefined when none matched.
+ */
+export function forkedReviewTotals(threadId: string, sinceMs: number, root: string): CodexTokenTotals | undefined {
+  let sum: CodexTokenTotals | undefined;
+  try {
+    const days: string[] = [];
+    for (const year of newestFirstDirs(root)) {
+      for (const month of newestFirstDirs(join(root, year))) {
+        for (const day of newestFirstDirs(join(root, year, month))) {
+          if (days.length < 2) days.push(join(root, year, month, day));
+        }
+      }
+    }
+    const fork = `"forked_from_id":"${threadId}"`;
+    for (const dir of days) {
+      for (const name of readdirSync(dir)) {
+        if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) continue;
+        const file = join(dir, name);
+        if (statSync(file).mtimeMs < sinceMs - 5_000) continue;
+        const head = readFileSlice(file, { head: 16_384 }).text;
+        const meta = head.split('\n', 1)[0].replace(/\s/g, '');
+        if (!meta.includes(fork) || !meta.includes('"subagent":"review"')) continue;
+        const started = /"timestamp":\s*"([^"]+)"/.exec(head)?.[1];
+        if (started && Date.parse(started) < sinceMs - 5_000) continue;
+        const t = rolloutTotals(file);
+        if (!t) continue;
+        sum = {
+          input: (sum?.input ?? 0) + t.input,
+          cached: (sum?.cached ?? 0) + t.cached,
+          output: (sum?.output ?? 0) + t.output,
+        };
+      }
+    }
+  } catch {
+    // Best effort: an unread review adds nothing.
+  }
+  return sum;
+}
+
+/**
  * The reviewer thread a `review/start` on `parentThreadId` ran, started at or
  * after `sinceMs`: its totals and model. Only the two newest day directories are
  * read, and only files written since the review began.

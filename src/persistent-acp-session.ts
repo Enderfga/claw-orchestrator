@@ -228,6 +228,12 @@ export interface AcpExtension {
   };
   /** The modes the agent runs itself (`src/modes.ts`), as the session's `nativeModes`. */
   nativeModes?: NativeModes;
+  /**
+   * What the agent's own record says a turn used beyond the usage its prompt
+   * response reported (TRAE's review threads), read as the turn ends and added
+   * to it: the agent's session id, and when the turn's prompt was sent.
+   */
+  unreported?(agentSessionId: string, since: number): NonNullable<AcpTurnEnd['usage']> | undefined;
 }
 
 const ACP_EXTENSIONS = new Map<string, AcpExtension>();
@@ -868,6 +874,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         }, options.timeout || TURN_TIMEOUT_MS);
       });
       this.promptPending = true;
+      const promptAt = Date.now();
       let response: acp.PromptResponse;
       for (let attempt = 0; ; attempt++) {
         this.turnWork = 0;
@@ -893,6 +900,9 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       } else this._absorbUsage(response.usage);
       // An agent whose extension reports each turn's usage, instead of the standard totals.
       if (!response.usage && this.turnUsage) this._addTurnUsage(this.turnUsage);
+      // What the turn used that its response left out, as the agent's own record has it.
+      const unreported = this.extension?.unreported?.(sessionId, promptAt);
+      if (unreported) this._addTurnUsage(unreported);
       const ok = response.stopReason === 'end_turn';
       // Counted before the turn is out, so whoever the reply reaches finds the run pending: each run the
       // agent's reply says the prompt started, with the run the agent named meanwhile, in order.

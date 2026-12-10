@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Bundled community presets for ByteDance's TRAE CLI (`traecli`: `traecli acp serve`, verified against 0.221.0, with
-  per-turn token usage and its `/review` as the native `review` mode) and StepFun's Step Code (`step-code`:
+  per-turn token usage and its `/review` as the native `review` mode, whose review-thread tokens are read from TRAE's
+  own rollout because its response reports none) and StepFun's Step Code (`step-code`:
   `step -p --mode json`, verified against 0.1.9 on `step-5-preview`). Step Code runs on a `step login`, or on a StepFun
   open-platform key with `STEP_API_KEY` and `STEP_BASE_URL=https://api.stepfun.com`.
 - One-shot `custom` sessions read the pi-coding-agent event format Step Code writes (`session`, `message_end`,
@@ -19,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the last request's prompt over the window, with `onContextHigh` firing at 70% of it.
 - A one-shot `custom` session whose config maps `args.resume` continues the conversation on every send, by the session
   id the CLI reported (or `resumeSessionId`), and puts instructions the CLI has no flag for into its first send only.
+- An ACP agent's extension may report what a turn used beyond its prompt response (`unreported`), added to the turn
+  as it ends.
 - `effortValues` on a custom engine config maps effort levels to the CLI's values for `args.effort` (`step-code`:
   `ultra` runs as `max`); a level it leaves out is not passed.
 - One-shot `custom` processes start with stdin closed, so a CLI that waits for input on a piped stdin no longer runs
