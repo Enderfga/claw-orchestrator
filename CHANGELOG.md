@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.10.2] - 2026-12-11
+
+### Fixed
+
+- A Claude session resumes under another account again. Claude Code 2.1.341 has print mode refuse to continue a
+  conversation another account or an API key started, which stopped account rotation and any session resumed after
+  the user switched logins. Every Claude process now runs with `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` unless the
+  environment sets it.
+
+### Changed
+
+- Tested with Claude Code 2.1.345, Codex 0.177.1, Antigravity 1.5.29, Cursor Agent 2026.12.10 and OpenCode 2 2.5.1.
+
 ## [8.10.1] - 2026-12-10
 
 ### Fixed
