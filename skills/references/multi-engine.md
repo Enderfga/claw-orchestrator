@@ -52,6 +52,8 @@ The `gemini` engine is legacy: still wired for existing callers, not documented 
 
 Default engine. Long-running subprocess with streaming JSON I/O. Tested with Claude Code CLI **2.1.332**.
 
+On Windows, Claude Code and persistent custom engines start as attached child processes with piped JSON I/O.
+
 - Persistent multi-turn conversations
 - Real-time streaming (text, tool_use, tool_result, system events)
 - Session resume via `--resume`

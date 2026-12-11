@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Claude Code and persistent custom engine sessions now use the shared process-spawn defaults on Windows,
+  fixing an early exit during session startup.
+
 ## [8.10.1] - 2026-12-10
 
 ### Fixed
