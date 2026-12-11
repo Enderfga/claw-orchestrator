@@ -19,10 +19,14 @@ let nodeLog: string;
 
 const payload = (thread: string) => JSON.stringify({ session_id: thread, hook_event_name: 'PostToolUse' });
 
+/** The shells the shim runs under: macOS's sh is bash, Linux's is often dash. */
+const SHELLS = ['/bin/sh', '/bin/dash', '/usr/bin/dash'].filter((sh) => fs.existsSync(sh));
+let shell = '/bin/sh';
+
 /** Run the shim for a Codex event, its parent's command line naming `parent` (the daemon or not). */
 function run(event: string, input: string, parent: string): string {
   // `; :` keeps the shell from exec-ing the shim, so the shell is its parent.
-  const r = spawnSync('/bin/sh', ['-c', `"${shim}" codex ${event}; :`, parent], {
+  const r = spawnSync('/bin/sh', ['-c', `${shell} "${shim}" codex ${event}; :`, parent], {
     input,
     encoding: 'utf8',
     env: { PATH: process.env.PATH ?? '/usr/bin:/bin', TMUX_PANE: '%8' },
@@ -49,7 +53,11 @@ afterEach(() => {
   fs.rmSync(store, { recursive: true, force: true });
 });
 
-describe("the hook shim under Codex's daemon", () => {
+describe.each(SHELLS)("the hook shim under Codex's daemon, run by %s", (sh) => {
+  beforeEach(() => {
+    shell = sh;
+  });
+
   it('hands an unknown thread to Node with its payload, marking no pane', () => {
     expect(run('post', payload('T-NEW'), 'codex app-server --managed-daemon')).toBe('{"from":"node"}');
     const log = fs.readFileSync(nodeLog, 'utf8');

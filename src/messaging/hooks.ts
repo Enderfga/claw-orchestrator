@@ -98,9 +98,10 @@ elif [ -z "$CLAWO_HEADLESS" ] && [ -n "$TMUX_PANE" ]; then
   m=${q(store)}/pending/$p
   b=${q(store)}/busy/$p
   # An interactive agent in a turn is never typed into: its hooks say when it is in one, the marker
-  # refreshed at every model call and tool call, so a long turn stays marked.
+  # refreshed at every model call and tool call, so a long turn stays marked. \`true\`, not \`:\`: dash
+  # (Linux's sh) exits on a failed redirection of a special builtin such as \`:\`.
   case "$ev" in
-    pre|prompt|post) : > "$b" 2>/dev/null || { mkdir -p ${q(`${store}/busy`)} 2>/dev/null; : > "$b"; } ;;
+    pre|prompt|post) true > "$b" 2>/dev/null || { mkdir -p ${q(`${store}/busy`)} 2>/dev/null; true > "$b"; } ;;
     stop) rm -f "$b" ;;
   esac
 else
