@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.10.3] - 2026-12-12
+
+### Fixed
+
+- Messages reach an interactive Codex in a tmux pane in a turn again. Codex 0.176 runs its TUIs' turns and hooks in a
+  shared app-server daemon, which the hooks took for a one-shot run, so nothing was handed over until the agent was
+  idle; and with several TUIs on one daemon, the shim would have used the pane of the TUI that started it. A hook the
+  daemon runs is now matched to its own TUI by its thread, and hands nothing over when that cannot be told; a command a
+  Codex agent runs (`clawo msg reply`) finds its pane by `CODEX_THREAD_ID`. Rerun `clawo hooks install` to update the
+  shim.
+
 ## [8.10.2] - 2026-12-11
 
 ### Fixed
