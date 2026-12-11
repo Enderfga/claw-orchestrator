@@ -293,7 +293,7 @@ export const CODEX_APP_NATIVE_MODES: NativeModes = {
     completes: 'turn',
     readOnlyOk: false,
     verified: true,
-    note: "the thread's own goal (thread/goal/set); measured on 0.175.0",
+    note: "the thread's own goal (thread/goal/set); measured on 0.177.1",
   },
 };
 

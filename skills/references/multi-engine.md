@@ -50,7 +50,7 @@ The `gemini` engine is legacy: still wired for existing callers, not documented 
 
 ### Claude Code (`engine: 'claude'`)
 
-Default engine. Long-running subprocess with streaming JSON I/O. Tested with Claude Code CLI **2.1.332**.
+Default engine. Long-running subprocess with streaming JSON I/O. Tested with Claude Code CLI **2.1.345**.
 
 - Persistent multi-turn conversations
 - Real-time streaming (text, tool_use, tool_result, system events)
@@ -179,7 +179,10 @@ fork is still a new process with `--resume --fork-session`.
 One server can run Claude sessions under several Claude accounts, and move a session to another
 account when one reaches its usage limit. Every account keeps the one Claude Code configuration
 directory, so skills, hooks, settings and conversation transcripts are shared, and a conversation
-continues under another account by its own session id. Accounts are listed in
+continues under another account by its own session id. Every Claude process runs with
+`CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` unless the environment sets it: since 2.1.341 print mode refuses to
+resume a session another account or an API key started without it, which would also stop a session
+resumed after the user switched logins. Accounts are listed in
 `~/.claw-orchestrator/claude-accounts.json` (`CLAWO_CLAUDE_ACCOUNTS` relocates it):
 
 ```json
@@ -230,7 +233,7 @@ continues under another account by its own session id. Accounts are listed in
 
 ### OpenAI Codex (`engine: 'codex'`)
 
-Wraps the `codex exec` subcommand. Each `send()` spawns a new process. Tested with `codex` CLI **0.174.0**.
+Wraps the `codex exec` subcommand. Each `send()` spawns a new process. Tested with `codex` CLI **0.177.1**.
 
 - Non-interactive execution via `codex exec --sandbox workspace-write --skip-git-repo-check --json`
 - No approval is ever asked: every `codex exec` run of clawo's (`exec`, `exec resume`, `exec fork`, `exec review`, `codex_resume`, `codex_review`) passes `-c approval_policy="never"`, and the sandbox mode is the boundary. Up to 0.172 `codex exec` forced that itself; from 0.174 it takes the user's configured approval policy and reviewer. Measured on 0.174.0: with `approval_policy = "on-request"` and `approvals_reviewer = "auto_review"` configured, a read-only run asked for escalation, was approved and wrote a file; with `never` it is refused in the sandbox and asks nothing
@@ -318,7 +321,7 @@ await manager.startSession({
 
 ### OpenAI Codex App-Server (`engine: 'codex-app'`)
 
-Wraps `codex app-server --listen stdio:// --enable goals` as a long-running JSON-RPC subprocess. **Required for `/goal` long-horizon objective support** — Codex's exec subcommand has no goal surface. Goals are stable and on by default since 0.172; `--enable goals` stays for older builds. Tested with `codex` CLI **0.174.0**.
+Wraps `codex app-server --listen stdio:// --enable goals` as a long-running JSON-RPC subprocess. **Required for `/goal` long-horizon objective support** — Codex's exec subcommand has no goal surface. Goals are stable and on by default since 0.172; `--enable goals` stays for older builds. Tested with `codex` CLI **0.177.1**.
 
 - Long-running subprocess; one `codex app-server` per session
 - JSON-RPC 2.0 over stdio with v2 protocol method names (`initialize`, `thread/start`, `turn/start`, ...). `initialize` declares `capabilities.experimentalApi`, which plan mode, `thread/sample`, `thread/settings/update`, `thread/memoryMode/set` and the background-terminal RPCs need
@@ -454,7 +457,7 @@ await manager.codexGoal('codex-goal-task', { action: 'set', objective: 'build a 
 
 Wraps Google's **Antigravity CLI** (`agy`) — the successor to Gemini CLI (consumer
 Gemini CLI tiers stopped serving 2026-06-18). Each `send()` spawns a new process
-in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.27**.
+in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.29**.
 
 - One-shot execution per message (no persistent subprocess)
 - **Images**: agy's `generate_image` tool (its `image-generator` subagent) saves each image in the
@@ -809,7 +812,7 @@ await manager.startSession({
 Wraps xAI's **Grok Build** CLI. Each `send()` spawns `grok -p --output-format streaming-json` with
 the message on stdin, which prints one JSON object per line and exits: the reply as `text` pieces, a
 `usage` event per request, tool calls, and an `end` event with the rest. Tested with `grok`
-**2.0.13** (the unified build) and **1.0.104** (the stock build). Since 2026-11-30 Grok Build is also the
+**2.0.15** (the unified build) and **1.0.104** (the stock build). Since 2026-11-30 Grok Build is also the
 name of the former Cursor desktop app, and this CLI is its terminal product.
 
 - **Two builds, one wrapper.** The stock Grok CLI (`grok 1.0.x`) signs in with an xAI account. The unified
@@ -1064,7 +1067,7 @@ await manager.startSession({
 
 Wraps the [Cursor Agent](https://cursor.com/cli) CLI in print mode. Each `send()` spawns
 `cursor-agent -p … --trust --output-format stream-json --stream-partial-output --model <id>`.
-Tested with `cursor-agent` **2026.12.04**.
+Tested with `cursor-agent` **2026.12.10**.
 
 - **Cursor is now Grok Build** (2026-11-30): the desktop app was renamed, and the CLI is still
   `cursor-agent`, installed from `cursor.com/install`. The Cursor CLI can switch its commands to the unified
@@ -1223,7 +1226,7 @@ await manager.startSession({
 
 ### OpenCode (`engine: 'opencode'`)
 
-Wraps the [OpenCode](https://github.com/anomalyco/opencode) CLI with `run --format json`. Each `send()` spawns a new `run` process; on OpenCode 2 it is a client of a server the session holds (see [OpenCode 2](#opencode-2)). Tested with `opencode` **1.19.6** and OpenCode 2 **2.4.2**; the session reads `opencode --version` once at start and drives either line.
+Wraps the [OpenCode](https://github.com/anomalyco/opencode) CLI with `run --format json`. Each `send()` spawns a new `run` process; on OpenCode 2 it is a client of a server the session holds (see [OpenCode 2](#opencode-2)). Tested with `opencode` **1.19.6** and OpenCode 2 **2.5.1**; the session reads `opencode --version` once at start and drives either line.
 
 - Conversation continuity: the session id from the event envelope is captured and passed back as `--session <id>` on later sends, so the model sees prior turns. `--continue` is deliberately not used: it means "the last session on this machine", which collides between concurrent sessions.
 - NDJSON event stream with envelope `{ type, timestamp, sessionID, ... }`

@@ -703,6 +703,19 @@ describe('PersistentClaudeSession engine capabilities', () => {
       const opts = vi.mocked(spawnEngine).mock.calls.at(-1)![2] as { env: NodeJS.ProcessEnv };
       expect(opts.env.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING).toBe('1');
     });
+
+    it('lets a resumed conversation go on under another account, unless the environment says otherwise', async () => {
+      await started();
+      const env = () => (vi.mocked(spawnEngine).mock.calls.at(-1)![2] as { env: NodeJS.ProcessEnv }).env;
+      expect(env().CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG).toBe('1');
+      vi.stubEnv('CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', '0');
+      try {
+        await started();
+        expect(env().CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG).toBe('0');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
   });
 
   describe('quota', () => {

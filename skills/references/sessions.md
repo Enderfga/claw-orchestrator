@@ -294,7 +294,7 @@ end to end is `verified: false`, and only an explicit route takes it:
 | `claude`                    | `deep-research` | `/deep-research`, a named workflow, in the background        | no              | no        |
 | `claude`                    | `goal`          | `/goal`                                                      | no              | no        |
 | `codex`, `codex-app`        | `review`        | the app-server's `review/start`                              | yes, on 0.175.0 | yes       |
-| `codex-app`                 | `goal`          | the thread's goal (`thread/goal/set`)                        | yes, on 0.175.0 | no        |
+| `codex-app`                 | `goal`          | the thread's goal (`thread/goal/set`)                        | yes, on 0.177.1 | no        |
 | `agy`                       | `boost`         | `/boost`                                                     | yes, on 1.5.19  | yes       |
 | `agy`                       | `teamwork`      | `/teamwork`, which keeps state in agy's app data             | yes, on 1.5.19  | no        |
 | `agy`                       | `swarm`         | `/swarm`                                                     | yes, on 1.5.25  | no        |

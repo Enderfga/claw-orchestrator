@@ -940,6 +940,11 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     // terminal, unless the environment says otherwise. Without it the CLI
     // answers every rewind_files with "File rewinding is not enabled."
     spawnEnv.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING ??= '1';
+    // A resumed conversation goes on under whatever account runs it: the next one of an account
+    // rotation, or the login the user switched to since. Print mode refuses a session another
+    // account or an API key started unless told (2.1.341); older CLIs ignore the variable, where
+    // `--allow-account-switch` would be an unknown option.
+    spawnEnv.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG ??= '1';
     // Smart default: bare mode auto-enables 1H prompt caching
     if (
       this.options.enablePromptCaching1H === true ||
