@@ -135,6 +135,16 @@ keeps an interactive agent's busy marker, so nothing is typed into an agent in a
 `clawo hooks status` shows what is installed and times the shim; `clawo hooks uninstall` removes
 clawo's entries and the shim.
 
+Codex's TUIs (0.176 and later) share one local app-server daemon, which runs every TUI's turns,
+commands and hooks with the environment of the TUI that started it, its `TMUX_PANE` included. A hook
+the daemon runs is matched to its own TUI by the thread its payload names, and a command an agent runs
+by `CODEX_THREAD_ID`: the one TUI connected to the daemon when nothing else is, else the connected TUI
+started on that thread (`codex resume <thread>`), else the TUI the thread was found in before, while
+it stays connected. When none of these tells it — several fresh TUIs, or an IDE or a `codex exec` on
+the same daemon — the hook hands nothing over and marks no pane, and the message is typed in once the
+agent is idle. The shim keeps which pane each thread is in, so a thread's later events start no Node.
+Rerun `clawo hooks install` after an update so the shim has this.
+
 ## For the orchestrator
 
 The session manager's calls, and the tools over them, act for a caller that names the sender:

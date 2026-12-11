@@ -22,6 +22,8 @@ import type { Batch } from '../messaging/types.js';
 import {
   agentOf,
   boxStateOf,
+  codexDaemonOf,
+  isCodexDaemon,
   isOneShot,
   keysQuiet,
   myAgentAndPane,
@@ -925,5 +927,119 @@ describe('what shows an agent at work', () => {
       undefined,
     ]);
     fs.rmSync(home, { recursive: true, force: true });
+  });
+});
+
+// ─── Codex's shared app-server daemon ───────────────────────────────────────
+
+/** TUI A started the daemon and holds it; a hook runs under the daemon, whichever TUI's thread it is for. */
+const CODEX_DAEMON_PS = (bArgs: string) => `
+    1     0 launchd          /sbin/launchd
+  100     1 tmux             tmux new-session -s cx
+  600   100 -zsh             -zsh
+  601   600 codex            /opt/codex/bin/codex resume T-AAA
+  602   601 codex            /h/.codex/packages/app-server-daemon/releases/0.177.1/bin/codex app-server daemon pid-update-loop
+  603   602 codex            /h/.codex/packages/app-server-daemon/releases/0.177.1/bin/codex app-server --listen unix:// --managed-daemon
+  604   603 sh               /bin/sh /h/.claw-orchestrator/bin/clawo-hook codex post
+  605   604 node             node /x/cli.js hook codex post
+  650   100 -zsh             -zsh
+  651   650 codex            ${bArgs}
+  660   100 -zsh             -zsh
+  661   660 codex            codex exec --json fix it
+`;
+
+/** The daemon's socket, its listener and one connection per client, and each client's end of it (`lsof -F pfdn`). */
+function daemonSockets(clients: number[]): string {
+  const path = '/tmp/codex-daemon-501/abc';
+  const lines = ['p603', 'f7', 'd0xd7', 'n->0xd8', 'f28', 'd0xlisten', `n${path}`];
+  clients.forEach((pid, i) => lines.push(`f${30 + i}`, `d0xconn${i}`, `n${path}`));
+  for (const pid of [601, 651, 661]) {
+    lines.push(`p${pid}`, 'f7', `d0xself${pid}`, `n->0xother${pid}`);
+    const i = clients.indexOf(pid);
+    if (i >= 0) lines.push('f40', `d0xclient${pid}`, `n->0xconn${i}`);
+  }
+  return lines.join('\n') + '\n';
+}
+
+class DaemonTty extends FakeTty {
+  constructor(
+    bArgs: string,
+    private connected: number[],
+  ) {
+    super();
+    this.psOut = CODEX_DAEMON_PS(bArgs);
+    const base = this.panes[0];
+    this.panes = [
+      { ...base, id: '%8', pid: 600, session: 'cx', windowId: '@8' },
+      { ...base, id: '%9', pid: 650, session: 'cx', windowIndex: '1', windowId: '@9' },
+      { ...base, id: '%10', pid: 660, session: 'cx', windowIndex: '2', windowId: '@10' },
+    ];
+  }
+  async unixSockets(pids: readonly number[]): Promise<string> {
+    this.calls.push(['lsof', ...pids.map(String)]);
+    return daemonSockets(this.connected);
+  }
+}
+
+describe("Codex's shared app-server daemon", () => {
+  const B = '/opt/codex/bin/codex --dangerously-bypass-approvals-and-sandbox';
+
+  it('tells the daemon from the TUIs and from one-shot servers', () => {
+    expect(isCodexDaemon('/x/bin/codex app-server --listen unix:// --managed-daemon')).toBe(true);
+    expect(isCodexDaemon('/x/bin/codex app-server daemon pid-update-loop')).toBe(true);
+    expect(isCodexDaemon('codex app-server --listen stdio://')).toBe(false);
+    expect(isCodexDaemon('codex resume T-AAA')).toBe(false);
+    const t = parsePsTable(CODEX_DAEMON_PS(B));
+    expect(codexDaemonOf(605, t)).toBe(603);
+    expect(codexDaemonOf(661, t)).toBeUndefined();
+  });
+
+  it("finds a hook's TUI by its thread, not the TUI that started the daemon", async () => {
+    // Only B is connected: its hook runs under A's daemon, with A's TMUX_PANE, and goes to B.
+    const only = new DaemonTty(B, [651]);
+    const t = parsePsTable(only.psOut);
+    expect(await myAgentAndPane(t, { pid: 605, runner: only, codexThread: 'T-NEW' })).toEqual({
+      agent: 'codex',
+      pid: 651,
+      pane: '%9',
+      viaCodexDaemon: true,
+    });
+    // Both connected: the TUI started on the thread.
+    const both = new DaemonTty('/opt/codex/bin/codex resume T-BBB', [601, 651]);
+    const t2 = parsePsTable(both.psOut);
+    expect((await myAgentAndPane(t2, { pid: 605, runner: both, codexThread: 'T-BBB' }))?.pane).toBe('%9');
+    expect((await myAgentAndPane(t2, { pid: 605, runner: both, codexThread: 'T-AAA' }))?.pane).toBe('%8');
+  });
+
+  it('keeps the TUI a thread was found in while that TUI stays connected', async () => {
+    const both = new DaemonTty(B, [601, 651]);
+    const t = parsePsTable(both.psOut);
+    // Found in B when it was alone on the daemon; A joined since.
+    expect((await myAgentAndPane(t, { pid: 605, runner: both, codexThread: 'T-NEW', codexTui: 651 }))?.pane).toBe('%9');
+    // A TUI no longer connected is no hint.
+    const onlyA = new DaemonTty(B, [601, 661]);
+    expect(
+      await myAgentAndPane(parsePsTable(onlyA.psOut), { pid: 605, runner: onlyA, codexThread: 'T-NEW', codexTui: 651 }),
+    ).toBeUndefined();
+  });
+
+  it('is nobody when the thread cannot be told to one TUI, so nothing goes to another pane', async () => {
+    // Two TUIs, neither started on the thread.
+    const both = new DaemonTty(B, [601, 651]);
+    const t = parsePsTable(both.psOut);
+    expect(await myAgentAndPane(t, { pid: 605, runner: both, codexThread: 'T-NEW' })).toBeUndefined();
+    // One TUI, and a `codex exec` on the same daemon: the thread may be the exec's.
+    const withExec = new DaemonTty(B, [651, 661]);
+    const t2 = parsePsTable(withExec.psOut);
+    expect(await myAgentAndPane(t2, { pid: 605, runner: withExec, codexThread: 'T-EXEC' })).toBeUndefined();
+    // A command the agent runs knows its thread from CODEX_THREAD_ID.
+    const shell = new DaemonTty('/opt/codex/bin/codex resume T-BBB', [601, 651]);
+    expect(
+      (await ttyIdentity({ runner: shell, pid: 605, env: { CODEX_THREAD_ID: 'T-BBB' } as NodeJS.ProcessEnv }))?.record
+        .tty.pane,
+    ).toBe('%9');
+    // No thread known: never the TUI that started the daemon.
+    const one = new DaemonTty(B, [651]);
+    expect(await myAgentAndPane(parsePsTable(one.psOut), { pid: 605, runner: one })).toBeUndefined();
   });
 });

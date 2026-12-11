@@ -19,9 +19,10 @@ import { pendingFor, recordDelivered, tryClaimSync } from '../kernel/forum/ledge
 import { forumLocation, viewOf } from '../kernel/forum/store.js';
 import { isReservedForumName } from '../kernel/forum/types.js';
 import { paneMember, ttyIdentity } from './adapters/tty.js';
+import { codexDaemonOf, psTable } from './tty.js';
 import { runHook, sessionClaimer, type HookClaimer, type HookEngine, type HookEvent } from './hooks.js';
 import { Messaging, type MemberView, type MessageView } from './index.js';
-import { clearPending, paneKey } from './markers.js';
+import { clearBusy, clearPending, codexThreadPath, markBusy, paneKey } from './markers.js';
 import { ensureStandingForum, renderMessages, standingForumId } from './standing.js';
 
 export interface SendArgs {
@@ -288,11 +289,48 @@ export async function runDeliverer(opts: { idleMs?: number; log?: (msg: string) 
   }
 }
 
+/** The thread a Codex hook's payload names (`session_id`). */
+function codexThreadOf(payload: string): string | undefined {
+  try {
+    const id = (JSON.parse(payload || '{}') as { session_id?: unknown }).session_id;
+    return typeof id === 'string' && id ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What the shim cannot do for a hook the Codex daemon ran: its TMUX_PANE is the pane of the TUI that
+ * started the daemon. Here the TUI is known (or known to be unknown): the busy marker goes on its pane,
+ * and the shim is told which pane the thread is for, so its next events need no Node.
+ */
+async function noteCodexDaemonHook(
+  forumId: string,
+  thread: string,
+  event: HookEvent,
+  me: Awaited<ReturnType<typeof ttyIdentity>>,
+): Promise<void> {
+  const file = codexThreadPath(forumId, thread);
+  if (!file) return;
+  let line: string;
+  if (me?.viaCodexDaemon) {
+    line = `${me.record.tty.pane} ${me.record.tty.agentPid}`;
+    if (event === 'stop') clearBusy(forumId, me.record.tty.pane);
+    else markBusy(forumId, me.record.tty.pane);
+  } else if (!me && codexDaemonOf(process.pid, await psTable()) !== undefined) {
+    line = '-';
+  } else return;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${line}\n`);
+}
+
 /** The claimer of an interactive agent's hook: its pane's member, handed over by the hook itself. */
-async function ttyClaimer(engine: HookEngine): Promise<HookClaimer | undefined> {
-  const me = await ttyIdentity();
-  if (!me || me.record.tty.agent !== engine) return undefined;
+async function ttyClaimer(engine: HookEngine, event: HookEvent, payload: string): Promise<HookClaimer | undefined> {
   const forumId = standingForumId();
+  const thread = engine === 'codex' ? codexThreadOf(payload) : undefined;
+  const me = await ttyIdentity(thread ? { codexThread: thread } : {});
+  if (thread) await noteCodexDaemonHook(forumId, thread, event, me).catch(() => undefined);
+  if (!me || me.record.tty.agent !== engine) return undefined;
   const members = readMembers(forumId);
   // The member of this pane, whatever name it joined under.
   const member =
@@ -324,7 +362,8 @@ async function ttyClaimer(engine: HookEngine): Promise<HookClaimer | undefined> 
 /** `clawo hook <engine> <event>` with the payload on stdin; prints the engine's answer. */
 export async function hookCommand(engine: HookEngine, event: HookEvent, payload: string): Promise<string> {
   const claimer =
-    sessionClaimer() ?? (process.env.CLAWO_HEADLESS ? undefined : await ttyClaimer(engine).catch(() => undefined));
+    sessionClaimer() ??
+    (process.env.CLAWO_HEADLESS ? undefined : await ttyClaimer(engine, event, payload).catch(() => undefined));
   return runHook(engine, event, payload, claimer);
 }
 

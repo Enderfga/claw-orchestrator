@@ -35,6 +35,26 @@ export function pendingMarkerPath(forumId: string, key: string): string {
   return path.join(forumLocation(forumId).store, 'pending', checkedKey(key));
 }
 
+/**
+ * Which pane a Codex thread's hooks belong to, for the shim: `<pane> <tui pid>`, or `-` when the
+ * daemon that ran them could not tell (recently: the shim asks again after a few minutes).
+ */
+export function codexThreadPath(forumId: string, thread: string): string | undefined {
+  return /^[\w-]{1,128}$/.test(thread) ? path.join(forumLocation(forumId).store, 'codex-threads', thread) : undefined;
+}
+
+/** The TUI a Codex thread was found in, as `codexThreadPath` holds it; undefined when none is written down. */
+export function codexThreadTui(forumId: string, thread: string): number | undefined {
+  const file = codexThreadPath(forumId, thread);
+  if (!file) return undefined;
+  try {
+    const pid = Number(fs.readFileSync(file, 'utf8').trim().split(/\s+/)[1]);
+    return Number.isInteger(pid) && pid > 1 ? pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function busyMarkerPath(forumId: string, pane: string): string {
   return path.join(forumLocation(forumId).store, 'busy', paneKey(pane));
 }

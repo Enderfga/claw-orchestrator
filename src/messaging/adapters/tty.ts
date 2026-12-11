@@ -50,7 +50,8 @@ export {
   pendingMarkerPath,
   touchPending,
 } from '../markers.js';
-import { BUSY_MAX_AGE_MS, isBusyMarked } from '../markers.js';
+import { BUSY_MAX_AGE_MS, codexThreadTui, isBusyMarked } from '../markers.js';
+import { standingForumId } from '../standing.js';
 
 // ─── Long messages ──────────────────────────────────────────────────────────
 
@@ -240,6 +241,8 @@ export interface TtyIdentity {
   /** The member name: `TA_NAME`, else the tmux session, as `session:window` when the session has another agent window. */
   name: string;
   record: Omit<MemberRecord, 'joinedAt' | 'lastSeen'> & { kind: 'tty'; tty: TtyRecord };
+  /** Found through the Codex daemon that ran the process, by its thread (`codexDaemonClient`). */
+  viaCodexDaemon?: boolean;
 }
 
 /**
@@ -289,12 +292,20 @@ export async function paneMember(target: string, opts: { runner?: TtyRunner } = 
  * otherwise, and under a one-shot agent run.
  */
 export async function ttyIdentity(
-  opts: { runner?: TtyRunner; env?: NodeJS.ProcessEnv; pid?: number } = {},
+  opts: { runner?: TtyRunner; env?: NodeJS.ProcessEnv; pid?: number; codexThread?: string } = {},
 ): Promise<TtyIdentity | undefined> {
   const runner = opts.runner ?? defaultTtyRunner;
   const env = opts.env ?? process.env;
   const table = await psTable(runner);
-  const me = await myAgentAndPane(table, { pid: opts.pid, runner });
+  // A Codex hook names its thread in its payload; a command a Codex agent runs has it in CODEX_THREAD_ID.
+  const codexThread = opts.codexThread ?? env.CODEX_THREAD_ID?.trim();
+  const codexTui = codexThread ? codexThreadTui(standingForumId(), codexThread) : undefined;
+  const me = await myAgentAndPane(table, {
+    pid: opts.pid,
+    runner,
+    ...(codexThread ? { codexThread } : {}),
+    ...(codexTui !== undefined ? { codexTui } : {}),
+  });
   if (!me) return undefined;
   const info = await paneInfo(me.pane, runner);
   if (!info) return undefined;
@@ -329,5 +340,6 @@ export async function ttyIdentity(
         ...(sock ? { sock } : {}),
       },
     },
+    ...(me.viaCodexDaemon ? { viaCodexDaemon: true } : {}),
   };
 }

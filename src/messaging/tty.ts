@@ -32,6 +32,8 @@ export interface TtyRunner {
   /** Milliseconds since the epoch. */
   now(): number;
   sleep(ms: number): Promise<void>;
+  /** `lsof -nP -U -a -p <pids> -F pfdn` output: the processes' unix sockets. Absent: the real one. */
+  unixSockets?(pids: readonly number[]): Promise<string>;
 }
 
 const TMUX_TIMEOUT_MS = 5_000;
@@ -61,6 +63,13 @@ export const defaultTtyRunner: TtyRunner = {
   },
   exists: (file) => fs.existsSync(file),
   alive: (pid) => pidAlive(pid),
+  async unixSockets(pids) {
+    const r = await exec('lsof', ['-nP', '-U', '-a', '-p', pids.join(','), '-F', 'pfdn'], {
+      timeoutMs: PS_TIMEOUT_MS,
+      maxCaptureBytes: 4 * 1024 * 1024,
+    });
+    return r.out;
+  },
   now: () => Date.now(),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 };
@@ -248,6 +257,127 @@ export function isOneShot(agent: TtyAgent, args: string): boolean {
 
 export interface MyAgent extends AgentProcess {
   pane: string;
+  /** Found through the Codex app-server daemon that ran the process, by its thread. */
+  viaCodexDaemon?: boolean;
+}
+
+/**
+ * The local app-server daemon Codex's TUIs share (0.176+): `codex app-server … --managed-daemon`, and
+ * the `app-server daemon …` process that keeps it. It runs every TUI's turns and hooks, so a hook's
+ * ancestors lead to the TUI that started the daemon, not to its own; and that TUI's TMUX_PANE is what
+ * the hook's environment says.
+ */
+export function isCodexDaemon(args: string): boolean {
+  const words = args.split(/\s+/);
+  const i = words.indexOf('app-server');
+  return i >= 0 && (words.includes('--managed-daemon') || words[i + 1] === 'daemon');
+}
+
+/** The Codex daemon among a process's ancestors (the process included), when one ran it. */
+export function codexDaemonOf(pid: number, table: PsTable): number | undefined {
+  let p = pid;
+  while (p && p > 1) {
+    const e = table.get(p);
+    if (!e) return undefined;
+    if (agentNameOf(e) === 'codex' && isCodexDaemon(e.args)) return p;
+    p = e.ppid;
+  }
+  return undefined;
+}
+
+interface UnixSocket {
+  pid: number;
+  /** The socket's own address. */
+  addr: string;
+  /** A path it is bound to, or `->addr` of its peer. */
+  name: string;
+}
+
+function parseUnixSockets(out: string): UnixSocket[] {
+  const socks: UnixSocket[] = [];
+  let pid = 0;
+  let cur: Partial<UnixSocket> | undefined;
+  const flush = (): void => {
+    if (cur?.addr && cur.name) socks.push({ pid, addr: cur.addr, name: cur.name });
+    cur = undefined;
+  };
+  for (const line of out.split('\n')) {
+    const tag = line[0];
+    const v = line.slice(1);
+    if (tag === 'p') {
+      flush();
+      pid = Number(v);
+    } else if (tag === 'f') {
+      flush();
+      cur = {};
+    } else if (cur && tag === 'd') cur.addr = v;
+    else if (cur && tag === 'n') cur.name = v;
+  }
+  flush();
+  return socks;
+}
+
+/**
+ * The TUI a Codex daemon ran a hook for, by the hook's thread, with its pane: the one TUI connected to
+ * the daemon when nothing else is, else the connected TUI started on that thread (`codex resume
+ * <thread>`), or the TUI it was found in before (`knownTui`) while that one is still connected.
+ * Undefined when that cannot be told — another client on the daemon (an IDE, a
+ * `codex exec`), or several TUIs none of which names the thread — so a message never goes to another
+ * TUI's pane; it waits for its own agent to be idle instead.
+ */
+export async function codexDaemonClient(
+  daemonPid: number,
+  thread: string,
+  table: PsTable,
+  runner: TtyRunner = defaultTtyRunner,
+  knownTui?: number,
+): Promise<MyAgent | undefined> {
+  const kids = childrenMap(table);
+  const underDaemon = new Set<number>();
+  const stack = [daemonPid];
+  while (stack.length) {
+    const p = stack.pop()!;
+    if (underDaemon.has(p)) continue;
+    underDaemon.add(p);
+    stack.push(...(kids.get(p) ?? []));
+  }
+  const tuis = [...table.entries()]
+    .filter(
+      ([pid, e]) =>
+        !underDaemon.has(pid) && agentNameOf(e) === 'codex' && !isOneShot('codex', e.args) && !isCodexDaemon(e.args),
+    )
+    .map(([pid]) => pid);
+  if (!tuis.length) return undefined;
+  const pids = [daemonPid, ...tuis];
+  const socks = parseUnixSockets(
+    await (runner.unixSockets ? runner.unixSockets(pids) : defaultTtyRunner.unixSockets!(pids)),
+  );
+  // The daemon's socket: the path most of its sockets are bound to, the listener and each connection.
+  const byPath = new Map<string, UnixSocket[]>();
+  for (const s of socks) {
+    if (s.pid === daemonPid && s.name.startsWith('/')) byPath.set(s.name, [...(byPath.get(s.name) ?? []), s]);
+  }
+  const served = [...byPath.values()].sort((a, b) => b.length - a.length)[0] ?? [];
+  if (served.length < 2) return undefined;
+  const ends = new Set(served.map((s) => `->${s.addr}`));
+  const clients = [...new Set(socks.filter((s) => s.pid !== daemonPid && ends.has(s.name)).map((s) => s.pid))];
+  // One listener; every other socket on the path is a client's connection.
+  const connections = served.length - 1;
+  const onThread = clients.filter((pid) => table.get(pid)!.args.split(/\s+/).includes(thread));
+  // The TUI the thread was found in before, while it is still connected: a thread stays in its TUI.
+  const known = knownTui !== undefined && clients.includes(knownTui) ? knownTui : undefined;
+  const tui =
+    onThread.length === 1
+      ? onThread[0]
+      : (known ?? (clients.length === 1 && connections === 1 ? clients[0] : undefined));
+  if (tui === undefined) return undefined;
+  const pane = await paneOfPid(tui, table, runner);
+  if (!pane) return undefined;
+  const panePid = (await runner.tmux(['display', '-p', '-t', pane, '#{pane_pid}']))?.trim();
+  if (!panePid || !/^\d+$/.test(panePid)) return undefined;
+  const top = agentOf(Number(panePid), table, runner);
+  if (top?.pid !== tui) return undefined;
+  return { ...top, pane, viaCodexDaemon: true };
 }
 
 /**
@@ -255,11 +385,12 @@ export interface MyAgent extends AgentProcess {
  * agent among the process's ancestors, which must be its pane's own agent.
  * None when any agent above it runs one-shot (a `claude -p` run from inside a
  * conversation belongs to that run, not to the conversation people talk to),
- * or when no agent is above it.
+ * or when no agent is above it. Under the Codex daemon, the TUI of `codexThread`
+ * (`codexDaemonClient`), and none without it.
  */
 export async function myAgentAndPane(
   table?: PsTable,
-  opts: { pid?: number; runner?: TtyRunner } = {},
+  opts: { pid?: number; runner?: TtyRunner; codexThread?: string; codexTui?: number } = {},
 ): Promise<MyAgent | undefined> {
   const runner = opts.runner ?? defaultTtyRunner;
   const t = table ?? (await psTable(runner));
@@ -269,6 +400,10 @@ export async function myAgentAndPane(
     const e = t.get(pid);
     if (!e) break;
     const agent = agentNameOf(e);
+    if (agent === 'codex' && isCodexDaemon(e.args)) {
+      // Run by the daemon Codex's TUIs share: its own TUI is found by the thread, when the caller knows it.
+      return opts.codexThread ? codexDaemonClient(pid, opts.codexThread, t, runner, opts.codexTui) : undefined;
+    }
     if (agent) {
       if (isOneShot(agent, e.args)) return undefined;
       seen.push(pid);

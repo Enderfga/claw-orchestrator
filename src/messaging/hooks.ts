@@ -74,6 +74,27 @@ if [ -n "$CLAWO_MEMBER_PENDING" ]; then
   m=$CLAWO_MEMBER_PENDING
 elif [ -z "$CLAWO_HEADLESS" ] && [ -n "$TMUX_PANE" ]; then
   p=pane-\${TMUX_PANE#%}
+  # Codex's TUIs share one app-server daemon, which runs every TUI's hooks with the TMUX_PANE of the TUI
+  # that started it. The hook's own pane is the one its thread was found in (Node writes it down), and
+  # Node finds it when nothing is written yet.
+  if [ "$1" = codex ]; then
+    case "$(ps -o args= -p $PPID 2>/dev/null)" in
+      *app-server*|*code-mode-host*)
+        in=$(cat)
+        t=$(printf '%s\\n' "$in" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\\([A-Za-z0-9_-]*\\)".*/\\1/p' | head -n 1)
+        c=${q(store)}/codex-threads/$t
+        cp=; cpid=
+        [ -n "$t" ] && [ -f "$c" ] && read -r cp cpid < "$c"
+        if [ -n "$cpid" ] && kill -0 "$cpid" 2>/dev/null; then
+          p=pane-\${cp#%}
+        elif [ "$cp" = - ] && [ -n "$(find "$c" -mmin -5 2>/dev/null)" ]; then
+          echo '{}'; exit 0
+        else
+          printf '%s' "$in" | ${q(node)} ${q(cli)} hook "$1" "$ev" 2>/dev/null || echo '{}'
+          exit 0
+        fi ;;
+    esac
+  fi
   m=${q(store)}/pending/$p
   b=${q(store)}/busy/$p
   # An interactive agent in a turn is never typed into: its hooks say when it is in one, the marker
@@ -85,8 +106,12 @@ elif [ -z "$CLAWO_HEADLESS" ] && [ -n "$TMUX_PANE" ]; then
 else
   cat >/dev/null; echo '{}'; exit 0
 fi
-if [ ! -e "$m" ]; then cat >/dev/null; echo '{}'; exit 0; fi
-${q(node)} ${q(cli)} hook "$1" "$ev" 2>/dev/null || echo '{}'
+if [ ! -e "$m" ]; then [ -n "\${in+x}" ] || cat >/dev/null; echo '{}'; exit 0; fi
+if [ -n "\${in+x}" ]; then
+  printf '%s' "$in" | ${q(node)} ${q(cli)} hook "$1" "$ev" 2>/dev/null || echo '{}'
+else
+  ${q(node)} ${q(cli)} hook "$1" "$ev" 2>/dev/null || echo '{}'
+fi
 `;
 }
 
