@@ -22,7 +22,13 @@ import {
 } from '../codex-commands.js';
 import { readCodexQuota } from '../codex-quota.js';
 import { quotaEngines } from '../engine-quota.js';
-import { findCodexRollout, reviewRolloutUsage, subAgentThreadIds, subAgentUsage } from '../codex-rollout.js';
+import {
+  findCodexRollout,
+  reviewRolloutUsage,
+  subAgentThreadIds,
+  subAgentTurnsStopped,
+  subAgentUsage,
+} from '../codex-rollout.js';
 import type { CodexRpc } from '../codex-app-client.js';
 
 /** An RPC that answers from a table and records what it was asked. */
@@ -489,6 +495,27 @@ describe('codex rollouts', () => {
     );
     // Another thread whose id shares the prefix is not this one's.
     expect(findCodexRollout(T.slice(0, 30), root)).toBeUndefined();
+  });
+
+  it('counts the sub-agent turns a codex exec turn stopped as it ended, not those interrupted before', () => {
+    const ev = (type: string, extra: Record<string, unknown> = {}) => ({
+      type: 'event_msg',
+      payload: { type, ...extra },
+    });
+    const end = Date.parse('2026-12-12T05:44:41Z');
+    const sec = (ms: number) => Math.floor(ms / 1000);
+    const done = '01a22100-0000-7000-8000-0000000000d1';
+    const atEnd = '01a22100-0000-7000-8000-0000000000d2';
+    const early = '01a22100-0000-7000-8000-0000000000d3';
+    const killed = '01a22100-0000-7000-8000-0000000000d4';
+    write(done, [ev('task_started'), ev('task_complete')]);
+    write(atEnd, [ev('task_started'), ev('turn_aborted', { reason: 'interrupted', completed_at: sec(end - 1000) })]);
+    write(early, [ev('task_started'), ev('turn_aborted', { reason: 'interrupted', completed_at: sec(end - 60_000) })]);
+    write(killed, [ev('task_started')]);
+    expect(subAgentTurnsStopped([done, early], end, root)).toBe(0);
+    expect(subAgentTurnsStopped([done, atEnd, early, killed, '01a22100-0000-7000-8000-0000000000ff'], end, root)).toBe(
+      2,
+    );
   });
 
   it("reads sub-agents' totals and their own sub-agents', each once", () => {

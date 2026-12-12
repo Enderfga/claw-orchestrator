@@ -256,6 +256,17 @@ interface FinishedTurn {
   shellExitCode?: number | null;
   durationMs?: number;
   errorMessage?: string;
+  /** What the turn's sub-agents spent (`member_usage`), taken before the turn's buffers are reset. */
+  members?: SubAgentTurnUsage;
+}
+
+/** What a turn's sub-agents spent, apart from the session's own thread. */
+interface SubAgentTurnUsage {
+  conversations: number;
+  tokensIn: number;
+  tokensOut: number;
+  cachedTokens: number;
+  costUsd: number;
 }
 
 interface TurnWaiter {
@@ -419,6 +430,10 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   private _reviewSince: number | undefined;
   /** Sub-agent threads, by id: the path and model `subAgentActivity` named. */
   private _subAgents = new Map<string, { path?: string; model?: string }>();
+  /** Sub-agent threads with a turn running: background work, which can outlast the root turn. */
+  private _subAgentTurns = new Set<string>();
+  /** The sub-agents' usage when the root turn started: what the turn's own spent is reported apart. */
+  private _subAgentUsageBase = new Map<string, UsageTotals>();
 
   /** This turn's own prompt size, from `tokenUsage.last` — see _estimateContextPercent(). */
   private _lastTurnTokensIn = 0;
@@ -563,6 +578,11 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
         pending.reject(new Error(`codex app-server ${reason} before responding`));
       }
       this.pendingRequests.clear();
+      // The sub-agents end with the server.
+      if (this._subAgentTurns.size) {
+        this._subAgentTurns.clear();
+        this.emit(SESSION_EVENT.BACKGROUND_DONE);
+      }
       this._rejectWaiters(new Error(`codex app-server ${reason} mid-turn`));
       this.emit(SESSION_EVENT.CLOSE, code ?? 0);
     };
@@ -916,6 +936,9 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   /** Clear the per-turn buffers: a root turn has started. */
   private _resetTurnBuffers(): void {
     this._turnCostBase = this._stats.costUsd;
+    this._subAgentUsageBase = new Map(
+      [...this._threadUsage].filter(([thread]) => !this._ours(thread)).map(([thread, u]) => [thread, { ...u }]),
+    );
     this.turnAssistantText = '';
     this.turnMessages = [];
     this.turnStreamedItems = new Set();
@@ -1099,6 +1122,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
 
   /** The `result` event for a finished turn. */
   private _resultEvent(turn: FinishedTurn): StreamEvent {
+    const members = turn.members;
     return {
       type: 'result',
       result: turn.text,
@@ -1107,7 +1131,36 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       ...(turn.durationMs ? { duration_ms: turn.durationMs } : {}),
       ...(turn.images.length ? { generated_images: [...turn.images] } : {}),
       ...(turn.diff ? { diff: turn.diff } : {}),
+      ...(members ? { member_usage: members } : {}),
     };
+  }
+
+  /** Sub-agent threads with a turn running (background work: they can outlast the root turn). */
+  pendingBackground(): number {
+    return this._subAgentTurns.size;
+  }
+
+  /** What the root turn's sub-agents spent so far, apart from this thread: undefined when it started none. */
+  private _subAgentTurnUsage(): SubAgentTurnUsage | undefined {
+    let conversations = 0;
+    const sum = { tokensIn: 0, tokensOut: 0, cachedTokens: 0, costUsd: 0 };
+    for (const [thread, now] of this._threadUsage) {
+      if (this._ours(thread)) continue;
+      const base = this._subAgentUsageBase.get(thread) ?? ZERO_USAGE;
+      const d = {
+        input: Math.max(0, now.input - base.input),
+        cached: Math.max(0, now.cached - base.cached),
+        output: Math.max(0, now.output - base.output),
+      };
+      if (d.input === 0 && d.output === 0) continue;
+      conversations++;
+      const cost = codexCostParts(this._subAgents.get(thread)?.model ?? this._turnPricedModel(), d);
+      sum.tokensIn += d.input;
+      sum.tokensOut += d.output;
+      sum.cachedTokens += d.cached;
+      sum.costUsd += cost.input + cost.cached + cost.output;
+    }
+    return conversations ? { conversations, ...sum, costUsd: Math.round(sum.costUsd * 10000) / 10000 } : undefined;
   }
 
   /**
@@ -1263,7 +1316,12 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       }
       case 'turn/started': {
         const p = params as { threadId?: string; turn?: { id?: string; rootTurnId?: string | null } };
-        // A sub-agent's turn runs on its own thread; it is not this one's.
+        // A sub-agent's turn runs on its own thread; it is not this one's, and counts as background
+        // work until it ends, as it may outlast the root turn.
+        if (!this._ours(p.threadId) && typeof p.threadId === 'string') {
+          this._subAgentTurns.add(p.threadId);
+          break;
+        }
         if (!this._ours(p.threadId) || !p.turn?.id) break;
         const root = p.turn.rootTurnId || p.turn.id;
         // An inner turn of the turn in flight (a review's reviewer) adds to it.
@@ -1397,7 +1455,13 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       }
       case 'turn/completed': {
         const p = params as TurnCompletedNotification;
-        // A sub-agent's turn ends on its own thread, before the parent's does.
+        // A sub-agent's turn ends on its own thread, mostly before the parent's does.
+        if (!this._ours(p.threadId) && typeof p.threadId === 'string') {
+          if (this._subAgentTurns.delete(p.threadId) && this._subAgentTurns.size === 0) {
+            this.emit(SESSION_EVENT.BACKGROUND_DONE);
+          }
+          break;
+        }
         if (!this._ours(p.threadId) || !p.turn?.id) break;
         // An inner turn (a review's reviewer) ends with the turn it serves.
         if (p.turn.rootTurnId && p.turn.rootTurnId !== p.turn.id) break;
@@ -1439,6 +1503,8 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
           ...(typeof p.turn.durationMs === 'number' ? { durationMs: p.turn.durationMs } : {}),
           ...(turnError?.message ? { errorMessage: turnError.message } : {}),
         };
+        const members = this._subAgentTurnUsage();
+        if (members) finished.members = members;
         // What the turn left is in `finished` now; the next turn starts clean.
         this._resetTurnBuffers();
         let waiter = this._waiters.get(p.turn.id);

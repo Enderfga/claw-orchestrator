@@ -159,6 +159,11 @@ interface Engine {
    * (`/boost`, `/teamwork`) are in neither `/help` nor `/skills`.
    */
   modeCommands?: (e: Engine) => Promise<CommandListing>;
+  /**
+   * By effort, whether the engine at that effort does what a native mode run at it needs, read
+   * with no model turn: Codex's prompt at `ultra` tells it to delegate to sub-agents.
+   */
+  effortProbe?: (e: Engine) => Promise<Record<string, boolean>>;
   /** Cheapest possible working directory for the live turn. */
   liveCwd: 'repo' | 'empty';
   /** Wall-clock budget for the live turn. Default 240s. */
@@ -261,6 +266,7 @@ const ENGINES: Engine[] = [
     modeSessions: [
       { label: 'codex-app', file: 'persistent-codex-app-session.js', cls: 'PersistentCodexAppServerSession' },
     ],
+    effortProbe: codexEffortProbe,
   },
   {
     id: 'agy',
@@ -1112,6 +1118,39 @@ function grokListingEnv(scratch: string): NodeJS.ProcessEnv {
  * with no model turn (no `usage` event), where a command it lacks would go to
  * the model as text. Free, so it runs with --no-live.
  */
+/** What Codex's prompt says at `ultra`, where the model is told to delegate, and does not say at `high`. */
+const CODEX_ULTRA_DELEGATION = 'Proactive multi-agent delegation is active';
+
+/**
+ * Codex at `ultra` delegates to sub-agents (`teamwork` and `boost` run at it): `codex debug
+ * prompt-input`, no model turn, must carry the delegation instruction and the spawn_agent and
+ * wait_agent tools at `ultra`, and not the instruction at `high`. A control that carries it too
+ * means the probe cannot tell, which is an error, not a pass.
+ */
+async function codexEffortProbe(e: Engine): Promise<Record<string, boolean>> {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-codex-effort-'));
+  try {
+    const prompt = async (effort: string): Promise<string> => {
+      const r = await run(e.bin, ['debug', 'prompt-input', '-c', `model_reasoning_effort=${effort}`, 'x'], {
+        cwd: scratch,
+        timeoutMs: 60_000,
+      });
+      if (r.code !== 0 || !r.out.trim())
+        throw new Error(`codex debug prompt-input at ${effort} failed (exit ${r.code})`);
+      return r.out;
+    };
+    const [ultra, high] = [await prompt('ultra'), await prompt('high')];
+    if (high.includes(CODEX_ULTRA_DELEGATION)) {
+      throw new Error('the prompt at high carries the ultra delegation instruction too: the probe cannot tell');
+    }
+    return {
+      ultra: ultra.includes(CODEX_ULTRA_DELEGATION) && ultra.includes('spawn_agent') && ultra.includes('wait_agent'),
+    };
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 async function grokPrintGoal(e: Engine): Promise<CommandListing> {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-grok-goal-'));
   try {
@@ -1427,9 +1466,22 @@ async function nativeModesCheck(
       return { error: `the mode-command listing did not run: ${reason(err)}` };
     }
   }
+  let efforts: Record<string, boolean> | undefined;
+  if (e.effortProbe) {
+    try {
+      efforts = await e.effortProbe(e);
+      sources.push('`codex debug prompt-input` at each mode effort');
+    } catch (err) {
+      // Not probed: a verified mode run at an effort is then reported unchecked, a regression.
+      sources.push(`effort probe failed: ${reason(err)}`);
+    }
+  }
   return {
     source: sources.join(' + '),
-    ...reviewNativeModes(wrappers, names, { rpcMethods: listing?.literalPrefix === '' }),
+    ...reviewNativeModes(wrappers, names, {
+      rpcMethods: listing?.literalPrefix === '',
+      ...(efforts ? { efforts } : {}),
+    }),
   };
 }
 

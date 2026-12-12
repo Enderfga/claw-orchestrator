@@ -311,6 +311,8 @@ export interface DeclaredMode {
   command?: string;
   setting?: string;
   rpc?: string;
+  /** The effort the mode runs at (Codex's `ultra`): checked by the engine's prompt at that effort. */
+  effort?: string;
   verified: boolean;
 }
 
@@ -350,7 +352,14 @@ export interface NativeModeReview {
 export function reviewNativeModes(
   wrappers: readonly DeclaredModes[],
   listed: Iterable<string>,
-  opts: { rpcMethods: boolean },
+  opts: {
+    rpcMethods: boolean;
+    /**
+     * By effort, whether the engine at that effort still delegates (Codex's prompt at `ultra`);
+     * an effort absent here was not probed.
+     */
+    efforts?: Readonly<Record<string, boolean>>;
+  },
 ): NativeModeReview {
   const bare = (n: string) => n.trim().replace(/^\//, '');
   const names = new Set([...listed].map(bare));
@@ -359,6 +368,15 @@ export function reviewNativeModes(
     const who = wrappers.length > 1 ? `${wrapper} ` : '';
     for (const [verb, entry] of Object.entries(modes ?? {})) {
       if (!entry) continue;
+      // A mode that is the engine at an effort is checked by what the engine does at it.
+      if (entry.effort && !entry.command && !entry.rpc && !entry.setting) {
+        const probed = opts.efforts?.[entry.effort];
+        const what = `effort ${entry.effort}`;
+        if (!entry.verified) out.unverified.push(`${who}${verb} (${what})`);
+        else if (probed === undefined) out.unchecked.push(`${who}${verb} (${what}: not probed)`);
+        else (probed ? out.present : out.missing).push(`${who}${verb} (${what})`);
+        continue;
+      }
       const method = !opts.rpcMethods
         ? undefined
         : entry.rpc !== undefined

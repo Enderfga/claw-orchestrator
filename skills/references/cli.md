@@ -648,7 +648,8 @@ with nobody there to approve them, so without `--permission-mode` or `--sandbox`
 `--permission-mode acceptEdits` holds them all.
 
 ```bash
-clawo mode boost "Port the parser to Rust" --codex                     # agy's /boost, from a Codex session
+clawo mode boost "Port the parser to Rust" --grok                      # agy's /boost, from a grok session
+clawo mode teamwork "Add an export page" --codex                         # Codex's own sub-agents, at effort ultra
 clawo mode review "Review the change on this branch" --claude --level max
 clawo mode best-of-n "Speed up the CSV loader" --engines codex,claude:opus,agy --n 3 -c "npm test" --worktree
 clawo mode deep-research "How do other CLIs stream tool calls?" --route clawo --engines claude,codex

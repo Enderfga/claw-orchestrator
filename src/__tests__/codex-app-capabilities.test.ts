@@ -123,6 +123,49 @@ const lastTurnId = () => `turn${turnSeq}`;
 describe('codex-app — sub-agent threads', () => {
   beforeEach(() => mockSpawn.mockReset());
 
+  it('counts a sub-agent running past the root turn as background work, and reports its spend apart', async () => {
+    const proc = createMockProc(responder());
+    const session = await start(proc);
+    const results: Array<Record<string, unknown>> = [];
+    session.on(SESSION_EVENT.RESULT, (e: Record<string, unknown>) => results.push(e));
+    let done = 0;
+    session.on(SESSION_EVENT.BACKGROUND_DONE, () => done++);
+
+    const sent = session.send('delegate', { waitForComplete: true });
+    await tick();
+    const parentTurn = lastTurnId();
+    notify(proc, 'turn/started', { threadId: 'T', turn: { id: parentTurn, rootTurnId: parentTurn } });
+    notify(proc, 'item/completed', {
+      threadId: 'T',
+      turnId: parentTurn,
+      item: { type: 'subAgentActivity', kind: 'started', agentThreadId: 'C', model: 'gpt-5.4' },
+    });
+    notify(proc, 'turn/started', { threadId: 'C', turn: { id: 'child1', rootTurnId: parentTurn } });
+    notify(proc, 'thread/tokenUsage/updated', {
+      threadId: 'C',
+      turnId: 'child1',
+      tokenUsage: { total: usage(500, 0, 50), last: usage(500, 0, 50), modelContextWindow: 100_000 },
+    });
+    await tick();
+    expect(session.pendingBackground()).toBe(1);
+    // The root turn ends with the sub-agent still at work.
+    notify(proc, 'turn/completed', {
+      threadId: 'T',
+      turn: { id: parentTurn, rootTurnId: parentTurn, status: 'completed' },
+    });
+    await sent;
+    expect(session.pendingBackground()).toBe(1);
+    expect(results[0].member_usage).toMatchObject({ conversations: 1, tokensIn: 500, tokensOut: 50 });
+    expect(done).toBe(0);
+    notify(proc, 'turn/completed', {
+      threadId: 'C',
+      turn: { id: 'child1', rootTurnId: parentTurn, status: 'completed' },
+    });
+    await tick();
+    expect(session.pendingBackground()).toBe(0);
+    expect(done).toBe(1);
+  });
+
   it("answers a send with its own thread's turn, not a sub-agent's, and sums every thread's usage", async () => {
     const proc = createMockProc(responder());
     const session = await start(proc);

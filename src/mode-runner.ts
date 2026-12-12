@@ -208,12 +208,22 @@ export interface ModeCheckAgent {
   launcher?: string[];
 }
 
-/** What agy's agents of a turn spent (`member_usage` on its result). */
+/** What the agents a turn started spent (`member_usage` on its result): agy's members, Codex's sub-agents. */
 export interface ModeMemberUsage {
   conversations: number;
   tokensIn: number;
   tokensOut: number;
   costUsd: number;
+  /** Sub-agents still running when the turn ended, stopped with it (Codex's `codex exec`). */
+  stopped?: number;
+}
+
+/** An entry's instruction for this run: `{rounds}` and `{slots}` filled from the mode's options. */
+export function instructionFor(instruction: string, opts: ModeOptions): string {
+  const rounds = opts.rounds ?? 1;
+  return instruction
+    .replace(/\{rounds\}/g, `${rounds} round${rounds === 1 ? '' : 's'}`)
+    .replace(/\{slots\}/g, opts.n !== undefined ? ` (at most ${opts.n} at once)` : '');
 }
 
 /** A send that ran for a mode, and what the agents its turn started spent. */
@@ -736,10 +746,17 @@ async function runOnSession(
   // A writing mode under a contract tells its agent what the runtime checks and what it may not change.
   const checked = opts.contract && !view.readOnly ? normalizeContract(opts.contract) : undefined;
   const noted = checked ? message + contractNote(checked) : message;
-  const asked = decision.instruction ? `${noted}\n\n${decision.instruction}` : noted;
+  const asked = decision.instruction ? `${noted}\n\n${instructionFor(decision.instruction, opts)}` : noted;
   const text = decision.setting === 'ultracode' ? workflowMessage(asked, opts) : asked;
+  // A mode that is the engine at an effort (Codex's ultra) runs at it; another effort asked for is refused.
+  if (decision.effort && options.effort && options.effort !== decision.effort) {
+    throw new Error(
+      `effort and ${opts.verb} on ${decision.engine} cannot be combined: the mode runs at effort ${decision.effort}`,
+    );
+  }
+  const effort = decision.effort ?? options.effort;
   const sendOptions: SendOptions = {
-    ...(options.effort ? { effort: options.effort } : {}),
+    ...(effort ? { effort } : {}),
     ...(options.images ? { images: options.images } : {}),
     ...(options.parentRunId ? { parentRunId: options.parentRunId } : {}),
     ...(options.onChunk ? { onChunk: options.onChunk } : {}),
@@ -808,10 +825,11 @@ async function runOnSession(
   // that ended before the work did (at the mode's time, an interrupt) leaves it running: it is
   // stopped, as a child or a run would be, rather than running on with nothing to watch it. A turn
   // that never reached the engine started none, and the session's other work is not the mode's.
+  // So are the sub-agents a mode at an effort (Codex's ultra) left running past its turn.
   const background =
     decision.kind === 'native' &&
     dispatched &&
-    view.nativeModes?.[opts.verb]?.completes === 'background' &&
+    (view.nativeModes?.[opts.verb]?.completes === 'background' || !!decision.effort) &&
     host.stopBackground
       ? await host.stopBackground(name).catch(() => 0)
       : 0;
@@ -826,6 +844,9 @@ async function runOnSession(
       thrown?.message ?? result?.error,
       background
         ? `the background work its turn left running (${background} piece${background === 1 ? '' : 's'}) was stopped`
+        : undefined,
+      send?.memberUsage?.stopped
+        ? `${send.memberUsage.stopped} sub-agent${send.memberUsage.stopped === 1 ? ' was' : 's were'} still running when the turn ended and stopped with it`
         : undefined,
     ]
       .filter(Boolean)

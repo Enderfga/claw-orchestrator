@@ -4643,7 +4643,8 @@ export class SessionManager {
 
   /**
    * A send for a mode, with what the agents its turn started spent where the engine reports
-   * it on the turn's result (agy's `member_usage`, the spend of each part of the turn).
+   * it on the turn's result (`member_usage`: agy's members, Codex's sub-agents, and the sub-agents a
+   * `codex exec` turn stopped as it ended).
    */
   private async _modeSend(name: string, run: () => Promise<SendResult>): Promise<ModeSend> {
     const session = this._getSession(name).session;
@@ -4652,11 +4653,13 @@ export class SessionManager {
       const u = (event as { member_usage?: Partial<ModeMemberUsage> } | undefined)?.member_usage;
       if (!u || typeof u !== 'object') return;
       const n = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+      const stopped = (agents?.stopped ?? 0) + n(u.stopped);
       agents = {
         conversations: (agents?.conversations ?? 0) + n(u.conversations),
         tokensIn: (agents?.tokensIn ?? 0) + n(u.tokensIn),
         tokensOut: (agents?.tokensOut ?? 0) + n(u.tokensOut),
         costUsd: (agents?.costUsd ?? 0) + n(u.costUsd),
+        ...(stopped ? { stopped } : {}),
       };
     };
     session.on(SESSION_EVENT.RESULT, onResult);

@@ -35,7 +35,8 @@ vi.mock('../kernel/templates/modes.js', async (importOriginal) => {
   };
 });
 
-const { runMode, MODE_TEXT_CHARS, childLimits, sessionLimits, modeTimeoutMs } = await import('../mode-runner.js');
+const { runMode, MODE_TEXT_CHARS, childLimits, sessionLimits, modeTimeoutMs, instructionFor } =
+  await import('../mode-runner.js');
 const { parseModeSpec } = await import('../modes.js');
 type Host = import('../mode-runner.js').ModeHost;
 type View = import('../mode-runner.js').ModeSessionView;
@@ -373,7 +374,7 @@ describe('the native route', () => {
 
 describe('the source route', () => {
   it('runs the mode in a child on the engine that has it, holds the session, and stops the child', async () => {
-    view('cx', 'codex');
+    view('cx', 'grok');
     const out = await runMode(host, 'cx', 'speed up the parser', {}, 'boost');
     // The interrupt is wired before the child starts, so one that comes while it starts reaches it.
     expect(host.ops()).toEqual(['readQuota', 'hold', 'onInterrupt', 'startChild', 'sendChild', 'stopChild']);
@@ -396,7 +397,7 @@ describe('the source route', () => {
   });
 
   it('interrupts the child when the session is interrupted', async () => {
-    view('cx', 'codex');
+    view('cx', 'grok');
     let release!: () => void;
     host.sendChild = async (name, message, options) => {
       host.calls.push({ op: 'sendChild', args: [name, message, options] });
@@ -420,14 +421,14 @@ describe('the source route', () => {
   });
 
   it('names a model in the route, not on the send', async () => {
-    view('cx', 'codex');
+    view('cx', 'grok');
     await runMode(host, 'cx', 'x', {}, 'boost@agy:gemini-3.8-flash');
     expect(host.call('startChild')[1]).toMatchObject({ target: { engine: 'agy', model: 'gemini-3.8-flash' } });
     await expect(runMode(host, 'cx', 'x', { model: 'gpt-5.5' }, 'boost')).rejects.toThrow(/name it in the route/);
   });
 
   it('returns what a child that spent and failed came to, and passes on one that failed before spending', async () => {
-    view('cx', 'codex');
+    view('cx', 'grok');
     host.reply = {
       output: 'partial',
       events: [],
@@ -443,7 +444,7 @@ describe('the source route', () => {
   });
 
   it('does not call an engine whose quota is used up, under auto', async () => {
-    view('cx', 'codex');
+    view('cx', 'grok');
     host.quota = {
       engine: 'agy',
       windows: [{ name: 'weekly', remainingPercent: 0 }],
@@ -852,6 +853,51 @@ describe('a declarative WorkflowSpec under auto', () => {
   });
 });
 
+describe("Codex's teamwork and boost: the engine at effort ultra", () => {
+  it('runs the turn at ultra with the instruction, its rounds and slots filled in', async () => {
+    view('cx', 'codex');
+    await runMode(host, 'cx', 'split the parser', {}, { verb: 'teamwork', route: 'native', n: 3 });
+    const [, message, options] = host.call('sendOwn') as [string, string, SendOptions];
+    expect(options.effort).toBe('ultra');
+    expect(options.command).toBeUndefined();
+    expect(message).toMatch(/^split the parser\n\nWork on this as a team lead/);
+    expect(message).toContain('spawn_agent (at most 3 at once)');
+    expect(message).not.toMatch(/\{slots\}|\{rounds\}/);
+    view('cx', 'codex');
+    await runMode(host, 'cx', 'tune it', {}, { verb: 'boost', route: 'native', rounds: 2 });
+    const boosted = host.calls.filter((c) => c.op === 'sendOwn').at(-1)!.args[1] as string;
+    expect(boosted).toContain('for 2 rounds, spawn one sub-agent');
+  });
+
+  it('refuses another effort, and stops the sub-agents the turn left running', async () => {
+    view('cx', 'codex');
+    await expect(runMode(host, 'cx', 'x', { effort: 'high' }, { verb: 'teamwork', route: 'native' })).rejects.toThrow(
+      /the mode runs at effort ultra/,
+    );
+    host.background = 1;
+    const out = await runMode(host, 'cx', 'x', {}, { verb: 'teamwork', route: 'native' });
+    expect(host.call('stopBackground')).toEqual(['cx']);
+    expect(out.error).toMatch(/background work its turn left running \(1 piece\) was stopped/);
+  });
+
+  it('says so when sub-agents were still running as a codex exec turn ended', async () => {
+    view('cx', 'codex');
+    host.agents = { conversations: 2, tokensIn: 100, tokensOut: 20, costUsd: 0.4, stopped: 1 };
+    const out = await runMode(host, 'cx', 'x', {}, { verb: 'teamwork', route: 'native' });
+    expect(out.error).toMatch(/1 sub-agent was still running when the turn ended and stopped with it/);
+    expect(out.mode!.members.map((m) => m.name)).toEqual(['cx', 'cx-agents']);
+  });
+});
+
+describe('instructionFor', () => {
+  it('fills rounds and slots, and leaves slots out without n', () => {
+    expect(instructionFor('for {rounds}, x{slots}.', { verb: 'boost' })).toBe('for 1 round, x.');
+    expect(instructionFor('for {rounds}, x{slots}.', { verb: 'boost', rounds: 3, n: 2 })).toBe(
+      'for 3 rounds, x (at most 2 at once).',
+    );
+  });
+});
+
 describe("a native route's background work", () => {
   it('is stopped when the mode ends before it does, and the result says so', async () => {
     view('c', 'claude', {}, { ultracode: true });
@@ -890,7 +936,7 @@ describe('an interrupt or a stop while a child or a run starts', () => {
   });
 
   it('gives the child no task, and stops it', async () => {
-    view('cx', 'codex');
+    view('cx', 'grok');
     // A child that got no task has spent nothing.
     host.childSpend = { ...host.childSpend, tokensIn: 0, tokensOut: 0, costUsd: 0 };
     host.whileStarting = async () => {
@@ -991,7 +1037,7 @@ describe("a source engine's quota under auto", () => {
   });
 
   it("counts only the windows that hold the child's model: agy's third-party group does not hold Gemini", async () => {
-    view('cx', 'codex');
+    view('cx', 'grok');
     host.quota = quota([
       { name: 'Claude and GPT models weekly', remainingPercent: 0 },
       { name: 'Gemini Models weekly', remainingPercent: 40 },
@@ -1311,12 +1357,12 @@ describe("the agent whose work a native or source route's contract judges", () =
     expect(host.call('verify')[3]).toEqual({ name: 'cx', engine: 'codex', sandboxMode: 'workspace-write' });
     host.calls = [];
     host.agentsOf.set('cx-boost-1', { name: 'cx-boost-1', engine: 'agy', sandboxMode: 'workspace-write' });
-    await runMode(host, 'cx', 'x', {}, { verb: 'boost', contract });
+    await runMode(host, 'cx', 'x', {}, { verb: 'boost', route: 'agy', contract });
     expect(host.call('verify')[3]).toEqual({ name: 'cx-boost-1', engine: 'agy', sandboxMode: 'workspace-write' });
     // A child that can no longer be read counts as sandboxed.
     host.calls = [];
     host.agentsOf.clear();
-    await runMode(host, 'cx', 'x', {}, { verb: 'boost', contract });
+    await runMode(host, 'cx', 'x', {}, { verb: 'boost', route: 'agy', contract });
     expect(host.call('verify')[3]).toMatchObject({
       name: 'cx-boost-1',
       engine: 'agy',

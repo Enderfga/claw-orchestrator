@@ -932,19 +932,19 @@ describe('modes held to the session that asks for them', () => {
     await start();
     let finish!: (s: string) => void;
     scriptBy.push([/^wf-/, [() => new Promise<string>((r) => (finish = r))]]);
-    const r = await call('p', 'delegate', { engine: 'codex', mode: 'boost', task: 'faster', waitSeconds: 0 });
+    const r = await call('p', 'delegate', { engine: 'grok', mode: 'boost', task: 'faster', waitSeconds: 0 });
     expect(r).toMatchObject({ ok: true, status: 'running', mode: 'boost' });
-    // No child on agy: a run whose agents are all on codex.
+    // No child on agy: a run whose agents are all on grok.
     expect([...byName.keys()].some((n) => n.startsWith('p-'))).toBe(false);
     const run = internals().kernel.get(r.runId as string);
     const agents = (run.spec.nodes as Array<{ kind: string; engine?: string }>).filter((n) => n.kind === 'agent');
     expect(agents.length).toBeGreaterThan(1);
-    expect(agents.every((n) => n.engine === 'codex')).toBe(true);
+    expect(agents.every((n) => n.engine === 'grok')).toBe(true);
     await call('p', 'delegate_stop', { name: r.agent });
     finish?.('stopped');
     // A route the agent gives still wins.
     script.set('p-d2', ['boosted on agy']);
-    expect(await call('p', 'delegate', { engine: 'codex', mode: 'boost@agy', task: 'x' })).toMatchObject({
+    expect(await call('p', 'delegate', { engine: 'grok', mode: 'boost@agy', task: 'x' })).toMatchObject({
       engine: 'agy',
       mode: { route: { kind: 'source', engine: 'agy' } },
     });

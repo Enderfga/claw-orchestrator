@@ -229,6 +229,37 @@ export function subAgentUsage(threadIds: readonly string[], root = codexSessions
  * growth of the main rollout and every sub-agent's rollout again, each found
  * afresh, cost more with every poll of a long turn.
  */
+/**
+ * How many turns of these sub-agent threads a root turn that ended at `endedAtMs` stopped. A
+ * `codex exec` process ends with its root turn and ends the sub-agents still running then: their
+ * turn is written `turn_aborted` (reason `interrupted`) as the process ends (measured on 0.177.1, a
+ * few seconds after the turn's last event), or, killed, left with no end at all. A sub-agent the
+ * model interrupted itself (`interrupt_agent`) was aborted earlier, while the turn still ran.
+ */
+export function subAgentTurnsStopped(
+  threadIds: readonly string[],
+  endedAtMs: number,
+  root = codexSessionsRoot(),
+): number {
+  let stopped = 0;
+  for (const id of threadIds) {
+    const file = findCodexRollout(id, root);
+    if (!file) continue;
+    const text = readFileSlice(file, {}).text;
+    const events = (type: string): string[] => text.split(`"type":"event_msg","payload":{"type":"${type}"`).slice(1);
+    const started = events('task_started').length;
+    const completed = events('task_complete').length;
+    const aborted = events('turn_aborted');
+    // Aborted as the turn ended: its abort is stamped (in seconds) within a few seconds of the end.
+    const atEnd = aborted.filter((rest) => {
+      const at = /"completed_at":(\d+)/.exec(rest.slice(0, 400))?.[1];
+      return at !== undefined && Number(at) * 1000 >= endedAtMs - 5_000;
+    }).length;
+    stopped += Math.max(0, started - completed - aborted.length) + atEnd;
+  }
+  return stopped;
+}
+
 export class CodexRolloutTail {
   private readonly files = new Map<string, { from: number; offset: number; lines: CodexRolloutLines }>();
   private readonly paths = new Map<string, string>();

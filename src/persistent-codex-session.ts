@@ -90,6 +90,7 @@ import {
   readFileSlice,
   reviewRolloutUsage,
   rolloutTotals,
+  subAgentTurnsStopped,
   subAgentThreadIds,
   type CodexTokenTotals,
 } from './codex-rollout.js';
@@ -189,7 +190,41 @@ export const CODEX_EXEC_NO_APPROVALS: readonly string[] = ['-c', 'approval_polic
  * change, which only reads; the task goes in as its instructions. Its review
  * turns were measured on 0.172.0.
  */
+/**
+ * What a Codex teamwork turn is told: `ultra` lets Codex delegate to sub-agents of its own
+ * (spawn_agent, wait_agent), and the instruction makes it, and keeps the turn open until they are
+ * done — a `codex exec` process ends with its root turn, and running sub-agents with it.
+ */
+const CODEX_TEAMWORK_INSTRUCTION =
+  'Work on this as a team lead. Split the task into independent parts and give each to a sub-agent with ' +
+  'spawn_agent{slots}; keep calling wait_agent until every sub-agent has finished, then integrate and check ' +
+  'their work yourself. All agents share this directory, so give each sub-agent files of its own. Do not end ' +
+  'your turn while a sub-agent is still running: they stop when your turn ends.';
+
+/** What a Codex boost turn is told: do the work, then rounds of a sub-agent reviewing and improving it. */
+const CODEX_BOOST_INSTRUCTION =
+  'Do the task yourself first. Then, for {rounds}, spawn one sub-agent with spawn_agent to review your work ' +
+  'critically and improve it, and wait_agent for it before the next round. Finish with the final result, ' +
+  'checked. Do not end your turn while a sub-agent is still running: they stop when your turn ends.';
+
 export const CODEX_NATIVE_MODES: NativeModes = {
+  teamwork: {
+    effort: 'ultra',
+    instruction: CODEX_TEAMWORK_INSTRUCTION,
+    completes: 'turn',
+    // Sub-agents run in the parent's sandbox: a read-only turn's cannot write (measured).
+    readOnlyOk: true,
+    verified: true,
+    note: 'effort ultra: Codex delegates to sub-agents of its own (spawn_agent, wait_agent); measured on 0.177.1, exec and app-server',
+  },
+  boost: {
+    effort: 'ultra',
+    instruction: CODEX_BOOST_INSTRUCTION,
+    completes: 'turn',
+    readOnlyOk: true,
+    verified: true,
+    note: 'effort ultra: a sub-agent of Codex reviews and improves the work, round by round; measured on 0.177.1',
+  },
   review: {
     command: 'review',
     rpc: 'review',
@@ -692,6 +727,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
     this._readRollout();
     this._liveStart = this._turnStart();
     const imagesBefore = this._generatedImages();
+    // The sub-agents' totals before the turn: what the turn's own sub-agents spent is reported apart.
+    const subAgentsBefore = new Map([...this._subAgents].map(([id, sub]) => [id, { ...sub.totals }]));
     const lastMessagePath = join(
       tmpdir(),
       `claw-codex-last-${this.sessionId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`,
@@ -942,12 +979,14 @@ export class PersistentCodexSession extends BaseOneShotSession {
         this._addHistory({ text, code });
 
         const images = [...this._generatedImages()].filter((p) => !imagesBefore.has(p));
+        const members = this._subAgentTurnUsage(subAgentsBefore);
         const event: StreamEvent = {
           type: 'result',
           result: text,
           stop_reason: ok ? 'end_turn' : 'error',
           session_id: this.codexThreadId,
           ...(images.length ? { generated_images: images.map((path): GeneratedImage => ({ path })) } : {}),
+          ...(members ? { member_usage: members } : {}),
         };
 
         this.emit(SESSION_EVENT.RESULT, event);
@@ -1015,6 +1054,44 @@ export class PersistentCodexSession extends BaseOneShotSession {
     this._stats.cachedTokens = cached;
     this._stats.tokensOut = output;
     this._stats.costUsd = this._costParts.input + this._costParts.cached + this._costParts.output;
+  }
+
+  /**
+   * What the turn's sub-agents spent, apart from the main thread (`member_usage`, which a mode
+   * reports as its own member), and how many were still running when the process ended, which ends
+   * them: undefined when the turn started none.
+   */
+  private _subAgentTurnUsage(before: ReadonlyMap<string, CodexTokenTotals>):
+    | {
+        conversations: number;
+        tokensIn: number;
+        tokensOut: number;
+        cachedTokens: number;
+        costUsd: number;
+        stopped?: number;
+      }
+    | undefined {
+    const turnModel = this._turnModel ?? this._billedModel();
+    const ids: string[] = [];
+    const sum = { tokensIn: 0, tokensOut: 0, cachedTokens: 0, costUsd: 0 };
+    for (const [id, sub] of this._subAgents) {
+      const d = codexTotalsSince(sub.totals, before.get(id));
+      if (before.has(id) && d.input === 0 && d.output === 0) continue;
+      ids.push(id);
+      const cost = codexCostParts(sub.model ?? turnModel, d);
+      sum.tokensIn += d.input;
+      sum.tokensOut += d.output;
+      sum.cachedTokens += d.cached;
+      sum.costUsd += cost.input + cost.cached + cost.output;
+    }
+    if (!ids.length) return undefined;
+    const stopped = subAgentTurnsStopped(ids, Date.now(), codexSessionsRoot());
+    return {
+      conversations: ids.length,
+      ...sum,
+      costUsd: Math.round(sum.costUsd * 10000) / 10000,
+      ...(stopped ? { stopped } : {}),
+    };
   }
 
   private _price(bucket: string, now: CodexTokenTotals, model: string | undefined): void {

@@ -100,9 +100,15 @@ export interface NativeModeEntry {
   levelArg?: boolean;
   /**
    * What clawo adds after the task, for the command to run as the entry says
-   * (Qoder's `/batch`, told to finish its workers inside the turn).
+   * (Qoder's `/batch`, told to finish its workers inside the turn). `{rounds}`
+   * is the mode's rounds, `{slots}` its `n` as "at most N at once" (or nothing).
    */
   instruction?: string;
+  /**
+   * The effort the send runs at: the mode is the engine at that effort with the
+   * instruction (Codex's `ultra`, which delegates to sub-agents of its own).
+   */
+  effort?: 'ultra';
   /** `background`: the turn returns at once and the work reports back later; the runner waits for it. */
   completes: 'turn' | 'background';
   /** It can run in a read-only session without writing outside clawo's sandbox. */
@@ -131,9 +137,10 @@ export interface ModeRouteDecision {
   command?: string;
   setting?: 'ultracode';
   rpc?: 'review';
-  /** The entry's `levelArg` and `instruction`, for `native` and `source`. */
+  /** The entry's `levelArg`, `instruction` and `effort`, for `native` and `source`. */
   levelArg?: boolean;
   instruction?: string;
+  effort?: 'ultra';
   /** The clawo template, for `clawo`. */
   template?: string;
   reason: string;

@@ -127,13 +127,14 @@ export function sourceKey(target: FallbackTarget): string {
 
 function routeFields(
   entry: NativeModeEntry,
-): Pick<ModeRouteDecision, 'command' | 'setting' | 'rpc' | 'levelArg' | 'instruction'> {
+): Pick<ModeRouteDecision, 'command' | 'setting' | 'rpc' | 'levelArg' | 'instruction' | 'effort'> {
   return {
     ...(entry.command ? { command: entry.command } : {}),
     ...(entry.setting ? { setting: entry.setting } : {}),
     ...(entry.rpc ? { rpc: entry.rpc } : {}),
     ...(entry.levelArg ? { levelArg: true } : {}),
     ...(entry.instruction ? { instruction: entry.instruction } : {}),
+    ...(entry.effort ? { effort: entry.effort } : {}),
   };
 }
 

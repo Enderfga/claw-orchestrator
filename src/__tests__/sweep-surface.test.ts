@@ -406,6 +406,21 @@ describe('reviewNativeModes', () => {
     expect(nativeModeRegressions('agy', r)).toEqual([]);
   });
 
+  it('checks a mode run at an effort by what the engine does at it', () => {
+    const modes = (verified: boolean) => [{ wrapper: 'codex', modes: { teamwork: { effort: 'ultra', verified } } }];
+    expect(reviewNativeModes(modes(true), [], { rpcMethods: true, efforts: { ultra: true } }).present).toEqual([
+      'teamwork (effort ultra)',
+    ]);
+    expect(reviewNativeModes(modes(true), [], { rpcMethods: true, efforts: { ultra: false } }).missing).toEqual([
+      'teamwork (effort ultra)',
+    ]);
+    // Not probed: unchecked, which is a regression for a verified mode.
+    const unprobed = reviewNativeModes(modes(true), [], { rpcMethods: true });
+    expect(unprobed.unchecked).toEqual(['teamwork (effort ultra: not probed)']);
+    expect(nativeModeRegressions('codex', unprobed)).toHaveLength(1);
+    expect(reviewNativeModes(modes(false), [], { rpcMethods: true }).unverified).toEqual(['teamwork (effort ultra)']);
+  });
+
   it("checks Codex's review by its app-server method, on both Codex wrappers", () => {
     const wrappers = [
       { wrapper: 'codex', modes: CODEX_NATIVE_MODES },
@@ -419,6 +434,13 @@ describe('reviewNativeModes', () => {
       'codex-app goal (thread/goal/set)',
     ]);
     expect(r.unverified).toEqual([]);
+    // teamwork and boost run at effort ultra, which this review was not given a probe of.
+    expect(r.unchecked).toEqual([
+      'codex teamwork (effort ultra: not probed)',
+      'codex boost (effort ultra: not probed)',
+      'codex-app teamwork (effort ultra: not probed)',
+      'codex-app boost (effort ultra: not probed)',
+    ]);
     const gone = reviewNativeModes(wrappers, ['thread/start'], { rpcMethods: true });
     expect(gone.missing).toEqual([
       'codex review (review/start)',

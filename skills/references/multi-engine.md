@@ -1459,6 +1459,8 @@ engine that has it, or as clawo's own version on the workflow kernel. What each 
 | Claude Code                  | `review`        | `/code-review <level>` (`high` by default), a forked command whose agents only read; 30 minutes by default                                                                                                                                     | yes, 2.1.332 |
 | Claude Code                  | `deep-research` | `/deep-research`, a named workflow of parallel web agents, in the background. Its launch, and a stop at the CLI's own spend cap, measured on 2.1.337; a full run not                                                                           | no           |
 | Claude Code                  | `goal`          | `/goal` (`nativeGoal`)                                                                                                                                                                                                                         | no           |
+| Codex (`codex`, `codex-app`) | `teamwork`      | The turn at effort `ultra`, told to split the task among sub-agents of Codex's own (`spawn_agent`, `wait_agent`), wait for every one and integrate their work; `n` caps how many run at once. Sub-agents run in the session's sandbox, so a read-only session's cannot write | yes, 0.177.1 |
+| Codex (`codex`, `codex-app`) | `boost`         | The turn at effort `ultra`: Codex does the task, then a sub-agent reviews and improves the work, `rounds` times (1 by default)                                                                                                                 | yes, 0.177.1 |
 | Codex (`codex`, `codex-app`) | `review`        | An RPC: the app-server's `review/start`, a reviewer agent of Codex's own over the change, the task as its instructions; 30 minutes by default. Not on an ephemeral session (`noSessionPersistence`)                                            | yes, 0.172.0 |
 | `codex-app`                  | `goal`          | The thread's own goal (`thread/goal/set`); not on an ephemeral thread                                                                                                                                                                          | no           |
 | Antigravity                  | `boost`         | `/boost` as the turn's command; 60 minutes by default. A `/boost` review ran 12 minutes in a read-only session                                                                                                                                 | yes, 1.5.19  |
@@ -1488,6 +1490,15 @@ Qoder's and CodeBuddy's are read from their ACP presets' extensions (`qoder`, `c
 engines, A2A agents and the other ACP agents run no mode natively. A command a mode runs is checked
 against the session's listing first, so a build that lacks it is refused before anything runs. The weekly sweep
 checks each core engine's verified entries against the engine's listing (`npx tsx scripts/sweep.ts --no-live`).
+
+Codex's `teamwork` and `boost` are Codex at effort `ultra`, which delegates to sub-agents of its own: the mode runs
+the session's turn at that effort (another effort asked for is refused) with an instruction to use its sub-agents and
+to wait for them. What the sub-agents spent is read from their rollouts (`codex`) or their threads' usage
+(`codex-app`) and reported as a member of its own (`<name>-agents`). A `codex exec` process ends with its root turn
+and ends any sub-agent still running then: the mode's result says how many. On `codex-app` a sub-agent can outlast the
+root turn; it counts as background work, which the send waits for and the mode stops at its end. Codex's
+`persistent` effort ("keep working on long-running tasks") is set with `codexConfig: { model_reasoning_effort:
+'persistent' }`; a session that sets no effort runs at the one in the user's `config.toml`.
 
 `ultracode` is Claude Code's: on another engine a session that asks for it is refused, pointing to the `workflow`
 mode, which reaches Claude Code's workflows from any session. Claude Code command aliases (`/review` for

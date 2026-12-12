@@ -48,8 +48,9 @@ describe('auto, on each engine (design table 3.1, verified entries only)', () =>
   const table: Record<ModeVerb, Record<string, string>> = {
     boost: {
       claude: 'source agy',
-      codex: 'source agy',
-      'codex-app': 'source agy',
+      // Codex at effort ultra, delegating to sub-agents of its own (verified live).
+      codex: 'native codex',
+      'codex-app': 'native codex-app',
       agy: 'native agy',
       grok: 'source agy',
       'acp:grok': 'source agy',
@@ -59,7 +60,8 @@ describe('auto, on each engine (design table 3.1, verified entries only)', () =>
     },
     teamwork: {
       claude: 'source agy',
-      codex: 'source agy',
+      codex: 'native codex',
+      'codex-app': 'native codex-app',
       agy: 'native agy',
       grok: 'source agy',
       opencode: 'source agy',
@@ -110,11 +112,12 @@ describe('auto, on each engine (design table 3.1, verified entries only)', () =>
       command: 'boost',
       reason: expect.stringContaining('verified'),
     });
-    expect(resolveModeRoute({ verb: 'boost' }, ctx('codex'))).toMatchObject({
+    expect(resolveModeRoute({ verb: 'boost' }, ctx('grok'))).toMatchObject({
       kind: 'source',
       engine: 'agy',
       command: 'boost',
     });
+    expect(resolveModeRoute({ verb: 'boost' }, ctx('codex'))).toMatchObject({ kind: 'native', effort: 'ultra' });
     expect(resolveModeRoute({ verb: 'workflow' }, ctx('codex'))).toMatchObject({ setting: 'ultracode' });
     expect(resolveModeRoute({ verb: 'review' }, ctx('codex'))).toMatchObject({ command: 'review', rpc: 'review' });
     expect(resolveModeRoute({ verb: 'swarm' }, ctx('claude'))).toMatchObject({ kind: 'clawo', template: 'swarm' });
@@ -148,18 +151,20 @@ describe('auto, in a read-only session', () => {
     expect(route('agy', { verb: 'boost' }, ro)).toBe('native agy');
     expect(route('claude', { verb: 'review' }, ro)).toBe('native claude');
     expect(route('codex', { verb: 'review' }, ro)).toBe('native codex');
+    // Codex's sub-agents run in its read-only sandbox (measured).
+    expect(route('codex', { verb: 'teamwork' }, ro)).toBe('native codex');
   });
   it('passes over a native entry that writes outside the sandbox, and a source that would', () => {
     // agy /teamwork keeps its state in agy's app data: on agy it is not taken, and no other engine has it.
     expect(route('agy', { verb: 'teamwork' }, ro)).toBe('clawo agy');
-    expect(route('codex', { verb: 'teamwork' }, ro)).toBe('clawo codex');
+    expect(route('grok', { verb: 'teamwork' }, ro)).toBe('clawo grok');
     // A workflow writes: Claude Code's is not taken for a read-only session, and clawo's runs only a spec.
     expect(() => route('claude', { verb: 'workflow' }, ro)).toThrow(/workflow has no route here/);
     expect(() => route('codex', { verb: 'workflow' }, ro)).toThrow(/declarative WorkflowSpec/);
     // A swarm's workers write: none for a read-only session.
     expect(() => route('codex', { verb: 'swarm' }, ro)).toThrow(/swarm's workers write/);
-    // boost runs read-only, so a read-only codex session still calls agy's.
-    expect(route('codex', { verb: 'boost' }, ro)).toBe('source agy');
+    // boost runs read-only, so a read-only grok session still calls agy's.
+    expect(route('grok', { verb: 'boost' }, ro)).toBe('source agy');
     // OpenCode 2's /review runs under clawo's read-only agent (measured).
     expect(route('opencode', { verb: 'review' }, ro)).toBe('native opencode');
   });
@@ -167,13 +172,13 @@ describe('auto, in a read-only session', () => {
 
 describe('auto, against the session’s delegation engines and the source’s quota', () => {
   it('does not call a source the session may not delegate to', () => {
-    expect(route('codex', { verb: 'boost' }, { allowedEngines: ['claude', 'codex'] })).toBe('clawo codex');
-    expect(route('codex', { verb: 'boost' }, { allowedEngines: ['agy:gemini-3.8-flash'] })).toBe('clawo codex');
-    expect(route('codex', { verb: 'boost' }, { allowedEngines: ['agy'] })).toBe('source agy');
+    expect(route('grok', { verb: 'boost' }, { allowedEngines: ['claude', 'grok'] })).toBe('clawo grok');
+    expect(route('grok', { verb: 'boost' }, { allowedEngines: ['agy:gemini-3.8-flash'] })).toBe('clawo grok');
+    expect(route('grok', { verb: 'boost' }, { allowedEngines: ['agy'] })).toBe('source agy');
   });
   it('does not call a source whose quota is used up', () => {
-    expect(route('codex', { verb: 'boost' }, { quotaExhausted: (e) => e === 'agy' })).toBe('clawo codex');
-    expect(route('codex', { verb: 'boost' }, { quotaExhausted: (e) => e === 'claude' })).toBe('source agy');
+    expect(route('grok', { verb: 'boost' }, { quotaExhausted: (e) => e === 'agy' })).toBe('clawo grok');
+    expect(route('grok', { verb: 'boost' }, { quotaExhausted: (e) => e === 'claude' })).toBe('source agy');
     // The session's own native entry is not held to a quota reading.
     expect(route('agy', { verb: 'boost' }, { quotaExhausted: () => true })).toBe('native agy');
   });
@@ -194,7 +199,7 @@ describe('auto, against the session’s delegation engines and the source’s qu
 describe("auto, with the defaults file's route", () => {
   it('takes it after a verified native entry and before an auto source', () => {
     const defaults = { boost: { route: 'clawo' }, review: { route: 'codex' } };
-    expect(route('codex', { verb: 'boost' }, { defaults })).toBe('clawo codex');
+    expect(route('grok', { verb: 'boost' }, { defaults })).toBe('clawo grok');
     // The session's own verified entry comes first.
     expect(route('agy', { verb: 'boost' }, { defaults })).toBe('native agy');
     expect(route('agy', { verb: 'review' }, { defaults })).toBe('source codex');
@@ -204,7 +209,7 @@ describe("auto, with the defaults file's route", () => {
     expect(route('grok', { verb: 'goal' }, { defaults: { goal: { route: 'native' } } })).toBe('native grok');
   });
   it('treats auto there as nothing said', () => {
-    expect(route('codex', { verb: 'boost' }, { defaults: { boost: { route: 'auto' } } })).toBe('source agy');
+    expect(route('grok', { verb: 'boost' }, { defaults: { boost: { route: 'auto' } } })).toBe('source agy');
   });
 });
 
@@ -216,8 +221,28 @@ describe('an explicit route', () => {
       reason: expect.stringContaining('not verified'),
     });
     expect(route('acp:grok', { verb: 'deep-research', route: 'native' })).toBe('native acp:grok');
-    expect(() => route('codex', { verb: 'boost', route: 'native' })).toThrow(/codex has no native boost/);
+    expect(() => route('codex', { verb: 'swarm', route: 'native' })).toThrow(/codex has no native swarm/);
     expect(() => route('custom', { verb: 'review', route: 'native' })).toThrow(/custom has no native review/);
+  });
+  it("runs Codex's teamwork and boost at effort ultra with their instruction, and auto takes them", () => {
+    for (const verb of ['teamwork', 'boost'] as const) {
+      for (const engine of ['codex', 'codex-app']) {
+        expect(resolveModeRoute({ verb, route: 'native' }, ctx(engine))).toMatchObject({
+          kind: 'native',
+          effort: 'ultra',
+          instruction: expect.stringContaining('spawn_agent'),
+        });
+      }
+      // From another engine, a child on Codex at the same effort.
+      expect(resolveModeRoute({ verb, route: 'codex' }, ctx('claude'))).toMatchObject({
+        kind: 'source',
+        engine: 'codex',
+        effort: 'ultra',
+      });
+      // Verified: auto takes Codex's own, read-only sessions too.
+      expect(route('codex', { verb })).toBe('native codex');
+      expect(route('codex-app', { verb })).toBe('native codex-app');
+    }
   });
   it("native for a goal is the engine's own loop, where it has one", () => {
     expect(route('grok', { verb: 'goal', route: 'native' })).toBe('native grok');
@@ -233,7 +258,7 @@ describe('an explicit route', () => {
     expect(route('claude', { verb: 'boost', route: 'agy:gemini-3.8-flash' })).toBe('source agy:gemini-3.8-flash');
     expect(route('agy', { verb: 'review', route: 'codex' })).toBe('source codex');
     expect(route('claude', { verb: 'deep-research', route: 'acp:grok' })).toBe('source acp:grok');
-    expect(() => route('claude', { verb: 'boost', route: 'codex' })).toThrow(/codex has no native boost to call/);
+    expect(() => route('claude', { verb: 'swarm', route: 'codex' })).toThrow(/codex has no native swarm to call/);
     expect(() => route('claude', { verb: 'boost', route: 'acp:kimi-code' })).toThrow(/acp:kimi-code has no native/);
   });
   it('naming the session’s own engine without a model is its native route', () => {

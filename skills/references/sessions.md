@@ -196,7 +196,8 @@ A message that is itself a command (it starts with `/`) is sent as it is. An eng
 ### Modes
 
 A mode is one of the multi-agent features engines have — agy's `/boost`, `/teamwork` and `/swarm`, Claude Code's
-workflows (`ultracode`), Codex's review, grok's `/deep-research`, Cursor's `/best-of-n`, a goal loop — asked for
+workflows (`ultracode`), Codex's sub-agents (`teamwork` and `boost` at effort `ultra`) and its review, grok's
+`/deep-research`, Cursor's `/best-of-n`, a goal loop — asked for
 by its verb from a session on any engine:
 
 | Verb (other names)                       | What it does                                                                                                                                 |
@@ -211,7 +212,7 @@ by its verb from a session on any engine:
 | `goal`                                   | The agent works until the objective is met or it is blocked                                                                                  |
 
 ```bash
-clawo mode boost "Port the parser to Rust" --codex             # a Codex session; agy runs its /boost
+clawo mode boost "Port the parser to Rust" --grok              # a grok session; agy runs its /boost
 clawo session-send api "Review the change in src/auth" --mode review@clawo
 ```
 
@@ -245,9 +246,10 @@ given as JSON) is read as one, and anything else is refused, as is `engines` tha
 **Routes.** A mode runs on one of three routes:
 
 - `native` — the session's own engine has it. The session's turn runs through the engine's command (`/boost` on
-  agy), its RPC (Codex's `review/start`), or, for Claude Code's workflows, as a turn of a session started with
-  `ultracode`; on a Claude Code session started without it, a child that has it runs the workflow.
-- `source` — another engine has it natively, and a child session on that engine runs it: an agent in a Codex
+  agy), its RPC (Codex's `review/start`), an effort (Codex's `teamwork` and `boost`: a turn at `ultra`, told to
+  delegate to its sub-agents), or, for Claude Code's workflows, as a turn of a session started with `ultracode`; on
+  a Claude Code session started without it, a child that has it runs the workflow.
+- `source` — another engine has it natively, and a child session on that engine runs it: an agent in a grok
   session calls agy's `/boost`.
 - `clawo` — clawo's own version, a workflow run whose agents may be on any engines
   ([workflow.md](./workflow.md#mode-templates)).
@@ -293,6 +295,8 @@ end to end is `verified: false`, and only an explicit route takes it:
 | `claude`                    | `review`        | `/code-review <level>`                                       | yes, on 2.1.332 | yes       |
 | `claude`                    | `deep-research` | `/deep-research`, a named workflow, in the background        | no              | no        |
 | `claude`                    | `goal`          | `/goal`                                                      | no              | no        |
+| `codex`, `codex-app`        | `teamwork`      | effort `ultra`: sub-agents of its own                        | yes, on 0.177.1 | yes       |
+| `codex`, `codex-app`        | `boost`         | effort `ultra`: a sub-agent improves the work                | yes, on 0.177.1 | yes       |
 | `codex`, `codex-app`        | `review`        | the app-server's `review/start`                              | yes, on 0.175.0 | yes       |
 | `codex-app`                 | `goal`          | the thread's goal (`thread/goal/set`)                        | yes, on 0.177.1 | no        |
 | `agy`                       | `boost`         | `/boost`                                                     | yes, on 1.5.19  | yes       |
@@ -326,8 +330,10 @@ Qoder's `/batch` splits a change among workers in git worktrees of their own and
 to finish its workers inside the turn, which it did on every run measured. CodeBuddy's `/code-review` applied the fix
 it found when given no instruction, so clawo tells it to report only. Claude Code's `/deep-research` stays unverified: its launch, and a stop
 at the CLI's own spend cap, were measured on 2.1.337, a full run was not. An ephemeral Codex session or `codex-app`
-thread (`noSessionPersistence`) has no native review (nor `codex-app` its goal): the reviewer writes no rollout to
-bill. OpenCode 1, custom engines, A2A agents and the other ACP agents have none. How each engine runs them is in
+thread (`noSessionPersistence`) has no native mode (nor `codex-app` its goal): the reviewer and the sub-agents write
+no rollout to bill. Codex's `teamwork` and `boost` run the turn at effort `ultra` with an instruction to delegate to
+its sub-agents and wait for them; their spend is a member of its own, and sub-agents a turn left running are stopped
+and said in the result ([multi-engine.md](./multi-engine.md#modes-on-each-engine)). OpenCode 1, custom engines, A2A agents and the other ACP agents have none. How each engine runs them is in
 [multi-engine.md](./multi-engine.md#modes-on-each-engine).
 
 **How each route runs.**

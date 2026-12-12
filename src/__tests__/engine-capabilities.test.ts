@@ -140,7 +140,13 @@ describe('engine_capabilities', () => {
       swarm: 'native agy',
       workflow: 'native agy',
     });
-    expect(routes('codex')).toMatchObject({ boost: 'source agy', review: 'native codex', workflow: 'source claude' });
+    // Codex at effort ultra, delegating to sub-agents of its own.
+    expect(routes('codex')).toMatchObject({
+      boost: 'native codex',
+      teamwork: 'native codex',
+      review: 'native codex',
+      workflow: 'source claude',
+    });
     // The Cursor CLI's own build declares its modes, none of them measured.
     expect(routes('cursor')).toMatchObject({ 'best-of-n': 'clawo cursor', review: 'clawo cursor' });
     expect(routes('acp')).toMatchObject({ boost: 'source agy', 'deep-research': 'source acp:grok' });
