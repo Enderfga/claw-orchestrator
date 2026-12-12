@@ -21,6 +21,21 @@ const { PersistentCustomSession } = await import('../persistent-custom-session.j
 const { PLAN_INSTRUCTION, withPlanInstruction } = await import('../capability-fallbacks.js');
 
 describe('PersistentCustomSession tool events', () => {
+  it('lets the engine spawner choose detachment for a persistent custom CLI', async () => {
+    const proc = createMockProc();
+    mockSpawn.mockReturnValueOnce(proc);
+    const session = new PersistentCustomSession({
+      name: 'custom-startup',
+      cwd: process.cwd(),
+      customEngine: { name: 'stream-json-cli', bin: 'node', persistent: true, args: {} },
+    });
+    const started = session.start();
+    proc.stdout.push(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's1' }) + '\n');
+    await started;
+
+    expect(mockSpawn.mock.lastCall?.[2]).not.toHaveProperty('detached');
+  });
+
   it('reports each tool call once, with its input', () => {
     const session = new PersistentCustomSession({
       name: 'custom-tools',

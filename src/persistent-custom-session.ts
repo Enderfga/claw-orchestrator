@@ -350,7 +350,6 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       cwd: this.options.cwd,
       env: spawnEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
-      detached: true,
     });
     this.proc.unref();
 

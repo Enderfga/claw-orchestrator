@@ -144,6 +144,15 @@ describe('PersistentClaudeSession', () => {
       await expect(startPromise).rejects.toThrow(/exited prematurely/);
     });
 
+    it('lets the engine spawner choose platform-specific detachment', async () => {
+      const { spawnEngine } = await import('../engine-spawn.js');
+      const startPromise = session.start();
+      emitInitEvent(mockProc);
+      await startPromise;
+
+      expect(vi.mocked(spawnEngine).mock.lastCall?.[2]).not.toHaveProperty('detached');
+    });
+
     it('assembles correct CLI args with model', async () => {
       const { spawnEngine: spawn } = await import('../engine-spawn.js');
       const startPromise = session.start();

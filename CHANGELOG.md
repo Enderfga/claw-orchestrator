@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GPT-6.3 Astra (`gpt-6.3-astra`), the Codex CLI's default model since 0.177.1, priced as OpenAI lists it ($8 / $40
   per million tokens, cache reads $0.40) with its 1.05M context window. Examples that named GPT-6.2 Astra name it.
 
+### Fixed
+
+- Claude Code and persistent custom engine sessions start on Windows: they now take the shared process-spawn defaults,
+  which keep the child attached there, instead of exiting during startup (#207, thanks @luxiaoyu070; reported in #206).
+
 ## [8.10.3] - 2026-12-12
 
 ### Fixed
