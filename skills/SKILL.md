@@ -78,7 +78,7 @@ it: `nohup clawo serve >/dev/null 2>&1 &`. They work from any shell, so no MCP t
 
 Any engine is picked the same way everywhere: `--claude`, `--codex`, `--agy`, `--grok`, `--cursor`, `--opencode`, `--acp <preset>`
 or `-e <engine>[:model]`; with none, the default from `clawo config` (Claude Code out of the box). A model is the
-engine's own id (`claude-fable-5-2`, `gpt-6.2-astra`, `gemini-4-neon-high`) and goes to the engine as given.
+engine's own id (`claude-fable-5-2`, `gpt-6.3-astra`, `gemini-4-neon-high`) and goes to the engine as given.
 
 ### Several engines on one task
 
@@ -88,7 +88,7 @@ once); read-only agents run in parallel. From a shell, no MCP tool needed:
 
 ```bash
 clawo fanout "Review the poker game in this repo for correctness, fairness and UX; cite file:line for each finding." \
-  -e codex:gpt-6.2-astra,agy:gemini-4-neon-high,claude:claude-fable-5-2 \
+  -e codex:gpt-6.3-astra,agy:gemini-4-neon-high,claude:claude-fable-5-2 \
   --sandbox read-only --agent-timeout 40 --synthesize --cwd /path/to/repo --wait
 ```
 
@@ -101,7 +101,7 @@ fanout_start({
   task: 'Review the poker game for correctness, fairness and UX; cite file:line for each finding.',
   projectDir: '/path/to/repo',
   agents: [
-    { name: 'codex', engine: 'codex', model: 'gpt-6.2-astra', effort: 'high', sandboxMode: 'read-only' },
+    { name: 'codex', engine: 'codex', model: 'gpt-6.3-astra', effort: 'high', sandboxMode: 'read-only' },
     { name: 'agy', engine: 'agy', model: 'gemini-4-neon-high', sandboxMode: 'read-only' },
     { name: 'claude', engine: 'claude', model: 'claude-fable-5-2', sandboxMode: 'read-only' },
   ],

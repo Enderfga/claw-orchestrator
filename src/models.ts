@@ -353,6 +353,15 @@ const MODELS: ModelDef[] = [
     pricing: { input: 2, output: 10, cached: 0.1 },
     contextWindow: 1_050_000,
   },
+  // Codex 0.177.1 makes GPT-6.3 Astra its default model. OpenAI lists it at GPT-6.2
+  // Astra's price, with the same long-context tier above 272K input tokens.
+  {
+    id: 'gpt-6.3-astra',
+    engine: 'codex',
+    provider: 'openai',
+    pricing: { input: 8, output: 40, cached: 0.4 },
+    contextWindow: 1_050_000,
+  },
 
   // ── OpenAI GPT-5.2 ────────────────────────────────────────────────────
   // Previous-generation frontier model, still selectable in the Codex model

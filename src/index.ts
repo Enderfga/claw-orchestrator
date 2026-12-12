@@ -1360,7 +1360,7 @@ const plugin = {
     registerTool({
       name: 'fanout_start',
       description:
-        "Run one task across N engine/model agents in parallel and collect their answers (optional synthesis): the way to have Claude Code, Codex, Antigravity and others review, analyse or compare the same thing at once. Each agent can have its own engine, model (the engine's own id, e.g. gpt-6.2-astra, gemini-4-neon-high), effort, cwd and sandboxMode, and run its turn as a mode or through an engine command (mode, command). No rounds, votes, or worktrees — use council for isolated parallel edits; agents that can write and share a directory take turns (workspaceLock), read-only ones run at once. Runs in background; poll with fanout_status, whose results name each answer's file (outputFile) for reading long reports whole.",
+        "Run one task across N engine/model agents in parallel and collect their answers (optional synthesis): the way to have Claude Code, Codex, Antigravity and others review, analyse or compare the same thing at once. Each agent can have its own engine, model (the engine's own id, e.g. gpt-6.3-astra, gemini-4-neon-high), effort, cwd and sandboxMode, and run its turn as a mode or through an engine command (mode, command). No rounds, votes, or worktrees — use council for isolated parallel edits; agents that can write and share a directory take turns (workspaceLock), read-only ones run at once. Runs in background; poll with fanout_status, whose results name each answer's file (outputFile) for reading long reports whole.",
       parameters: {
         type: 'object',
         properties: {
@@ -1389,7 +1389,7 @@ const plugin = {
                 model: {
                   type: 'string',
                   description:
-                    "The engine's own model id (claude-fable-5-2, gpt-6.2-astra, gemini-4-neon-high, …) or a clawo alias; passed to the engine as given, and an id the engine does not know fails that agent's turn with the engine's error.",
+                    "The engine's own model id (claude-fable-5-2, gpt-6.3-astra, gemini-4-neon-high, …) or a clawo alias; passed to the engine as given, and an id the engine does not know fails that agent's turn with the engine's error.",
                 },
                 effort: { type: 'string', enum: EFFORT_LEVELS },
                 prompt: {

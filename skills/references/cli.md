@@ -489,7 +489,7 @@ clawo fanout "<task>" [--engines <list>] [--claude] [--codex] … [--acp <preset
 
 # Three reviewers, read-only, each on its own model, 40 minutes each, merged:
 clawo fanout "Review this repo's poker game for correctness and fairness; cite file:line." \
-  -e codex:gpt-6.2-astra,agy:gemini-4-neon-high,claude:claude-fable-5-2 \
+  -e codex:gpt-6.3-astra,agy:gemini-4-neon-high,claude:claude-fable-5-2 \
   --sandbox read-only --agent-timeout 40 --synthesize --wait
 ```
 

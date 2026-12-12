@@ -687,7 +687,7 @@ opening a fresh one.
 
 Run one task across N engine/model agents **in parallel** and collect their answers, with an optional synthesis pass. Cross-engine best-of-N / diverse-perspective primitive — having Claude Code, Codex, Antigravity and others review, analyse or compare the same thing — with no rounds, votes, or git worktrees. For isolated parallel _editing_, use Council. From a shell, `clawo fanout … --wait` does the same and exits when every agent has answered ([cli.md](./cli.md#clawo-fanout)).
 
-An agent's `model` is the engine's own id (`claude-fable-5-2`, `gpt-6.2-astra`, `gemini-4-neon-high`, …) or a clawo alias, passed to the engine as given; an id the engine does not know fails that agent's turn within seconds with the engine's own error.
+An agent's `model` is the engine's own id (`claude-fable-5-2`, `gpt-6.3-astra`, `gemini-4-neon-high`, …) or a clawo alias, passed to the engine as given; an id the engine does not know fails that agent's turn within seconds with the engine's own error.
 
 ### `fanout_start`
 
