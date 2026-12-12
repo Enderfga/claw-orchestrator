@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.11.0] - 2026-12-12
+
+### Added
+
+- Codex's own multi-agent modes: `teamwork` and `boost` run natively on `codex` and `codex-app` as the turn at effort
+  `ultra`, where Codex delegates to sub-agents of its own (`spawn_agent`, `wait_agent`), with an instruction to split
+  the task among them and wait for every one (`teamwork`, `n` capping how many run at once), or to have one review and
+  improve the work `rounds` times (`boost`). Measured on Codex 0.177.1 on both engines, read-only sessions included
+  (the sub-agents run in the session's sandbox), so route `auto` takes them on a Codex session instead of calling
+  agy's. Another effort asked for with them is refused.
+- What a Codex turn's sub-agents spent is reported apart, as the mode's `<name>-agents` member. A `codex exec` turn
+  that ended with sub-agents still running, which ends them, says how many in the result; on `codex-app` a sub-agent
+  that outlasts the root turn counts as background work, which the send waits for and the mode stops at its end.
+- The weekly sweep checks a mode run at an effort with no model turn: `codex debug prompt-input` at `ultra` must carry
+  Codex's delegation instruction and its sub-agent tools, and at `high` must not.
+
 ## [8.10.4] - 2026-12-12
 
 ### Added
