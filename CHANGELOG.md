@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A message reaches an interactive agy whose own turn has ended while sub-agents it started (a `/boost` or
+  `/teamwork` worker) still run. Their model calls ran clawo's hook too, which kept the pane marked busy, so the
+  message waited for the workers to finish; it is now typed in once the root conversation is idle. A sub-agent's
+  events mark nothing and are handed nothing. Rerun `clawo hooks install` to update the shim.
+
 ## [8.11.0] - 2026-12-12
 
 ### Added

@@ -77,6 +77,14 @@ elif [ -z "$CLAWO_HEADLESS" ] && [ -n "$TMUX_PANE" ]; then
   # Codex's TUIs share one app-server daemon, which runs every TUI's hooks with the TMUX_PANE of the TUI
   # that started it. The hook's own pane is the one its thread was found in (Node writes it down), and
   # Node finds it when nothing is written yet.
+  # An agy sub-agent's model call (a /boost or /teamwork worker, running on after the root turn ended)
+  # is not the agent in the pane: it marks no turn, and nothing is handed to it.
+  if [ "$1" = agy ]; then
+    in=$(cat)
+    root=$(printf '%s\\n' "$in" | sed -n 's/.*"rootConversationId"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n 1)
+    conv=$(printf '%s\\n' "$in" | sed -n 's/.*"conversationId"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n 1)
+    if [ -n "$root" ] && [ "$root" != "$conv" ]; then echo '{}'; exit 0; fi
+  fi
   if [ "$1" = codex ]; then
     case "$(ps -o args= -p $PPID 2>/dev/null)" in
       *app-server*|*code-mode-host*)

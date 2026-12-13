@@ -24,9 +24,9 @@ const SHELLS = ['/bin/sh', '/bin/dash', '/usr/bin/dash'].filter((sh) => fs.exist
 let shell = '/bin/sh';
 
 /** Run the shim for a Codex event, its parent's command line naming `parent` (the daemon or not). */
-function run(event: string, input: string, parent: string): string {
+function run(event: string, input: string, parent: string, engine = 'codex'): string {
   // `; :` keeps the shell from exec-ing the shim, so the shell is its parent.
-  const r = spawnSync('/bin/sh', ['-c', `${shell} "${shim}" codex ${event}; :`, parent], {
+  const r = spawnSync('/bin/sh', ['-c', `${shell} "${shim}" ${engine} ${event}; :`, parent], {
     input,
     encoding: 'utf8',
     env: { PATH: process.env.PATH ?? '/usr/bin:/bin', TMUX_PANE: '%8' },
@@ -98,5 +98,34 @@ describe.each(SHELLS)("the hook shim under Codex's daemon, run by %s", (sh) => {
     expect(busy('8')).toBe(true);
     expect(run('stop', payload('T-X'), 'codex resume T-X')).toBe('{}');
     expect(busy('8')).toBe(false);
+  });
+});
+
+describe.each(SHELLS)('the hook shim for agy, run by %s', (sh) => {
+  beforeEach(() => {
+    shell = sh;
+  });
+  const agy = (conv: string, root?: string) =>
+    JSON.stringify({ conversationId: conv, ...(root ? { rootConversationId: root } : {}) });
+
+  it("leaves a sub-agent's model call alone: no busy pane, nothing handed over", () => {
+    fs.mkdirSync(path.join(store, 'pending'), { recursive: true });
+    fs.writeFileSync(path.join(store, 'pending', 'pane-8'), '');
+    // A /boost worker still running after the root turn ended: the root is idle.
+    expect(run('pre', agy('c-worker', 'c-root'), 'agy', 'agy')).toBe('{}');
+    expect(busy('8')).toBe(false);
+    expect(fs.existsSync(nodeLog)).toBe(false);
+  });
+
+  it("marks the pane for the root conversation's calls and hands it what waits", () => {
+    expect(run('pre', agy('c-root', 'c-root'), 'agy', 'agy')).toBe('{}');
+    expect(busy('8')).toBe(true);
+    expect(run('stop', agy('c-root'), 'agy', 'agy')).toBe('{}');
+    expect(busy('8')).toBe(false);
+    fs.mkdirSync(path.join(store, 'pending'), { recursive: true });
+    fs.writeFileSync(path.join(store, 'pending', 'pane-8'), '');
+    expect(run('pre', agy('c-root', 'c-root'), 'agy', 'agy')).toBe('{"from":"node"}');
+    expect(fs.readFileSync(nodeLog, 'utf8')).toContain('ARGS /x/cli.js hook agy pre');
+    expect(fs.readFileSync(nodeLog, 'utf8')).toContain('"conversationId":"c-root"');
   });
 });
