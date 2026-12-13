@@ -7,11 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A Codex or agy agent in a terminal now takes messages through its engine's own interface, the way Claude Code's
+  message socket does, and its input box is no longer touched. Codex (0.176 and later): clawo connects to the TUI's
+  app-server daemon and starts a turn on its thread, or steers the turn in flight. agy: the first `clawo msg` the
+  agent runs records its language server's channel for the pane, and messages go in with agy's own
+  `agy agentapi send-message`, mid-turn or as a turn of their own. A draft in the box no longer holds a message
+  back. Without a channel, delivery falls back to the hooks and the input box. Rerun `clawo hooks install` to
+  update the shim.
+
 ### Fixed
 
 - A message reaches an interactive agy whose own turn has ended while sub-agents it started (a `/boost` or
   `/teamwork` worker) still run. Their model calls ran clawo's hook too, which kept the pane marked busy, so the
-  message waited for the workers to finish; it is now typed in once the root conversation is idle. A sub-agent's
+  message waited for the workers to finish; it is now handed over once the root conversation is idle. A sub-agent's
   events mark nothing and are handed nothing. Rerun `clawo hooks install` to update the shim.
 
 ## [8.11.0] - 2026-12-12

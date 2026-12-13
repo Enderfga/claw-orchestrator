@@ -34,6 +34,8 @@ import {
   type TtyRunner,
 } from '../messaging/tty.js';
 import { writeCcSocket } from '../messaging/adapters/cc-socket.js';
+import { agyChannelPath, dropAgyChannel, noteAgyChannel } from '../messaging/adapters/native.js';
+import { fakeAgentapi, fakeCodexDaemon } from './fake-native-channels.js';
 import {
   busyMarkerPath,
   clearBusy,
@@ -949,8 +951,7 @@ const CODEX_DAEMON_PS = (bArgs: string) => `
 `;
 
 /** The daemon's socket, its listener and one connection per client, and each client's end of it (`lsof -F pfdn`). */
-function daemonSockets(clients: number[]): string {
-  const path = '/tmp/codex-daemon-501/abc';
+function daemonSockets(clients: number[], path = '/tmp/codex-daemon-501/abc'): string {
   const lines = ['p603', 'f7', 'd0xd7', 'n->0xd8', 'f28', 'd0xlisten', `n${path}`];
   clients.forEach((pid, i) => lines.push(`f${30 + i}`, `d0xconn${i}`, `n${path}`));
   for (const pid of [601, 651, 661]) {
@@ -965,6 +966,7 @@ class DaemonTty extends FakeTty {
   constructor(
     bArgs: string,
     private connected: number[],
+    private sockPath?: string,
   ) {
     super();
     this.psOut = CODEX_DAEMON_PS(bArgs);
@@ -977,7 +979,7 @@ class DaemonTty extends FakeTty {
   }
   async unixSockets(pids: readonly number[]): Promise<string> {
     this.calls.push(['lsof', ...pids.map(String)]);
-    return daemonSockets(this.connected);
+    return daemonSockets(this.connected, this.sockPath);
   }
 }
 
@@ -1041,5 +1043,121 @@ describe("Codex's shared app-server daemon", () => {
     // No thread known: never the TUI that started the daemon.
     const one = new DaemonTty(B, [651]);
     expect(await myAgentAndPane(parsePsTable(one.psOut), { pid: 605, runner: one })).toBeUndefined();
+  });
+});
+
+// ─── The agent's own channel ────────────────────────────────────────────────
+
+describe("an agent's own channel: Codex's daemon, agy's agentapi", () => {
+  const channelEnv = (exe: string): NodeJS.ProcessEnv =>
+    ({
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:50146',
+      ANTIGRAVITY_CSRF_TOKEN: 'tok-123',
+      ANTIGRAVITY_AGENTAPI_EXE: exe,
+      ANTIGRAVITY_CONVERSATION_ID: 'C-1',
+    }) as NodeJS.ProcessEnv;
+
+  it('agy: hands messages through its channel, its box and the draft in it untouched', async () => {
+    const api = fakeAgentapi(fs.mkdtempSync(path.join(ROOT, 'agyapi-')));
+    noteAgyChannel(FORUM, '%2', 301, channelEnv(api.exe));
+    try {
+      const f = new FakeTty();
+      f.pane('%2').typed = 'my own words';
+      const e = endpoint(AGY, f);
+      // A draft does not keep it from being woken: the channel never touches the box.
+      expect(await e.state()).toBe('idle');
+      expect(await e.deliver(batch('hello agy'), { wake: true })).toEqual({ via: 'socket' });
+      // In a turn, it reaches that turn, woken or not.
+      markBusy(FORUM, '%2');
+      try {
+        expect(await e.deliver(batch('mid-turn'), { wake: false })).toEqual({ via: 'socket' });
+      } finally {
+        clearBusy(FORUM, '%2');
+      }
+      // Idle and not to be woken: it waits.
+      expect(await e.deliver(batch('later'), { wake: false })).toBe('pending');
+      expect(f.keys('%2')).toEqual([]);
+      expect(f.pane('%2').typed).toBe('my own words');
+      const log = fs.readFileSync(api.log, 'utf8');
+      expect(log).toContain('hello agy');
+      expect(log).toContain('mid-turn');
+      expect(log).not.toContain('later');
+    } finally {
+      dropAgyChannel(FORUM, '%2');
+    }
+  });
+
+  it('agy: a channel that fails is forgotten, and the box is next', async () => {
+    const api = fakeAgentapi(fs.mkdtempSync(path.join(ROOT, 'agyapi-')), false);
+    noteAgyChannel(FORUM, '%2', 301, channelEnv(api.exe));
+    try {
+      const f = new FakeTty();
+      expect(await endpoint(AGY, f).deliver(batch('hello agy'), { wake: true })).toEqual({ via: 'keyboard' });
+      expect(f.pane('%2').submitted).toEqual(['hello agy']);
+      expect(fs.existsSync(agyChannelPath(FORUM, '%2'))).toBe(false);
+    } finally {
+      dropAgyChannel(FORUM, '%2');
+    }
+  });
+
+  it('agy: a channel to a conversation it has left is not used', async () => {
+    const api = fakeAgentapi(fs.mkdtempSync(path.join(ROOT, 'agyapi-')));
+    noteAgyChannel(FORUM, '%2', 301, channelEnv(api.exe));
+    fs.writeFileSync(`${agyChannelPath(FORUM, '%2')}.conv`, '301 C-2\n');
+    try {
+      const f = new FakeTty();
+      f.pane('%2').typed = 'my own words';
+      expect(await endpoint(AGY, f).state()).toBe('busy');
+      expect(await endpoint(AGY, f).deliver(batch('hello'), { wake: true })).toBe('pending');
+      expect(fs.existsSync(api.log)).toBe(false);
+    } finally {
+      dropAgyChannel(FORUM, '%2');
+      fs.rmSync(`${agyChannelPath(FORUM, '%2')}.conv`, { force: true });
+    }
+  });
+
+  it("Codex: starts a turn on, or steers, the thread its hooks found the TUI on, through the TUI's daemon", async () => {
+    const d = await fakeCodexDaemon([{ id: 'T-HOOK', turns: [] }]);
+    const threads = path.join(forumLocation(FORUM).store, 'codex-threads');
+    fs.mkdirSync(threads, { recursive: true });
+    fs.writeFileSync(path.join(threads, 'T-HOOK'), '%9 651\n');
+    try {
+      const f = new DaemonTty('/opt/codex/bin/codex --yolo', [601, 651], d.path);
+      f.live.add(651);
+      f.pane('%9').typed = 'half a thought';
+      const cx = record('cx', { agent: 'codex', pane: '%9', agentPid: 651, tmuxSession: 'cx', window: '1' });
+      const e = endpoint(cx, f);
+      expect(await e.state()).toBe('idle');
+      expect(await e.deliver(batch('hello codex'), { wake: true })).toEqual({ via: 'socket' });
+      expect(d.calls.at(-1)).toMatchObject({ method: 'turn/start', params: { threadId: 'T-HOOK' } });
+      d.threads['T-HOOK'].turns = [{ id: 'u9', status: 'inProgress' }];
+      markBusy(FORUM, '%9');
+      try {
+        expect(await e.deliver(batch('by the way'), { wake: false })).toEqual({ via: 'socket' });
+      } finally {
+        clearBusy(FORUM, '%9');
+      }
+      expect(d.calls.at(-1)).toMatchObject({
+        method: 'turn/steer',
+        params: { threadId: 'T-HOOK', expectedTurnId: 'u9' },
+      });
+      expect(f.keys('%9')).toEqual([]);
+      expect(f.pane('%9').typed).toBe('half a thought');
+      // A TUI resumed on a thread needs no hook to have found it there.
+      fs.rmSync(path.join(threads, 'T-HOOK'));
+      const resumed = new DaemonTty('/opt/codex/bin/codex resume T-HOOK', [601, 651], d.path);
+      resumed.live.add(651);
+      d.threads['T-HOOK'].turns = [];
+      expect(await endpoint(cx, resumed).state()).toBe('idle');
+      expect(await endpoint(cx, resumed).deliver(batch('resumed'), { wake: true })).toEqual({ via: 'socket' });
+      expect(d.calls.at(-1)).toMatchObject({ method: 'turn/start', params: { threadId: 'T-HOOK' } });
+      // Its daemon gone: the box is next, and a draft there keeps it waiting.
+      await d.close();
+      expect(await e.deliver(batch('again'), { wake: true })).toBe('pending');
+      expect(f.keys('%9')).toEqual([]);
+    } finally {
+      await d.close().catch(() => {});
+      fs.rmSync(path.join(threads, 'T-HOOK'), { force: true });
+    }
   });
 });

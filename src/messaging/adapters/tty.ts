@@ -36,6 +36,14 @@ import {
 } from '../tty.js';
 import type { Batch, DeliverOutcome, Endpoint, MemberState } from '../types.js';
 import { writeCcSocket } from './cc-socket.js';
+import {
+  agyChannelOf,
+  codexDaemonSocketOf,
+  codexThreadsOfPane,
+  deliverToAgy,
+  deliverToCodexThread,
+  dropAgyChannel,
+} from './native.js';
 
 // ─── Markers (markers.ts) ───────────────────────────────────────────────────
 
@@ -141,13 +149,18 @@ export class TtyEndpoint implements Endpoint {
     this.inlineMax = opts.inlineMax ?? INLINE_MAX;
   }
 
+  /** Its agent's command line, as `live` last read it. */
+  private agentArgs = '';
+
   /** Its agent still runs, as its pane's own agent. */
   private async live(): Promise<boolean> {
     const { agentPid, pane } = this.tty;
     if (!this.runner.alive(agentPid)) return false;
     const info = await paneInfo(pane, this.runner);
     if (!info || info.pane !== pane) return false;
-    const top = agentOf(info.panePid, await psTable(this.runner), this.runner);
+    const table = await psTable(this.runner);
+    const top = agentOf(info.panePid, table, this.runner);
+    this.agentArgs = table.get(agentPid)?.args ?? '';
     return !!top && top.pid === agentPid;
   }
 
@@ -156,6 +169,41 @@ export class TtyEndpoint implements Endpoint {
     const { sock, agentPid } = this.tty;
     if (sock && this.runner.exists(sock)) return sock;
     return ccSocketOf(agentPid, this.runner);
+  }
+
+  /**
+   * Whether its agent has a channel of its own besides its box: Codex's app-server daemon, on a thread
+   * its hooks found it on or it was resumed on; agy's language server, written down by a `clawo msg`
+   * it ran. Read after `live`.
+   */
+  private nativeReady(): boolean {
+    const { agent, pane, agentPid } = this.tty;
+    if (agent === 'agy') return !!agyChannelOf(this.forumId, pane, agentPid);
+    if (agent === 'codex') return codexThreadsOfPane(this.forumId, pane, agentPid, this.agentArgs).length > 0;
+    return false;
+  }
+
+  /**
+   * Through the agent's own channel (`nativeReady`): into its turn when it is in one, as a turn of its
+   * own when `wake` allows. `pending`: in no turn and no wake; `failed`: no way in, the box is next.
+   */
+  private async deliverNative(text: string, wake: boolean): Promise<'sent' | 'pending' | 'failed'> {
+    const { agent, pane, agentPid } = this.tty;
+    if (agent === 'agy') {
+      const channel = agyChannelOf(this.forumId, pane, agentPid);
+      if (!channel) return 'failed';
+      const r = await deliverToAgy(channel, text);
+      if (r === 'failed') dropAgyChannel(this.forumId, pane);
+      return r;
+    }
+    if (agent === 'codex') {
+      const threads = codexThreadsOfPane(this.forumId, pane, agentPid, this.agentArgs);
+      if (!threads.length) return 'failed';
+      const sock = await codexDaemonSocketOf(agentPid, this.runner);
+      if (!sock) return 'failed';
+      return deliverToCodexThread(sock, threads, text, wake);
+    }
+    return 'failed';
   }
 
   /**
@@ -178,12 +226,13 @@ export class TtyEndpoint implements Endpoint {
   /**
    * `absent`: its agent is gone, or its pane runs another. `busy`: in a turn (`busyNow`), or —
    * for an agent reached by keyboard — its box is not empty. An agent reached through its socket
-   * is otherwise idle whatever its box holds: the socket never touches the box.
+   * or a channel of its own (`nativeReady`) is otherwise idle whatever its box holds: neither
+   * touches the box.
    */
   async state(): Promise<MemberState> {
     if (!(await this.live())) return 'absent';
     if (await this.busyNow()) return 'busy';
-    if (this.socket()) return 'idle';
+    if (this.socket() || this.nativeReady()) return 'idle';
     return (await boxState(this.tty.pane, this.runner)) === 'empty' ? 'idle' : 'busy';
   }
 
@@ -205,9 +254,10 @@ export class TtyEndpoint implements Endpoint {
   }
 
   /**
-   * Through the socket while the agent is in a turn (the message waits in its
-   * queue) or when it may be given a turn (`wake`); else by keyboard to an idle
-   * agent that may be given a turn, its box empty and nobody pressing keys
+   * Through the socket (Claude Code) or the agent's own channel (Codex's daemon,
+   * agy's language server) while the agent is in a turn (the message reaches
+   * that turn) or when it may be given a turn (`wake`); else by keyboard to an
+   * idle agent that may be given a turn, its box empty and nobody pressing keys
    * there. Anything else waits: for the agent's hook, or for the next try.
    */
   async deliver(batch: Batch, opts: { wake: boolean }): Promise<DeliverOutcome> {
@@ -218,6 +268,11 @@ export class TtyEndpoint implements Endpoint {
     const sock = this.socket();
     if (sock && (busy || opts.wake) && (await writeCcSocket(sock, text(), this.replyAddress(batch)))) {
       return { via: 'socket' };
+    }
+    if (!sock && (busy || opts.wake) && this.nativeReady()) {
+      const r = await this.deliverNative(text(), opts.wake);
+      if (r === 'sent') return { via: 'socket' };
+      if (r === 'pending') return 'pending';
     }
     if (busy || !opts.wake) return 'pending';
     const { pane } = this.tty;

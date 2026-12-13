@@ -30,6 +30,7 @@ agent takes it. Nothing waits for a caller to flush it.
 | clawo session on agy or Codex, with clawo's hooks installed | by the engine's hook: before agy's next model call, after Codex's next tool call  | the same                                                                          |
 | any other clawo session                                     | with its next turn, which starts as soon as this one ends                         | the same                                                                          |
 | Claude Code in a terminal                                   | written to its own message socket (`crossSessionInbound: "accept"`), busy or idle | the same                                                                          |
+| Codex or agy in a terminal, with its own channel            | into the turn in flight, through the engine's own interface (below)               | a turn of its own, the same way, where the wake rules allow                       |
 | agy or Codex in a terminal, hooks installed                 | by the hook, as above, or as its turn ends (the turn goes on with them)           | typed into its input box, only when the box is empty and nobody has typed for 8 s |
 | remote agent                                                | into its open A2A task                                                            | when it next sends                                                                |
 
@@ -58,7 +59,7 @@ To answer, write `<new-forum-post re="p00012">your answer</new-forum-post>` in y
 ```
 
 An agent in a terminal gets it as plainly as a person would write it — through Claude Code's own
-socket, a hook, or its input box:
+socket, Codex's or agy's own channel, a hook, or its input box:
 
 ```
 [from planner · p00012] The auth module needs rate limiting.
@@ -144,6 +145,29 @@ it stays connected. When none of these tells it — several fresh TUIs, or an ID
 the same daemon — the hook hands nothing over and marks no pane, and the message is typed in once the
 agent is idle. The shim keeps which pane each thread is in, so a thread's later events start no Node.
 Rerun `clawo hooks install` after an update so the shim has this.
+
+### Codex and agy in a terminal: their own channel
+
+A Codex or agy in a terminal is reached through the engine's own interface when clawo knows how,
+the way Claude Code's socket reaches it: the message goes into its conversation while it is in a
+turn, or starts a turn of its own when it is idle and may be woken. Its input box is never touched,
+so a half-written draft there neither stops a message nor is disturbed by one. A delivery this way is
+recorded as `via: "socket"`.
+
+- **Codex** (0.176 and later): every TUI is a client of the local app-server daemon. clawo connects
+  to the daemon of the TUI and starts a turn on its thread, or steers the turn it is in; the TUI shows
+  the message as a line of input. The thread is the one the hooks last found the TUI on, else the one
+  it was started on (`codex resume <thread>`). A thread the daemon has not loaded, or a sub-agent's,
+  is passed over.
+- **agy**: the commands agy runs for its model carry its language server's address and token, so the
+  first `clawo msg` the agent runs (to answer, send or read) writes them down for its pane, readable
+  by the owner only. clawo then hands the conversation a message with agy's own
+  `agy agentapi send-message`; agy shows its answer, not the message. The hook shim keeps the
+  conversation the pane is on beside it, and a channel to a conversation left with `/new` is not
+  used. A channel that fails is forgotten until the agent's next `clawo msg`.
+
+Without a channel — no thread known yet, an older Codex, an agy that has not run `clawo msg`, or a
+call that fails — delivery falls back to the hooks and the input box as above.
 
 ## For the orchestrator
 

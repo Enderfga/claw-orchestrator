@@ -84,6 +84,12 @@ elif [ -z "$CLAWO_HEADLESS" ] && [ -n "$TMUX_PANE" ]; then
     root=$(printf '%s\\n' "$in" | sed -n 's/.*"rootConversationId"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n 1)
     conv=$(printf '%s\\n' "$in" | sed -n 's/.*"conversationId"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n 1)
     if [ -n "$root" ] && [ "$root" != "$conv" ]; then echo '{}'; exit 0; fi
+    # The conversation the pane's agy (the hook's parent) is on now: its channel (agy-channels/, written by
+    # \`clawo msg\` run as one of its tool commands) is used only while that is the channel's conversation.
+    c=\${ANTIGRAVITY_CONVERSATION_ID:-$conv}
+    if [ -n "$c" ] && [ -e ${q(store)}/agy-channels/$p ]; then
+      printf '%s %s\\n' "$PPID" "$c" > ${q(store)}/agy-channels/$p.conv 2>/dev/null
+    fi
   fi
   if [ "$1" = codex ]; then
     case "$(ps -o args= -p $PPID 2>/dev/null)" in
@@ -94,7 +100,8 @@ elif [ -z "$CLAWO_HEADLESS" ] && [ -n "$TMUX_PANE" ]; then
         cp=; cpid=
         [ -n "$t" ] && [ -f "$c" ] && read -r cp cpid < "$c"
         if [ -n "$cpid" ] && kill -0 "$cpid" 2>/dev/null; then
-          p=pane-\${cp#%}
+          # Touched: the thread its TUI was last seen on is the one a message is started on.
+          p=pane-\${cp#%}; touch "$c" 2>/dev/null
         elif [ "$cp" = - ] && [ -n "$(find "$c" -mmin -5 2>/dev/null)" ]; then
           echo '{}'; exit 0
         else

@@ -22,6 +22,7 @@ import { paneMember, ttyIdentity } from './adapters/tty.js';
 import { codexDaemonOf, psTable } from './tty.js';
 import { runHook, sessionClaimer, type HookClaimer, type HookEngine, type HookEvent } from './hooks.js';
 import { Messaging, type MemberView, type MessageView } from './index.js';
+import { noteAgyChannel } from './adapters/native.js';
 import { clearBusy, clearPending, codexThreadPath, markBusy, paneKey } from './markers.js';
 import { ensureStandingForum, renderMessages, standingForumId } from './standing.js';
 
@@ -158,6 +159,8 @@ async function ttyCaller(): Promise<Caller | undefined> {
     name = `${name}~${paneKey(me.record.tty.pane)}`;
   }
   upsertMember(forumId, { ...me.record, name });
+  // A command agy runs for its model carries its language server's channel: written down for the pane.
+  if (me.record.tty.agent === 'agy') noteAgyChannel(forumId, me.record.tty.pane, me.record.tty.agentPid, process.env);
   const messaging = new Messaging({ forumId });
   const { resolve, sendAs } = forumSender(forumId, messaging);
   return {

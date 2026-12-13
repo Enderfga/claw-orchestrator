@@ -82,6 +82,16 @@ describe.each(SHELLS)("the hook shim under Codex's daemon, run by %s", (sh) => {
     expect(fs.readFileSync(nodeLog, 'utf8')).toContain('"session_id":"T-B"');
   });
 
+  it('touches the thread it found its TUI by: the thread last seen is the one a message starts on', () => {
+    const file = path.join(store, 'codex-threads', 'T-B');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `%9 ${process.pid}\n`);
+    const old = new Date(Date.now() - 3_600_000);
+    fs.utimesSync(file, old, old);
+    expect(run('post', payload('T-B'), 'codex app-server --managed-daemon')).toBe('{}');
+    expect(fs.statSync(file).mtimeMs).toBeGreaterThan(Date.now() - 60_000);
+  });
+
   it('asks Node again when the TUI written down is gone, and not while a thread was just found unknowable', () => {
     fs.mkdirSync(path.join(store, 'codex-threads'), { recursive: true });
     fs.writeFileSync(path.join(store, 'codex-threads', 'T-GONE'), '%9 999999\n');
@@ -127,5 +137,21 @@ describe.each(SHELLS)('the hook shim for agy, run by %s', (sh) => {
     expect(run('pre', agy('c-root', 'c-root'), 'agy', 'agy')).toBe('{"from":"node"}');
     expect(fs.readFileSync(nodeLog, 'utf8')).toContain('ARGS /x/cli.js hook agy pre');
     expect(fs.readFileSync(nodeLog, 'utf8')).toContain('"conversationId":"c-root"');
+  });
+
+  it("keeps beside the pane's agy channel the conversation its agy is on, and only when there is a channel", () => {
+    const channel = path.join(store, 'agy-channels', 'pane-8');
+    expect(run('pre', agy('c-root', 'c-root'), 'agy', 'agy')).toBe('{}');
+    expect(fs.existsSync(`${channel}.conv`)).toBe(false);
+    fs.mkdirSync(path.dirname(channel), { recursive: true });
+    fs.writeFileSync(channel, 'pid=1\n');
+    expect(run('pre', agy('c-root', 'c-root'), 'agy', 'agy')).toBe('{}');
+    expect(fs.readFileSync(`${channel}.conv`, 'utf8')).toMatch(/^\d+ c-root\n$/);
+    // A sub-agent's call says nothing about the pane's conversation.
+    expect(run('pre', agy('c-worker', 'c-root'), 'agy', 'agy')).toBe('{}');
+    expect(fs.readFileSync(`${channel}.conv`, 'utf8')).toMatch(/^\d+ c-root\n$/);
+    // `/new`: the next call is on another conversation.
+    expect(run('pre', agy('c-new'), 'agy', 'agy')).toBe('{}');
+    expect(fs.readFileSync(`${channel}.conv`, 'utf8')).toMatch(/^\d+ c-new\n$/);
   });
 });

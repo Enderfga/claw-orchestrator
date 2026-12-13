@@ -285,7 +285,7 @@ export function codexDaemonOf(pid: number, table: PsTable): number | undefined {
   return undefined;
 }
 
-interface UnixSocket {
+export interface UnixSocket {
   pid: number;
   /** The socket's own address. */
   addr: string;
@@ -293,7 +293,7 @@ interface UnixSocket {
   name: string;
 }
 
-function parseUnixSockets(out: string): UnixSocket[] {
+export function parseUnixSockets(out: string): UnixSocket[] {
   const socks: UnixSocket[] = [];
   let pid = 0;
   let cur: Partial<UnixSocket> | undefined;
