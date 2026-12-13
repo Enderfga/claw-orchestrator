@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Autoloop Planner `write_plan` and `write_goal` commits now stage and commit only the artifact paths written in that
+  turn (`plan.md` and/or `goal.json`) rather than running `git add -A`, so unrelated dirty or pre-staged files in the
+  workspace are left untouched.
+
 ## [8.11.0] - 2026-12-12
 
 ### Added

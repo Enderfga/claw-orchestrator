@@ -2942,3 +2942,137 @@ describe('ClaudeAgentDispatcher — the acceptance gate', () => {
     expect(verdict.payload.audit_notes).toMatch(/\[acceptance\] advance withheld/);
   });
 });
+
+describe('ClaudeAgentDispatcher — Planner artifact commit pathspec isolation', () => {
+  async function initGitRepo(workspace: string, files: Record<string, string>): Promise<string> {
+    const { execFileSync } = await import('node:child_process');
+    const git = (args: string[]): string => execFileSync('git', args, { cwd: workspace, encoding: 'utf-8' }).trim();
+    git(['init']);
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'Test']);
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(workspace, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf-8');
+    }
+    git(['add', '-A']);
+    git(['commit', '-m', 'base']);
+    return git(['rev-parse', 'HEAD']);
+  }
+
+  async function gitOut(workspace: string, args: string[]): Promise<string> {
+    const { execFileSync } = await import('node:child_process');
+    return execFileSync('git', args, { cwd: workspace, encoding: 'utf-8' }).trim();
+  }
+
+  it('commits only goal.json when another tracked file is dirty in the working tree', async () => {
+    const workspace = tmpRoot;
+    await initGitRepo(workspace, { 'other.txt': 'original\n' });
+    fs.writeFileSync(path.join(workspace, 'other.txt'), 'dirty from another role\n', 'utf-8');
+
+    const reply = plannerControl('write_goal', { content: '{"scalar":null,"gates":[]}\n' });
+    const { dispatcher } = makeDispatcher({}, { sendOutput: reply });
+    await dispatcher.deliver(Msg.chat(0, { text: 'write goal' }));
+
+    const headFiles = (await gitOut(workspace, ['show', '--name-only', '--format=', 'HEAD']))
+      .split('\n')
+      .filter(Boolean);
+    expect(headFiles).toEqual(['goal.json']);
+    expect(fs.readFileSync(path.join(workspace, 'other.txt'), 'utf-8')).toBe('dirty from another role\n');
+    expect(await gitOut(workspace, ['diff', '--cached', '--name-only'])).toBe('');
+    expect(await gitOut(workspace, ['status', '--porcelain', '--', 'other.txt'])).toBe('M other.txt');
+  });
+
+  it('keeps pre-staged index entries from another role out of the Planner commit and intact in the index', async () => {
+    const workspace = tmpRoot;
+    await initGitRepo(workspace, { 'staged.txt': 'v1\n' });
+    fs.writeFileSync(path.join(workspace, 'staged.txt'), 'v2-staged\n', 'utf-8');
+    await gitOut(workspace, ['add', '--', 'staged.txt']);
+    const stagedBlobBefore = await gitOut(workspace, ['rev-parse', ':staged.txt']);
+
+    const reply = plannerControl('write_goal', { content: '{"scalar":null,"gates":[]}\n' });
+    const { dispatcher } = makeDispatcher({}, { sendOutput: reply });
+    await dispatcher.deliver(Msg.chat(0, { text: 'write goal' }));
+
+    const headFiles = (await gitOut(workspace, ['show', '--name-only', '--format=', 'HEAD']))
+      .split('\n')
+      .filter(Boolean);
+    expect(headFiles).toEqual(['goal.json']);
+    const cachedAfter = (await gitOut(workspace, ['diff', '--cached', '--name-only'])).split('\n').filter(Boolean);
+    expect(cachedAfter).toEqual(['staged.txt']);
+    expect(await gitOut(workspace, ['rev-parse', ':staged.txt'])).toBe(stagedBlobBefore);
+  });
+
+  it('commits exactly [goal.json, plan.md] in one commit when write_plan and write_goal run in one batch', async () => {
+    const workspace = tmpRoot;
+    const baseSha = await initGitRepo(workspace, { 'other.txt': 'base\n' });
+    fs.writeFileSync(path.join(workspace, 'other.txt'), 'unrelated dirty change\n', 'utf-8');
+
+    const reply = [
+      plannerControl('write_plan', { content: '# Plan\n' }),
+      plannerControl('write_goal', { content: '{"scalar":null,"gates":[]}\n' }),
+    ].join('\n');
+    const { dispatcher } = makeDispatcher({}, { sendOutput: reply });
+    await dispatcher.deliver(Msg.chat(0, { text: 'write both' }));
+
+    expect(await gitOut(workspace, ['rev-list', '--count', `${baseSha}..HEAD`])).toBe('1');
+    const headFiles = (await gitOut(workspace, ['show', '--name-only', '--format=', 'HEAD']))
+      .split('\n')
+      .filter(Boolean)
+      .sort();
+    expect(headFiles).toEqual(['goal.json', 'plan.md']);
+  });
+
+  it('skips creating a commit without error when an artifact is rewritten with identical content', async () => {
+    const workspace = tmpRoot;
+    const goalBody = '{"scalar":null,"gates":[]}\n';
+    const headBefore = await initGitRepo(workspace, { 'goal.json': goalBody, 'other.txt': 'base\n' });
+    fs.writeFileSync(path.join(workspace, 'other.txt'), 'unrelated dirty change\n', 'utf-8');
+
+    const errors: Error[] = [];
+    const reply = plannerControl('write_goal', { content: goalBody });
+    const { dispatcher } = makeDispatcher({}, { sendOutput: reply });
+    dispatcher.on('planner_error', (err: Error) => errors.push(err));
+    await dispatcher.deliver(Msg.chat(0, { text: 'rewrite identical goal' }));
+
+    expect(await gitOut(workspace, ['rev-parse', 'HEAD'])).toBe(headBefore);
+    expect(errors).toEqual([]);
+  });
+
+  it('skips a git-ignored artifact with a warning and never commits other dirty files', async () => {
+    const workspace = tmpRoot;
+    const headBefore = await initGitRepo(workspace, { '.gitignore': 'plan.md\n', 'other.txt': 'base\n' });
+    fs.writeFileSync(path.join(workspace, 'other.txt'), 'unrelated dirty change\n', 'utf-8');
+
+    const warns: string[] = [];
+    const reply = plannerControl('write_plan', { content: '# Ignored plan\n' });
+    const { dispatcher } = makeDispatcher(
+      { logger: { warn: (msg: string) => warns.push(msg) } },
+      { sendOutput: reply },
+    );
+    await dispatcher.deliver(Msg.chat(0, { text: 'write ignored plan' }));
+
+    expect(fs.readFileSync(path.join(workspace, 'plan.md'), 'utf-8')).toBe('# Ignored plan\n');
+    expect(await gitOut(workspace, ['rev-parse', 'HEAD'])).toBe(headBefore);
+    expect(fs.readFileSync(path.join(workspace, 'other.txt'), 'utf-8')).toBe('unrelated dirty change\n');
+    expect(warns.some((w) => w.includes('plan.md') && w.includes('git-ignored'))).toBe(true);
+  });
+
+  it('commits a fresh goal.json even when status.showUntrackedFiles=no is configured', async () => {
+    const workspace = tmpRoot;
+    await initGitRepo(workspace, { 'other.txt': 'base\n' });
+    await gitOut(workspace, ['config', 'status.showUntrackedFiles', 'no']);
+
+    const errors: Error[] = [];
+    const reply = plannerControl('write_goal', { content: '{"scalar":null,"gates":[]}\n' });
+    const { dispatcher } = makeDispatcher({}, { sendOutput: reply });
+    dispatcher.on('planner_error', (err: Error) => errors.push(err));
+    await dispatcher.deliver(Msg.chat(0, { text: 'write fresh goal' }));
+
+    const headFiles = (await gitOut(workspace, ['show', '--name-only', '--format=', 'HEAD']))
+      .split('\n')
+      .filter(Boolean);
+    expect(headFiles).toEqual(['goal.json']);
+    expect(errors).toEqual([]);
+  });
+});
