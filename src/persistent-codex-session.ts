@@ -931,7 +931,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
           this._mainTotals = {
             input: cumulativeIn,
             cached: lastUsage.cached_input_tokens ?? 0,
-            output: (lastUsage.output_tokens ?? 0) + (lastUsage.reasoning_output_tokens ?? 0),
+            // `output_tokens` already holds the reasoning tokens.
+            output: lastUsage.output_tokens ?? 0,
           };
         } else {
           // Ended with no `turn.completed` (interrupted, stopped at a spend cap,

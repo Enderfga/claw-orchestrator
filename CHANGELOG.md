@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Codex reasoning tokens are no longer counted twice. Codex reports them as a part of `output_tokens`, and clawo
+  added them to it again on `codex` and `codex-app` sessions, in rollout readings and in `codex_review` ledger rows,
+  overstating output tokens and their cost (274 output tokens with 72 of them reasoning were billed as 346).
+
 ## [8.11.0] - 2026-12-12
 
 ### Added

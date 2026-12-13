@@ -19,6 +19,7 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
 
 const { SessionManager } = await import('../session-manager.js');
 const { readRunLedger } = await import('../run-ledger.js');
+const { getModelPricing } = await import('../models.js');
 
 const nullLogger = { debug() {}, info() {}, warn() {}, error() {} };
 
@@ -296,6 +297,20 @@ describe('codex_review', () => {
     expect(r.stdout).toBe('no findings');
     // Usage codex did report is used as it is.
     expect(r.usage).toEqual({ input_tokens: 5, output_tokens: 1 });
+  });
+
+  it('records reasoning tokens once in the ledger row: they are part of output_tokens', async () => {
+    const m = new SessionManager({}, nullLogger);
+    const p = m.codexReview({ uncommitted: true, model: 'gpt-5.5', cwd: '/tmp' });
+    const usage = { input_tokens: 12_000, cached_input_tokens: 8_000, output_tokens: 274, reasoning_output_tokens: 72 };
+    setTimeout(() => finish(proc, [{ type: 'turn.completed', usage }], 'no findings'), 10);
+    await p;
+
+    const row = readRunLedger({ session: 'codex_review' }).at(-1)!;
+    expect(row.tokensOut).toBe(274);
+    const price = getModelPricing('gpt-5.5', 'gpt-5.5');
+    const usd = (4_000 * price.input + 8_000 * (price.cached ?? 0) + 274 * price.output) / 1_000_000;
+    expect(row.costUsd).toBe(Math.round(usd * 10000) / 10000);
   });
 
   it('still refuses two diff scopes and a ref that looks like an option', async () => {

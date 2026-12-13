@@ -1586,7 +1586,8 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     const now: UsageTotals = {
       input: total.inputTokens ?? 0,
       cached: total.cachedInputTokens ?? 0,
-      output: (total.outputTokens ?? 0) + (total.reasoningOutputTokens ?? 0),
+      // `outputTokens` already holds the reasoning tokens.
+      output: total.outputTokens ?? 0,
     };
     const prev = this._threadUsage.get(threadId) ?? ZERO_USAGE;
     this._threadUsage.set(threadId, now);

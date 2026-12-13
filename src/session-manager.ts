@@ -8615,7 +8615,8 @@ export class SessionManager {
     }
     const tokensIn = usage?.input_tokens ?? 0;
     const cachedTokens = usage?.cached_input_tokens ?? 0;
-    const tokensOut = (usage?.output_tokens ?? 0) + (usage?.reasoning_output_tokens ?? 0);
+    // `output_tokens` already holds the reasoning tokens.
+    const tokensOut = usage?.output_tokens ?? 0;
     const pricing = getModelPricing(billedModel, 'gpt-5.5');
     // Codex counts its cached reads inside `input_tokens`.
     const costUsd =

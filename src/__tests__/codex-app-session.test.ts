@@ -658,6 +658,30 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
     // 129,200 / 258,400 = 50%. The old formula gave (250,000 + 100) / 1,050,000 = 24%.
     expect(stats.contextPercent).toBe(50);
   });
+
+  // `reasoningOutputTokens` is a part of `outputTokens` (totalTokens = input + output),
+  // so 274 output tokens with 72 of them reasoning are 274, not 346.
+  it('counts reasoning tokens once: they are part of outputTokens', async () => {
+    const proc = createMockProc(defaultResponder());
+    const session = await startSession(proc);
+    const usage = {
+      totalTokens: 12_274,
+      inputTokens: 12_000,
+      cachedInputTokens: 8_000,
+      outputTokens: 274,
+      reasoningOutputTokens: 72,
+    };
+    proc.stdout.push(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'thread/tokenUsage/updated',
+        params: { threadId: 't1', turnId: 'turn1', tokenUsage: { total: usage, last: usage } },
+      }) + '\n',
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(session.getStats().tokensOut).toBe(274);
+  });
 });
 
 // `thread/start` takes `developerInstructions` and `baseInstructions`. Measured

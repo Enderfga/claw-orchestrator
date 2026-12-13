@@ -24,6 +24,7 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
 
 const { PersistentCodexSession } = await import('../persistent-codex-session.js');
 const { getModelPricing } = await import('../models.js');
+const { lastTotals } = await import('../codex-rollout.js');
 
 function createMockProcess() {
   const proc = new EventEmitter() as EventEmitter & {
@@ -668,6 +669,32 @@ describe('PersistentCodexSession', () => {
     session.stop();
   });
 
+  // Codex copies `reasoning_output_tokens` from the Responses API's
+  // `output_tokens_details.reasoning_tokens`, a part of `output_tokens`
+  // (`total_tokens` = input + output). Reproduced turn: 274 output tokens, 72 of
+  // them reasoning, was billed as 346.
+  it('counts reasoning tokens once: they are part of output_tokens', async () => {
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp', model: 'gpt-5.5' });
+    await session.start();
+    const p = session.send('hi', { waitForComplete: true });
+    setTimeout(() => {
+      mockProc.stdout.push(JSON.stringify({ type: 'thread.started', thread_id: 'thread-reasoning' }) + '\n');
+      mockProc.stdout.push(
+        JSON.stringify({
+          type: 'turn.completed',
+          usage: { input_tokens: 12_000, cached_input_tokens: 8_000, output_tokens: 274, reasoning_output_tokens: 72 },
+        }) + '\n',
+      );
+      mockProc.stdout.push(null);
+      mockProc.emit('close', 0);
+    }, 10);
+    await p;
+
+    expect(session.getStats().tokensOut).toBe(274);
+    expect(session.getCost().totalUsd).toBeCloseTo(usd('gpt-5.5', 12_000, 8_000, 274), 10);
+    session.stop();
+  });
+
   it('passes --profile on the first turn but NOT on resume (resume rejects it)', async () => {
     const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp', codexProfile: 'fast' });
     await session.start();
@@ -1281,5 +1308,28 @@ describe('PersistentCodexSession — codex 0.171 flags', () => {
     expect(session.getCost().totalUsd).toBeCloseTo(usd('gpt-5.5', 29_991, 19_000, 200), 10);
     expect(session.getStats()).toMatchObject({ tokensIn: 29_991, cachedTokens: 19_000, tokensOut: 200 });
     session.stop();
+  });
+});
+
+describe('lastTotals', () => {
+  // A rollout's `total_token_usage` has the same shape as `turn.completed.usage`:
+  // `reasoning_output_tokens` is a part of `output_tokens`, not more of them.
+  it('counts reasoning tokens once: they are part of output_tokens', () => {
+    const line = JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: {
+            input_tokens: 12_000,
+            cached_input_tokens: 8_000,
+            output_tokens: 274,
+            reasoning_output_tokens: 72,
+            total_tokens: 12_274,
+          },
+        },
+      },
+    });
+    expect(lastTotals(line)).toEqual({ input: 12_000, cached: 8_000, output: 274 });
   });
 });

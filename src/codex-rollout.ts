@@ -127,7 +127,8 @@ export function lastTotals(text: string): CodexTokenTotals | undefined {
     return {
       input: t.input_tokens ?? 0,
       cached: t.cached_input_tokens ?? 0,
-      output: (t.output_tokens ?? 0) + (t.reasoning_output_tokens ?? 0),
+      // `output_tokens` already holds the reasoning tokens.
+      output: t.output_tokens ?? 0,
     };
   } catch {
     return undefined;

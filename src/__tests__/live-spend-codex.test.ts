@@ -131,13 +131,13 @@ describe('PersistentCodexSession.liveSpend', () => {
       rolloutOf(SUB),
       jsonl([{ type: 'turn_context', payload: { model: 'gpt-5.4' } }, tokenCount(200_000, 0, 10_000)]),
     );
-    const main = usd('gpt-5.5', 100_000, 40_000, 3_000);
+    const main = usd('gpt-5.5', 100_000, 40_000, 2_000);
     const sub = usd('gpt-5.4', 200_000, 0, 10_000);
     expect(session.liveSpend()).toBeCloseTo(main + sub, 10);
 
     // The main thread goes on: its newest total is the one read.
     appendFileSync(rolloutOf(THREAD), jsonl([tokenCount(150_000, 40_000, 5_000, 1_000)]));
-    const mainLater = usd('gpt-5.5', 150_000, 40_000, 6_000);
+    const mainLater = usd('gpt-5.5', 150_000, 40_000, 5_000);
     expect(session.liveSpend()).toBeCloseTo(mainLater + sub, 10);
 
     proc.stdout.push(

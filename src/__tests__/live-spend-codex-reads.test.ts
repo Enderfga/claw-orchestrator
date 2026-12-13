@@ -204,14 +204,14 @@ describe('PersistentCodexSession.liveSpend reads', () => {
       rolloutOf(SUB),
       jsonl([{ type: 'turn_context', payload: { model: 'gpt-5.4' } }, filler(200_000), tokenCount(200_000, 0, 10_000)]),
     );
-    const main = usd('gpt-5.5', 100_000, 40_000, 3_000);
+    const main = usd('gpt-5.5', 100_000, 40_000, 2_000);
     const sub = usd('gpt-5.4', 200_000, 0, 10_000);
     expect(session.liveSpend()).toBeCloseTo(main + sub, 10);
 
     // The main thread goes on: the next reading reads that line, and lists no directory.
     const more = jsonl([tokenCount(150_000, 40_000, 5_000, 1_000)]);
     appendFileSync(rolloutOf(THREAD), more);
-    const mainLater = usd('gpt-5.5', 150_000, 40_000, 6_000);
+    const mainLater = usd('gpt-5.5', 150_000, 40_000, 5_000);
     const second = measured(() => session.liveSpend());
     expect(second.value).toBeCloseTo(mainLater + sub, 10);
     expect(second.bytes).toBe(Buffer.byteLength(more));
