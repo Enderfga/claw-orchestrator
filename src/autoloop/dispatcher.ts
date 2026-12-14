@@ -1512,11 +1512,12 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
         // is the single legitimate authoring path. Materialize the entire set
         // before commit or any spawn effect.
         this.replacePlannerArtifacts(writes);
-        const filenames = writes.map(({ file }) => file).join(', ');
+        const writtenPaths = writes.map(({ file }) => file);
+        const filenames = writtenPaths.join(', ');
         const commitMessage =
           writes.find(({ commitMessage: candidate }) => candidate)?.commitMessage ??
           `autoloop: planner writes ${filenames}`;
-        await this.gitCommit(filenames, commitMessage);
+        await this.gitCommit(writtenPaths, commitMessage);
       },
     };
     // After iter_done(N) the run has advanced to iter N+1 in runner state;
@@ -2195,7 +2196,11 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
 
   // ─── git helper for write_plan_committed / write_goal_committed ──────────
 
-  private async gitCommit(filename: string, message: string): Promise<void> {
+  private async gitCommit(paths: readonly string[], message: string): Promise<void> {
+    const uniquePaths = [...new Set(paths.filter(Boolean))];
+    if (uniquePaths.length === 0) return;
+    const label = uniquePaths.join(', ');
+
     const run = (argv: string[]): Promise<{ code: number; out: string; err: string }> =>
       new Promise((resolve) => {
         const child = spawn(argv[0], argv.slice(1), {
@@ -2212,26 +2217,53 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
         child.on('exit', (code) => resolve({ code: code ?? 0, out, err }));
       });
 
-    // Allow either a workspace-rooted plan.md or one inside tasks/<run_id>/.
-    // We don't know which; best-effort `git add -A` keeps it simple and the
-    // commit message captures the intent. Empty diff → skip (no error).
-    const status = await run(['git', 'status', '--porcelain']);
-    if (status.code !== 0) {
-      this.logger.warn?.(`[autoloop] git status failed: ${status.err.slice(0, 200)}`);
+    // Respect .gitignore: skip untracked ignored artifacts with an explicit
+    // warning rather than force-adding them or letting `git add` fail, so
+    // ignored paths never stay silently uncommitted or pull in other files.
+    const ignoredCheck = await run(['git', 'check-ignore', '--', ...uniquePaths]);
+    const ignored = new Set(
+      ignoredCheck.code === 0
+        ? ignoredCheck.out
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean)
+        : [],
+    );
+    if (ignored.size > 0) {
+      this.logger.warn?.(`[autoloop] skipping git-ignored artifact(s): ${[...ignored].join(', ')}`);
+    }
+    const commitPaths = uniquePaths.filter((p) => !ignored.has(p));
+    if (commitPaths.length === 0) return;
+
+    const add = await run(['git', 'add', '--', ...commitPaths]);
+    if (add.code !== 0) {
+      const detail = add.err.slice(0, 200);
+      this.logger.error?.(`[autoloop] git add failed for ${label}: ${detail}`);
+      this.emit('planner_error', new Error(`git add failed for ${label}: ${detail}`));
       return;
     }
-    if (status.out.trim() === '') {
-      this.logger.info?.(`[autoloop] commit_${filename}: no changes to commit`);
+    // Probe staged diff rather than `git status`, which hides untracked files
+    // when `status.showUntrackedFiles=no` is configured.
+    const diff = await run(['git', 'diff', '--cached', '--quiet', '--', ...commitPaths]);
+    if (diff.code === 0) {
+      this.logger.info?.(`[autoloop] commit_${label}: no changes to commit`);
       return;
     }
-    await run(['git', 'add', '-A']);
-    const commit = await run(['git', 'commit', '-m', message]);
+    if (diff.code !== 1) {
+      const detail = diff.err.slice(0, 200);
+      this.logger.error?.(`[autoloop] git diff failed for ${label}: ${detail}`);
+      this.emit('planner_error', new Error(`git diff failed for ${label}: ${detail}`));
+      return;
+    }
+    // `--only` commits only the specified pathspecs, leaving pre-existing
+    // staged index entries for other files intact.
+    const commit = await run(['git', 'commit', '--only', '-m', message, '--', ...commitPaths]);
     if (commit.code !== 0) {
       const detail = commit.err.slice(0, 200);
       // Surface, don't just log: a silent commit failure leaves the file on disk
       // but uncommitted, so the next Coder iter sees inconsistent git state.
-      this.logger.error?.(`[autoloop] git commit failed for ${filename}: ${detail}`);
-      this.emit('planner_error', new Error(`git commit failed for ${filename}: ${detail}`));
+      this.logger.error?.(`[autoloop] git commit failed for ${label}: ${detail}`);
+      this.emit('planner_error', new Error(`git commit failed for ${label}: ${detail}`));
     }
   }
 }

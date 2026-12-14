@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Autoloop Planner `write_plan` and `write_goal` commits now stage and commit only the artifact paths written in that
+  turn (`plan.md` and/or `goal.json`) rather than running `git add -A`, so unrelated dirty or pre-staged files in the
+  workspace are left untouched.
 - A turn on Meta's Muse Spark 1.3, which the unified Grok CLI now lists, is priced at its own rates ($1.25 input,
   $0.15 cached, $4.25 output per million tokens). That CLI reports no cost, and the model was unregistered, so its
   turns were priced at Composer 2.5's rates, under half of the real ones.
