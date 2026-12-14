@@ -50,7 +50,7 @@ The `gemini` engine is legacy: still wired for existing callers, not documented 
 
 ### Claude Code (`engine: 'claude'`)
 
-Default engine. Long-running subprocess with streaming JSON I/O. Tested with Claude Code CLI **2.1.345**.
+Default engine. Long-running subprocess with streaming JSON I/O. Tested with Claude Code CLI **2.1.346**.
 
 On Windows, Claude Code and persistent custom engines start as attached child processes with piped JSON I/O.
 
@@ -235,7 +235,7 @@ resumed after the user switched logins. Accounts are listed in
 
 ### OpenAI Codex (`engine: 'codex'`)
 
-Wraps the `codex exec` subcommand. Each `send()` spawns a new process. Tested with `codex` CLI **0.177.1**.
+Wraps the `codex exec` subcommand. Each `send()` spawns a new process. Tested with `codex` CLI **0.177.4**.
 
 - Non-interactive execution via `codex exec --sandbox workspace-write --skip-git-repo-check --json`
 - No approval is ever asked: every `codex exec` run of clawo's (`exec`, `exec resume`, `exec fork`, `exec review`, `codex_resume`, `codex_review`) passes `-c approval_policy="never"`, and the sandbox mode is the boundary. Up to 0.172 `codex exec` forced that itself; from 0.174 it takes the user's configured approval policy and reviewer. Measured on 0.174.0: with `approval_policy = "on-request"` and `approvals_reviewer = "auto_review"` configured, a read-only run asked for escalation, was approved and wrote a file; with `never` it is refused in the sandbox and asks nothing
@@ -323,7 +323,7 @@ await manager.startSession({
 
 ### OpenAI Codex App-Server (`engine: 'codex-app'`)
 
-Wraps `codex app-server --listen stdio:// --enable goals` as a long-running JSON-RPC subprocess. **Required for `/goal` long-horizon objective support** — Codex's exec subcommand has no goal surface. Goals are stable and on by default since 0.172; `--enable goals` stays for older builds. Tested with `codex` CLI **0.177.1**.
+Wraps `codex app-server --listen stdio:// --enable goals` as a long-running JSON-RPC subprocess. **Required for `/goal` long-horizon objective support** — Codex's exec subcommand has no goal surface. Goals are stable and on by default since 0.172; `--enable goals` stays for older builds. Tested with `codex` CLI **0.177.4**.
 
 - Long-running subprocess; one `codex app-server` per session
 - JSON-RPC 2.0 over stdio with v2 protocol method names (`initialize`, `thread/start`, `turn/start`, ...). `initialize` declares `capabilities.experimentalApi`, which plan mode, `thread/sample`, `thread/settings/update`, `thread/memoryMode/set` and the background-terminal RPCs need
@@ -459,7 +459,7 @@ await manager.codexGoal('codex-goal-task', { action: 'set', objective: 'build a 
 
 Wraps Google's **Antigravity CLI** (`agy`) — the successor to Gemini CLI (consumer
 Gemini CLI tiers stopped serving 2026-06-18). Each `send()` spawns a new process
-in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.29**.
+in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.30**.
 
 - One-shot execution per message (no persistent subprocess)
 - **Images**: agy's `generate_image` tool (its `image-generator` subagent) saves each image in the
@@ -814,7 +814,7 @@ await manager.startSession({
 Wraps xAI's **Grok Build** CLI. Each `send()` spawns `grok -p --output-format streaming-json` with
 the message on stdin, which prints one JSON object per line and exits: the reply as `text` pieces, a
 `usage` event per request, tool calls, and an `end` event with the rest. Tested with `grok`
-**2.0.15** (the unified build) and **1.0.104** (the stock build). Since 2026-11-30 Grok Build is also the
+**2.0.21** (the unified build) and **1.0.104** (the stock build). Since 2026-11-30 Grok Build is also the
 name of the former Cursor desktop app, and this CLI is its terminal product.
 
 - **Two builds, one wrapper.** The stock Grok CLI (`grok 1.0.x`) signs in with an xAI account. The unified

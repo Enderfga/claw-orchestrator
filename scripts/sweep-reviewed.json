@@ -147,6 +147,7 @@
       "design-sync": "support: prompt skill, runs as a model turn",
       "doctor": "skip: needsHuman; it fixes the user's own installation and asks to log in when not logged in",
       "effort": "support: effort per send and switchEffort via apply_flag_settings effortLevel; '/effort ultracode on' passes through",
+      "eval-builder": "support: prompt skill, runs as a model turn; it tests code review or an Approvals classifier on the repo's history",
       "extra-usage": "skip: needsHuman; renamed to /usage-credits, refused headless",
       "fast": "support: fastMode session option (headless opt-in in --settings); bare /fast toggles for the session",
       "fewer-permission-prompts": "support: prompt skill, runs as a model turn; it writes a project allowlist when asked to",

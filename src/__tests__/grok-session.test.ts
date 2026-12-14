@@ -419,6 +419,31 @@ describe('PersistentGrokSession — accounting', () => {
     expect(mockSpawn.mock.calls.filter((c) => (c[1] as string[])[0] === 'usage')).toHaveLength(0);
   });
 
+  it("prices a turn on Meta's Muse Spark at its own rates, not Composer's", async () => {
+    const s = new PersistentGrokSession({ name: 't', cwd: '/tmp', permissionMode: 'bypassPermissions' });
+    await s.start();
+    const p = s.send('hi', { waitForComplete: true });
+    const { total_cost_usd: _omitted, ...noCost } = OK_RESULT;
+    void _omitted;
+    setTimeout(
+      () =>
+        reply({
+          ...noCost,
+          modelUsage: {
+            'muse-spark-1.3': {
+              inputTokens: 1_000_000,
+              outputTokens: 1_000_000,
+              cacheReadInputTokens: 0,
+              modelCalls: 1,
+            },
+          },
+        }),
+      5,
+    );
+    await p;
+    expect(s.getStats().costUsd).toBeCloseTo(1.25 + 4.25, 6);
+  });
+
   it('returns the image and the video its media tools saved, with the prompt each was given', async () => {
     const s = new PersistentGrokSession({ name: 't', cwd: '/tmp', permissionMode: 'bypassPermissions' });
     await s.start();

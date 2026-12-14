@@ -680,6 +680,16 @@ const MODELS: ModelDef[] = [
     listed: false,
     contextWindow: 200_000,
   },
+  // Meta's Muse Spark 1.3, in the unified Grok CLI's model list (2.0.21) and among the older models of its
+  // price list (docs.grok.com/build/agents-window/models-and-pricing). That build reports no cost, so a turn
+  // on it is priced from these rates; unregistered it was priced at Composer 2.5's, under half of them. No
+  // context window is published.
+  {
+    id: 'muse-spark-1.3',
+    engine: 'cursor',
+    provider: 'cursor',
+    pricing: { input: 1.25, output: 4.25, cached: 0.15 },
+  },
 
   // ── Legacy (backward compat) ───────────────────────────────────────────
   {

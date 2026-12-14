@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.12.1] - 2026-12-14
+
+### Fixed
+
+- A turn on Meta's Muse Spark 1.3, which the unified Grok CLI now lists, is priced at its own rates ($1.25 input,
+  $0.15 cached, $4.25 output per million tokens). That CLI reports no cost, and the model was unregistered, so its
+  turns were priced at Composer 2.5's rates, under half of the real ones.
+
+### Changed
+
+- Tested with Claude Code 2.1.346, Codex 0.177.4, Antigravity 1.5.30 and the unified Grok CLI 2.0.21.
+
 ## [8.12.0] - 2026-12-14
 
 ### Added
