@@ -463,7 +463,7 @@ const plugin = {
             type: 'array',
             items: { type: 'string' },
             description:
-              'Images to attach to this message: absolute paths of PNG, JPEG, GIF or WebP files of at most 20 MB, under the session directory, an addDir entry, or the temp directory. Taken by claude, codex, codex-app, grok, opencode and cursor; another engine refuses the message.',
+              'Images to attach to this message: absolute paths of PNG, JPEG, GIF or WebP files of at most 20 MB, under the session directory, an addDir entry, or the temp directory. Taken by claude, codex, codex-app, grok, opencode, cursor, an a2a agent whose card takes them, and an acp agent that takes image prompts (agy via agy-acp); another engine refuses the message.',
           },
           model: {
             type: 'string',

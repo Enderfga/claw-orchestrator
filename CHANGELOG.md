@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Images sent with a message reach an ACP agent that declares image prompts (`promptCapabilities.image`), as ACP
+  image blocks in front of the text; an agent that does not is refused the message before anything is sent. agy
+  takes them this way through the `agy-acp` preset: `agy -p` has no image input, so the `agy` engine still refuses
+  them, and now says which preset takes them.
+
 ## [8.12.1] - 2026-12-14
 
 ### Fixed

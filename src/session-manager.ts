@@ -252,8 +252,11 @@ import {
 import { knownEngineVersion, noteEngineVersion, pendingEngineVersion, versionCommandOf } from './provenance.js';
 import { describeCapabilities, probeEngineCapabilities, type EngineCapabilities } from './engine-capabilities.js';
 
-/** Engines whose wrapper passes `SendOptions.images` to the model. */
-const IMAGE_ENGINES = new Set<string>(['claude', 'codex', 'codex-app', 'grok', 'opencode', 'cursor', 'a2a']);
+/**
+ * Engines whose wrapper passes `SendOptions.images` to the model. An `a2a` agent takes them when its card
+ * does, an `acp` agent when it declares `promptCapabilities.image`; each session refuses them otherwise.
+ */
+const IMAGE_ENGINES = new Set<string>(['claude', 'codex', 'codex-app', 'grok', 'opencode', 'cursor', 'a2a', 'acp']);
 
 /**
  * Engines whose sessions can run read-only: an orchestrated session's planner
@@ -2720,7 +2723,7 @@ export class SessionManager {
         const engine = managed.config.engine ?? 'claude';
         if (!IMAGE_ENGINES.has(engine)) {
           throw new Error(
-            `Session '${name}' runs on ${engine}, which cannot take images; claude, codex, codex-app, grok, opencode, cursor and an a2a agent whose card takes them can`,
+            `Session '${name}' runs on ${engine}, which cannot take images; claude, codex, codex-app, grok, opencode, cursor, an a2a agent whose card takes them and an acp agent that declares image prompts can${engine === 'agy' ? " (agy does through its ACP preset: engine acp, acpAgent 'agy-acp')" : ''}`,
           );
         }
         sendOpts.images = validateImagePaths(options.images, [
@@ -7146,7 +7149,11 @@ export class SessionManager {
         describeCapabilities(managed.session, {
           engine,
           customEngine: engine === 'custom' ? resolveCustomEngine(managed.config.customEngine) : undefined,
-          images: IMAGE_ENGINES.has(engine),
+          // An ACP agent takes images only when it declared image prompts.
+          images:
+            engine === 'acp'
+              ? (managed.session as { takesImages?: boolean }).takesImages === true
+              : IMAGE_ENGINES.has(engine),
           source: 'session',
           session: opts.name,
           version: knownEngineVersion(managed.versionCommand) ?? (await noteEngineVersion(managed.versionCommand)),

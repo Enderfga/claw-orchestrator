@@ -272,7 +272,7 @@ program
   .option('-m, --model <model>', "The model for this message only; refused on an engine that can't take one per send")
   .option(
     '--image <path>',
-    'Attach an image (PNG, JPEG, GIF, WebP) to the message; repeatable. Claude Code, Codex, codex-app, Grok, OpenCode and Cursor take images',
+    'Attach an image (PNG, JPEG, GIF, WebP) to the message; repeatable. Claude Code, Codex, codex-app, Grok, OpenCode, Cursor, and an ACP agent that declares image prompts (agy through --acp agy-acp) take images',
     collect,
     [],
   )

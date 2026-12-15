@@ -69,6 +69,7 @@ import type {
 import { sanitizeSecrets } from './sanitize.js';
 import { acpMcpServers, type AcpMcpCapabilities } from './mcp-servers.js';
 import { generatedMediaFields, type GrokMedia } from './grok-cli.js';
+import { readImageFile } from './validation.js';
 import type { NativeModes } from './modes.js';
 
 /**
@@ -423,6 +424,13 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
 
   /** What the agent advertised: commands, modes, config options, models, its plan. */
   private readonly state: AcpAgentState;
+  /** The agent takes images in a prompt (`promptCapabilities.image` at `initialize`). */
+  private promptImages = false;
+
+  /** Whether a send's images reach this agent: it declared image prompts at `initialize`. */
+  get takesImages(): boolean {
+    return this.promptImages;
+  }
   /** State updates that came before the agent's session id was known (an agent may list its commands then). */
   private earlyUpdates: acp.SessionNotification[] = [];
   /** Waiters for the agent's first command list. */
@@ -655,6 +663,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       exited,
     ]);
     const caps = init.agentCapabilities ?? {};
+    this.promptImages = caps.promptCapabilities?.image === true;
     // The session's MCP servers, in the shape ACP takes them: a remote one the
     // agent does not take (its mcpCapabilities, or its extension's) ends the start here.
     let mcpServers: acp.McpServer[];
@@ -781,6 +790,12 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       effort: options.effort && options.effort !== 'auto' ? options.effort : undefined,
       plan: options.plan,
     });
+    // Refused, not dropped: a turn about a screenshot answered without it reads as an answer.
+    if (options.images?.length && !this.promptImages) {
+      throw new Error(
+        `images are not supported on ACP agent ${this.agent.name}: it does not take images in a prompt (promptCapabilities.image)`,
+      );
+    }
     const text = this._withInstructions(typeof message === 'string' ? message : JSON.stringify(message));
     const id = ++this._requests;
     if (!options.waitForComplete) {
@@ -873,13 +888,21 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
           reject(new Error(`Timeout waiting for ACP agent ${this.agent.name} to finish the turn`));
         }, options.timeout || TURN_TIMEOUT_MS);
       });
+      // Images go in front of the text, each as an ACP image block (`send` refused them where the agent takes none).
+      const images: acp.ContentBlock[] = (options.images ?? []).map((file) => {
+        const { mediaType, data } = readImageFile(file);
+        return { type: 'image', mimeType: mediaType, data };
+      });
       this.promptPending = true;
       const promptAt = Date.now();
       let response: acp.PromptResponse;
       for (let attempt = 0; ; attempt++) {
         this.turnWork = 0;
         response = await Promise.race([
-          conn.agent.request(acp.methods.agent.session.prompt, { sessionId, prompt: [{ type: 'text', text }] }),
+          conn.agent.request(acp.methods.agent.session.prompt, {
+            sessionId,
+            prompt: [...images, { type: 'text', text }],
+          }),
           aborted,
         ]);
         // Ended `cancelled` with nothing done, and nobody here cancelled it: the agent was still

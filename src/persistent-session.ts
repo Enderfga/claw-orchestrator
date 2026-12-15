@@ -46,6 +46,7 @@ import {
   type ModelPricing,
 } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
+import { readImageFile } from './validation.js';
 import { removeAccountSettings, writeAccountSettings, type AccountUsage } from './claude-accounts.js';
 import {
   CLAUDE_CONTROL_COMMANDS,
@@ -228,14 +229,6 @@ function checkClaudeOptions(o: SessionConfig): void {
   }
 }
 
-const IMAGE_MEDIA_TYPES: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-};
-
 interface ImageBlock {
   type: 'image';
   source: { type: 'base64'; media_type: string; data: string };
@@ -243,15 +236,8 @@ interface ImageBlock {
 
 /** An image file as a Messages API content block, its media type taken from the extension. */
 function imageBlock(file: string): ImageBlock {
-  const mediaType = IMAGE_MEDIA_TYPES[path.extname(file).toLowerCase()];
-  if (!mediaType) throw new Error(`not an image (png, jpg, jpeg, gif, webp): ${file}`);
-  let data: Buffer;
-  try {
-    data = fs.readFileSync(file);
-  } catch (err) {
-    throw new Error(`cannot read image ${file}: ${(err as Error).message}`);
-  }
-  return { type: 'image', source: { type: 'base64', media_type: mediaType, data: data.toString('base64') } };
+  const { mediaType, data } = readImageFile(file);
+  return { type: 'image', source: { type: 'base64', media_type: mediaType, data } };
 }
 
 /**

@@ -11,6 +11,7 @@
 // FIXTURE_EARLY_COMMANDS=1 lists the commands before answering session/new (grok).
 // FIXTURE_LOG=<file> appends each setting request it receives, one JSON line each.
 // FIXTURE_LINGER=1 keeps the process running after its client is gone.
+// FIXTURE_IMAGES=1 declares image prompts (promptCapabilities.image); a reply then names the images it got.
 //
 // Each prompt answers "echo:<text> mode=<m> model=<m> effort=<e>". Words in it:
 //   PLAN         report a plan (two entries) before answering
@@ -21,6 +22,7 @@
 //   SILENT       write no reply text
 //   SLOW         wait 400 ms before answering
 //   REFUSE       end the turn with stopReason "refusal"
+import { Buffer } from 'node:buffer';
 import fs from 'node:fs';
 import process from 'node:process';
 import { Readable, Writable } from 'node:stream';
@@ -115,7 +117,10 @@ const app = acp
   .agent({ name: 'capable-fixture' })
   .onRequest('initialize', () => ({
     protocolVersion: acp.PROTOCOL_VERSION,
-    agentCapabilities: { loadSession: true },
+    agentCapabilities: {
+      loadSession: true,
+      ...(process.env.FIXTURE_IMAGES === '1' ? { promptCapabilities: { image: true } } : {}),
+    },
   }))
   .onRequest('session/new', async (ctx) => {
     const id = `cap-${++next}-${process.pid}`;
@@ -228,6 +233,11 @@ const app = acp
       }
     }
     if (text.includes('ENV')) extra += ` env=${process.env.FIXTURE_OWN_ENV ?? 'none'}`;
+    const images = ctx.params.prompt.filter((b) => b.type === 'image');
+    if (images.length) {
+      const first = ctx.params.prompt[0]?.type === 'image';
+      extra += ` images=${images.map((b) => `${b.mimeType}:${Buffer.from(b.data, 'base64').length}`).join(',')} first=${first}`;
+    }
     if (!text.includes('SILENT')) {
       await emit({
         sessionUpdate: 'agent_message_chunk',

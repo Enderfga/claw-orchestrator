@@ -234,7 +234,26 @@ export function validateName(name: string): string {
 
 // ─── validateImagePaths ─────────────────────────────────────────────────────
 
-const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
+/** The media type of each image file clawo attaches, by extension. */
+export const IMAGE_MEDIA_TYPES: Readonly<Record<string, string>> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+};
+const IMAGE_EXTENSIONS = new Set(Object.keys(IMAGE_MEDIA_TYPES));
+
+/** An image file's media type and its bytes in base64, for an engine that takes images inline. */
+export function readImageFile(file: string): { mediaType: string; data: string } {
+  const mediaType = IMAGE_MEDIA_TYPES[path.extname(file).toLowerCase()];
+  if (!mediaType) throw new Error(`not an image (png, jpg, jpeg, gif, webp): ${file}`);
+  try {
+    return { mediaType, data: fs.readFileSync(file).toString('base64') };
+  } catch (err) {
+    throw new Error(`cannot read image ${file}: ${(err as Error).message}`);
+  }
+}
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 
 /**

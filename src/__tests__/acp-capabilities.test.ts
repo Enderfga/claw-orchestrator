@@ -592,3 +592,35 @@ describe('acp extension environment', () => {
     }
   }, 40_000);
 });
+
+// ─── Images in a prompt ─────────────────────────────────────────────────────
+
+describe('images on an ACP agent', () => {
+  const png = (): string => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-acpimg-'));
+    const file = path.join(dir, 'shot.png');
+    fs.writeFileSync(file, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]));
+    return file;
+  };
+
+  it('sends each image as an ACP image block in front of the text, when the agent takes images', async () => {
+    const s = await open({}, { FIXTURE_IMAGES: '1' });
+    expect(s.takesImages).toBe(true);
+    const r = await turn(s, 'look', { images: [png()] });
+    expect(r.text).toContain('echo:look');
+    expect(r.text).toContain('images=image/png:8 first=true');
+  });
+
+  it('refuses images, sending nothing, when the agent declares no image prompts', async () => {
+    const log = logFile();
+    const s = await open({}, { FIXTURE_LOG: log });
+    expect(s.takesImages).toBe(false);
+    await expect(s.send('look', { waitForComplete: true, images: [png()] })).rejects.toThrow(
+      /images are not supported on ACP agent capable/,
+    );
+    // The session is still usable, and the refused message never reached the agent.
+    const r = await turn(s, 'after');
+    expect(r.text).toContain('echo:after');
+    expect(r.text).not.toContain('look');
+  });
+});

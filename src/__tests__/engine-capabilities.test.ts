@@ -240,7 +240,7 @@ describe('engine_capabilities', () => {
       compact: 'fallback',
       structuredOutput: 'fallback',
       plan: 'fallback',
-      images: false,
+      images: true,
       contextBreakdown: true,
       mcpServers: ['stdio'],
     });
