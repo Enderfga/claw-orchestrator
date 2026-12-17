@@ -1160,4 +1160,84 @@ describe("an agent's own channel: Codex's daemon, agy's agentapi", () => {
       fs.rmSync(path.join(threads, 'T-HOOK'), { force: true });
     }
   });
+
+  it('Grok (cg): agent detection, framed input box, wrapped typing, working screen, and hooks', async () => {
+    const { workingOnScreen } = await import('../messaging/tty.js');
+    const { hookOutput, hookMayHand, withGrokHooks, withoutGrokHooks } = await import('../messaging/hooks.js');
+
+    const gkPs = parsePsTable(`
+  800   100 -zsh             -zsh
+  801   800 agent-host-2.0.2 grok --always-approve -r 04fcd27e-948f-4f96-b305-c73370d3a960
+  810   801 grok             grok export 04fcd27e-948f-4f96-b305-c73370d3a960
+  820   801 zsh              /bin/zsh -c clawo msg who
+`);
+    expect(agentOf(800, gkPs)).toEqual({ agent: 'grok', pid: 801 });
+    expect(isOneShot('grok', 'grok --always-approve')).toBe(false);
+    expect(isOneShot('grok', 'grok -p hello')).toBe(true);
+    expect(isOneShot('grok', 'grok export 1234')).toBe(true);
+    expect(isOneShot('grok', 'grok acp')).toBe(true);
+    expect(isOneShot('grok', 'grok usage --json')).toBe(true);
+
+    const grokScreen = (innerLines: string[], working = false): string =>
+      [
+        '     目录里只有一个文件：a.txt。                                          5:06 PM',
+        '  ╭' + '─'.repeat(60) + '╮',
+        ...innerLines.map((l, i) => `  │ ${i === 0 ? '❯ ' : '  '}${l.padEnd(56)} │`),
+        '  ╰' + '─'.repeat(42) + ' Grok 4.7 (high) ─╯',
+        working
+          ? '  Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+x:shortcuts               [unified]'
+          : '  Shift+Tab:mode  │  Ctrl+x:shortcuts                                  [unified]',
+      ].join('\n');
+
+    expect(boxStateOf(grokScreen(['']))).toBe('empty');
+    expect(boxStateOf(grokScreen(['\x1b[2mAsk Grok anything…\x1b[0m']))).toBe('empty');
+    expect(boxStateOf(grokScreen(['my draft text']))).toBe('draft');
+    expect(workingOnScreen('grok', grokScreen([''], true))).toBe(true);
+    expect(workingOnScreen('grok', grokScreen([''], false))).toBe(false);
+
+    // Wrapped multi-line typing inside Grok's │ … │ frame: border pipes must not split the needle or fail boxHoldsOnly.
+    let typed = '';
+    let submitted = false;
+    const runner: TtyRunner = {
+      async tmux(args) {
+        if (args[0] === 'capture-pane') {
+          if (submitted || !typed) return grokScreen(['']);
+          const mid = Math.floor(typed.length / 2);
+          return grokScreen([typed.slice(0, mid), typed.slice(mid)]);
+        }
+        if (args[0] === 'send-keys') {
+          if (args.includes('-l')) typed = args[args.length - 1];
+          else if (args[args.length - 1] === 'Enter') submitted = true;
+          return '';
+        }
+        if (args[0] === 'list-clients') return '';
+        return null;
+      },
+      async ps() {
+        return '';
+      },
+      exists: () => false,
+      alive: () => true,
+      now: () => 1_700_000_000_000,
+      sleep: async () => {},
+    };
+    const msg = 'check the rotary offset on frame 16 and report the unit test status, then wait for review';
+    expect(await typeText('%8', msg, runner)).toBe('sent');
+    expect(submitted).toBe(true);
+
+    const merged = withGrokHooks({}, '/bin/clawo-hook');
+    expect(JSON.stringify(merged)).toContain('/bin/clawo-hook grok post');
+    expect(withoutGrokHooks(merged)).toEqual({ hooks: {} });
+    expect(hookMayHand('grok', 'post', {})).toBe(true);
+    expect(hookOutput('grok', 'stop', 'hi')).toEqual({ decision: 'block', reason: 'hi' });
+    // Grok discards an allowing UserPromptSubmit hook's output: nothing is handed there, so nothing is lost.
+    expect(hookMayHand('grok', 'prompt', {})).toBe(false);
+    expect(hookOutput('grok', 'prompt', 'hi')).toBeUndefined();
+    // Its Stop also fires as the session ends; only a turn's own end takes messages.
+    expect(hookMayHand('grok', 'stop', { reason: 'end_turn' })).toBe(true);
+    expect(hookMayHand('grok', 'stop', {})).toBe(true);
+    expect(hookMayHand('grok', 'stop', { reason: 'session_end' })).toBe(false);
+    // Codex keeps its UserPromptSubmit hand-over.
+    expect(hookMayHand('codex', 'prompt', {})).toBe(true);
+  });
 });

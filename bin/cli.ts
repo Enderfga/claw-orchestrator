@@ -2521,14 +2521,14 @@ program
 program
   .command('hook')
   .description("clawo's engine hook (run by the clawo-hook shim; the engine's payload on stdin)")
-  .argument('<engine>', 'agy | codex')
-  .argument('<event>', 'pre | stop (agy); prompt | post | stop (codex)')
+  .argument('<engine>', 'agy | codex | grok')
+  .argument('<event>', 'pre | stop (agy); prompt | post | stop (codex | grok)')
   .action(async (engine: string, event: string) => {
     const { hookCommand } = await import('../src/messaging/cli.js');
     const chunks: Buffer[] = [];
     for await (const c of process.stdin) chunks.push(c as Buffer);
     const out =
-      (engine === 'agy' || engine === 'codex') && ['pre', 'stop', 'prompt', 'post'].includes(event)
+      (engine === 'agy' || engine === 'codex' || engine === 'grok') && ['pre', 'stop', 'prompt', 'post'].includes(event)
         ? await hookCommand(engine, event as 'pre' | 'stop' | 'prompt' | 'post', Buffer.concat(chunks).toString('utf8'))
         : '{}';
     process.stdout.write(`${out}\n`);
@@ -2548,8 +2548,9 @@ program
         console.log(
           `codex: ${r.codex} (UserPromptSubmit, PostToolUse, Stop)${r.trusted.length ? `; trusted: ${r.trusted.join(', ')}` : ''}`,
         );
+        console.log(`grok: ${r.grok} (UserPromptSubmit, PostToolUse, Stop)`);
         console.log(`the files as they were: ${r.backup}`);
-        console.log('An agy or Codex already running takes the hooks when it starts again.');
+        console.log('An agy, Codex or Grok already running takes the hooks when it starts again.');
         return;
       }
       if (action === 'uninstall') {
@@ -2562,7 +2563,8 @@ program
           `shim: ${st.shim ? 'installed' : 'missing'}${st.idleMs !== undefined ? ` (${st.idleMs.toFixed(1)} ms with nothing to do)` : ''}`,
         );
         console.log(`agy: ${st.agy ? 'registered' : 'not registered'}`);
-        return console.log(`codex: ${st.codex ? 'registered' : 'not registered'}`);
+        console.log(`codex: ${st.codex ? 'registered' : 'not registered'}`);
+        return console.log(`grok: ${st.grok ? 'registered' : 'not registered'}`);
       }
       return usage('clawo hooks install | uninstall | status');
     } catch (err) {

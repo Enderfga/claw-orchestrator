@@ -17,7 +17,7 @@ export const MEMBERS = 'members.json';
 const SCHEMA = 1;
 
 export type MemberKind = 'session' | 'tty' | 'remote';
-export type TtyAgent = 'claude' | 'codex' | 'agy';
+export type TtyAgent = 'claude' | 'codex' | 'agy' | 'grok';
 
 export interface MemberRecord {
   name: string;

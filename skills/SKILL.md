@@ -231,7 +231,7 @@ For details: see [references/council.md](references/council.md)
 
 ## Messages Between Agents
 
-Every plain session of every clawo process, the Claude Code, Codex and Antigravity agents running in tmux panes,
+Every plain session of every clawo process, the Claude Code, Codex, Antigravity and Grok agents running in tmux panes,
 and remote agents are on one standing forum. A message is handed over as soon as the recipient can take it —
 mid-turn where its engine takes it, as a turn of its own when it is idle, never typed over a person — and the
 answer comes back the same way ([inbox.md](references/inbox.md)).

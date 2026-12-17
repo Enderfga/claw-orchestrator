@@ -74,7 +74,7 @@ export const defaultTtyRunner: TtyRunner = {
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 };
 
-export const TTY_AGENTS: readonly TtyAgent[] = ['claude', 'agy', 'codex'];
+export const TTY_AGENTS: readonly TtyAgent[] = ['claude', 'agy', 'codex', 'grok'];
 
 /** Where an interactive Claude Code listens for messages: `<dir>/<pid>.sock`. */
 export const CC_SOCK_DIRS: readonly string[] = ['/tmp/cc-socks', '/private/tmp/cc-socks'];
@@ -118,7 +118,9 @@ function childrenMap(t: PsTable): Map<number, number[]> {
 }
 
 function asAgent(name: string): TtyAgent | undefined {
-  return (TTY_AGENTS as readonly string[]).includes(name) ? (name as TtyAgent) : undefined;
+  if ((TTY_AGENTS as readonly string[]).includes(name)) return name as TtyAgent;
+  if (name === 'agent-host' || /^agent-host-[\w.-]+/.test(name)) return 'grok';
+  return undefined;
 }
 
 /**
@@ -247,12 +249,54 @@ export async function paneInfo(target: string, runner: TtyRunner = defaultTtyRun
 const PRINT_FLAGS = new Set(['-p', '--print', '--prompt']);
 /** Codex subcommands that run without a person: `codex exec` and the servers. */
 const CODEX_ONE_SHOT = new Set(['exec', 'e', 'review', 'app-server', 'exec-server', 'mcp-server']);
+/** Grok CLI subcommands that run non-interactively (`grok acp`, `grok export`, `grok usage`, etc.). */
+const GROK_ONE_SHOT = new Set([
+  'about',
+  'acp',
+  'agent',
+  'agent-host',
+  'ah',
+  'automations',
+  'bedrock',
+  'clone',
+  'cloud',
+  'completions',
+  'doctor',
+  'du',
+  'disk-usage',
+  'env',
+  'export',
+  'generate-rule',
+  'rule',
+  'help',
+  'inspect',
+  'leader',
+  'login',
+  'logout',
+  'mcp',
+  'memory',
+  'models',
+  'plugin',
+  'sessions',
+  'setup',
+  'team',
+  'trace',
+  'update',
+  'usage',
+  'version',
+  'v',
+  'whoami',
+  'worker',
+  'worktree',
+  'wrap',
+]);
 
-/** An agent process run once for a prompt (`claude -p`, `agy --prompt=…`, `codex exec`), not a conversation. */
+/** An agent process run once for a prompt (`claude -p`, `agy --prompt=…`, `codex exec`, `grok -p` / `grok export`), not a conversation. */
 export function isOneShot(agent: TtyAgent, args: string): boolean {
   const words = args.split(/\s+/).filter(Boolean);
   if (words.some((w) => PRINT_FLAGS.has(w) || w.startsWith('--prompt=') || w.startsWith('--print='))) return true;
-  return agent === 'codex' && CODEX_ONE_SHOT.has(words[1] ?? '');
+  if (agent === 'codex' && CODEX_ONE_SHOT.has(words[1] ?? '')) return true;
+  return agent === 'grok' && GROK_ONE_SHOT.has(words[1] ?? '');
 }
 
 export interface MyAgent extends AgentProcess {
@@ -424,8 +468,8 @@ export async function myAgentAndPane(
 
 // eslint-disable-next-line no-control-regex
 const SGR = /\x1b\[([0-9;:]*)([A-Za-z])/g;
-/** The caret that opens an input box: Claude Code ❯ (followed by a no-break space), Codex ›, Antigravity >. */
-const CARET = /^\s*(❯|›|>)(\s|$)/;
+/** The caret that opens an input box: Claude Code ❯ (followed by a no-break space), Codex ›, Antigravity >, Grok │ ❯ … │. */
+const CARET = /^\s*(?:│\s*)?(❯|›|>)(\s|$)/;
 /** What an agent shows for a large paste instead of its text. */
 const PASTE_PLACEHOLDER = /^\[Pasted(?:text|Content)[^\]]*\]$/;
 
@@ -486,28 +530,42 @@ function cells(line: string): Cell[] {
 
 /**
  * Where the input box is in a capture: from the last caret line down to the
- * first rule line (Claude Code, Antigravity) or blank line (Codex), exclusive.
+ * first rule line (Claude Code, Antigravity), bottom frame border (Grok `╰───`), or blank line (Codex), exclusive.
  */
-function boxRange(lines: string[]): { start: number; end: number } | undefined {
+function boxRange(lines: string[]): { start: number; end: number; framed: boolean } | undefined {
   let start = -1;
   lines.forEach((l, i) => {
     if (CARET.test(plain(l))) start = i;
   });
   if (start < 0) return undefined;
+  const framed = /^\s*│/.test(plain(lines[start]));
   let end = start + 1;
   while (end < lines.length) {
     const p = plain(lines[end]).trim();
-    if (!p || p.startsWith('─')) break;
+    if (!p || p.startsWith('─') || p.startsWith('╰')) break;
+    if (framed && !p.startsWith('│')) break;
     end++;
   }
-  return { start, end };
+  return { start, end, framed };
 }
 
-/** The box's characters, without the caret and without whitespace. */
-function boxCells(lines: string[], r: { start: number; end: number }): Cell[] {
+/** Strip Grok's left and right `│` border cells from a single framed box line. */
+function stripFrameCells(cs: Cell[]): Cell[] {
+  let left = 0;
+  while (left < cs.length && isSpace(cs[left].ch)) left++;
+  if (left < cs.length && cs[left].ch === '│') left++;
+  let right = cs.length;
+  while (right > left && isSpace(cs[right - 1].ch)) right--;
+  if (right > left && cs[right - 1].ch === '│') right--;
+  return cs.slice(left, right);
+}
+
+/** The box's characters, without the caret, without frame borders, and without whitespace. */
+function boxCells(lines: string[], r: { start: number; end: number; framed: boolean }): Cell[] {
   const out: Cell[] = [];
   for (let j = r.start; j < r.end; j++) {
     let cs = cells(lines[j]);
+    if (r.framed) cs = stripFrameCells(cs);
     if (j === r.start) {
       let k = 0;
       while (k < cs.length && isSpace(cs[k].ch)) k++;
@@ -553,6 +611,10 @@ export function workingOnScreen(agent: string, capture: string): boolean {
   // eslint-disable-next-line no-control-regex -- the escape sequences of a captured screen
   const text = capture.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
   if (agent === 'agy') return /^\s*[\u2801-\u28FF]\s+\S/mu.test(text);
+  if (agent === 'grok') {
+    if (/^\s*\d+\/\d+:select\s+│\s+Tab:next option\b/m.test(text)) return false;
+    return /\bCtrl\+c:cancel\b/.test(text) || /^\s*[\u2801-\u28FF]\s+\S.*\[stop\]\s*$/mu.test(text);
+  }
   return /esc to interrupt/i.test(text);
 }
 
@@ -615,13 +677,13 @@ function squeeze(s: string): string {
 /** Our text (its tail: `needle`) is somewhere from the box down. */
 function boxHas(lines: string[] | null, needle: string): boolean {
   if (!lines) return false;
-  let start = -1;
-  lines.forEach((l, i) => {
-    if (CARET.test(plain(l))) start = i;
-  });
-  if (start < 0) return false;
-  const region = squeeze(lines.slice(start).map(plain).join(''));
-  return region.includes(needle) || region.includes('[Pastedtext');
+  const r = boxRange(lines);
+  if (!r) return false;
+  const slice = r.framed
+    ? lines.slice(r.start, r.end).map((l) => plain(l).replace(/^\s*│/, '').replace(/│\s*$/, ''))
+    : lines.slice(r.start).map(plain);
+  const region = squeeze(slice.join(''));
+  return region.includes(needle) || region.includes('[Pastedtext') || region.includes('[PastedContent');
 }
 
 /**

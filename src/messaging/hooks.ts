@@ -22,8 +22,8 @@ import { fileURLToPath } from 'node:url';
 import { forumLocation } from '../kernel/forum/store.js';
 import { standingForumId } from './standing.js';
 
-export type HookEngine = 'agy' | 'codex';
-/** The events: agy `pre` (PreInvocation) and `stop`; Codex `prompt` (UserPromptSubmit), `post` (PostToolUse), `stop`. */
+export type HookEngine = 'agy' | 'codex' | 'grok';
+/** The events: agy `pre` (PreInvocation) and `stop`; Codex & Grok `prompt` (UserPromptSubmit), `post` (PostToolUse), `stop`. */
 export type HookEvent = 'pre' | 'stop' | 'prompt' | 'post';
 
 /** The shim's path. */
@@ -139,6 +139,8 @@ export function hookOutput(engine: HookEngine, event: HookEvent, text: string): 
     return undefined;
   }
   if (event === 'post') return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } };
+  // Grok drops a UserPromptSubmit hook's output: it hands nothing there (hookMayHand).
+  if (event === 'prompt' && engine === 'grok') return undefined;
   if (event === 'prompt') return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: text } };
   if (event === 'stop') return { decision: 'block', reason: text };
   return undefined;
@@ -155,6 +157,16 @@ export function hookMayHand(engine: HookEngine, event: HookEvent, payload: Recor
       if (payload.continuationActive === true) return false;
     }
     return event === 'pre' || event === 'stop';
+  }
+  if (engine === 'grok') {
+    // Grok discards what an allowing UserPromptSubmit hook prints (no additionalContext), so a message handed
+    // there would be lost: only a tool result and a stop take them. Its Stop also fires as the session ends,
+    // with a `reason` other than `end_turn`; nothing is handed then.
+    if (event === 'stop') {
+      const reason = payload.reason;
+      return reason === undefined || reason === null || reason === '' || reason === 'end_turn';
+    }
+    return event === 'post';
   }
   return event === 'post' || event === 'prompt' || event === 'stop';
 }
@@ -211,6 +223,7 @@ export async function runHook(
 
 export const AGY_HOOKS = path.join(os.homedir(), '.gemini', 'config', 'hooks.json');
 export const CODEX_HOOKS = path.join(os.homedir(), '.codex', 'hooks.json');
+export const GROK_HOOKS = path.join(process.env.GROK_HOME || path.join(os.homedir(), '.grok'), 'hooks', 'clawo.json');
 const AGY_KEY = 'clawo-messages';
 
 function readJson(file: string): Record<string, unknown> {
@@ -261,10 +274,23 @@ type CodexGroup = { matcher?: string; hooks: Array<{ type: string; command: stri
 
 /** Codex's hooks file with clawo's handlers merged in (every other group kept, ours replaced). */
 export function withCodexHooks(file: Record<string, unknown>, shim: string): Record<string, unknown> {
+  return withMatcherGroupHooks(file, shim, 'codex');
+}
+
+/** Grok CLI's global hooks file (~/.grok/hooks/clawo.json) using Claude/Codex-compatible matcher groups. */
+export function withGrokHooks(file: Record<string, unknown>, shim: string): Record<string, unknown> {
+  return withMatcherGroupHooks(file, shim, 'grok');
+}
+
+function withMatcherGroupHooks(
+  file: Record<string, unknown>,
+  shim: string,
+  engine: 'codex' | 'grok',
+): Record<string, unknown> {
   const hooks = { ...((file.hooks as Record<string, CodexGroup[]>) ?? {}) };
   const add = (event: string, arg: string) => {
     const kept = (hooks[event] ?? []).filter((g) => !g.hooks?.some((h) => isOurs(h.command)));
-    hooks[event] = [...kept, { hooks: [{ type: 'command', command: `${shim} codex ${arg}`, timeout: 10 }] }];
+    hooks[event] = [...kept, { hooks: [{ type: 'command', command: `${shim} ${engine} ${arg}`, timeout: 10 }] }];
   };
   add('UserPromptSubmit', 'prompt');
   add('PostToolUse', 'post');
@@ -286,6 +312,8 @@ export function withoutCodexHooks(file: Record<string, unknown>): Record<string,
   }
   return { ...file, hooks };
 }
+
+export const withoutGrokHooks = withoutCodexHooks;
 
 /** A short-lived `codex app-server`, for trusting the hooks it lists. */
 export interface CodexTrust {
@@ -326,18 +354,20 @@ export interface InstallReport {
   backup: string;
   agy: string;
   codex: string;
+  grok: string;
   trusted: string[];
 }
 
-/** Install the shim and register it with agy and Codex (Codex's handlers trusted through its app-server). */
+/** Install the shim and register it with agy, Codex and Grok (Codex's handlers trusted through its app-server). */
 export async function installHooks(opts: { codex?: CodexTrust } = {}): Promise<InstallReport> {
   const shim = shimPath();
-  const saved = backup([AGY_HOOKS, CODEX_HOOKS]);
+  const saved = backup([AGY_HOOKS, CODEX_HOOKS, GROK_HOOKS]);
   fs.mkdirSync(path.dirname(shim), { recursive: true });
   fs.writeFileSync(shim, shimText(), { mode: 0o755 });
   fs.chmodSync(shim, 0o755);
   writeJson(AGY_HOOKS, withAgyHooks(readJson(AGY_HOOKS), shim));
   writeJson(CODEX_HOOKS, withCodexHooks(readJson(CODEX_HOOKS), shim));
+  writeJson(GROK_HOOKS, withGrokHooks(readJson(GROK_HOOKS), shim));
   const trusted: string[] = [];
   try {
     const codex = opts.codex ?? (await codexTrust());
@@ -353,23 +383,35 @@ export async function installHooks(opts: { codex?: CodexTrust } = {}): Promise<I
   } catch (err) {
     trusted.push(`(not trusted: ${(err as Error).message}; trust them in Codex's hooks view)`);
   }
-  return { shim, backup: saved, agy: AGY_HOOKS, codex: CODEX_HOOKS, trusted };
+  return { shim, backup: saved, agy: AGY_HOOKS, codex: CODEX_HOOKS, grok: GROK_HOOKS, trusted };
 }
 
-/** Take clawo's entries out of both files and remove the shim. */
+/** Take clawo's entries out of all three files and remove the shim. */
 export function uninstallHooks(): { backup: string } {
-  const saved = backup([AGY_HOOKS, CODEX_HOOKS]);
+  const saved = backup([AGY_HOOKS, CODEX_HOOKS, GROK_HOOKS]);
   if (fs.existsSync(AGY_HOOKS)) writeJson(AGY_HOOKS, withoutAgyHooks(readJson(AGY_HOOKS)));
   if (fs.existsSync(CODEX_HOOKS)) writeJson(CODEX_HOOKS, withoutCodexHooks(readJson(CODEX_HOOKS)));
+  if (fs.existsSync(GROK_HOOKS)) {
+    const rest = withoutGrokHooks(readJson(GROK_HOOKS));
+    const hooksObj = (rest.hooks as Record<string, unknown> | undefined) ?? {};
+    if (Object.keys(hooksObj).length === 0 && Object.keys(rest).every((k) => k === 'hooks')) {
+      fs.rmSync(GROK_HOOKS, { force: true });
+    } else {
+      writeJson(GROK_HOOKS, rest);
+    }
+  }
   fs.rmSync(shimPath(), { force: true });
   return { backup: saved };
 }
 
 /** What is installed, and how long the shim takes when it has nothing to do. */
-export function hooksStatus(): { shim: boolean; agy: boolean; codex: boolean; idleMs?: number } {
+export function hooksStatus(): { shim: boolean; agy: boolean; codex: boolean; grok: boolean; idleMs?: number } {
   const shim = shimPath();
   const agy = !!readJson(AGY_HOOKS)[AGY_KEY];
   const codex = Object.values((readJson(CODEX_HOOKS).hooks as Record<string, CodexGroup[]>) ?? {}).some((gs) =>
+    gs.some((g) => g.hooks?.some((h) => isOurs(h.command))),
+  );
+  const grok = Object.values((readJson(GROK_HOOKS).hooks as Record<string, CodexGroup[]>) ?? {}).some((gs) =>
     gs.some((g) => g.hooks?.some((h) => isOurs(h.command))),
   );
   let idleMs: number | undefined;
@@ -384,5 +426,5 @@ export function hooksStatus(): { shim: boolean; agy: boolean; codex: boolean; id
       idleMs = idleMs === undefined ? ms : Math.min(idleMs, ms);
     }
   }
-  return { shim: fs.existsSync(shim), agy, codex, ...(idleMs !== undefined ? { idleMs } : {}) };
+  return { shim: fs.existsSync(shim), agy, codex, grok, ...(idleMs !== undefined ? { idleMs } : {}) };
 }

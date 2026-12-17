@@ -24,15 +24,15 @@ recipients. The forum is the record: who sent what to whom, when it was handed o
 A recipient is handed every message waiting for it as soon as it can take it, in the way its
 agent takes it. Nothing waits for a caller to flush it.
 
-| Recipient                                                   | In a turn                                                                         | Idle                                                                              |
-| ----------------------------------------------------------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| clawo session, engine that takes input mid-turn             | into the turn in flight (Claude Code, `codex-app`, OpenCode 2, an `a2a` agent)    | a turn of its own, where the wake rules allow; otherwise with its next turn       |
-| clawo session on agy or Codex, with clawo's hooks installed | by the engine's hook: before agy's next model call, after Codex's next tool call  | the same                                                                          |
-| any other clawo session                                     | with its next turn, which starts as soon as this one ends                         | the same                                                                          |
-| Claude Code in a terminal                                   | written to its own message socket (`crossSessionInbound: "accept"`), busy or idle | the same                                                                          |
-| Codex or agy in a terminal, with its own channel            | into the turn in flight, through the engine's own interface (below)               | a turn of its own, the same way, where the wake rules allow                       |
-| agy or Codex in a terminal, hooks installed                 | by the hook, as above, or as its turn ends (the turn goes on with them)           | typed into its input box, only when the box is empty and nobody has typed for 8 s |
-| remote agent                                                | into its open A2A task                                                            | when it next sends                                                                |
+| Recipient                                                   | In a turn                                                                                                | Idle                                                                              |
+| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| clawo session, engine that takes input mid-turn             | into the turn in flight (Claude Code, `codex-app`, OpenCode 2, an `a2a` agent)                           | a turn of its own, where the wake rules allow; otherwise with its next turn       |
+| clawo session on agy or Codex, with clawo's hooks installed | by the engine's hook: before agy's next model call, after Codex's next tool call                         | the same                                                                          |
+| any other clawo session                                     | with its next turn, which starts as soon as this one ends                                                | the same                                                                          |
+| Claude Code in a terminal                                   | written to its own message socket (`crossSessionInbound: "accept"`), busy or idle                        | the same                                                                          |
+| Codex or agy in a terminal, with its own channel            | into the turn in flight, through the engine's own interface (below)                                      | a turn of its own, the same way, where the wake rules allow                       |
+| agy, Codex or Grok in a terminal, hooks installed           | by the hook, as above (Grok: after its next tool call), or as its turn ends (the turn goes on with them) | typed into its input box, only when the box is empty and nobody has typed for 8 s |
+| remote agent                                                | into its open A2A task                                                                                   | when it next sends                                                                |
 
 Delivery never makes an agent do anything but receive the message: no setup turn, no background
 task, nothing typed over a person. A message an agent cannot take now waits; one still waiting
@@ -120,7 +120,7 @@ clawo msg reply p00012 "Done: token bucket in auth/limit.ts"
 ### MCP tools
 
 - On clawo's MCP server, `msg_send`, `msg_inbox` and `msg_who` act as the agent that runs the
-  server (an interactive Claude Code, Codex or agy in a tmux pane).
+  server (an interactive Claude Code, Codex, agy or Grok in a tmux pane).
 - A session started with `messaging: {"tools": true}` gets the same three tools as an MCP server of
   its own, acting as the session (engines that take MCP servers).
 
@@ -129,7 +129,8 @@ clawo msg reply p00012 "Done: token bucket in auth/limit.ts"
 `clawo hooks install` installs one shell shim (`~/.claw-orchestrator/bin/clawo-hook`) and registers
 it with agy (`~/.gemini/config/hooks.json`: `PreInvocation`, `Stop`) and Codex
 (`~/.codex/hooks.json`: `UserPromptSubmit`, `PostToolUse`, `Stop`, marked trusted through Codex's
-app-server). Other entries in those files are kept; a copy of each file goes to
+app-server) and Grok (`~/.grok/hooks/clawo.json`, a file of its own: `UserPromptSubmit`, `PostToolUse`,
+`Stop`). Other entries in those files are kept; a copy of each file goes to
 `~/.claw-orchestrator/backups/`. The shim does nothing for a process that is no member, and nothing
 when no message waits (one file test); only then does it start Node to hand messages over. It also
 keeps an interactive agent's busy marker, so nothing is typed into an agent in a turn.
@@ -145,6 +146,13 @@ it stays connected. When none of these tells it — several fresh TUIs, or an ID
 the same daemon — the hook hands nothing over and marks no pane, and the message is typed in once the
 agent is idle. The shim keeps which pane each thread is in, so a thread's later events start no Node.
 Rerun `clawo hooks install` after an update so the shim has this.
+
+An interactive Grok (the unified Grok CLI, whose process is `agent-host`, in a tmux pane) is a member
+like the others: found by its process, its framed input box read for a draft, its turn told by its hooks
+and by `Ctrl+c:cancel` on its screen. Grok discards what a `UserPromptSubmit` hook prints, so its hook
+hands messages over only after a tool call (`PostToolUse`, beside the tool's result) and as its turn ends
+(`Stop`, which goes on with them), never at a prompt; a `Stop` fired as the session ends hands nothing.
+An idle Grok gets them typed into its box, as agy and Codex do without a channel of their own.
 
 ### Codex and agy in a terminal: their own channel
 
