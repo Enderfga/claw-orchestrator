@@ -167,6 +167,8 @@ describe('classifyUsageLimit', () => {
       ['opencode', 'Plan limit reached. Upgrade your plan to continue.', 'usage'],
       ['acp', 'Credit limit reached for this workspace.', 'usage'],
       ['acp', 'Monthly spending limit reached', 'usage'],
+      // agy 1.5.32 names a third-party model's exhausted allowance this way, and treats it as hard exhaustion.
+      ['agy', 'third-party quota reached', 'usage'],
     );
     for (const [engine, text, kind] of cases) expect(classifyUsageLimit(engine, { text })?.kind, text).toBe(kind);
     // agy's weekly allowance names when it lifts as one run of units (issue #205).

@@ -580,6 +580,36 @@ describe('PersistentCodexSession', () => {
     session.stop();
   });
 
+  it("does not count 0.178.0's warnings, hook prompts or sub-agent activity as tool calls, nor fail on a warning", async () => {
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
+    await session.start();
+    const p = session.send('hi', { waitForComplete: true });
+    setTimeout(() => {
+      const item = (type: string, extra: Record<string, unknown> = {}) =>
+        mockProc.stdout.push(JSON.stringify({ type: 'item.completed', item: { id: type, type, ...extra } }) + '\n');
+      mockProc.stdout.push(JSON.stringify({ type: 'thread.started', thread_id: 'thread-178' }) + '\n');
+      mockProc.stdout.push(JSON.stringify({ type: 'item.started', item: { id: 'w', type: 'error' } }) + '\n');
+      item('error', { message: 'model metadata not found; using fallback', severity: 'warning' });
+      item('hook_prompt');
+      item('sub_agent_activity', { kind: 'completed' });
+      item('function_call_output', { name: 'result' });
+      item('tool_call', { tool: 'view_image' });
+      item('collab_tool_call', { tool: 'spawn_agent', status: 'completed' });
+      item('agent_message', { text: 'done' });
+      mockProc.stdout.push(
+        JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }) + '\n',
+      );
+      mockProc.stdout.push(null);
+      mockProc.emit('close', 0);
+    }, 10);
+    const result = await p;
+
+    expect(result.text).toBe('done');
+    // The generic tool_call and the collab_tool_call are tool calls; the rest are not.
+    expect(session.getStats().toolCalls).toBe(2);
+    session.stop();
+  });
+
   // Regression guard: BaseOneShotSession hardcoded contextPercent to 0, so any
   // consumer gating on it — notably the openai-compat auto-compaction — could
   // never fire for a one-shot engine, and a resumed thread grew until the CLI

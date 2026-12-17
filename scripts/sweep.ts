@@ -353,7 +353,7 @@ const ENGINES: Engine[] = [
     // The launcher script sits beside the bundle it runs.
     optionList: { file: (bin) => path.join(path.dirname(bin), 'index.js'), anchor: '"Cursor Agent")' },
     slashCommands: (e) =>
-      acpSlashCommands(e, { args: ['acp'], filter: cursorEngineCommands, envFor: cursorListingEnv }),
+      acpSlashCommands(e, { args: ['--trust', 'acp'], filter: cursorEngineCommands, envFor: cursorListingEnv }),
     // `--model` is written into cli-config.json as the user's default model.
     configWrite: {
       env: 'CURSOR_CONFIG_DIR',

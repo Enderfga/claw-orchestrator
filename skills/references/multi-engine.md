@@ -50,7 +50,7 @@ The `gemini` engine is legacy: still wired for existing callers, not documented 
 
 ### Claude Code (`engine: 'claude'`)
 
-Default engine. Long-running subprocess with streaming JSON I/O. Tested with Claude Code CLI **2.1.346**.
+Default engine. Long-running subprocess with streaming JSON I/O. Tested with Claude Code CLI **2.1.351**.
 
 On Windows, Claude Code and persistent custom engines start as attached child processes with piped JSON I/O.
 
@@ -235,7 +235,7 @@ resumed after the user switched logins. Accounts are listed in
 
 ### OpenAI Codex (`engine: 'codex'`)
 
-Wraps the `codex exec` subcommand. Each `send()` spawns a new process. Tested with `codex` CLI **0.177.4**.
+Wraps the `codex exec` subcommand. Each `send()` spawns a new process. Tested with `codex` CLI **0.178.0**.
 
 - Non-interactive execution via `codex exec --sandbox workspace-write --skip-git-repo-check --json`
 - No approval is ever asked: every `codex exec` run of clawo's (`exec`, `exec resume`, `exec fork`, `exec review`, `codex_resume`, `codex_review`) passes `-c approval_policy="never"`, and the sandbox mode is the boundary. Up to 0.172 `codex exec` forced that itself; from 0.174 it takes the user's configured approval policy and reviewer. Measured on 0.174.0: with `approval_policy = "on-request"` and `approvals_reviewer = "auto_review"` configured, a read-only run asked for escalation, was approved and wrote a file; with `never` it is refused in the sandbox and asks nothing
@@ -323,7 +323,7 @@ await manager.startSession({
 
 ### OpenAI Codex App-Server (`engine: 'codex-app'`)
 
-Wraps `codex app-server --listen stdio:// --enable goals` as a long-running JSON-RPC subprocess. **Required for `/goal` long-horizon objective support** — Codex's exec subcommand has no goal surface. Goals are stable and on by default since 0.172; `--enable goals` stays for older builds. Tested with `codex` CLI **0.177.4**.
+Wraps `codex app-server --listen stdio:// --enable goals` as a long-running JSON-RPC subprocess. **Required for `/goal` long-horizon objective support** — Codex's exec subcommand has no goal surface. Goals are stable and on by default since 0.172; `--enable goals` stays for older builds. Tested with `codex` CLI **0.178.0**.
 
 - Long-running subprocess; one `codex app-server` per session
 - JSON-RPC 2.0 over stdio with v2 protocol method names (`initialize`, `thread/start`, `turn/start`, ...). `initialize` declares `capabilities.experimentalApi`, which plan mode, `thread/sample`, `thread/settings/update`, `thread/memoryMode/set` and the background-terminal RPCs need
@@ -459,7 +459,7 @@ await manager.codexGoal('codex-goal-task', { action: 'set', objective: 'build a 
 
 Wraps Google's **Antigravity CLI** (`agy`) — the successor to Gemini CLI (consumer
 Gemini CLI tiers stopped serving 2026-06-18). Each `send()` spawns a new process
-in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.30**.
+in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.32**.
 
 - One-shot execution per message (no persistent subprocess)
 - Images sent with a message (`session_send` `images`) are refused: `agy -p` takes none. Run the session on the `agy-acp` preset (`engine: 'acp'`), which takes them ([ACP agents](#acp-agents-engine-acp)).
@@ -1070,7 +1070,7 @@ await manager.startSession({
 
 Wraps the [Cursor Agent](https://cursor.com/cli) CLI in print mode. Each `send()` spawns
 `cursor-agent -p … --trust --output-format stream-json --stream-partial-output --model <id>`.
-Tested with `cursor-agent` **2026.12.10**.
+Tested with `cursor-agent` **2026.12.15**.
 
 - **Cursor is now Grok Build** (2026-11-30): the desktop app was renamed, and the CLI is still
   `cursor-agent`, installed from `cursor.com/install`. The Cursor CLI can switch its commands to the unified
@@ -1158,7 +1158,7 @@ Tested with `cursor-agent` **2026.12.10**.
 - **Commands and skills**: a `/name args` message runs a Cursor command (`.cursor/commands`, user
   and team commands) or skill (Cursor's built-in ones, `.cursor/skills`, user skills — which include
   `~/.claude/skills`). `session_command list` returns what the session's directory offers, read
-  from a short-lived `cursor-agent acp` (no prompt, no turn; its ACP session is kept out of
+  from a short-lived `cursor-agent --trust acp` (no prompt, no turn; its ACP session is kept out of
   `~/.cursor/acp-sessions`), cached for five minutes; `copy-request-id`, a TUI clipboard action, is
   marked as needing a person. `session_command run` and `turnCommand` (e.g. `/best-of-n`) send
   `/<command> <text>`. `/best-of-n` and `/multi-model-review` make their worktrees under
@@ -1209,7 +1209,7 @@ Tested with `cursor-agent` **2026.12.10**.
   Cursor session seeded with the conversation.
 - Not available headless: rewind and fork, and the TUI-only commands (`/usage`, `/context`, `/model`,
   `/mcp`, `/rewind`, `/fork`, …). `disallowedTools` is not passed.
-- Cursor also serves ACP (`cursor-agent acp`): the `cursor` preset runs it as an
+- Cursor also serves ACP (`cursor-agent --trust acp`; `--trust` since 2026.12.15, which refuses a new session in an untrusted folder without it): the `cursor` preset runs it as an
   [ACP agent](#acp-agents-engine-acp) — one long-lived process, Cursor's own sessions, modes,
   models and commands, its todo list as the session's plan, on a config directory of the session's
   own.
@@ -1319,7 +1319,7 @@ OpenCode 1 has no server API clawo drives: a command runs as `run --command <nam
 
 ### ACP agents (`engine: 'acp'`)
 
-Drives any agent that serves the [Agent Client Protocol](https://agentclientprotocol.com) on stdio, with no per-agent code. Run through it so far: Kimi Code 2.9.1 (`kimi acp`), Qwen Code 0.29.7 (`qwen --acp`), Qoder CLI 1.1.108 (`qodercli --acp`), CodeBuddy Code 2.190.0 (`codebuddy --acp`), TRAE CLI 0.221.0 (`traecli acp serve`), MiniMax Code 0.8.5 (`mcode acp`), DeepSeek's dsh 0.2.1-rc.2 (`dsh --profile acp`), OpenCode 1.19.4 and 2.4.2 (`opencode acp`), Cursor Agent 2026.11.22 (`cursor-agent acp`), Antigravity 1.5.19 (`agy acp`) and Grok Build 1.0.92 (`grok agent stdio`). This is the client side of the protocol; [acp.md](./acp.md) is the other side, where the orchestrator is the agent.
+Drives any agent that serves the [Agent Client Protocol](https://agentclientprotocol.com) on stdio, with no per-agent code. Run through it so far: Kimi Code 2.9.1 (`kimi acp`), Qwen Code 0.29.7 (`qwen --acp`), Qoder CLI 1.1.108 (`qodercli --acp`), CodeBuddy Code 2.190.0 (`codebuddy --acp`), TRAE CLI 0.221.0 (`traecli acp serve`), MiniMax Code 0.8.5 (`mcode acp`), DeepSeek's dsh 0.2.1-rc.2 (`dsh --profile acp`), OpenCode 1.19.4 and 2.4.2 (`opencode acp`), Cursor Agent 2026.12.15 (`cursor-agent --trust acp`), Antigravity 1.5.19 (`agy acp`) and Grok Build 1.0.92 (`grok agent stdio`). This is the client side of the protocol; [acp.md](./acp.md) is the other side, where the orchestrator is the agent.
 
 - `acpAgent` names the agent: a bundled preset id (`agy-acp`, `cursor`, `grok`, `kimi-code`, `minimax-code`, `qwen-code`, `qoder`, `codebuddy`, `traecli`, `dsh`; `clawo engines` lists them), or, from a local caller only, an inline `{ name, command, commandEnv?, args?, env?, contextWindow?, pricing?, extension? }`. Over HTTP, which includes the `clawo` CLI, only a preset id is accepted, as for `customEngine`.
 - `extension` names an agent's own protocol extensions the client reads (registered in code; `grok`, `cursor`, `qoder`, `codebuddy` and `traecli` today). An extension can also declare the modes the agent runs natively (`AcpExtension.nativeModes`: `grok`'s `/deep-research` and `/workflow`) and count the runs it launches as background work until they report back (`AcpExtension.background`) — in a turn the agent starts, or by a file the run writes, found from the finished tool call that launched it and read until it says the run is over (`background.fromTool`; `qoder`: a `Workflow` run's `output.json`) — take a finished run's whole report from the notice the agent opens the reporting turn with (`background.notice`), and, when a run reports back, add what the agent's own record of the session counts beyond what its stream reported (`background.spent`; `grok`: `grok usage <session id>`). An extension can report every turn's end and usage by a notification, including a turn the agent started itself — a background run reporting back, a scheduled prompt — which is delivered as an engine turn, with the text that arrived while no prompt was in flight (`grok`). It can read the agent's plan from the agent's own methods, read as requests or notifications and answered "method not found", so the agent goes on as with a client that does not implement them (`cursor`: `cursor/update_todos`, `cursor/create_plan`). And it can start the agent process with an environment of the session's own, removed once the process exits or the server does (`cursor`: a config directory, below). The `grok` preset is Grok Build's long-lived route; see [Grok headless features through clawo](#grok-headless-features-through-clawo).

@@ -117,7 +117,7 @@ describe('Cursor commands', () => {
       ['loop', 'builtin'],
       ['probe-cmd', 'custom'],
     ]);
-    expect(mockSpawn.mock.calls[0][1]).toEqual(['acp']);
+    expect(mockSpawn.mock.calls[0][1]).toEqual(['--trust', 'acp']);
     expect(proc.requests.map((r) => r.method)).toEqual(['initialize', 'session/new']);
     expect(proc.requests[1].params).toEqual({ cwd: '/tmp/ws', mcpServers: [] });
     expect(proc.kill).toHaveBeenCalled();

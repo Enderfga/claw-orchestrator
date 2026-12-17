@@ -366,7 +366,7 @@ Engines: Claude Code (the CLI's `initialize` listing, plus control requests offe
 beside a turn), `codex` and `codex-app` (built-in commands and the directory's skills, run through the app-server;
 slash text is never sent), Antigravity (info commands run beside a turn and return `data`), Grok (commands grok
 answers itself run in a process of their own beside the turns; its TUI commands are listed as `needsHuman`),
-Cursor (listed through `cursor-agent acp`; `run` sends `/<command> <args>`), and OpenCode 2 (its commands, plus
+Cursor (listed through `cursor-agent --trust acp`; `run` sends `/<command> <args>`), and OpenCode 2 (its commands, plus
 `compact`, `shell`, `skill`, `models`, `agents`, `skills`, `mcp`, `usage` and `goal-status`; `shell` is refused on a
 read-only session), `acp` (the agent's `available_commands_update` list; `run` sends `/<command> <args>` as a turn, plus
 clawo's `mode` command, no turn, where the agent offers session modes), and a custom engine with

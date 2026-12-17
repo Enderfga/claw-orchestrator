@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.14.0] - 2026-12-17
+
+### Added
+
+- An interactive Grok (the unified Grok CLI) in a tmux pane is a messaging member, as Claude Code, Codex and agy are:
+  found by its process, its framed input box read for a draft, its turn told by its hooks and its screen.
+  `clawo hooks install` registers the hook shim with Grok in a file of its own (`~/.grok/hooks/clawo.json`).
+  Messages reach a Grok in a turn after its next tool call or as the turn ends, and are typed into an idle Grok's
+  empty box. Grok discards what a `UserPromptSubmit` hook prints, so none are handed over at a prompt, where they
+  would be lost.
+
+### Fixed
+
+- Cursor sessions on the `cursor` ACP preset, and Cursor's command listing, start in a folder Cursor has not yet
+  trusted. Cursor Agent 2026.12.15 refuses a new ACP session there; both now run `cursor-agent --trust acp`, as the
+  print-mode turns of the cursor engine already pass `--trust`.
+- A Codex turn no longer counts warnings, hook prompts, sub-agent activity or named outputs as tool calls. Codex
+  0.178.0's `exec --json` reports them as items beside the tool calls; they are logged instead.
+
+### Changed
+
+- Tested with Claude Code 2.1.351, Codex 0.178.0, Antigravity 1.5.32 and Cursor Agent 2026.12.15.
+
 ## [8.13.0] - 2026-12-15
 
 ### Added

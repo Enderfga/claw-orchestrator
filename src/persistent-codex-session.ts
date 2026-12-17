@@ -136,6 +136,21 @@ interface CodexError {
 }
 
 /**
+ * `codex exec --json` items that are not a tool call: text, reasoning, the plan, and what 0.178.0 added beside
+ * them — a non-fatal `error` item (a warning carries `severity: "warning"`), a hook's prompt, a sub-agent's
+ * activity (its spawn is a `collab_tool_call`), and a named output handed to the thread with no new call.
+ */
+const CODEX_NON_TOOL_ITEMS: ReadonlySet<string> = new Set([
+  'agent_message',
+  'reasoning',
+  'todo_list',
+  'error',
+  'hook_prompt',
+  'sub_agent_activity',
+  'function_call_output',
+]);
+
+/**
  * Codex's `model_reasoning_effort` value for an engine-agnostic effort, or
  * undefined to leave it to codex. `auto` means "leave it to the engine".
  *
@@ -818,7 +833,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
             // and plan items are reported when they complete.
             const it = event as { item?: { id?: string; type?: string } };
             const itemType = it.item?.type;
-            if (it.item?.id && itemType && !['agent_message', 'reasoning', 'todo_list'].includes(itemType)) {
+            if (it.item?.id && itemType && !CODEX_NON_TOOL_ITEMS.has(itemType)) {
               startedTools.add(it.item.id);
               try {
                 options.callbacks?.onToolUse?.(event);
@@ -846,6 +861,10 @@ export class PersistentCodexSession extends BaseOneShotSession {
             } else if (itemType === 'todo_list') {
               // Plan / todo-list updates (model-initiated or via --include-plan-tool).
               this.emit(SESSION_EVENT.LOG, `[codex-plan] ${trimmed}`);
+            } else if (itemType && CODEX_NON_TOOL_ITEMS.has(itemType)) {
+              // A non-fatal error or warning, a hook prompt, sub-agent activity: logged, not a tool call,
+              // and not the turn's failure (a fatal one ends it with `turn.failed` or a top-level `error`).
+              this.emit(SESSION_EVENT.LOG, `[codex-${itemType}] ${trimmed}`);
             } else {
               // Real tool-call items: command_execution, file_change, mcp_tool_call, web_search.
               this._stats.toolCalls++;

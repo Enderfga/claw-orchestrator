@@ -100,7 +100,8 @@
       "--workload": "skip: billing-header attribution tag for SDK daemons",
       "--checkout-stand-in": "skip: a host starting the CLI in a folder that stands in for a checkout (with --project-config-root there); clawo starts the engine in the project or in a worktree of its own",
       "--stand-in-rules-from-checkout": "skip: the deny rules of a --checkout-stand-in folder; clawo uses no stand-in folder",
-      "--ignore-persisted-trust": "skip: no saved workspace trust counts in the process (self-hosted runners, the VS Code extension); clawo runs print mode, which asks for no workspace trust"
+      "--ignore-persisted-trust": "skip: no saved workspace trust counts in the process (self-hosted runners, the VS Code extension); clawo runs print mode, which asks for no workspace trust",
+      "--lead-shell-folder": "skip: undocumented internal option (absent from --help, no description of its own in the binary); the wrapper passes documented options only"
     },
     "commands": {
       "accept-program": "skip: lets Claude Code run a program that moved or was newly installed (git, bwrap), a trust decision for the person on the machine",
@@ -331,7 +332,8 @@
       "threadSection/*": "skip: a client's sidebar sections; no agent meaning",
       "turn/settings/update": "support: session_command turn (codex-app), the running turn's model, effort or summary",
       "userVerification/*": "skip: the device's passkey or biometric check; needs a person",
-      "windowsSandbox/*": "skip: the one-time Windows sandbox setup and its readiness, for a client's setup flow; sessions use the sandbox sandboxMode names"
+      "windowsSandbox/*": "skip: the one-time Windows sandbox setup and its readiness, for a client's setup flow; sessions use the sandbox sandboxMode names",
+      "thread/images/read": "skip: reads one image of a saved item (a user's image or a generated one) that thread/items/read deferred; clawo returns generated images from the files Codex saves, and a caller's images are its own files"
     }
   },
   "agy": {
@@ -349,7 +351,9 @@
       "--prompt-interactive": "skip: interactive, continues in the terminal after the prompt; agy exits 2 when combined with -p",
       "--remote-agent": "skip: runs the conversation on Google's remote agents in a cloud workspace, not in the session's local cwd",
       "--remote-control": "skip: interactive, opens a remote-control connection to a terminal session",
-      "--resume": "covered: agy 1.5.16 alias of --conversation, which the wrapper passes to resume a conversation"
+      "--resume": "covered: agy 1.5.16 alias of --conversation, which the wrapper passes to resume a conversation",
+      "--hub": "skip: serves agy's web UI for a person in place of the terminal UI; print mode uses neither",
+      "--hub-port": "skip: the port of --hub's web UI"
     },
     "commands": {
       "acp": "skip: alternative transport (ACP stdio server) to the same agent; the native wrapper reads usage and cost from stream-json; reachable through the acp engine",
@@ -783,7 +787,8 @@
       "--statsig-overrides": "skip: dev-only feature-flag overrides",
       "--stderr": "skip: undocumented, no help text",
       "--system-prompt": "skip: restricted to Cursor's own teams (its help text)",
-      "--warm-request-context": "skip: deprecated no-op"
+      "--warm-request-context": "skip: deprecated no-op",
+      "--api-key-file": "skip: CURSOR_API_KEY_FILE in the environment reaches the CLI as this flag does"
     },
     "commands": {
       "persist": "skip: a terminal session that survives disconnects; headless turns are one process each",

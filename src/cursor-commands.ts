@@ -79,7 +79,9 @@ export async function listCursorCommands(
     isolate: ['acp-sessions'],
   });
   const configDir = mirror.prepare();
-  const proc = spawnEngine(bin, ['acp'], {
+  // `--trust`: since 2026.12.15 `cursor-agent acp` refuses `session/new` in a folder not yet trusted, as print
+  // mode does without it; the print-mode turns of the cursor engine pass it too.
+  const proc = spawnEngine(bin, ['--trust', 'acp'], {
     launcher: opts.launcher,
     cwd,
     env: { ...process.env, ...(configDir ? { CURSOR_CONFIG_DIR: configDir } : {}) },
