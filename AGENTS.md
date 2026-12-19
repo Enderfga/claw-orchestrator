@@ -172,7 +172,9 @@ npx tsx scripts/test-integration.ts
 Weekly engine sweep — the measurement half of the weekly check, deterministic, no LLM. Reports
 installed / pinned / upstream versions, the flag surface of each core engine against what its
 wrapper passes, its slash-command listing, one live turn per engine, the ACP + MCP handshakes, and
-`src/models.ts` against the OpenAI, Anthropic and xAI published price tables. The flag surface is
+`src/models.ts` against the OpenAI, Anthropic and xAI published price tables, and every model an engine can
+select against the registry: one with no price of its own (a model the unified Grok CLI lists, which reports no
+cost; a Gemini model agy lists) is a regression, since its turns are priced at a fallback rate. The flag surface is
 `--help` plus, for Claude and Cursor, the options they declare, hidden ones included, and each
 hidden option is reviewed like a listed flag. Cursor's are read from its shipped JavaScript.
 Claude Code's binary holds bytecode since 2.1.339, so each option-shaped string in it (and each

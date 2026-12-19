@@ -1913,11 +1913,15 @@ async function agyModelBases(): Promise<{ bases: Set<string>; xhigh: Set<string>
   return bases.size ? { bases, xhigh } : null;
 }
 
-/** What `grok models` lists as selectable for the logged-in account. */
-async function grokModelIds(): Promise<Set<string> | null> {
+/**
+ * What `grok models` lists as selectable for the logged-in account: every id, xAI's and the others a Cursor sign-in
+ * offers (`  - kimi-k3`, `  * grok-4.7 (default)`), and whether the CLI is the unified build, which reports no cost.
+ */
+async function grokModelIds(): Promise<{ ids: Set<string>; unified: boolean } | null> {
   const r = await run('grok', ['models'], { timeoutMs: 60_000 });
-  const ids = new Set(r.out.match(/grok-[0-9][a-z0-9.-]*/g) ?? []);
-  return ids.size ? ids : null;
+  const ids = new Set([...r.out.matchAll(/^\s+[-*]\s+([a-z0-9][a-z0-9.\-[\]=,]*)/gm)].map((m) => m[1]));
+  const version = await run('grok', ['--version'], { timeoutMs: 30_000 });
+  return ids.size ? { ids, unified: /\[unified\]/.test(version.out) } : null;
 }
 
 async function anthropicPrices(): Promise<{ prices: PublishedPrice[]; note?: string }> {
@@ -2055,7 +2059,8 @@ async function sweepRegistry(codexBin: string, claudeBin: string): Promise<Regis
   // grok's binary carries no model list: the account's models come from xAI at
   // run time, which is how grok-4.7 became the default without this sweep
   // noticing. `grok models` asks the same source the CLI does.
-  const grokIds = await grokModelIds();
+  const grokList = await grokModelIds();
+  const grokIds = grokList?.ids;
   if (!grokIds) notes.push('missing-model check NOT run for grok — `grok models` listed no model');
   const selectable = (p: PublishedPrice) =>
     p.id.startsWith('gpt-')
@@ -2067,6 +2072,21 @@ async function sweepRegistry(codexBin: string, claudeBin: string): Promise<Regis
     .filter((p) => selectable(p) && !registered(p.id))
     .map((p) => p.id)
     .sort();
+
+  // The unified Grok CLI reports no cost: each turn is priced from this registry by the model it ran on, through
+  // `cursorPricingModel` (an `auto…` router at Composer 2.5's rate). So every model it lists needs a price of its own,
+  // whoever publishes it — Muse Spark, Gemini Helium, Kimi and GLM were all priced at Composer 2.5's rate for weeks,
+  // because this check only looked at xAI's grok-* ids against xAI's table.
+  if (grokList?.unified) {
+    const { cursorPricingModel } = (await import(path.join(ROOT, 'src', 'cursor-models.ts'))) as {
+      cursorPricingModel: (id: string | undefined) => string | undefined;
+    };
+    for (const id of [...grokList.ids].sort()) {
+      const priced = cursorPricingModel(id);
+      if (/^auto(?:-|$)/.test(id)) continue;
+      if (!priced || !registered(priced)) unregistered.push(`${id} (grok, reports no cost)`);
+    }
+  }
 
   // agy is checked against its own list in both directions, since this sweep
   // fetches no Google price table. A Gemini model agy offers that the registry
@@ -2193,6 +2213,13 @@ async function main(): Promise<void> {
   // check the prices, and calling that a pass is how a stale number keeps its
   // cover for another week.
   for (const n of registry.notes) regressions.push(`registry: ${n}`);
+  // A model an engine can select with no price of its own is priced at a fallback rate on every turn that runs on it:
+  // a pricing error, not a note to judge later (Gemini Helium and a dozen of the unified Grok CLI's models went a
+  // week as an info line nobody read).
+  if (registry.unregistered.length)
+    regressions.push(
+      `registry: unregistered but selectable (priced at a fallback rate): ${registry.unregistered.join(' ')}`,
+    );
 
   const report: Report = { at: new Date().toISOString(), engines, acp, mcp, registry, regressions };
   if (outPath) fs.writeFileSync(outPath, JSON.stringify(report, null, 2));
@@ -2227,7 +2254,7 @@ async function main(): Promise<void> {
       console.log(`  DRIFT ${d.id} ${d.field}: registry ${d.ours ?? 'not set'} vs published ${d.published}`);
     if (registry.unregistered.length)
       console.log(
-        `\nunregistered but selectable by an engine (judge before adding): ${registry.unregistered.join(' ')}`,
+        `\nunregistered but selectable by an engine (priced at a fallback rate): ${registry.unregistered.join(' ')}`,
       );
     for (const e of engines) {
       if (e.notAdvertised.length)
