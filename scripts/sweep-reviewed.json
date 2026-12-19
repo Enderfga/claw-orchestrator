@@ -213,7 +213,9 @@
       "--trust": "skip: saves trust for every later run (multi-engine.md, project trust)",
       "--worktree": "skip: edits land in ~/.codex/worktrees, not the session cwd that contracts and evidence read",
       "--cloud": "skip: opens the session on Codex Cloud, where the task runs in OpenAI's environment rather than in the session's directory; clawo's sessions work where they are started",
-      "--env": "skip: the saved Codex Cloud environment for --cloud"
+      "--env": "skip: the saved Codex Cloud environment for --cloud",
+      "--subagents": "skip (covered): native teamwork and boost run at effort ultra, which gives a thread the sub-agent tools (the sweep's prompt-input probe checks it); clawo passes no agents.enabled for it to replace",
+      "--no-subagents": "skip: turns the sub-agent tools off for a new thread; a session's sub-agents are governed by its effort and mode"
     },
     "commands": {
       "agents": "skip: interactive agent command center (TUI)",
@@ -353,7 +355,9 @@
       "--remote-control": "skip: interactive, opens a remote-control connection to a terminal session",
       "--resume": "covered: agy 1.5.16 alias of --conversation, which the wrapper passes to resume a conversation",
       "--hub": "skip: serves agy's web UI for a person in place of the terminal UI; print mode uses neither",
-      "--hub-port": "skip: the port of --hub's web UI"
+      "--hub-port": "skip: the port of --hub's web UI",
+      "--server": "skip: attaches to agy's shared CLI server (1.6.0, off by default); print mode stays standalone — measured on 1.6.1, a -p turn with sharedServer auto-start started no server",
+      "--no-server": "skip: print mode already runs its own embedded language server (see --server)"
     },
     "commands": {
       "acp": "skip: alternative transport (ACP stdio server) to the same agent; the native wrapper reads usage and cost from stream-json; reachable through the acp engine",
@@ -371,7 +375,9 @@
       "remote-control": "skip: manages a background daemon for remote control of interactive sessions",
       "update": "skip: upgrades the CLI in place; the weekly check does that",
       "conversations": "skip: history housekeeping (list, clean); the wrapper resumes by conversation id, and `clean <id> --yes` is the hook should agy sessions take noSessionPersistence",
-      "usage": "covered: the same account quota clawo reads with `agy -p /usage` (its command.data, no model turn); the subcommand is a shorthand"
+      "usage": "covered: the same account quota clawo reads with `agy -p /usage` (its command.data, no model turn); the subcommand is a shorthand",
+      "agentview": "skip: needsHuman; a full-screen view of every conversation and what waits on the person",
+      "server": "skip: manages the shared CLI server interactive sessions attach to; print mode does not use it"
     },
     "slashCommands": {
       "agents": "support: session_command info command (empty answer is not a failure)",
@@ -463,7 +469,8 @@
       "--system-prompt-file": "skip: same override from a file; the wrapper passes the text inline",
       "--verbatim": "supported: disableSlashCommands",
       "--worktree": "supported: worktree, first turn only, equals form",
-      "--worktree-ref": "skip: no session option for a base ref; worktree is a name or true"
+      "--worktree-ref": "skip: no session option for a base ref; worktree is a name or true",
+      "--fork": "skip (covered): a side question forks with --resume <id> --fork-session, which 2.0.25 keeps"
     },
     "commands": {
       "agent": "skip: ACP/stdio server modes; ACP agents run through the acp engine",

@@ -233,6 +233,24 @@ const MODELS: ModelDef[] = [
     pricing: { input: 5, output: 30, cached: 0.5 },
     contextWindow: 1_050_000,
   },
+  // Deprecated by OpenAI, still in the unified Grok CLI's model list (2.0.25): priced from OpenAI's table, so a
+  // turn on one through that CLI, which reports no cost, is not priced at Composer 2.5's rate.
+  {
+    id: 'gpt-5.1',
+    engine: 'codex',
+    provider: 'openai',
+    pricing: { input: 1.25, output: 10, cached: 0.125 },
+    listed: false,
+    contextWindow: 400_000,
+  },
+  {
+    id: 'gpt-5.3-codex',
+    engine: 'codex',
+    provider: 'openai',
+    pricing: { input: 1.75, output: 14, cached: 0.175 },
+    listed: false,
+    contextWindow: 400_000,
+  },
 
   // ── OpenAI GPT-5.6 (limited preview) ──────────────────────────────────
   // Three-tier family, API + Codex only (NOT served to ChatGPT-account Codex
@@ -496,6 +514,16 @@ const MODELS: ModelDef[] = [
   // 1.5.20 a subscription sign-in lists it too, 2026-11-30): $3/$15, cached
   // $0.15, 1M, no dated change announced. Not every sign-in's plan offers it,
   // so `agy-pro` stays on Argon.
+  // Gemini Helium (agy 1.6.1 lists gemini-helium-{low,medium,high,xhigh}; the unified Grok CLI lists it too):
+  // $1.50/$7.50, cached $0.075, one rate at every prompt length, a 1,048,576-token context. Its id carries no
+  // "4", so the Gemini 4 cache-write change of 2027-01-12 is not read onto it.
+  {
+    id: 'gemini-helium',
+    engine: 'agy',
+    provider: 'google',
+    pricing: { input: 1.5, output: 7.5, cached: 0.075 },
+    contextWindow: 1_048_576,
+  },
   {
     id: 'gemini-4-neon',
     engine: 'agy',
@@ -689,6 +717,72 @@ const MODELS: ModelDef[] = [
     engine: 'cursor',
     provider: 'cursor',
     pricing: { input: 1.25, output: 4.25, cached: 0.15 },
+  },
+  // The rest of the unified Grok CLI's model list (2.0.25) that no other table here prices, at the rates of its
+  // price list (docs.grok.com/build/agents-window/models-and-pricing, most under its older models). No context
+  // window is published for them.
+  // Meta's Muse Wonder (its price list names no version).
+  {
+    id: 'muse-wonder-1.0',
+    engine: 'cursor',
+    provider: 'cursor',
+    pricing: { input: 4, output: 20, cached: 0.2 },
+  },
+  // Meta's Muse Ember 1.1, free.
+  {
+    id: 'muse-ember-1.1',
+    engine: 'cursor',
+    provider: 'cursor',
+    pricing: { input: 0, output: 0, cached: 0 },
+  },
+  // Google's Gemini 3 Flash, among its older models.
+  {
+    id: 'gemini-3-flash',
+    engine: 'cursor',
+    provider: 'cursor',
+    pricing: { input: 0.5, output: 3, cached: 0.05 },
+  },
+  // Moonshot's Kimi K3.
+  {
+    id: 'kimi-k3',
+    engine: 'cursor',
+    provider: 'cursor',
+    pricing: { input: 3, output: 15, cached: 0.3 },
+  },
+  // Moonshot's Kimi K2.7 Code.
+  {
+    id: 'kimi-k2.7-code',
+    engine: 'cursor',
+    provider: 'cursor',
+    pricing: { input: 0.95, output: 4, cached: 0.19 },
+  },
+  // Z.ai's GLM 5.2.
+  {
+    id: 'glm-5.2',
+    engine: 'cursor',
+    provider: 'cursor',
+    pricing: { input: 1.4, output: 4.4, cached: 0.26 },
+  },
+  // Z.ai's GLM 5.3.
+  {
+    id: 'glm-5p3',
+    engine: 'cursor',
+    provider: 'cursor',
+    pricing: { input: 1.4, output: 4.4, cached: 0.26 },
+  },
+  // Z.ai's GLM 5.3 Flash.
+  {
+    id: 'glm-5p3-flash',
+    engine: 'cursor',
+    provider: 'cursor',
+    pricing: { input: 0.15, output: 0.5, cached: 0.029 },
+  },
+  // DeepSeek V4.1 Flash 1017.
+  {
+    id: 'deepseek-v41-flash-1017',
+    engine: 'cursor',
+    provider: 'cursor',
+    pricing: { input: 0.3, output: 1.2, cached: 0.006 },
   },
 
   // ── Legacy (backward compat) ───────────────────────────────────────────

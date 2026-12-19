@@ -402,8 +402,10 @@ describe('PersistentAgySession', () => {
       expect(spawnArgs[idx + 1]).toBe('high');
     });
 
-    // gemini-4-hydrogen (agy 1.5.9) and gemini-4-neon (agy 1.5.12) have a tier above high.
+    // gemini-4-hydrogen (agy 1.5.9), gemini-4-neon (agy 1.5.12) and gemini-helium (agy 1.6.1) have a tier above high.
     it.each([
+      ['gemini-helium', 'xhigh', 'xhigh'],
+      ['gemini-helium', 'max', 'xhigh'],
       ['gemini-4-hydrogen', 'xhigh', 'xhigh'],
       ['gemini-4-hydrogen', 'max', 'xhigh'],
       ['gemini-4-neon', 'xhigh', 'xhigh'],

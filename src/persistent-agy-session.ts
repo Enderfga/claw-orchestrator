@@ -183,7 +183,7 @@ const COMMANDS_TTL_MS = 10 * 60_000;
 export const AGY_MODEL_URL = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 /** agy models with a reasoning tier above `high`; `agy models` lists them with a `-xhigh` slug. */
-export const AGY_XHIGH_MODELS = /^gemini-4-(?:hydrogen|neon)(?:-|$)/;
+export const AGY_XHIGH_MODELS = /^gemini-(?:4-(?:hydrogen|neon)|helium)(?:-|$)/;
 
 const EMPTY_RESPONSE_ERROR =
   'Antigravity returned an empty response; the turn failed but the session remains available for retry';

@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.14.1] - 2026-12-19
+
+### Fixed
+
+- Turns on Gemini Helium are priced at its own rates ($1.50 input, $0.075 cached, $7.50 output per million tokens),
+  and an agy session on it takes the `xhigh` effort agy 1.6.1 offers for it. It was unregistered, so its turns were
+  priced at the default model's rates and its effort was held at `high`.
+- Turns on the models the unified Grok CLI lists that no table here priced — `gpt-5.1` and `gpt-5.3-codex`, Muse
+  Wonder and Muse Ember 1.1, Gemini 3 Flash, Kimi K3 and K2.7 Code, GLM 5.2, 5.3 and 5.3 Flash, and DeepSeek V4.1
+  Flash — are priced at their list rates. That CLI reports no cost, and an unregistered model was priced at
+  Composer 2.5's rate.
+
+### Changed
+
+- Tested with Claude Code 2.1.353, Codex 0.179.0, Antigravity 1.6.1, the unified Grok CLI 2.0.25 and OpenCode 2
+  2.6.4.
+
 ## [8.14.0] - 2026-12-17
 
 ### Added

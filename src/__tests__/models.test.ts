@@ -146,6 +146,13 @@ describe('resolveEngineAndModel', () => {
       model: 'gemini-api://gemini-4-carbon',
     });
     expect(resolveEngineAndModel('gemini-4-neon-high')).toEqual({ engine: 'agy', model: 'gemini-4-neon-high' });
+    // Gemini Helium (agy 1.6.1): no "4" in its id, routed and priced as agy's own model, effort slug or not.
+    expect(resolveEngineAndModel('gemini-helium-xhigh')).toEqual({ engine: 'agy', model: 'gemini-helium-xhigh' });
+    expect(getModelPricing('gemini-helium')).toEqual({ input: 1.5, output: 7.5, cached: 0.075 });
+    // The unified Grok CLI's other models, each at its own list rate rather than the default model's.
+    expect(getModelPricing('gpt-5.3-codex')).toEqual({ input: 1.75, output: 14, cached: 0.175 });
+    expect(getModelPricing('kimi-k3')).toEqual({ input: 3, output: 15, cached: 0.3 });
+    expect(getModelPricing('muse-ember-1.1')).toEqual({ input: 0, output: 0, cached: 0 });
     expect(resolveEngineAndModel('gemini-future-high')).toEqual({ engine: 'gemini', model: 'gemini-future-high' });
     expect(resolveEngineAndModel('gpt-6')).toEqual({ engine: 'codex', model: 'gpt-6' });
     expect(resolveEngineAndModel('composer-3')).toEqual({ engine: 'cursor', model: 'composer-3' });
