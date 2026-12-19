@@ -34,6 +34,8 @@ export interface TtyRunner {
   sleep(ms: number): Promise<void>;
   /** `lsof -nP -U -a -p <pids> -F pfdn` output: the processes' unix sockets. Absent: the real one. */
   unixSockets?(pids: readonly number[]): Promise<string>;
+  /** `ps -o pid=,etime= -p <pids>` output: how long each process has run. Absent: not known. */
+  elapsed?(pids: readonly number[]): Promise<string>;
 }
 
 const TMUX_TIMEOUT_MS = 5_000;
@@ -68,6 +70,10 @@ export const defaultTtyRunner: TtyRunner = {
       timeoutMs: PS_TIMEOUT_MS,
       maxCaptureBytes: 4 * 1024 * 1024,
     });
+    return r.out;
+  },
+  async elapsed(pids) {
+    const r = await exec('ps', ['-o', 'pid=,etime=', '-p', pids.join(',')], { timeoutMs: PS_TIMEOUT_MS });
     return r.out;
   },
   now: () => Date.now(),
@@ -361,13 +367,62 @@ export function parseUnixSockets(out: string): UnixSocket[] {
   return socks;
 }
 
+/** When a UUIDv7 (Codex's thread ids) was made, in milliseconds since the epoch; undefined for any other id. */
+export function uuidV7Time(id: string): number | undefined {
+  const m = /^([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.exec(id);
+  return m ? parseInt(m[1] + m[2], 16) : undefined;
+}
+
+/** `ps -o etime=` (`[[dd-]hh:]mm:ss`) in seconds; undefined when it is not that. */
+export function parseEtime(s: string): number | undefined {
+  const m = /^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$/.exec(s.trim());
+  if (!m) return undefined;
+  return ((Number(m[1] ?? 0) * 24 + Number(m[2] ?? 0)) * 60 + Number(m[3])) * 60 + Number(m[4]);
+}
+
+/**
+ * How long before or after its TUI started a TUI's first thread is made: a TUI started with no thread
+ * named makes one as it starts (0.179: under a second after the process). ps gives the start to the
+ * second, hence the slack before it.
+ */
+const STARTUP_THREAD_BEFORE_MS = 2_000;
+const STARTUP_THREAD_AFTER_MS = 15_000;
+
+/**
+ * Among `tuis`, the one TUI whose start `thread` was made at (`STARTUP_THREAD_*`), when exactly one
+ * was: a TUI started with no thread named (`codex`, not `codex resume <id>`) is on the thread it made
+ * as it started. Undefined when the id carries no time, the runner cannot tell how long processes
+ * have run, or no TUI or more than one started then.
+ */
+async function codexTuiStartedOn(
+  thread: string,
+  tuis: readonly number[],
+  runner: TtyRunner,
+): Promise<number | undefined> {
+  const made = uuidV7Time(thread);
+  if (made === undefined || !tuis.length || !runner.elapsed) return undefined;
+  const now = runner.now();
+  const started: number[] = [];
+  for (const line of (await runner.elapsed(tuis)).split('\n')) {
+    const m = /^\s*(\d+)\s+(\S+)\s*$/.exec(line);
+    const secs = m ? parseEtime(m[2]) : undefined;
+    if (!m || secs === undefined || !tuis.includes(Number(m[1]))) continue;
+    const start = now - secs * 1000;
+    if (made >= start - STARTUP_THREAD_BEFORE_MS && made <= start + 1000 + STARTUP_THREAD_AFTER_MS) {
+      started.push(Number(m[1]));
+    }
+  }
+  return started.length === 1 ? started[0] : undefined;
+}
+
 /**
  * The TUI a Codex daemon ran a hook for, by the hook's thread, with its pane: the one TUI connected to
  * the daemon when nothing else is, else the connected TUI started on that thread (`codex resume
- * <thread>`), or the TUI it was found in before (`knownTui`) while that one is still connected.
- * Undefined when that cannot be told — another client on the daemon (an IDE, a
- * `codex exec`), or several TUIs none of which names the thread — so a message never goes to another
- * TUI's pane; it waits for its own agent to be idle instead.
+ * <thread>`), or the TUI it was found in before (`knownTui`) while that one is still connected, or,
+ * when every connection is a TUI's, the one TUI started with no thread named that made this thread as
+ * it started (`codexTuiStartedOn`). Undefined when that cannot be told — another client on the daemon
+ * (an IDE, a `codex exec`), or several TUIs none of which names the thread — so a message never goes
+ * to another TUI's pane; it waits for its own agent to be idle instead.
  */
 export async function codexDaemonClient(
   daemonPid: number,
@@ -410,10 +465,19 @@ export async function codexDaemonClient(
   const onThread = clients.filter((pid) => table.get(pid)!.args.split(/\s+/).includes(thread));
   // The TUI the thread was found in before, while it is still connected: a thread stays in its TUI.
   const known = knownTui !== undefined && clients.includes(knownTui) ? knownTui : undefined;
-  const tui =
+  let tui =
     onThread.length === 1
       ? onThread[0]
       : (known ?? (clients.length === 1 && connections === 1 ? clients[0] : undefined));
+  // Every connection a TUI's (no `codex exec` or IDE whose thread this may be): a TUI started on no
+  // named thread is on the one it made as it started.
+  if (tui === undefined && onThread.length === 0 && connections === clients.length) {
+    const unnamed = clients.filter((pid) => {
+      const words = table.get(pid)!.args.split(/\s+/);
+      return !words.includes('resume') && !words.includes('fork');
+    });
+    tui = await codexTuiStartedOn(thread, unnamed, runner);
+  }
   if (tui === undefined) return undefined;
   const pane = await paneOfPid(tui, table, runner);
   if (!pane) return undefined;

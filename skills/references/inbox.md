@@ -142,9 +142,12 @@ commands and hooks with the environment of the TUI that started it, its `TMUX_PA
 the daemon runs is matched to its own TUI by the thread its payload names, and a command an agent runs
 by `CODEX_THREAD_ID`: the one TUI connected to the daemon when nothing else is, else the connected TUI
 started on that thread (`codex resume <thread>`), else the TUI the thread was found in before, while
-it stays connected. When none of these tells it — several fresh TUIs, or an IDE or a `codex exec` on
-the same daemon — the hook hands nothing over and marks no pane, and the message is typed in once the
-agent is idle. The shim keeps which pane each thread is in, so a thread's later events start no Node.
+it stays connected, else — when every connection to the daemon is a TUI's — the one TUI started with no
+thread named (plain `codex`) that made the thread as it started: a Codex thread id carries the time it
+was made, and a fresh TUI makes its thread within a second of starting. When none of these tells it —
+fresh TUIs started at the same moment, a thread made later in a fresh TUI (`/new`), or an IDE or a
+`codex exec` on the same daemon — the hook hands nothing over and marks no pane, and the message is
+typed in once the agent is idle. The shim keeps which pane each thread is in, so a thread's later events start no Node.
 Rerun `clawo hooks install` after an update so the shim has this.
 
 An interactive Grok (the unified Grok CLI, whose process is `agent-host`, in a tmux pane) is a member

@@ -29,8 +29,10 @@ import {
   myAgentAndPane,
   paneInfo,
   paneOfPid,
+  parseEtime,
   parsePsTable,
   typeText,
+  uuidV7Time,
   type TtyRunner,
 } from '../messaging/tty.js';
 import { writeCcSocket } from '../messaging/adapters/cc-socket.js';
@@ -951,10 +953,15 @@ const CODEX_DAEMON_PS = (bArgs: string) => `
 `;
 
 /** The daemon's socket, its listener and one connection per client, and each client's end of it (`lsof -F pfdn`). */
-function daemonSockets(clients: number[], path = '/tmp/codex-daemon-501/abc'): string {
+function daemonSockets(
+  clients: number[],
+  path = '/tmp/codex-daemon-501/abc',
+  listed: readonly number[] = [601, 651, 661],
+): string {
   const lines = ['p603', 'f7', 'd0xd7', 'n->0xd8', 'f28', 'd0xlisten', `n${path}`];
   clients.forEach((pid, i) => lines.push(`f${30 + i}`, `d0xconn${i}`, `n${path}`));
-  for (const pid of [601, 651, 661]) {
+  // lsof lists only the processes asked for.
+  for (const pid of [601, 651, 661].filter((p) => listed.includes(p))) {
     lines.push(`p${pid}`, 'f7', `d0xself${pid}`, `n->0xother${pid}`);
     const i = clients.indexOf(pid);
     if (i >= 0) lines.push('f40', `d0xclient${pid}`, `n->0xconn${i}`);
@@ -979,8 +986,26 @@ class DaemonTty extends FakeTty {
   }
   async unixSockets(pids: readonly number[]): Promise<string> {
     this.calls.push(['lsof', ...pids.map(String)]);
-    return daemonSockets(this.connected, this.sockPath);
+    return daemonSockets(this.connected, this.sockPath, pids);
   }
+  /** Seconds each process has run (`ps -o etime=`); unset: the runner cannot tell. */
+  ran?: Record<number, string>;
+  elapsed?: (pids: readonly number[]) => Promise<string>;
+  runFor(ran: Record<number, string>): this {
+    this.ran = ran;
+    this.elapsed = async (pids) =>
+      pids
+        .filter((p) => this.ran![p])
+        .map((p) => `${String(p).padStart(5)} ${this.ran![p]}`)
+        .join('\n') + '\n';
+    return this;
+  }
+}
+
+/** A UUIDv7 made at `ms`, as Codex's thread ids are. */
+function threadMadeAt(ms: number): string {
+  const h = ms.toString(16).padStart(12, '0');
+  return `${h.slice(0, 8)}-${h.slice(8)}-7000-8000-000000000000`;
 }
 
 describe("Codex's shared app-server daemon", () => {
@@ -1043,6 +1068,58 @@ describe("Codex's shared app-server daemon", () => {
     // No thread known: never the TUI that started the daemon.
     const one = new DaemonTty(B, [651]);
     expect(await myAgentAndPane(parsePsTable(one.psOut), { pid: 605, runner: one })).toBeUndefined();
+  });
+
+  it('finds a TUI started on no named thread by the thread it made as it started', async () => {
+    // A runs `codex resume T-AAA`; B was started as plain `codex` 1:04:48 ago and made its thread then.
+    const both = new DaemonTty(B, [601, 651]).runFor({ 601: '02-04:52:05', 651: '01:04:48' });
+    const t = parsePsTable(both.psOut);
+    const bStart = both.clock - (64 * 60 + 48) * 1000;
+    const bThread = threadMadeAt(bStart + 850);
+    expect(await myAgentAndPane(t, { pid: 605, runner: both, codexThread: bThread })).toEqual({
+      agent: 'codex',
+      pid: 651,
+      pane: '%9',
+      viaCodexDaemon: true,
+    });
+    // A thread made later (`/new`, a sub-agent's) is not the one B started on.
+    expect(
+      await myAgentAndPane(t, { pid: 605, runner: both, codexThread: threadMadeAt(bStart + 60_000) }),
+    ).toBeUndefined();
+    // Nor one made before B started.
+    expect(
+      await myAgentAndPane(t, { pid: 605, runner: both, codexThread: threadMadeAt(bStart - 10_000) }),
+    ).toBeUndefined();
+    // A TUI started on a named thread made none: A's start says nothing, even at the same moment.
+    const aStart = new DaemonTty(B, [601, 651]).runFor({ 601: '01:04:48', 651: '03:00:00' });
+    expect(
+      await myAgentAndPane(parsePsTable(aStart.psOut), { pid: 605, runner: aStart, codexThread: bThread }),
+    ).toBeUndefined();
+    // Two unnamed TUIs started together: which one made it cannot be told.
+    const twin = new DaemonTty(B, [601, 651]).runFor({ 601: '01:04:48', 651: '01:04:48' });
+    twin.psOut = twin.psOut.replace('/opt/codex/bin/codex resume T-AAA', B);
+    expect(
+      await myAgentAndPane(parsePsTable(twin.psOut), { pid: 605, runner: twin, codexThread: bThread }),
+    ).toBeUndefined();
+    // A `codex exec` on the daemon too: the thread may be the exec's.
+    const withExec = new DaemonTty(B, [601, 651, 661]).runFor({ 601: '02-04:52:05', 651: '01:04:48' });
+    expect(
+      await myAgentAndPane(parsePsTable(withExec.psOut), { pid: 605, runner: withExec, codexThread: bThread }),
+    ).toBeUndefined();
+    // An id that carries no time.
+    expect(await myAgentAndPane(t, { pid: 605, runner: both, codexThread: 'T-NEW' })).toBeUndefined();
+  });
+
+  it('reads UUIDv7 times and ps elapsed times', () => {
+    expect(new Date(uuidV7Time('01a289f3-b8ba-7000-8000-000000000000')!).toISOString()).toBe(
+      '2026-12-18T16:19:40.858Z',
+    );
+    expect(uuidV7Time('T-NEW')).toBeUndefined();
+    expect(uuidV7Time('01a289f3-b8ba-4000-8000-000000000000')).toBeUndefined();
+    expect(parseEtime('01:04:48')).toBe(3888);
+    expect(parseEtime('02-04:52:05')).toBe(2 * 86400 + 4 * 3600 + 52 * 60 + 5);
+    expect(parseEtime(' 00:07')).toBe(7);
+    expect(parseEtime('soon')).toBeUndefined();
   });
 });
 
