@@ -228,6 +228,63 @@ describe('PersistentClaudeSession --settings / ultracode', () => {
     expect(denied).toEqual(expect.arrayContaining(['WebFetch', 'Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit']));
   });
 
+  // Under dontAsk a tool an allow rule names runs whatever it does: the user's and the project's allow rules, the
+  // session's `allowedTools`, an MCP server's tools, a subagent, a Workflow. A read-only coordinator is held to
+  // the read-only built-ins by `--tools` (measured on 2.1.353: `--tools` leaves MCP tools alone and drops every
+  // other built-in, Agent included), to clawo's own server by `--strict-mcp-config`, and gets no ultracode.
+  it('holds a read-only swarm coordinator to the read-only built-ins and clawo own MCP server', async () => {
+    const session = new PersistentClaudeSession({
+      name: 'c',
+      cwd: '/tmp',
+      sandboxMode: 'read-only',
+      ultracode: true,
+      allowedTools: ['mcp__fs', 'Bash(git:*)'],
+      mcpConfig: '/tmp/servers.json',
+      mcpServers: { fs: { command: 'fs-mcp' }, 'clawo-member': { command: 'node', args: ['member-mcp.js'] } },
+      swarm: { engines: ['agy'] },
+    });
+    await startReady(session, mockProc);
+    const argv = mockSpawn.mock.calls[0][1] as string[];
+    expect(argv[argv.indexOf('--tools') + 1].split(',').sort()).toEqual(['Glob', 'Grep', 'Read', 'WebFetch', 'WebSearch']);
+    expect(argv).toContain('--strict-mcp-config');
+    expect(argv).not.toContain('/tmp/servers.json');
+    const file = argv[argv.indexOf('--mcp-config') + 1];
+    const { readFileSync, rmSync } = await import('node:fs');
+    const { dirname } = await import('node:path');
+    expect(Object.keys(JSON.parse(readFileSync(file, 'utf8')).mcpServers)).toEqual(['clawo-member']);
+    rmSync(dirname(file), { recursive: true, force: true });
+    expect(argv[argv.indexOf('--allowed-tools') + 1]).toBe('mcp__clawo-member');
+    expect(settingsValues(argv).join(' ')).not.toContain('ultracode');
+  });
+
+  it('narrows a read-only coordinator its own tools list to the read-only built-ins', async () => {
+    const session = new PersistentClaudeSession({
+      name: 'c',
+      cwd: '/tmp',
+      sandboxMode: 'read-only',
+      tools: ['Read', 'Bash', 'Agent', 'Grep'],
+      swarm: { engines: ['agy'] },
+    });
+    await startReady(session, mockProc);
+    const argv = mockSpawn.mock.calls[0][1] as string[];
+    expect(argv[argv.indexOf('--tools') + 1]).toBe('Read,Grep');
+  });
+
+  // `permissionMode: 'plan'` makes a Claude Code session read-only as much as `sandboxMode: 'read-only'` does;
+  // a coordinator so started waited in plan mode for an approval, as the other did before.
+  it('holds a coordinator started in plan mode as a read-only coordinator', async () => {
+    const session = new PersistentClaudeSession({
+      name: 'c',
+      cwd: '/tmp',
+      permissionMode: 'plan',
+      swarm: { engines: ['agy'] },
+    });
+    await startReady(session, mockProc);
+    const argv = mockSpawn.mock.calls[0][1] as string[];
+    expect(argv[argv.indexOf('--permission-mode') + 1]).toBe('dontAsk');
+    expect(argv).toContain('--tools');
+  });
+
   it('keeps plan mode for a read-only session that coordinates nothing', async () => {
     const session = new PersistentClaudeSession({ name: 't', cwd: '/tmp', sandboxMode: 'read-only' });
     await startReady(session, mockProc);

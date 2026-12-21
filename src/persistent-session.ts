@@ -59,8 +59,13 @@ import {
   type ClaudeInitLists,
 } from './claude-commands.js';
 import { registerQuotaReader } from './engine-quota.js';
-import { claudeMcpAllowRules, removeMcpConfigFile, writeClaudeMcpConfigFile } from './mcp-servers.js';
-import { DELEGATE_SERVER } from './delegation.js';
+import {
+  claudeMcpAllowRules,
+  removeMcpConfigFile,
+  writeClaudeMcpConfigFile,
+  type McpServers,
+} from './mcp-servers.js';
+import { DELEGATE_SERVER, MEMBER_SERVER } from './delegation.js';
 import type { NativeModes } from './modes.js';
 import { TextJoiner } from './turn-stream.js';
 
@@ -254,6 +259,23 @@ function imageBlock(file: string): ImageBlock {
  * searching and the reply blocks it coordinates by are all it needs.
  */
 export const READ_ONLY_COORDINATOR_DENIED: readonly string[] = ['Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
+
+/**
+ * The built-in tools a read-only swarm coordinator on Claude Code has, and the only ones (`--tools`, which leaves
+ * MCP tools alone and drops every other built-in — Agent, Workflow and the shell included; measured on 2.1.353).
+ * A deny list alone does not hold it: under `dontAsk` the user's and the project's allow rules, a subagent or a
+ * workflow would each run whatever it does.
+ */
+export const READ_ONLY_COORDINATOR_TOOLS: readonly string[] = ['Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch'];
+
+/** clawo's own MCP servers on a session: the messaging tools, and delegation tools that start read-only agents. */
+const CLAWO_SERVERS: ReadonlySet<string> = new Set([DELEGATE_SERVER, MEMBER_SERVER]);
+
+/** The servers of `servers` that are clawo's own, or undefined when there are none. */
+function clawoServersOf(servers: McpServers | undefined): McpServers | undefined {
+  const own = Object.entries(servers ?? {}).filter(([name]) => CLAWO_SERVERS.has(name));
+  return own.length ? Object.fromEntries(own) : undefined;
+}
 
 export const CLAUDE_NATIVE_MODES: NativeModes = {
   workflow: {
@@ -576,7 +598,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    */
   private buildSettingsArgs(): string[] {
     const injected: Record<string, unknown> = {};
-    if (this.options.ultracode) injected.ultracode = true;
+    // Not on a read-only coordinator, which has no Workflow tool to run one.
+    if (this.options.ultracode && !this._readOnlyCoordinator()) injected.ultracode = true;
     if (this.options.crossSessionInbound) injected.crossSessionInbound = this.options.crossSessionInbound;
     if (this.options.fastMode) injected.fastMode = true;
     if (this.options.outputStyle) injected.outputStyle = this.options.outputStyle;
@@ -684,11 +707,13 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     // landing workers), so in plan mode it waits for an approval nobody gives and the swarm stalls. It runs
     // `dontAsk`, as an orchestrated session's planner does, with every tool that writes denied
     // (`READ_ONLY_COORDINATOR_DENIED`).
-    this._permissionMode =
-      this.options.sandboxMode === 'read-only'
-        ? this._readOnlyCoordinator()
-          ? 'dontAsk'
-          : 'plan'
+    // It is held to the read-only built-ins and clawo's own MCP server: under `dontAsk` a tool an allow rule names
+    // runs whatever it does.
+    const coordinator = this._readOnlyCoordinator();
+    this._permissionMode = coordinator
+      ? 'dontAsk'
+      : this.options.sandboxMode === 'read-only'
+        ? 'plan'
         : this.options.permissionMode || 'acceptEdits';
     const args = [
       '-p',
@@ -746,13 +771,13 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     const disallowed = [
       ...new Set([
         ...(this.options.disallowedTools ?? []),
-        ...(this._readOnlyCoordinator() ? READ_ONLY_COORDINATOR_DENIED : []),
+        ...(coordinator ? READ_ONLY_COORDINATOR_DENIED : []),
       ]),
     ];
     if (disallowed.length) args.push('--disallowed-tools', disallowed.join(','));
-    if (this.options.tools !== undefined && this.options.tools !== null) {
-      const t = Array.isArray(this.options.tools) ? this.options.tools.join(',') : this.options.tools;
-      args.push('--tools', t);
+    const tools = coordinator ? this._coordinatorTools() : this.options.tools;
+    if (tools !== undefined && tools !== null) {
+      args.push('--tools', Array.isArray(tools) ? tools.join(',') : tools);
     }
 
     // System prompts
@@ -777,7 +802,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     // Claude Code resolves the flag to bypassPermissions ahead of
     // --permission-mode (2.1.332), so a read-only session would run with every
     // permission bypassed.
-    if (this.options.dangerouslySkipPermissions && this._permissionMode !== 'plan' && !this._readOnlyCoordinator()) {
+    if (this.options.dangerouslySkipPermissions && this._permissionMode !== 'plan' && !coordinator) {
       args.push('--dangerously-skip-permissions');
     }
 
@@ -842,18 +867,20 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       if (fm) args.push('--fallback-model', fm);
     }
     if (this.options.jsonSchema) args.push('--json-schema', this.options.jsonSchema);
-    if (this.options.mcpConfig) {
+    if (this.options.mcpConfig && !coordinator) {
       const configs = Array.isArray(this.options.mcpConfig) ? this.options.mcpConfig : [this.options.mcpConfig];
       for (const c of configs) args.push('--mcp-config', c);
     }
     // The session's own servers, one more config file beside any given ones:
     // a file of the session's own, so a server's env and headers stay out of the process's arguments.
-    if (this.options.mcpServers) {
-      this._mcpConfigFile ??= writeClaudeMcpConfigFile(this.options.mcpServers);
+    // A read-only coordinator gets clawo's own server only, and none of the user's or the project's.
+    const servers = coordinator ? clawoServersOf(this.options.mcpServers) : this.options.mcpServers;
+    if (servers) {
+      this._mcpConfigFile ??= writeClaudeMcpConfigFile(servers);
       args.push('--mcp-config', this._mcpConfigFile);
     }
     // Only the servers of --mcp-config; with none given, no MCP servers at all.
-    if (this.options.strictMcpConfig) args.push('--strict-mcp-config');
+    if (this.options.strictMcpConfig || coordinator) args.push('--strict-mcp-config');
     // An empty list is passed as '' and loads no settings file; leaving the flag
     // out would load all three. Measured on 2.1.330 through the `initialize`
     // control request: with '' the user's MCP servers and plugin skills are gone.
@@ -1743,7 +1770,17 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
 
   /** A swarm's coordinator that reads only: held by `dontAsk` and denied every writing tool, not by plan mode. */
   private _readOnlyCoordinator(): boolean {
-    return this.options.sandboxMode === 'read-only' && !!this.options.swarm;
+    return (this.options.sandboxMode === 'read-only' || this.options.permissionMode === 'plan') && !!this.options.swarm;
+  }
+
+  /** A read-only coordinator's built-in tools: those of the session's own `tools` it may have, else all it may. */
+  private _coordinatorTools(): string[] {
+    const asked = this.options.tools;
+    const list =
+      asked == null || asked === 'default'
+        ? READ_ONLY_COORDINATOR_TOOLS
+        : (Array.isArray(asked) ? asked : asked.split(',')).map((t) => t.trim());
+    return list.filter((t) => READ_ONLY_COORDINATOR_TOOLS.includes(t));
   }
 
   /**
@@ -1753,6 +1790,12 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    * and no workflow runs. Not in plan mode, which is a promise of no changes.
    */
   private _allowedTools(): string[] {
+    const denied = new Set(this.options.disallowedTools ?? []);
+    // A read-only coordinator: clawo's own tools, nothing a caller's rule would add.
+    if (this._readOnlyCoordinator()) {
+      const own = clawoServersOf(this.options.mcpServers);
+      return own ? claudeMcpAllowRules(own).filter((rule) => !denied.has(rule)) : [];
+    }
     const allowed = [...(this.options.allowedTools ?? [])];
     if (
       this.options.ultracode &&
@@ -1765,11 +1808,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     // The session's MCP servers' tools: nobody is attached to approve one. Not
     // for an orchestrated session's planner under dontAsk, the mode that holds
     // it to reading: there an allowed MCP tool runs whether it writes or not.
-    // clawo's delegation tools are the exception: a planner's agents are read-only.
-    const planner = (!!this.options.executor && this._permissionMode === 'dontAsk') || this._readOnlyCoordinator();
-    const denied = new Set(this.options.disallowedTools ?? []);
+    // clawo's own servers are the exception: a planner's agents are read-only, and its messages write nothing.
+    const planner = !!this.options.executor && this._permissionMode === 'dontAsk';
     for (const rule of this.options.mcpServers ? claudeMcpAllowRules(this.options.mcpServers) : []) {
-      if (planner && rule !== `mcp__${DELEGATE_SERVER}`) continue;
+      if (planner && !CLAWO_SERVERS.has(rule.slice('mcp__'.length))) continue;
       if (!allowed.includes(rule) && !denied.has(rule)) allowed.push(rule);
     }
     return allowed;
