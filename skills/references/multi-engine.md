@@ -618,8 +618,11 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.6.1*
   the flag a stuck headless agy turn can run indefinitely
 - Do not rely on an unknown `--model` falling back: current agy versions can
   report `status: ERROR` with no usable response. The adapter rejects result
-  errors, non-success statuses, and empty responses. The engine default is
-  `gemini-3.8-flash`. The two aliases run on the first model of their list that
+  errors, non-success statuses, and empty responses. A session that names no
+  model runs on agy's own default, which depends on the sign-in (Gemini 4 Neon
+  on a subscription sign-in with agy 1.6.1) and which agy's stream does not name:
+  each such turn is recorded and priced at the model its transcript says it ran
+  on, and at `gemini-4-neon` when the transcript cannot be read. The two aliases run on the first model of their list that
   the sign-in's `agy models` lists, read once per session: `agy-pro` on
   `gemini-4-argon`, else `gemini-4-carbon`, else `gemini-4-neon`; `agy-flash` on
   `gemini-3.8-flash`, else `gemini-4-hydrogen`. A `GEMINI_API_KEY` lists Argon

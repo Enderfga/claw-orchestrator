@@ -2012,6 +2012,18 @@ export class SessionManager {
     // likewise `sandboxMode: undefined` means "no sandbox". Callers that simply
     // omit a key (MCP session_start, HTTP /session/start, auto-resume by name)
     // leave it absent, so the persisted/default fallback below still applies.
+    // The model is the exception: its chain below gives an engine only a model it
+    // runs (the defaults file's `engines.<engine>.model`, a general default that
+    // fits it), so an explicit `model: undefined` (a fan-out, council or workflow
+    // agent that names none, an autoloop role) still takes that engine's own
+    // default, and the Claude-shaped global default stays off other engines.
+    const model =
+      config.model ||
+      // A registry entry's model is its engine's: a session restarted on another engine does not take it.
+      (persisted && (persisted.engine ?? 'claude') === engine ? persisted.model : undefined) ||
+      configured.model ||
+      defaultModelFor(engine, generalModel) ||
+      defaultModelFor(engine, this.pluginConfig.defaultModel);
     const worksFor = config.executorOf ?? config.delegatedBy;
     // Started for another session's work, which holds it: as above, a swarm's worker, and an agent of
     // a run started for a session (a mode, a delegated job).
@@ -2024,13 +2036,6 @@ export class SessionManager {
       cwd: config.cwd || persisted?.cwd || process.cwd(),
       permissionMode: config.permissionMode || configured.permissionMode || this.pluginConfig.defaultPermissionMode,
       effort: config.effort || configured.effort || this.pluginConfig.defaultEffort,
-      model:
-        config.model ||
-        // A registry entry's model is its engine's: a session restarted on another engine does not take it.
-        (persisted && (persisted.engine ?? 'claude') === engine ? persisted.model : undefined) ||
-        configured.model ||
-        defaultModelFor(engine, generalModel) ||
-        defaultModelFor(engine, this.pluginConfig.defaultModel),
       sandboxMode: config.sandboxMode ?? persisted?.sandboxMode ?? configured.sandboxMode,
       autoCompactPercent: config.autoCompactPercent ?? persisted?.autoCompactPercent ?? configured.autoCompactPercent,
       chrome: config.chrome ?? persisted?.chrome ?? configured.chrome,
@@ -2044,6 +2049,7 @@ export class SessionManager {
         : (config.delegation ?? persisted?.delegation ?? configured.delegation),
       fallbackEngines: config.fallbackEngines ?? persisted?.fallbackEngines ?? configured.fallbackEngines,
       ...config,
+      model,
       ...(resumeId ? { resumeSessionId: resumeId } : {}),
     };
 

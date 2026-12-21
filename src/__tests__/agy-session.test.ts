@@ -1753,7 +1753,7 @@ describe('PersistentAgySession', () => {
       expect(session.getCost().pricing.inputPer1M).toBe(1.5);
     });
 
-    it('getCost() uses gemini-3.8-flash pricing by default', async () => {
+    it('getCost() uses Gemini 4 Neon pricing by default', async () => {
       const session = new PersistentAgySession({
         name: 'test',
         cwd: '/tmp',
@@ -1762,11 +1762,11 @@ describe('PersistentAgySession', () => {
       await session.start();
 
       const cost = session.getCost();
-      // 3.8, not 3.5: agy 1.1.25 stopped serving 3.5 (status: ERROR), and this
-      // wrapper always sends --model, so the default here is what really runs.
-      expect(cost.model).toBe('gemini-3.8-flash');
-      expect(cost.pricing.inputPer1M).toBe(0.75);
-      expect(cost.pricing.outputPer1M).toBe(3.75);
+      // agy 1.6.1 on a subscription sign-in runs Gemini 4 Neon when no model is named, and no longer offers
+      // 3.8 Flash. A turn's transcript names the model it ran on; this is the fallback before any turn.
+      expect(cost.model).toBe('gemini-4-neon');
+      expect(cost.pricing.inputPer1M).toBe(3);
+      expect(cost.pricing.outputPer1M).toBe(15);
     });
   });
 

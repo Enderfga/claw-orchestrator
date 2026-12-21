@@ -1722,11 +1722,21 @@ describe('SessionManager', () => {
         // What the caller sets wins over every default.
         await mgr.startSession({ name: 'cfg-explicit', cwd: '/tmp', model: 'gpt-6.2-astra', effort: 'medium' });
         expect(createdConfigs[2]).toMatchObject({ engine: 'codex', model: 'gpt-6.2-astra', effort: 'medium' });
+        // A caller that passes `model: undefined` (a fan-out, council or workflow agent naming none) still gets
+        // the engine's own default from the file.
+        for (const n of ['cfg-default', 'cfg-claude', 'cfg-explicit']) await mgr.stopSession(n);
+        await mgr.startSession({ name: 'cfg-run-agent', cwd: '/tmp', engine: 'codex', model: undefined });
+        expect(createdConfigs.at(-1)).toMatchObject({ engine: 'codex', model: 'gpt-6.2-sol' });
+        await mgr.startSession({ name: 'cfg-run-claude', cwd: '/tmp', engine: 'claude', model: undefined });
+        expect(createdConfigs.at(-1)).toMatchObject({ engine: 'claude', model: 'opus' });
         // The general model is not handed to an engine that does not run it.
         fs.writeFileSync(process.env.CLAWO_CONFIG, JSON.stringify({ defaults: { engine: 'agy', model: 'opus' } }));
         await mgr.startSession({ name: 'cfg-agy', cwd: '/tmp' });
-        expect(createdConfigs[3].engine).toBe('agy');
-        expect(createdConfigs[3].model).not.toBe('opus');
+        expect(createdConfigs.at(-1)?.engine).toBe('agy');
+        expect(createdConfigs.at(-1)?.model).not.toBe('opus');
+        // Nor to one whose caller passes `model: undefined`.
+        await mgr.startSession({ name: 'cfg-agy-run', cwd: '/tmp', engine: 'agy', model: undefined });
+        expect(createdConfigs.at(-1)?.model).not.toBe('opus');
       } finally {
         delete process.env.CLAWO_CONFIG;
         fs.rmSync(cfgDir, { recursive: true, force: true });

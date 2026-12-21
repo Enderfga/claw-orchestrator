@@ -576,14 +576,12 @@ export class PersistentAgySession extends BaseOneShotSession {
   constructor(config: SessionConfig, agyBin?: string) {
     super(config, agyBin || process.env.AGY_BIN || 'agy', {
       enginePrefix: 'agy',
-      // 3.8 because 1.1.25 stopped serving 3.5: `--model gemini-3.5-flash`
-      // returns `status: ERROR` with an empty response and nothing on stderr,
-      // while 3.7 and 3.8 complete normally — measured, not inferred. This is
-      // the price of a turn whose model is unknown: a session that names no
-      // model runs on agy's own default, which the `init` event reports and the
-      // turn is billed at (see `_pricing`). Re-check `agy models` when the next
-      // tier appears.
-      defaultModel: 'gemini-3.8-flash',
+      // The model a turn is priced and recorded at when nothing says what it ran on. A session that names no
+      // model runs on agy's own default, which depends on the sign-in and which agy's stream does not name
+      // (1.6.1's `init` event carries no model): the turn's transcript does (see `_priceTurn`), and this is the
+      // fallback when it cannot be read. agy 1.6.1 on a subscription sign-in runs gemini-4-neon-medium by
+      // default and no longer offers 3.8 Flash (measured with `agy models` and a turn's transcript).
+      defaultModel: 'gemini-4-neon',
       // agy's `input_tokens` leaves out `cache_read_tokens` (the prompt is their
       // sum), so cache reads are counted and priced on their own; before, they
       // were dropped from the cost altogether.
@@ -1679,14 +1677,25 @@ export class PersistentAgySession extends BaseOneShotSession {
     const cache = usage.cache_read_tokens ?? 0;
     const pricing = this._pricing(model);
     const ran = model || this._reportedModel;
-    if (!ran || !AGY_ORCHESTRATOR_MODELS.test(ran) || !this.agyConversationId || firstStep === undefined) {
+    // A turn on agy's own default names no model anywhere in its stream (agy 1.6.1's `init` carries none), and
+    // that default depends on the sign-in: the transcript says what it ran on, as it does for an orchestrator.
+    const fromTranscript = !ran || AGY_ORCHESTRATOR_MODELS.test(ran);
+    if (!fromTranscript || !this.agyConversationId || firstStep === undefined) {
       return priceTokens(pricing, input, cache, output);
     }
     const file = agyTranscriptPath(this.agyConversationId, agyBrainDir());
     const transcript = live ? live.read(file) : readAgyTranscript(file);
     const requests = (transcript?.requests ?? []).filter((r) => r.step >= firstStep);
-    // A turn still running has not shown both of its roles yet.
-    if (!live) this._noteOrchestratorRoles(requests);
+    if (!live) {
+      if (ran) {
+        // A turn still running has not shown both of its roles yet.
+        this._noteOrchestratorRoles(requests);
+      } else {
+        // The model the turn ran on is the one the ledger and the result name.
+        const last = [...requests].reverse().find((r) => r.model)?.model;
+        if (last) this._reportedModel = last;
+      }
+    }
     const seen = requests.reduce(
       (t, r) => ({
         input: t.input + r.inputTokens,

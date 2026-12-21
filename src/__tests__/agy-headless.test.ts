@@ -747,6 +747,72 @@ describe('member spend', () => {
   });
 });
 
+describe("a turn on agy's own default", () => {
+  let home: string;
+  let savedHome: string | undefined;
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-default-'));
+    savedHome = process.env.HOME;
+    process.env.HOME = home;
+  });
+  afterEach(() => {
+    process.env.HOME = savedHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const transcriptOf = (model: string) => {
+    const file = path.join(
+      home,
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      CONV,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const line = {
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      model,
+      input_tokens: 1_000_000,
+      cache_read_tokens: 0,
+      output_tokens: 0,
+    };
+    fs.writeFileSync(file, JSON.stringify(line) + '\n');
+  };
+  // agy 1.6.1's stream names no model: its `init` carries none.
+  const usage = { input_tokens: 1_000_000, output_tokens: 0, cache_read_tokens: 0 };
+  const quietTurn = {
+    lines: [
+      { event: 'init', conversation_id: CONV, init: {} },
+      step(0, 'user_input'),
+      step(1, 'agent_response', usage),
+      result('ok', usage),
+    ],
+  };
+
+  it('is recorded and priced at the model its transcript says it ran on', async () => {
+    transcriptOf('gemini-4-hydrogen-high');
+    script(quietTurn);
+    const s = await started({ model: undefined });
+    const r = (await s.send('go', { waitForComplete: true })) as { event: Record<string, unknown> };
+    expect(r.event.model).toBe('gemini-4-hydrogen-high');
+    expect(s.getCost().model).toBe('gemini-4-hydrogen-high');
+    // 1M input tokens at Hydrogen's $1.5, not the fallback's rate.
+    expect(s.getStats().costUsd).toBeCloseTo(1.5, 6);
+  });
+
+  it('falls back to Gemini 4 Neon when no transcript says', async () => {
+    script(quietTurn);
+    const s = await started({ model: undefined });
+    await s.send('go', { waitForComplete: true });
+    expect(s.getCost().model).toBe('gemini-4-neon');
+    expect(s.getStats().costUsd).toBeCloseTo(3, 6);
+  });
+});
+
 describe('Orchestrator roles', () => {
   let home: string;
   let savedHome: string | undefined;

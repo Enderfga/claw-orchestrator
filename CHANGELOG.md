@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- An agent a fan-out, council, workflow node or mode starts without naming a model runs on its engine's model from
+  the defaults file (`engines.<engine>.model`), as the docs say. The run passed `model: undefined`, which replaced
+  that default, so such an agent ran on the engine CLI's own default. A general default that does not fit the
+  engine still stays off it.
+- An agy turn on agy's own default model is recorded and priced at the model it ran on, read from agy's transcript.
+  agy's stream no longer names the model, so such a turn was recorded and priced as `gemini-3.8-flash`, which agy
+  1.6.1 no longer offers. The fallback when no transcript can be read is now `gemini-4-neon`, agy 1.6.1's default on a
+  subscription sign-in.
+
 ## [8.14.3] - 2026-12-21
 
 ### Fixed
