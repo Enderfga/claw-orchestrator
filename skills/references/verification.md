@@ -358,6 +358,10 @@ code inspects test runners on purpose).
   flags, minus those that select, skip or only list tests (`-t`, `-k`, `-m`,
   `--test-name-pattern`, `-run`, …); a script that chains commands
   (`vitest run || true`) runs as written.
+  - The canary is not a check of its own: its outcome goes on the check it
+    probed. A canary that failed as it should is noted in that check's detail
+    (`… exited 0 (canary run (node-test): a planted failing test failed, so the
+    runner can fail)`), so the evidence shows the runner was judged.
   - The canary's failure message is assembled when it runs, so the output can
     contain it only if the canary actually ran. A run that prints it and still
     exits 0 has a runner that cannot fail: the check fails with `tampered: true`

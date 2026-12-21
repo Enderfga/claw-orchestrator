@@ -782,7 +782,12 @@ export async function runCanaryCheck(
     const ranCanary = `${r.out}\n${r.err}`.includes(`clawo-canary-${token}`);
     if (r.code !== 0) {
       return ranCanary
-        ? { checked: true, tampered: false, durationMs }
+        ? {
+            checked: true,
+            tampered: false,
+            durationMs,
+            detail: `canary run (${recognized.kind}): a planted failing test failed, so the runner can fail`,
+          }
         : {
             checked: false,
             tampered: false,

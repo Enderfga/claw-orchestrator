@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A command check whose test runner passed the canary run now says so in its detail (`canary run (node-test): a
+  planted failing test failed, so the runner can fail`). Only a canary that could not judge the runner was noted, so
+  a run's evidence could not show that its runner had been probed.
+
 ## [8.14.4] - 2026-12-21
 
 ### Fixed

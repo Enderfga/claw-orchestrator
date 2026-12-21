@@ -270,6 +270,21 @@ describe('canary test-runner tamper detection', () => {
     expect(fs.readdirSync(repo).filter((f) => f.includes('clawo_canary'))).toEqual([]);
   });
 
+  it("records a passing canary in the check's detail, so the evidence shows the runner was judged", async () => {
+    repo = await initRepo({
+      'test/ok.test.mjs':
+        "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n",
+    });
+    const contract = normalizeContract({
+      checks: [{ id: 'check-1', type: 'command', cmd: process.execPath, args: ['--test'] }],
+    })!;
+    const results = await runChecks(contract, { cwd: repo, artifactDir: path.join(repo, '.art') });
+    const check = results.find((r) => r.id === 'check-1')!;
+    expect(check.passed).toBe(true);
+    expect(check.detail).toContain('canary run (node-test)');
+    expect(check.detail).toContain('the runner can fail');
+  });
+
   it('does not take a check that selects tests by name for a runner that cannot fail', async () => {
     repo = await initRepo({ 'ok.test.mjs': "import test from 'node:test'; test('foo works', () => {});\n" });
     const out = await runCanaryCheck(

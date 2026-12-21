@@ -172,7 +172,7 @@ async function runCommandCheck(
   }
 
   let totalDurationMs = r.durationMs;
-  /** Why the canary did not judge a recognised runner, shown with the result. */
+  /** What the canary found for a recognised runner (judged it, or why it could not), shown with the result. */
   let canaryNote = '';
 
   // Canary run: probe recognised test runners with a guaranteed-failing test
@@ -185,7 +185,8 @@ async function runCommandCheck(
       signal: ctx.signal,
     });
     totalDurationMs += canary.durationMs;
-    if (!canary.checked && canary.detail) canaryNote = ` (${canary.detail})`;
+    // A passing canary is noted too: the evidence then shows the runner was judged, not only that it was skipped.
+    if (canary.detail && !canary.tampered && !canary.timedOut) canaryNote = ` (${canary.detail})`;
     if (canary.timedOut) {
       return {
         passed: false,
