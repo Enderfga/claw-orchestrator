@@ -23,11 +23,8 @@ import type { EngineType, ISession, SessionConfig } from './types.js';
 /** How long one `--version` may take. */
 const VERSION_READ_TIMEOUT_MS = 15_000;
 
-let _clawoVersion: string | undefined;
-
 /** This package's version, from its package.json; `unknown` when it cannot be read. */
-export function clawoVersion(): string {
-  if (_clawoVersion !== undefined) return _clawoVersion;
+function readClawoVersion(): string {
   let version = 'unknown';
   try {
     let dir = path.dirname(fileURLToPath(import.meta.url));
@@ -45,8 +42,19 @@ export function clawoVersion(): string {
   } catch {
     // An unreadable package.json leaves `unknown`.
   }
-  _clawoVersion = version;
   return version;
+}
+
+/**
+ * Read once, as the module loads: the version of the code this process runs. A process that keeps running while the
+ * package is updated on disk (an npm-linked checkout rebuilt under a long-lived server) still names the code it
+ * loaded, not the version on disk when it first writes a ledger row.
+ */
+const LOADED_CLAWO_VERSION = readClawoVersion();
+
+/** The version of the code this process runs: this package's version as it loaded; `unknown` when unreadable. */
+export function clawoVersion(): string {
+  return LOADED_CLAWO_VERSION;
 }
 
 /**
