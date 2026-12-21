@@ -123,8 +123,11 @@ export type ForumEvent =
   | { ts: string; type: 'list'; who: string }
   /** `turn`: the turn it was handed over with, settled by a `settled` event when that turn ends. */
   | { ts: string; type: 'delivered'; who: string; id: string; via: ForumDeliveryVia; turn?: string }
-  /** The turn `turn` of `who` ended (`ok`: without an error); what it was handed over with is settled. */
-  | { ts: string; type: 'settled'; who: string; turn: string; ok: boolean }
+  /**
+   * The turn `turn` of `who` ended (`ok`: without an error); what it was handed over with is settled.
+   * `requeue`: the turn was stopped before it did its work (a pause), and what it was handed waits again.
+   */
+  | { ts: string; type: 'settled'; who: string; turn: string; ok: boolean; requeue?: true }
   /** A post for `who` that was not handed over in time; its sender was told. */
   | { ts: string; type: 'expired'; who: string; id: string }
   /**

@@ -331,6 +331,67 @@ describe('a swarm', () => {
     expect(r.output).toBe('resumed with the report');
   });
 
+  // An engine's turn ends with an error when it is interrupted. A pause is not a failure: the turn's posts are
+  // handed again when the swarm goes on, and no member is counted as failing, however often it is paused.
+  const blocked =
+    (gates: Array<() => void>, then: string): Reply =>
+    async (_m, s) => {
+      const before = s.interrupts;
+      await new Promise<void>((r) => gates.push(r));
+      if (s.interrupts > before) throw new Error('the engine was stopped');
+      return then;
+    };
+
+  it('hands a paused worker its brief again when the swarm goes on, and counts the pause as no failure', async () => {
+    const gates: Array<() => void> = [];
+    script.set('c', [ADD('w'), 'noted', 'noted']);
+    script.set('c-w', [blocked(gates, 'never'), '[done] after the pause']);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => live('c-w').sends.length === 1 && gates.length === 1);
+    await mgr.interruptSession('c');
+    for (const open of gates.splice(0)) open();
+    await until(() => runtime(mgr).state.members.w.state !== 'working');
+    expect(runtime(mgr).state.members.w).toMatchObject({ state: 'idle', errors: 0 });
+    await mgr.sendMessage('c', 'carry on');
+    await until(() => live('c-w').sends.length === 2);
+    expect(live('c-w').sends[1]).toContain('You own w.');
+  });
+
+  it("does not end the swarm because its coordinator's turns were interrupted", async () => {
+    const gates: Array<() => void> = [];
+    script.set('c', [blocked(gates, 'never'), blocked(gates, 'never'), 'fine']);
+    await startCoordinator();
+    for (const round of [1, 2]) {
+      const sent = mgr.sendMessage('c', `go ${round}`).catch((e: Error) => e);
+      await until(() => gates.length === 1);
+      await mgr.interruptSession('c');
+      for (const open of gates.splice(0)) open();
+      await sent;
+    }
+    expect(swarmState()).toBe('running');
+    expect(runtime(mgr).state.members.coordinator.errors).toBe(0);
+    expect((await mgr.sendMessage('c', 'go on')).output).toBe('fine');
+  });
+
+  // `maxTurns` is how many turns the swarm runs: the last one runs to its end, and one past it is not run. A
+  // coordinator's turn in flight when the swarm ends for its limit is stopped with the reason.
+  it('runs exactly its maxTurns turns and stops a turn past them with the reason', async () => {
+    script.set('c', [ADD('w'), 'noted', 'more']);
+    script.set('c-w', ['[done] w']);
+    await startCoordinator({ swarm: { maxTurns: 3 } });
+    await mgr.sendMessage('c', 'go');
+    // Turns: the coordinator's, the worker's, the coordinator's answer to it — the third runs to its end.
+    await until(() => live('c').sends.length === 2);
+    await until(() => !mgr.getStatus('c')?.busy);
+    expect(swarmState()).not.toBe('failed');
+    expect(live('c-w').sends).toHaveLength(1);
+    // A fourth is past the limit: it is not sent to the engine, and fails with the swarm's reason.
+    await expect(mgr.sendMessage('c', 'one more')).rejects.toThrow(/reached its 3 turns/);
+    expect(live('c').sends).toHaveLength(2);
+    expect(swarmState()).toBe('failed');
+  });
+
   it("does not put a worker in the coordinator's lineage, so a writing worker in its directory takes turns with it", async () => {
     script.set('c', [ADD('w')]);
     await startCoordinator();
@@ -477,5 +538,79 @@ describe('a swarm', () => {
     // In the coordinator's directory it reads, whatever the add says.
     expect(live('c-r').config.sandboxMode).toBe('read-only');
     fs.rmSync(extra, { recursive: true, force: true });
+  }, 20_000);
+
+  // A remote agent works on a machine of its own, neither in a worktree here nor in the coordinator's directory:
+  // under a coordinator that reads only, it reads too, as an agent such a session delegates to does.
+  it('holds a remote worker under a read-only coordinator to reading', async () => {
+    script.set('c', [
+      '<swarm-add name="remote" engine="a2a:https://agent.example/a2a">\nCheck.\n</swarm-add>',
+      'noted',
+    ]);
+    await startCoordinator({ sandboxMode: 'read-only' });
+    await mgr.sendMessage('c', 'go');
+    await until(() => byName.has('c-remote'));
+    expect(runtime(mgr).state.members.remote.readOnly).toBe(true);
+    expect(live('c-remote').config.sandboxMode).toBe('read-only');
+  });
+
+  // A worker moves at a usage limit only to engines the swarm allows.
+  it("gives a worker only the coordinator's fallback engines the swarm allows", async () => {
+    script.set('c', [ADD('w'), 'noted']);
+    await startCoordinator({ swarm: { engines: ['claude', 'codex'] }, fallbackEngines: ['opencode', 'codex'] });
+    await mgr.sendMessage('c', 'go');
+    await until(() => byName.has('c-w'));
+    expect(live('c-w').config.fallbackEngines).toEqual(['codex']);
+  });
+
+  // The defaults file is the user's for the sessions they start: a worker's reach is its coordinator's to give,
+  // and a default allow rule, directory or permission mode would take it past a coordinator that only reads.
+  it("gives a worker none of the defaults file's permissions or directories", async () => {
+    const file = path.join(FAKE_HOME, '.claw-orchestrator', 'config.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        defaults: {
+          allowedTools: ['Bash'],
+          addDir: ['/shared'],
+          instructionDirs: ['/shared-notes'],
+          permissionMode: 'bypassPermissions',
+        },
+      }),
+    );
+    try {
+      const g = (...args: string[]) =>
+        execFileSync('git', ['-C', tmpDir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' });
+      g('init', '-q', '-b', 'main');
+      fs.writeFileSync(path.join(tmpDir, 'lib.txt'), 'v1\n');
+      g('add', '-A');
+      g('commit', '-qm', 'base');
+      script.set('c', [
+        '<swarm-add name="w" workspace="worktree">\nChange lib.txt.\n</swarm-add>\n' +
+          '<swarm-add name="r" workspace="inherit" read-only="true">\nRead.\n</swarm-add>',
+        'noted',
+        'noted',
+      ]);
+      await startCoordinator({ sandboxMode: 'read-only' });
+      // The coordinator, started by the user, takes them.
+      expect(live('c').config).toMatchObject({ allowedTools: ['Bash'], addDir: ['/shared'] });
+      await mgr.sendMessage('c', 'go');
+      await until(() => byName.has('c-w') && byName.has('c-r'));
+      const w = live('c-w').config;
+      expect(w).toMatchObject({ permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' });
+      expect(w.allowedTools).toBeUndefined();
+      expect(w.addDir).toBeUndefined();
+      expect(w.instructionDirs ?? []).toEqual([]);
+      const r = live('c-r').config;
+      expect(r.sandboxMode).toBe('read-only');
+      expect(r.permissionMode).not.toBe('bypassPermissions');
+      expect(r.allowedTools).toBeUndefined();
+      // A reader takes the coordinator's directories, which it only reads.
+      expect(r.addDir).toEqual(['/shared']);
+      expect(r.instructionDirs).toEqual(['/shared-notes']);
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
   }, 20_000);
 });

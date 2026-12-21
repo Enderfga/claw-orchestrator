@@ -308,6 +308,21 @@ function readsOnly(config: Partial<SessionConfig>): boolean {
   return !!config.executor && (config.engine ?? 'claude') === 'claude' && config.permissionMode === 'dontAsk';
 }
 
+/** What a turn interrupted with no reason given fails with. */
+function interruptedReason(name: string): string {
+  return `Session '${name}' was interrupted`;
+}
+
+/** The defaults-file fields that widen what a session may do or where it may write. */
+const REACH_FIELDS = ['permissionMode', 'sandboxMode', 'allowedTools', 'addDir', 'instructionDirs'] as const;
+
+/** Session defaults without the fields that widen a session's reach (`REACH_FIELDS`). */
+function withoutReach(fields: Partial<SessionConfig>): Partial<SessionConfig> {
+  const out = { ...fields };
+  for (const k of REACH_FIELDS) delete out[k];
+  return out;
+}
+
 /**
  * The error of a turn the engine stopped at its turn limit (`maxTurns`, the limit the session passed). Claude
  * Code ends such a turn with a result event of subtype `error_max_turns` and no `result` text, so without this
@@ -324,8 +339,17 @@ function turnLimitError(event: Record<string, unknown>, maxTurns?: number): stri
  * usage limit: what it keeps, with a planner's read-only way left to the engine
  * it moves to, which makes it read-only in its own way, as when the session started.
  */
-function failoverStartConfig(config: SessionConfig, target: FallbackTarget): Partial<SessionConfig> {
+function failoverStartConfig(config: SessionConfig, target: FallbackTarget, from: EngineType): Partial<SessionConfig> {
   const next = failoverConfig(config, target);
+  // An agent started for another session's work (a swarm's worker, a delegate, a run's agent) was held to that
+  // session's limits on the engine it leaves; on the one it moves to it is held as far, said in that engine's
+  // words — an engine that cannot be held short of bypassing (OpenCode, a custom engine) only reads there.
+  if ((config.swarmOf || config.delegatedBy || config.ownerRunId) && turnWritesWorkspace(config)) {
+    const held = childLimits(sessionLimits(config, from), target.engine);
+    for (const k of ['permissionMode', 'sandboxMode', 'allowedTools', 'disallowedTools'] as const) delete next[k];
+    if (held.permissionMode !== 'bypassPermissions') delete next.dangerouslySkipPermissions;
+    Object.assign(next, held);
+  }
   if (
     config.executor &&
     (next.sandboxMode === 'read-only' || next.permissionMode === 'dontAsk' || next.permissionMode === 'plan')
@@ -835,7 +859,7 @@ interface ManagedSession {
    */
   runs?: Map<string, { lastUsd?: number; endedUsd?: number }>;
   /** A mode running off the session (a child, a run): what an interrupt of the session stops (`mode-runner.ts`). */
-  modeInterrupt?: () => Promise<void>;
+  modeInterrupt?: (reason?: string) => Promise<void>;
   /**
    * A swarm worker's turn runs as its mode or through its command (`_startSwarmRunTurn`), which
    * hands the worker its posts and reads its reply itself: the sends it makes do not.
@@ -2043,15 +2067,21 @@ export class SessionManager {
     // Started for another session's work, which holds it: as above, a swarm's worker, and an agent of
     // a run started for a session (a mode, a delegated job).
     const startedFor = worksFor ?? config.swarmOf ?? this._runParentOf(config.ownerRunId);
+    // Nor does it take the defaults' permissions or directories: how far it may go and where it may write are
+    // its parent's to give (`childLimits`), and a default allow rule, directory or permission mode would take it
+    // past a parent that holds it short of them. Its instruction directories are its parent's.
+    const defaults = startedFor ? withoutReach(configured) : configured;
+    const parentDirs = startedFor ? this.sessions.get(startedFor)?.config.instructionDirs : undefined;
     const fullConfig: SessionConfig = {
       // Configured defaults first: anything below, and anything the caller set,
       // goes over them.
-      ...configured,
+      ...defaults,
+      ...(parentDirs?.length ? { instructionDirs: parentDirs } : {}),
       name,
       cwd: config.cwd || persisted?.cwd || process.cwd(),
-      permissionMode: config.permissionMode || configured.permissionMode || this.pluginConfig.defaultPermissionMode,
+      permissionMode: config.permissionMode || defaults.permissionMode || this.pluginConfig.defaultPermissionMode,
       effort: config.effort || configured.effort || this.pluginConfig.defaultEffort,
-      sandboxMode: config.sandboxMode ?? persisted?.sandboxMode ?? configured.sandboxMode,
+      sandboxMode: config.sandboxMode ?? persisted?.sandboxMode ?? defaults.sandboxMode,
       autoCompactPercent: config.autoCompactPercent ?? persisted?.autoCompactPercent ?? configured.autoCompactPercent,
       chrome: config.chrome ?? persisted?.chrome ?? configured.chrome,
       claudeAccount: config.claudeAccount ?? persisted?.claudeAccount ?? configured.claudeAccount,
@@ -2415,17 +2445,19 @@ export class SessionManager {
         );
       }
       const run = (): Promise<SendResult> =>
-        runMode(this._modeHost, name, message, options, mode, onDispatch).then((r) => {
-          this._recordModeTurn(name, message, r);
-          return r;
-        });
+        this._halting(name, managed, () => runMode(this._modeHost, name, message, options, mode, onDispatch)).then(
+          (r) => {
+            this._recordModeTurn(name, message, r);
+            return r;
+          },
+        );
       return this._delegatesByBlocks(managed)
         ? this._orchestrate(name, message, options, undefined, undefined, run)
         : run();
     }
     if (options.command !== undefined) {
       const run = (): Promise<SendResult> =>
-        this._sendWithCommand(name, managed, message, options, onDispatch, replyTo);
+        this._halting(name, managed, () => this._sendWithCommand(name, managed, message, options, onDispatch, replyTo));
       return this._delegatesByBlocks(managed) && !managed.config.executor
         ? this._orchestrate(name, message, options, undefined, undefined, run)
         : run();
@@ -2434,6 +2466,28 @@ export class SessionManager {
       return this._orchestrate(name, message, options, onDispatch, replyTo);
     }
     return this._sendTurn(name, message, options, onDispatch, replyTo);
+  }
+
+  /**
+   * A send that does not run as one engine turn (a mode, a command): interrupted by the runtime, it fails with the
+   * runtime's reason rather than with what the route made of the stop, as a turn does. The reason is cleared as
+   * it starts; a send that runs as a turn clears it again, as each turn does.
+   */
+  private async _halting(name: string, managed: ManagedSession, send: () => Promise<SendResult>): Promise<SendResult> {
+    managed.halted = undefined;
+    // An interrupt that gave no reason leaves the route's own account of the stop, which says more.
+    const given = (): string | undefined =>
+      managed.halted && managed.halted !== interruptedReason(name) ? managed.halted : undefined;
+    let r: SendResult;
+    try {
+      r = await send();
+    } catch (err) {
+      const reason = given();
+      if (reason && !(err instanceof BudgetExceededError)) throw new Error(reason, { cause: err });
+      throw err;
+    }
+    const reason = given();
+    return r.error && reason && !r.budgetLimited ? { ...r, error: reason } : r;
   }
 
   /**
@@ -2872,6 +2926,8 @@ export class SessionManager {
           }
           return outgoing;
         };
+        // Cleared before the turn is handed out: a swarm that ends on it stops it with its own reason.
+        managed.halted = undefined;
         onDispatch?.();
         swarm?.handed(name, swarmInbox?.ids ?? [], turnId);
         if (msgInbox) this._messaging.handed(name, msgInbox.ids, turnId);
@@ -2882,12 +2938,13 @@ export class SessionManager {
         let inFlight = false;
         // Under a spend cap the turn is measured while it runs, and stopped once its tree passes the cap.
         budgetWatch = this._watchTurnBudget(name, managed, () => inFlight);
-        managed.halted = undefined;
         // Each of the send's turns, its first, one sent again after a move, a structured-output retry.
         // A cap passed since the last one sends no other: the move (an engine starting, the workspace
         // waited for) ran no turn the watch could stop.
         const sendNow = async (text: string): Promise<Awaited<ReturnType<ISession['send']>>> => {
           if (budgetWatch?.tripped) throw budgetWatch.tripped;
+          // Interrupted before it reached the engine (a swarm that ended as it was handed out): not sent.
+          if (managed.halted) throw new Error(managed.halted);
           inFlight = true;
           try {
             return await runInLineage(lineage, () =>
@@ -3225,7 +3282,7 @@ export class SessionManager {
         outcome === 'timeout'
           ? `after ${Math.round((Date.now() - startedAt) / 1000)}s of waiting, at the send's timeout`
           : outcome === 'interrupted'
-            ? 'when the session was interrupted'
+            ? `when the session was interrupted${managed.halted && managed.halted !== interruptedReason(name) ? ` (${managed.halted})` : ''}`
             : 'when the session stopped or its engine process ended, which ends it';
       notes.push(
         `background work was still running ${why}` +
@@ -4551,8 +4608,8 @@ export class SessionManager {
         };
       },
       stopChild: (name) => this.stopSession(name),
-      interruptChild: async (name) => {
-        if (this.sessions.has(name)) await this.interruptSession(name);
+      interruptChild: async (name, reason) => {
+        if (this.sessions.has(name)) await this.interruptSession(name, reason);
       },
       childName: (parent, verb: ModeVerb) => {
         const managed = this._getSession(parent);
@@ -5139,7 +5196,9 @@ export class SessionManager {
       ...sessionLimits(cfg, this._engineOf(coordinator)),
       ...(denied ? { disallowedTools: [...denied] } : {}),
     };
-    const held: ChildLimits = member.readOnly
+    // Under a coordinator that reads only, a worker with no worktree of its own reads too.
+    const reads = member.readOnly || (readsOnly(cfg) && member.workspace.kind === 'inherit');
+    const held: ChildLimits = reads
       ? { ...readOnlyOn(engine), ...(denied && lists ? { disallowedTools: [...denied] } : {}) }
       : readsOnly(cfg)
         ? childLimits(
@@ -5152,6 +5211,13 @@ export class SessionManager {
             engine,
           )
         : childLimits(limits, engine);
+    const fallbacks = (cfg.fallbackEngines ?? []).filter((t) => {
+      try {
+        return engineAllowed(delegateTarget(t), state.spec.engines);
+      } catch {
+        return false;
+      }
+    });
     const config: Partial<SessionConfig> & { name: string } = {
       name: member.session,
       engine,
@@ -5169,10 +5235,12 @@ export class SessionManager {
       ...(target?.customEngine ? { customEngine: target.customEngine } : {}),
       ...(target?.a2aAgent ? { a2aAgent: target.a2aAgent } : {}),
       cwd: where,
-      // A writer under a coordinator that reads only gets no other directory to write in.
-      ...(cfg.addDir?.length && (member.readOnly || !readsOnly(cfg)) ? { addDir: cfg.addDir } : {}),
+      // A writer under a coordinator that reads only gets no other directory to write in (an instruction
+      // directory is one on Claude Code, which reads instructions only from a directory it may edit).
+      ...(reads || !readsOnly(cfg) ? (cfg.addDir?.length ? { addDir: cfg.addDir } : {}) : { instructionDirs: [] }),
       ...held,
-      ...(cfg.fallbackEngines?.length ? { fallbackEngines: cfg.fallbackEngines } : {}),
+      // The coordinator's fallback engines the swarm allows: a worker moves at a usage limit only within it.
+      ...(fallbacks.length ? { fallbackEngines: fallbacks } : {}),
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
       ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),
       appendSystemPrompt: workerCharter(member.name, where, member.readOnly),
@@ -6730,7 +6798,7 @@ export class SessionManager {
   async interruptSession(name: string, reason?: string): Promise<{ interrupted: boolean }> {
     const managed = this._getSession(name);
     managed.interrupts = (managed.interrupts ?? 0) + 1;
-    managed.halted = reason ?? `Session '${name}' was interrupted`;
+    managed.halted = reason ?? interruptedReason(name);
     // A coordinator's swarm stops its members' turns and starts none until the user sends again.
     await this._swarms.get(name)?.interrupted();
     // A task a delegate is running for this session stops too: the agent that asked for it is stopped.
@@ -6750,14 +6818,14 @@ export class SessionManager {
     for (const runId of this._runningRuns(name, managed)) this.kernel.cancel(runId);
     // A mode running off the session (a child on another engine, a workflow run) stops with it.
     if (managed.modeInterrupt) {
-      await managed.modeInterrupt().catch(() => undefined);
+      await managed.modeInterrupt(reason).catch(() => undefined);
       return { interrupted: true };
     }
     // A turn still waiting for its workspace is called off before it starts.
     if (
       this._workspaceLocks.cancelWaits(
         name,
-        `Session '${name}' was interrupted while its turn waited for the workspace`,
+        reason ?? `Session '${name}' was interrupted while its turn waited for the workspace`,
       )
     ) {
       return { interrupted: true };
@@ -6995,7 +7063,10 @@ export class SessionManager {
     };
     const runHeld = async (held: boolean, watch?: LiveBudgetWatch): Promise<CommandOutcome> => {
       const before = this._statsSnapshot(managed);
-      if (held) managed.ledgerMark = before;
+      if (held) {
+        managed.ledgerMark = before;
+        managed.halted = undefined;
+      }
       const startedAt = Date.now();
       let outcome: CommandOutcome;
       try {
@@ -7019,6 +7090,8 @@ export class SessionManager {
       }
       // Stopped at a spend cap: the partial reply stays, the cap is the error, on the ledger row too.
       if (watch?.tripped) Object.assign(outcome, { ok: false, error: watch.tripped.message, budgetLimited: true });
+      // Stopped by the runtime: its reason, as a turn's.
+      else if (!outcome.ok && held && managed.halted) outcome.error = managed.halted;
       if (outcome.startedTurn) {
         this._recordRunTurn(
           name,
@@ -7625,7 +7698,7 @@ export class SessionManager {
         if (ctx.images && !IMAGE_ENGINES.has(target.engine)) {
           throw new Error(`the message has images, which ${target.engine} cannot take`);
         }
-        const config = failoverStartConfig(managed.config, target);
+        const config = failoverStartConfig(managed.config, target, fromEngine);
         // An orchestrated session's executor runs before its planner moves, so a
         // failed executor start fails this move and not the session.
         if (managed.config.executor) await this._executorSession(name, managed);

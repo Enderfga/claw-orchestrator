@@ -335,7 +335,8 @@ who acts next. Refer to posts by id (p00012). Do not edit files another worker o
     readOnly
       ? ''
       : `
-Commit your work in your worktree as you go. <swarm-sync/> merges the coordinator's latest work into your
+Commit your work in your worktree as you go where you can run git; what you leave uncommitted is committed
+for you when your work is landed or the swarm ends. <swarm-sync/> merges the coordinator's latest work into your
 branch; on a conflict you are told which files to fix.`
   }`;
 }

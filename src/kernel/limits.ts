@@ -17,9 +17,9 @@
  *    workspace: no agent bypasses them. A permission mode is an engine's own
  *    word, so the session's mode caps an agent's, and where the session is
  *    sandboxed an agent is held to accepting edits, which is as far as an engine
- *    without an OS sandbox (Claude Code, Antigravity) goes; every agent runs in
- *    `workspace-write`, the OS sandbox of Codex, Grok and Cursor (an A2A agent,
- *    which works on a machine of its own, gets none). An agent on an engine that
+ *    without an OS sandbox (Antigravity) goes; every agent runs in
+ *    `workspace-write`, the OS sandbox of Codex, Grok, Cursor and Claude Code (an
+ *    A2A agent, which works on a machine of its own, gets none). An agent on an engine that
  *    has neither a permission mode nor an OS sandbox (OpenCode, a custom engine)
  *    cannot be held there, and only reads;
  *  - a session that bypasses permissions unsandboxed, or names no limits: the
@@ -56,8 +56,17 @@ export interface AgentPermissions {
 /** The engines whose sessions take tool lists (`allowedTools`, `disallowedTools`). */
 export const TOOL_LIST_ENGINES: ReadonlySet<string> = new Set(['claude', 'grok']);
 
-/** The engines that hold a session's commands in an OS sandbox when it is given `workspace-write`. */
-export const WORKSPACE_SANDBOX_ENGINES: ReadonlySet<string> = new Set(['codex', 'codex-app', 'grok', 'cursor']);
+/**
+ * The engines that hold a session's commands in an OS sandbox when it is given `workspace-write`: Codex, Grok and
+ * Cursor in their own, Claude Code in its `sandbox` setting (persistent-session.ts, `CLAUDE_WORKSPACE_SANDBOX`).
+ */
+export const WORKSPACE_SANDBOX_ENGINES: ReadonlySet<string> = new Set([
+  'codex',
+  'codex-app',
+  'grok',
+  'cursor',
+  'claude',
+]);
 
 /**
  * Engines whose agent works on a machine of its own (an A2A agent): nothing it runs

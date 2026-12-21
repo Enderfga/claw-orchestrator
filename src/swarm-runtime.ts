@@ -112,6 +112,8 @@ export class SwarmRuntime {
   private saveTimer?: NodeJS.Timeout;
   /** Members whose turn this swarm started and has not seen end. */
   private readonly inTurn = new Set<string>();
+  /** Members' sessions whose turn a pause stopped: the turn's error is the pause, not a failure. */
+  private readonly pausedTurns = new Set<string>();
   /** By session: the turn its handed posts went with, settled when it ends. */
   private readonly turnOf = new Map<string, string>();
   /** Members of a reloaded swarm whose posts from unfinished turns are handed again, once. */
@@ -346,6 +348,7 @@ export class SwarmRuntime {
       this.turnOf.set(session, turn);
     }
     this.resumed.delete(m.name);
+    this.pausedTurns.delete(session);
     m.briefed = true;
     if (m.state !== 'killed') m.state = 'working';
     this.state.turns++;
@@ -353,9 +356,16 @@ export class SwarmRuntime {
     this.relays.set(session, new SwarmPostRelay());
     if (m.name === COORDINATOR) this.coordinatorActed = false;
     this.save();
-    if (this.state.turns >= (this.state.spec.maxTurns ?? DEFAULT_SWARM_TURNS)) {
-      void this.end('failed', `the swarm reached its ${this.state.spec.maxTurns ?? DEFAULT_SWARM_TURNS} turns`);
-    }
+    // A turn past the limit ends the swarm, which stops it before it reaches its engine.
+    if (this.state.turns > this.maxTurns()) void this.end('failed', this.turnsReached());
+  }
+
+  private maxTurns(): number {
+    return this.state.spec.maxTurns ?? DEFAULT_SWARM_TURNS;
+  }
+
+  private turnsReached(): string {
+    return `the swarm reached its ${this.maxTurns()} turns`;
   }
 
   /** A member's reply as it streams: each `<swarm-post>` it completes is posted now. */
@@ -388,9 +398,11 @@ export class SwarmRuntime {
     this.inTurn.delete(session);
     const relay = this.relays.get(session) ?? new SwarmPostRelay();
     this.relays.delete(session);
+    // A turn the swarm's pause stopped failed for that alone: its posts wait for the next turn.
+    const paused = this.pausedTurns.delete(session) && !!end.error;
     const turn = this.turnOf.get(session);
     if (turn) {
-      recordSettled(this.state.board, m.name, turn, !end.error);
+      recordSettled(this.state.board, m.name, turn, !end.error, paused);
       this.turnOf.delete(session);
     }
     const resume = this.host.resumeIdOf(session);
@@ -398,6 +410,12 @@ export class SwarmRuntime {
     if (m.state === 'killed') {
       this.save();
       return withoutSwarmBlocks(end.text);
+    }
+    if (paused) {
+      if (m.state === 'working') m.state = 'idle';
+      this.save();
+      this.schedule();
+      return end.text;
     }
     if (end.error) {
       this.failedTurn(m, end.error);
@@ -588,6 +606,11 @@ export class SwarmRuntime {
         await this.deliverMidTurn(m);
         continue;
       }
+      // Its turns are spent: the swarm ends rather than start one past them.
+      if (this.state.turns >= this.maxTurns()) {
+        void this.end('failed', this.turnsReached());
+        return;
+      }
       this.inTurn.add(m.session);
       m.state = 'working';
       const timeout = this.state.spec.turnTimeoutMs ?? DEFAULT_SWARM_TURN_TIMEOUT_MS;
@@ -733,9 +756,10 @@ export class SwarmRuntime {
       workspace = { kind: 'author', cwd: author.workspace.cwd, author: author.name };
       readOnly = readOnly ?? true;
     } else if (engine === 'a2a') {
-      // A remote agent works where it runs: no worktree here, nothing to land.
+      // A remote agent works where it runs: no worktree here, nothing to land. Under a read-only coordinator
+      // it reads, as an agent such a session delegates to does.
       workspace = { kind: 'inherit', cwd: this.state.cwd };
-      readOnly = readOnly ?? false;
+      readOnly = coordinator.readOnly ? true : (readOnly ?? false);
     } else {
       const repo = await repoState(this.state.cwd);
       if (!repo) {
@@ -962,9 +986,13 @@ export class SwarmRuntime {
     if (this.ended) return;
     this.state.paused = true;
     this.save();
+    // The coordinator's own turn, if it has one, is being stopped by the same interrupt.
+    this.pausedTurns.add(this.state.coordinator);
     for (const m of Object.values(this.state.members)) {
-      if (m.name !== COORDINATOR && this.inTurn.has(m.session))
+      if (m.name !== COORDINATOR && this.inTurn.has(m.session)) {
+        this.pausedTurns.add(m.session);
         await this.host.interrupt(m.session, 'the coordinator was interrupted').catch(() => undefined);
+      }
     }
   }
 
@@ -989,6 +1017,10 @@ export class SwarmRuntime {
     this.save();
     const workers = Object.values(this.state.members).filter((m) => m.name !== COORDINATOR && m.state !== 'killed');
     const reason = `the swarm ended (${state}): ${text.split('\n')[0].slice(0, 200)}`;
+    // Ended by a limit, the coordinator's turn in flight stops too: it would go on spending past it.
+    if ((state === 'budget' || state === 'failed') && !this.host.isIdle(this.state.coordinator)) {
+      await this.host.interrupt(this.state.coordinator, reason).catch(() => undefined);
+    }
     for (const m of workers) await this.retire(m, { kill: state !== 'done', reason });
     const unlanded = Object.values(this.state.members)
       .filter((m) => m.workspace.kind === 'worktree' && m.workspace.branch && !m.landed.length)

@@ -284,7 +284,7 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
     type: 'string',
     enum: ['read-only', 'workspace-write', 'danger-full-access'],
     description:
-      'Sandbox policy. Codex supports all values (default workspace-write). read-only is enforced on claude, agy, grok, cursor and opencode through their own plan/read-only modes (Cursor: Ask mode behind a permission config that denies writes and shell commands); a custom engine must map it via permissionModes.plan or the session refuses to start. The acp engine refuses read-only, because the agent runs its own tools; its permission answers follow permissionMode.',
+      'Sandbox policy. Codex supports all values (default workspace-write). read-only is enforced on claude, agy, grok, cursor and opencode through their own plan/read-only modes (Cursor: Ask mode behind a permission config that denies writes and shell commands); a custom engine must map it via permissionModes.plan or the session refuses to start. workspace-write is an OS sandbox for commands on codex, grok, cursor and claude (on claude, the CLI sandbox of its own). The acp engine refuses read-only, because the agent runs its own tools; its permission answers follow permissionMode.',
   },
   workspaceLock: {
     type: 'string',

@@ -75,8 +75,18 @@ On Windows, Claude Code and persistent custom engines start as attached child pr
   With a prompt tool configured, the CLI's default (`host`) is kept so the tool is asked
 - `restricted` → `--restricted`: removes the command- and code-running tools and `WebFetch` from
   the session, and ignores user/project/local settings files (including CLAUDE.md). It is separate
-  from `sandboxMode: 'read-only'`, which maps to plan mode (a swarm's read-only coordinator runs `dontAsk` with the
-  writing tools and the shell denied instead, since plan mode waits for an approval)
+  from `sandboxMode: 'read-only'`, which maps to plan mode (a swarm's read-only coordinator, also one started in
+  `plan`, runs `dontAsk` instead, since plan mode waits for an approval: with `--tools
+  Read,Grep,Glob,WebFetch,WebSearch`, no shell, subagents or workflows, `--strict-mcp-config` with only clawo's own
+  server, no `allowedTools` and no `ultracode`, since under `dontAsk` a tool an allow rule names runs whatever it does)
+- `sandboxMode: 'workspace-write'` → Claude Code's own sandbox, through `--settings`: `{"sandbox": {"enabled": true,
+  "failIfUnavailable": true, "autoAllowBashIfSandboxed": true, "allowUnsandboxedCommands": false}}`, replacing a
+  `sandbox` key of the session's `settings`. Measured on 2.1.353, headless: a command runs unasked inside it; a write
+  outside the working directories (its temporary directory aside) fails with `Operation not permitted`, also for a
+  command an allow rule names; the network is refused, so `clawo` commands from its shell do not reach clawo (the
+  session delegates by its MCP tools, and `clawo msg` there says to write a `<new-forum-post>` block instead); a
+  compound `git` command asks for approval and is refused. A machine where the sandbox cannot start refuses the
+  session. The file tools are held by the permission mode: `acceptEdits` edits only in the working directories
 - A plan-mode turn's plan is part of its reply. In plan mode (a read-only session, a session started
   in `plan`, or a `plan` send) the model writes its answer to the CLI's plan file with `Write` or
   `Edit` and ends with a short summary; headless, it has no `ExitPlanMode` to hand the plan over
@@ -906,7 +916,9 @@ name of the former Cursor desktop app, and this CLI is its terminal product.
   `bypassPermissions`: a direct write, a shell write, a delegated subagent, a write on a resumed turn
   and a write outside the project all fail with `Operation not permitted`. A tool allowlist was not
   enough — a delegated subagent does not inherit it. **`sandboxMode: 'workspace-write'` runs inside
-  `--sandbox workspace`**, which also lets the session write its working directory. Cases refused
+  `--sandbox workspace`**, which also lets the session write its working directory; under
+  `--permission-mode acceptEdits` it still runs shell commands unasked inside it, and a write outside the
+  directory and the temp directory fails (measured on 2.0.25). Cases refused
   rather than claimed:
   - for read-only, a project under the temp directory, which the profile leaves writable;
   - a platform other than macOS or Linux;
@@ -1335,7 +1347,7 @@ Drives any agent that serves the [Agent Client Protocol](https://agentclientprot
 - One agent process per session; each send is one `session/prompt` on one ACP session, so the conversation carries over between sends. `initialize` advertises no `fs` or `terminal` capability: the agent reads, writes and runs commands with its own tools.
 - A turn succeeds when the agent ends it with `stopReason: "end_turn"`; any other stop reason (`refusal`, `max_tokens`, `cancelled`, …) fails it. A turn that runs past its timeout is cancelled with `session/cancel`. An agent that exits mid-turn fails the turn and the session.
 - `session_interrupt`, and a spend cap a turn passes while it runs, send `session/cancel` for the prompt in flight: the agent ends the turn with stop reason `cancelled`, and the send fails with `stopped the turn: cancelled`. The agent process and its session are kept, and the next send goes on in the same conversation. A turn interrupted while clawo is still setting its model, effort or mode sends no prompt and is not a turn; a permission request the agent sends after the cancel is answered `cancelled`. A turn the agent started itself cannot be interrupted. A prompt the agent ends `cancelled` at once, with no text, thought or tool call and no cancel from clawo, is an agent still settling from the last cancel, and is sent again after 0.5 s, 1.5 s and 3 s (measured: CodeBuddy Code 2.190.0 ends every prompt within about half a second of a cancel that way).
-- `session/request_permission` is answered at once from `permissionMode` and the tool call's kind (ACP `ToolKind`), as Claude Code's modes allow: `bypassPermissions` and `auto` pick an allow option for every call; `acceptEdits` for reads and file edits (kinds `read`, `search`, `think`, `edit`, `delete`, `move`), and a reject option for a command, a fetch or anything else (`execute`, `fetch`, `switch_mode`, `other`, or no kind); `dontAsk` for reads only; any other mode rejects every call. Under the default `acceptEdits` an agent that asks before running a command is refused, so give the session `bypassPermissions` or `auto` for work that runs commands. Nothing waits on a person.
+- `session/request_permission` is answered at once from `permissionMode` and the tool call's kind (ACP `ToolKind`), as Claude Code's modes allow: `bypassPermissions` and `auto` pick an allow option for every call; `acceptEdits` for reads and file edits (kinds `read`, `search`, `think`, `edit`, `delete`, `move`; an edit whose `locations` name a file outside the session's directory and `addDir` is rejected, one that names none is taken by its kind), and a reject option for a command, a fetch or anything else (`execute`, `fetch`, `switch_mode`, `other`, or no kind); `dontAsk` for reads only; any other mode rejects every call. Under the default `acceptEdits` an agent that asks before running a command is refused, so give the session `bypassPermissions` or `auto` for work that runs commands. Nothing waits on a person.
 - Resume: the agent's session id is the resume id (`stats.acpSessionId`). A resumed session reattaches it with `session/resume`, or `session/load` when that is all the agent offers; an agent with neither fails the start rather than opening a new conversation.
 - Usage and cost are whatever the agent reports (`PromptResponse.usage`, `usage_update`, or its extension's turn reports). With `pricing` set and no reported cost, the cost is estimated from the reported tokens. Kimi Code 2.9.1, Qwen Code 0.29.7, Qoder CLI 1.1.108, CodeBuddy Code 2.190.0 and dsh 0.2.1-rc.2 report neither, so their sessions show 0 tokens and $0 (Kimi Code, Qwen Code and CodeBuddy report the context they use; Qoder and CodeBuddy bill in credits of their own). MiniMax Code 0.8.5 and TRAE CLI 0.221.0 report each turn's tokens and no cost (their presets set `usage: 'turn'`). OpenCode reports tokens; grok, through its extension, tokens and cost.
 - **Images** (`session_send` `images`) go in front of the message as ACP `image` content blocks, to an agent that declares `promptCapabilities.image` at `initialize`; one that does not refuses the message before anything is sent. agy 1.5.30's `agy acp` declares them (measured: the model named the colour of a PNG sent this way), so the `agy-acp` preset is how a session on agy takes images; `agy -p` has no image input and the `agy` engine refuses them.
@@ -1539,9 +1551,14 @@ settings:
   `danger-full-access`) lets its agents bypass them too.
 - Any other session that writes holds its agents to its own permission mode at most, `acceptEdits` at most where the
   session runs sandboxed to its workspace (a Codex session with no `sandboxMode` does), and runs them in
-  `workspace-write` on Codex, Grok and Cursor, whose OS sandbox holds a command to the workspace. On Claude Code and
-  Antigravity, which have no OS sandbox, `acceptEdits` is as far as they go. An A2A agent works on a machine of its
-  own and gets no sandbox. OpenCode has neither a permission mode nor an OS sandbox, and a custom engine's flags are
+  `workspace-write` on Codex, Grok, Cursor and Claude Code, whose OS sandbox holds a command to the workspace
+  (Claude Code through its own `sandbox` setting). On Antigravity, which has no OS sandbox in print mode, `acceptEdits`
+  is as far as it goes: edits only in its workspace and no command it would ask about. An ACP agent under
+  `acceptEdits` has an edit approved only for the files it names inside its directories. An A2A agent works on a
+  machine of its own and gets no sandbox; under a session that only reads it reads too.
+- Such an agent takes from the defaults file nothing that widens what it may do (`permissionMode`, `sandboxMode`,
+  `allowedTools`, `addDir`, `instructionDirs`), and moving engine at a usage limit it is held on the new engine as
+  it was on the old. OpenCode has neither a permission mode nor an OS sandbox, and a custom engine's flags are
   its own config's, so a writer on either only reads under such a session.
 - An agent that asks for `plan` counts as one that only reads where its engine has a plan mode; on Codex and
   OpenCode, which have none, its sandbox decides, and is held as a writer's.

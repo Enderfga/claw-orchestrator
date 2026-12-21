@@ -402,13 +402,13 @@ describe('a delegating session', () => {
     });
     expect(result.reply).toBe('two findings');
     expect(live('p-d1').sends).toEqual(['Review src/a.ts']);
-    // In the session's directory, with the sandbox it was given. Claude Code has no OS sandbox, so
-    // the session bypasses permissions unsandboxed, and a child may go as far: no further.
+    // In the session's directory, with the sandbox it was given. Claude Code's commands run in its own
+    // sandbox there, so a child is held as a sandboxed session holds one: accepting edits, sandboxed.
     expect(live('p-d1').config).toMatchObject({
       cwd: tmpDir,
       addDir: ['/extra'],
       sandboxMode: 'workspace-write',
-      permissionMode: 'bypassPermissions',
+      permissionMode: 'acceptEdits',
       delegatedBy: 'p',
       skipPersistence: true,
     });
@@ -420,7 +420,7 @@ describe('a delegating session', () => {
     // A name: the agent addresses it later, and a second task to that name goes to the same child.
     const named = await call('p', 'delegate', { engine: 'claude', task: 'first', name: 'reviewer' });
     expect(named).toMatchObject({ agent: 'reviewer', session: 'p-reviewer', engine: 'claude', status: 'done' });
-    expect(live('p-reviewer').config.permissionMode).toBe('bypassPermissions');
+    expect(live('p-reviewer').config.permissionMode).toBe('acceptEdits');
     await call('p', 'delegate', { engine: 'claude', task: 'second', name: 'reviewer' });
     await call('p', 'delegate_send', { name: 'reviewer', message: 'third' });
     expect(byName.get('p-reviewer')).toHaveLength(1);

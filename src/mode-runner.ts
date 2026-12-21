@@ -265,7 +265,8 @@ export interface ModeHost {
   /** What a session and those working for it have spent. */
   spend(name: string): ModeSpend;
   stopChild(name: string): Promise<void>;
-  interruptChild(name: string): Promise<void>;
+  /** Interrupt a child's turn, with the reason its parent was interrupted for. */
+  interruptChild(name: string, reason?: string): Promise<void>;
   /** A child name not in use: `<session>-<verb>-<n>`. */
   childName(parent: string, verb: ModeVerb): string;
   /**
@@ -304,7 +305,7 @@ export interface ModeHost {
    * What an interrupt or a stop of the session does while the mode runs; returns the undo.
    * Throws when the session is gone.
    */
-  onInterrupt(name: string, cancel: () => Promise<void>): () => void;
+  onInterrupt(name: string, cancel: (reason?: string) => Promise<void>): () => void;
   /**
    * Stop the background work the session's turns left running (a workflow, a research run) that
    * has not reported back, keeping the session; how many pieces were stopped, 0 for none.
@@ -796,9 +797,9 @@ async function runOnSession(
       // An interrupt or a stop of the session while the child starts reaches it too: it is told
       // now, and the child, once started, gets no task.
       let cancelled = false;
-      undoInterrupt = host.onInterrupt(name, async () => {
+      undoInterrupt = host.onInterrupt(name, async (reason) => {
         cancelled = true;
-        if (child) await host.interruptChild(named);
+        if (child) await host.interruptChild(named, reason);
       });
       await host.startChild(name, {
         name: named,

@@ -164,6 +164,8 @@ describe('delegation channels', () => {
     expect(ch('codex')).toEqual(['mcp']);
     expect(ch('codex', { sandboxMode: 'danger-full-access' })).toEqual(['mcp', 'shell']);
     expect(ch('codex-app')).toEqual(['mcp']);
+    // So does Claude Code's workspace-write sandbox (measured on 2.1.353).
+    expect(ch('claude', { sandboxMode: 'workspace-write' })).toEqual(['mcp']);
     expect(ch('agy')).toEqual(['shell', 'blocks']);
     expect(ch('agy', {}, true)).toEqual(['blocks']);
     expect(ch('grok')).toEqual(['shell', 'blocks']);

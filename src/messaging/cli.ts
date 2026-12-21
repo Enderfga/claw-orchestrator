@@ -70,11 +70,37 @@ async function post(url: string, token: string, route: string, args: unknown): P
   return body;
 }
 
+/**
+ * A session's call that never reached clawo: its shell is in a sandbox that cuts the network (Codex's, Claude
+ * Code's `workspace-write`), or clawo is gone. The agent is told the channel that works from its turn: a
+ * `<new-forum-post>` block in its reply, which clawo posts for it.
+ */
+function unreachable(err: Error, block: string): Error {
+  return new Error(
+    `could not reach clawo from this shell (${err.message}): a sandbox that cuts the network stops \`clawo msg\` ` +
+      `here. Write the message in your reply instead, as a block clawo posts for you: ${block}`,
+    { cause: err },
+  );
+}
+
 function sessionCaller(env: NodeJS.ProcessEnv): Caller | undefined {
   const url = env.CLAWO_MEMBER_URL;
   const token = env.CLAWO_MEMBER_TOKEN;
   if (!url || !token) return undefined;
-  const call = (route: string, args: unknown = {}) => post(url, token, route, args);
+  const call = async (route: string, args: unknown = {}) => {
+    try {
+      return await post(url, token, route, args);
+    } catch (err) {
+      // A refusal comes back from clawo; only a call that got no answer at all is the network.
+      if (!(err instanceof TypeError)) throw err;
+      const a = (args ?? {}) as { to?: string[]; id?: string };
+      const block =
+        route === 'msg/reply' && a.id
+          ? `<new-forum-post re="${a.id}">your answer</new-forum-post>`
+          : `<new-forum-post to="${a.to?.length ? a.to.join(',') : 'name'}">text</new-forum-post>`;
+      throw unreachable(err, block);
+    }
+  };
   const sent = (b: Record<string, unknown>): Sent => ({
     id: String(b.id),
     delivered: (b.delivered as string[]) ?? [],
