@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `clawo serve` run by a service manager whose PATH leaves out `/usr/sbin` (a launchd job's `EnvironmentVariables`,
+  a systemd unit) finds Codex's app-server daemon again. `lsof`, which macOS keeps in `/usr/sbin`, was run by name,
+  so no socket was seen, the daemon channel was never found and messages for a Codex TUI were typed into its box.
+  `lsof` is now run from PATH, else from `/usr/sbin`, `/usr/bin`, `/sbin` or `/bin`.
+
 ## [8.14.2] - 2026-12-20
 
 ### Fixed

@@ -38,6 +38,22 @@ export interface TtyRunner {
   elapsed?(pids: readonly number[]): Promise<string>;
 }
 
+/**
+ * The `lsof` to run: the one on PATH, else where systems keep it. A service's PATH (launchd's
+ * `EnvironmentVariables`, a systemd unit) often leaves out `/usr/sbin`, where macOS keeps it, and
+ * without it no socket is seen: Codex's daemon channel is never found and messages are typed instead.
+ */
+export function lsofCommand(
+  envPath: string = process.env.PATH ?? '',
+  exists: (file: string) => boolean = fs.existsSync,
+): string {
+  for (const dir of [...envPath.split(path.delimiter).filter(Boolean), '/usr/sbin', '/usr/bin', '/sbin', '/bin']) {
+    const file = path.join(dir, 'lsof');
+    if (exists(file)) return file;
+  }
+  return 'lsof';
+}
+
 const TMUX_TIMEOUT_MS = 5_000;
 const PS_TIMEOUT_MS = 10_000;
 
@@ -66,7 +82,7 @@ export const defaultTtyRunner: TtyRunner = {
   exists: (file) => fs.existsSync(file),
   alive: (pid) => pidAlive(pid),
   async unixSockets(pids) {
-    const r = await exec('lsof', ['-nP', '-U', '-a', '-p', pids.join(','), '-F', 'pfdn'], {
+    const r = await exec(lsofCommand(), ['-nP', '-U', '-a', '-p', pids.join(','), '-F', 'pfdn'], {
       timeoutMs: PS_TIMEOUT_MS,
       maxCaptureBytes: 4 * 1024 * 1024,
     });

@@ -26,6 +26,7 @@ import {
   isCodexDaemon,
   isOneShot,
   keysQuiet,
+  lsofCommand,
   myAgentAndPane,
   paneInfo,
   paneOfPid,
@@ -1108,6 +1109,23 @@ describe("Codex's shared app-server daemon", () => {
     ).toBeUndefined();
     // An id that carries no time.
     expect(await myAgentAndPane(t, { pid: 605, runner: both, codexThread: 'T-NEW' })).toBeUndefined();
+  });
+
+  it("runs lsof from where the system keeps it when a service's PATH leaves that out", () => {
+    const at =
+      (...files: string[]) =>
+      (f: string) =>
+        files.includes(f);
+    // launchd's PATH with no /usr/sbin, macOS's lsof in it.
+    expect(lsofCommand('/opt/homebrew/bin:/usr/bin:/bin', at('/usr/sbin/lsof'))).toBe('/usr/sbin/lsof');
+    // One on PATH comes first.
+    expect(lsofCommand('/opt/tools/bin:/usr/bin', at('/opt/tools/bin/lsof', '/usr/sbin/lsof'))).toBe(
+      '/opt/tools/bin/lsof',
+    );
+    // Linux keeps it in /usr/bin.
+    expect(lsofCommand('', at('/usr/bin/lsof'))).toBe('/usr/bin/lsof');
+    // None anywhere: the bare name, which fails as before.
+    expect(lsofCommand('/usr/bin', at())).toBe('lsof');
   });
 
   it('reads UUIDv7 times and ps elapsed times', () => {
