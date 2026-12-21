@@ -53,13 +53,18 @@ interface DeliveryState {
 /** By post id: how the runtime handed posts to `who`, and the posts that expired for it. */
 function deliveries(events: ForumEvent[], who: string): { byPost: Map<string, DeliveryState>; expired: Set<string> } {
   const settled = new Set<string>();
-  for (const e of events) if (e.type === 'settled' && e.who === who) settled.add(e.turn);
+  const requeued = new Set<string>();
+  for (const e of events) {
+    if (e.type === 'settled' && e.who === who) (e.requeue ? requeued : settled).add(e.turn);
+  }
   const byPost = new Map<string, DeliveryState>();
   const expired = new Set<string>();
   for (const e of events) {
     if (e.who !== who) continue;
     if (e.type === 'expired') expired.add(e.id);
     if (e.type !== 'delivered') continue;
+    // Handed with a turn that was stopped before it did its work: as if never handed.
+    if (e.turn && requeued.has(e.turn)) continue;
     let s = byPost.get(e.id);
     if (!s) byPost.set(e.id, (s = { count: 0, final: false, turns: [] }));
     s.count++;
@@ -130,9 +135,12 @@ export function recordDelivered(id: string, who: string, ids: string[], via: For
   );
 }
 
-/** Record that `who`'s turn `turn` ended: what it was handed over with is settled. */
-export function recordSettled(id: string, who: string, turn: string, ok: boolean): void {
-  record(id, [{ ts: new Date().toISOString(), type: 'settled', who, turn, ok }]);
+/**
+ * Record that `who`'s turn `turn` ended: what it was handed over with is settled — or, with `requeue` (a turn
+ * stopped before it did its work), waits to be handed again.
+ */
+export function recordSettled(id: string, who: string, turn: string, ok: boolean, requeue = false): void {
+  record(id, [{ ts: new Date().toISOString(), type: 'settled', who, turn, ok, ...(requeue ? { requeue: true } : {}) }]);
 }
 
 /** The last post on the forum now: what a leave with `expire` puts behind the member. */

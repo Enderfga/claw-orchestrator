@@ -331,6 +331,49 @@ describe('a swarm', () => {
     expect(r.output).toBe('resumed with the report');
   });
 
+  // An engine's turn ends with an error when it is interrupted. A pause is not a failure: the turn's posts are
+  // handed again when the swarm goes on, and no member is counted as failing, however often it is paused.
+  const blocked =
+    (gates: Array<() => void>, then: string): Reply =>
+    async (_m, s) => {
+      const before = s.interrupts;
+      await new Promise<void>((r) => gates.push(r));
+      if (s.interrupts > before) throw new Error('the engine was stopped');
+      return then;
+    };
+
+  it('hands a paused worker its brief again when the swarm goes on, and counts the pause as no failure', async () => {
+    const gates: Array<() => void> = [];
+    script.set('c', [ADD('w'), 'noted', 'noted']);
+    script.set('c-w', [blocked(gates, 'never'), '[done] after the pause']);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => live('c-w').sends.length === 1 && gates.length === 1);
+    await mgr.interruptSession('c');
+    for (const open of gates.splice(0)) open();
+    await until(() => runtime(mgr).state.members.w.state !== 'working');
+    expect(runtime(mgr).state.members.w).toMatchObject({ state: 'idle', errors: 0 });
+    await mgr.sendMessage('c', 'carry on');
+    await until(() => live('c-w').sends.length === 2);
+    expect(live('c-w').sends[1]).toContain('You own w.');
+  });
+
+  it("does not end the swarm because its coordinator's turns were interrupted", async () => {
+    const gates: Array<() => void> = [];
+    script.set('c', [blocked(gates, 'never'), blocked(gates, 'never'), 'fine']);
+    await startCoordinator();
+    for (const round of [1, 2]) {
+      const sent = mgr.sendMessage('c', `go ${round}`).catch((e: Error) => e);
+      await until(() => gates.length === 1);
+      await mgr.interruptSession('c');
+      for (const open of gates.splice(0)) open();
+      await sent;
+    }
+    expect(swarmState()).toBe('running');
+    expect(runtime(mgr).state.members.coordinator.errors).toBe(0);
+    expect((await mgr.sendMessage('c', 'go on')).output).toBe('fine');
+  });
+
   it("does not put a worker in the coordinator's lineage, so a writing worker in its directory takes turns with it", async () => {
     script.set('c', [ADD('w')]);
     await startCoordinator();
@@ -478,6 +521,29 @@ describe('a swarm', () => {
     expect(live('c-r').config.sandboxMode).toBe('read-only');
     fs.rmSync(extra, { recursive: true, force: true });
   }, 20_000);
+
+  // A remote agent works on a machine of its own, neither in a worktree here nor in the coordinator's directory:
+  // under a coordinator that reads only, it reads too, as an agent such a session delegates to does.
+  it('holds a remote worker under a read-only coordinator to reading', async () => {
+    script.set('c', [
+      '<swarm-add name="remote" engine="a2a:https://agent.example/a2a">\nCheck.\n</swarm-add>',
+      'noted',
+    ]);
+    await startCoordinator({ sandboxMode: 'read-only' });
+    await mgr.sendMessage('c', 'go');
+    await until(() => byName.has('c-remote'));
+    expect(runtime(mgr).state.members.remote.readOnly).toBe(true);
+    expect(live('c-remote').config.sandboxMode).toBe('read-only');
+  });
+
+  // A worker moves at a usage limit only to engines the swarm allows.
+  it("gives a worker only the coordinator's fallback engines the swarm allows", async () => {
+    script.set('c', [ADD('w'), 'noted']);
+    await startCoordinator({ swarm: { engines: ['claude', 'codex'] }, fallbackEngines: ['opencode', 'codex'] });
+    await mgr.sendMessage('c', 'go');
+    await until(() => byName.has('c-w'));
+    expect(live('c-w').config.fallbackEngines).toEqual(['codex']);
+  });
 
   // The defaults file is the user's for the sessions they start: a worker's reach is its coordinator's to give,
   // and a default allow rule, directory or permission mode would take it past a coordinator that only reads.

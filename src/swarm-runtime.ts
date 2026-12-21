@@ -112,6 +112,8 @@ export class SwarmRuntime {
   private saveTimer?: NodeJS.Timeout;
   /** Members whose turn this swarm started and has not seen end. */
   private readonly inTurn = new Set<string>();
+  /** Members' sessions whose turn a pause stopped: the turn's error is the pause, not a failure. */
+  private readonly pausedTurns = new Set<string>();
   /** By session: the turn its handed posts went with, settled when it ends. */
   private readonly turnOf = new Map<string, string>();
   /** Members of a reloaded swarm whose posts from unfinished turns are handed again, once. */
@@ -346,6 +348,7 @@ export class SwarmRuntime {
       this.turnOf.set(session, turn);
     }
     this.resumed.delete(m.name);
+    this.pausedTurns.delete(session);
     m.briefed = true;
     if (m.state !== 'killed') m.state = 'working';
     this.state.turns++;
@@ -388,9 +391,11 @@ export class SwarmRuntime {
     this.inTurn.delete(session);
     const relay = this.relays.get(session) ?? new SwarmPostRelay();
     this.relays.delete(session);
+    // A turn the swarm's pause stopped failed for that alone: its posts wait for the next turn.
+    const paused = this.pausedTurns.delete(session) && !!end.error;
     const turn = this.turnOf.get(session);
     if (turn) {
-      recordSettled(this.state.board, m.name, turn, !end.error);
+      recordSettled(this.state.board, m.name, turn, !end.error, paused);
       this.turnOf.delete(session);
     }
     const resume = this.host.resumeIdOf(session);
@@ -398,6 +403,12 @@ export class SwarmRuntime {
     if (m.state === 'killed') {
       this.save();
       return withoutSwarmBlocks(end.text);
+    }
+    if (paused) {
+      if (m.state === 'working') m.state = 'idle';
+      this.save();
+      this.schedule();
+      return end.text;
     }
     if (end.error) {
       this.failedTurn(m, end.error);
@@ -733,9 +744,10 @@ export class SwarmRuntime {
       workspace = { kind: 'author', cwd: author.workspace.cwd, author: author.name };
       readOnly = readOnly ?? true;
     } else if (engine === 'a2a') {
-      // A remote agent works where it runs: no worktree here, nothing to land.
+      // A remote agent works where it runs: no worktree here, nothing to land. Under a read-only coordinator
+      // it reads, as an agent such a session delegates to does.
       workspace = { kind: 'inherit', cwd: this.state.cwd };
-      readOnly = readOnly ?? false;
+      readOnly = coordinator.readOnly ? true : (readOnly ?? false);
     } else {
       const repo = await repoState(this.state.cwd);
       if (!repo) {
@@ -962,9 +974,13 @@ export class SwarmRuntime {
     if (this.ended) return;
     this.state.paused = true;
     this.save();
+    // The coordinator's own turn, if it has one, is being stopped by the same interrupt.
+    this.pausedTurns.add(this.state.coordinator);
     for (const m of Object.values(this.state.members)) {
-      if (m.name !== COORDINATOR && this.inTurn.has(m.session))
+      if (m.name !== COORDINATOR && this.inTurn.has(m.session)) {
+        this.pausedTurns.add(m.session);
         await this.host.interrupt(m.session, 'the coordinator was interrupted').catch(() => undefined);
+      }
     }
   }
 
