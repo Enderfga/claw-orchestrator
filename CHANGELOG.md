@@ -12,7 +12,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `clawo swarm <word>` with no `run` before it, a single word such as `list`, is refused as an unknown swarm command.
   It started a swarm on that word, with a writing coordinator in the current directory; a one-word task still runs
   with `clawo swarm run <word>`.
-
 - `clawo msg who` and `msg_who` show a clawo session of another process (`clawo serve`, say) as `busy` while its turn
   runs. It was listed `idle` whenever its process was alive, so an agent reading the list took a session mid-turn
   for one that would answer at once. The process that runs the session marks it as its turns start and end.

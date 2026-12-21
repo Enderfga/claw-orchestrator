@@ -20,7 +20,10 @@ describe('clawo swarm with no command named', () => {
   });
 
   it('still takes a task of several words, and a one-word task after `run`', () => {
-    for (const args of [['swarm', 'Fix the parser tests'], ['swarm', 'run', 'list']]) {
+    for (const args of [
+      ['swarm', 'Fix the parser tests'],
+      ['swarm', 'run', 'list'],
+    ]) {
       const r = clawo(...args);
       expect(r.stderr + r.stdout).not.toMatch(/unknown swarm command/);
     }
