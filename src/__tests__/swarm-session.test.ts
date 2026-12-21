@@ -478,4 +478,55 @@ describe('a swarm', () => {
     expect(live('c-r').config.sandboxMode).toBe('read-only');
     fs.rmSync(extra, { recursive: true, force: true });
   }, 20_000);
+
+  // The defaults file is the user's for the sessions they start: a worker's reach is its coordinator's to give,
+  // and a default allow rule, directory or permission mode would take it past a coordinator that only reads.
+  it("gives a worker none of the defaults file's permissions or directories", async () => {
+    const file = path.join(FAKE_HOME, '.claw-orchestrator', 'config.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        defaults: {
+          allowedTools: ['Bash'],
+          addDir: ['/shared'],
+          instructionDirs: ['/shared-notes'],
+          permissionMode: 'bypassPermissions',
+        },
+      }),
+    );
+    try {
+      const g = (...args: string[]) =>
+        execFileSync('git', ['-C', tmpDir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' });
+      g('init', '-q', '-b', 'main');
+      fs.writeFileSync(path.join(tmpDir, 'lib.txt'), 'v1\n');
+      g('add', '-A');
+      g('commit', '-qm', 'base');
+      script.set('c', [
+        '<swarm-add name="w" workspace="worktree">\nChange lib.txt.\n</swarm-add>\n' +
+          '<swarm-add name="r" workspace="inherit" read-only="true">\nRead.\n</swarm-add>',
+        'noted',
+        'noted',
+      ]);
+      await startCoordinator({ sandboxMode: 'read-only' });
+      // The coordinator, started by the user, takes them.
+      expect(live('c').config).toMatchObject({ allowedTools: ['Bash'], addDir: ['/shared'] });
+      await mgr.sendMessage('c', 'go');
+      await until(() => byName.has('c-w') && byName.has('c-r'));
+      const w = live('c-w').config;
+      expect(w).toMatchObject({ permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' });
+      expect(w.allowedTools).toBeUndefined();
+      expect(w.addDir).toBeUndefined();
+      expect(w.instructionDirs ?? []).toEqual([]);
+      const r = live('c-r').config;
+      expect(r.sandboxMode).toBe('read-only');
+      expect(r.permissionMode).not.toBe('bypassPermissions');
+      expect(r.allowedTools).toBeUndefined();
+      // A reader takes the coordinator's directories, which it only reads.
+      expect(r.addDir).toEqual(['/shared']);
+      expect(r.instructionDirs).toEqual(['/shared-notes']);
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+  }, 20_000);
 });

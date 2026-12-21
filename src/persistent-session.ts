@@ -59,12 +59,7 @@ import {
   type ClaudeInitLists,
 } from './claude-commands.js';
 import { registerQuotaReader } from './engine-quota.js';
-import {
-  claudeMcpAllowRules,
-  removeMcpConfigFile,
-  writeClaudeMcpConfigFile,
-  type McpServers,
-} from './mcp-servers.js';
+import { claudeMcpAllowRules, removeMcpConfigFile, writeClaudeMcpConfigFile, type McpServers } from './mcp-servers.js';
 import { DELEGATE_SERVER, MEMBER_SERVER } from './delegation.js';
 import type { NativeModes } from './modes.js';
 import { TextJoiner } from './turn-stream.js';
@@ -769,10 +764,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     const allowed = this._allowedTools();
     if (allowed.length) args.push('--allowed-tools', allowed.join(','));
     const disallowed = [
-      ...new Set([
-        ...(this.options.disallowedTools ?? []),
-        ...(coordinator ? READ_ONLY_COORDINATOR_DENIED : []),
-      ]),
+      ...new Set([...(this.options.disallowedTools ?? []), ...(coordinator ? READ_ONLY_COORDINATOR_DENIED : [])]),
     ];
     if (disallowed.length) args.push('--disallowed-tools', disallowed.join(','));
     const tools = coordinator ? this._coordinatorTools() : this.options.tools;

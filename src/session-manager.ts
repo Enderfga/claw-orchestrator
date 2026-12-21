@@ -308,6 +308,16 @@ function readsOnly(config: Partial<SessionConfig>): boolean {
   return !!config.executor && (config.engine ?? 'claude') === 'claude' && config.permissionMode === 'dontAsk';
 }
 
+/** The defaults-file fields that widen what a session may do or where it may write. */
+const REACH_FIELDS = ['permissionMode', 'sandboxMode', 'allowedTools', 'addDir', 'instructionDirs'] as const;
+
+/** Session defaults without the fields that widen a session's reach (`REACH_FIELDS`). */
+function withoutReach(fields: Partial<SessionConfig>): Partial<SessionConfig> {
+  const out = { ...fields };
+  for (const k of REACH_FIELDS) delete out[k];
+  return out;
+}
+
 /**
  * The error of a turn the engine stopped at its turn limit (`maxTurns`, the limit the session passed). Claude
  * Code ends such a turn with a result event of subtype `error_max_turns` and no `result` text, so without this
@@ -2035,15 +2045,21 @@ export class SessionManager {
     // Started for another session's work, which holds it: as above, a swarm's worker, and an agent of
     // a run started for a session (a mode, a delegated job).
     const startedFor = worksFor ?? config.swarmOf ?? this._runParentOf(config.ownerRunId);
+    // Nor does it take the defaults' permissions or directories: how far it may go and where it may write are
+    // its parent's to give (`childLimits`), and a default allow rule, directory or permission mode would take it
+    // past a parent that holds it short of them. Its instruction directories are its parent's.
+    const defaults = startedFor ? withoutReach(configured) : configured;
+    const parentDirs = startedFor ? this.sessions.get(startedFor)?.config.instructionDirs : undefined;
     const fullConfig: SessionConfig = {
       // Configured defaults first: anything below, and anything the caller set,
       // goes over them.
-      ...configured,
+      ...defaults,
+      ...(parentDirs?.length ? { instructionDirs: parentDirs } : {}),
       name,
       cwd: config.cwd || persisted?.cwd || process.cwd(),
-      permissionMode: config.permissionMode || configured.permissionMode || this.pluginConfig.defaultPermissionMode,
+      permissionMode: config.permissionMode || defaults.permissionMode || this.pluginConfig.defaultPermissionMode,
       effort: config.effort || configured.effort || this.pluginConfig.defaultEffort,
-      sandboxMode: config.sandboxMode ?? persisted?.sandboxMode ?? configured.sandboxMode,
+      sandboxMode: config.sandboxMode ?? persisted?.sandboxMode ?? defaults.sandboxMode,
       autoCompactPercent: config.autoCompactPercent ?? persisted?.autoCompactPercent ?? configured.autoCompactPercent,
       chrome: config.chrome ?? persisted?.chrome ?? configured.chrome,
       claudeAccount: config.claudeAccount ?? persisted?.claudeAccount ?? configured.claudeAccount,
@@ -5146,8 +5162,13 @@ export class SessionManager {
       ...(target?.customEngine ? { customEngine: target.customEngine } : {}),
       ...(target?.a2aAgent ? { a2aAgent: target.a2aAgent } : {}),
       cwd: where,
-      // A writer under a coordinator that reads only gets no other directory to write in.
-      ...(cfg.addDir?.length && (member.readOnly || !readsOnly(cfg)) ? { addDir: cfg.addDir } : {}),
+      // A writer under a coordinator that reads only gets no other directory to write in (an instruction
+      // directory is one on Claude Code, which reads instructions only from a directory it may edit).
+      ...(member.readOnly || !readsOnly(cfg)
+        ? cfg.addDir?.length
+          ? { addDir: cfg.addDir }
+          : {}
+        : { instructionDirs: [] }),
       ...held,
       ...(cfg.fallbackEngines?.length ? { fallbackEngines: cfg.fallbackEngines } : {}),
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),

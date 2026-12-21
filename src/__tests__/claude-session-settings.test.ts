@@ -245,7 +245,13 @@ describe('PersistentClaudeSession --settings / ultracode', () => {
     });
     await startReady(session, mockProc);
     const argv = mockSpawn.mock.calls[0][1] as string[];
-    expect(argv[argv.indexOf('--tools') + 1].split(',').sort()).toEqual(['Glob', 'Grep', 'Read', 'WebFetch', 'WebSearch']);
+    expect(argv[argv.indexOf('--tools') + 1].split(',').sort()).toEqual([
+      'Glob',
+      'Grep',
+      'Read',
+      'WebFetch',
+      'WebSearch',
+    ]);
     expect(argv).toContain('--strict-mcp-config');
     expect(argv).not.toContain('/tmp/servers.json');
     const file = argv[argv.indexOf('--mcp-config') + 1];
