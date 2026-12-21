@@ -511,6 +511,9 @@ clawo swarm board <name> [--since p00012] [--json]
 clawo swarm "Split the CLI into subcommands, with tests" --claude --engines codex,agy --budget 20
 ```
 
+`run` is the default command, so `clawo swarm "<task>"` is `clawo swarm run "<task>"`. A single word with no `run`
+before it (`clawo swarm list`) is refused as an unknown command; a one-word task needs `clawo swarm run <word>`.
+
 The coordinator runs unattended (`swarm.unattended`): when every member is idle with nothing to read it is told
 once, and a swarm it then leaves as it is ends `stalled`. The command prints each post as it lands and returns when
 the swarm ends: exit 0 for `done`, 1 otherwise (`stalled`, `failed`, `budget`, `stopped`, or `--timeout` passed,

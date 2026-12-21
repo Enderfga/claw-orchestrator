@@ -1999,6 +1999,17 @@ addAgentFlags(
   .option('--cwd <dir>', 'Project directory', process.cwd())
   .option('--json', 'Print the final status as JSON')
   .action(async (task: string, opts) => {
+    // `run` is the default command, so `clawo swarm <task>` starts a swarm. A single word with no `run`
+    // before it is far more likely a mistyped command (`clawo swarm list`) than a task: it would start a
+    // writing coordinator in the current directory on that word.
+    const at = process.argv.indexOf('swarm');
+    if (process.argv[at + 1] !== 'run' && !/\s/.test(task.trim())) {
+      fail(
+        `unknown swarm command '${task}' (commands: run, status, board). ` +
+          `For a swarm on a one-word task: clawo swarm run ${task}`,
+      );
+      return;
+    }
     let engine: ReturnType<typeof engineFromFlags>;
     try {
       engine = engineFromFlags(opts);
