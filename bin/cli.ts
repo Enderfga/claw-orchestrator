@@ -2373,6 +2373,11 @@ async function messageText(parts: string[]): Promise<string> {
   return parts.join(' ');
 }
 
+/** The recipients that refused a message (a peer's member whose peer said no), and why. */
+function refusedText(refused: Array<{ to: string; reason: string }> | undefined): string {
+  return (refused ?? []).map((x) => `; not delivered to ${x.to}: ${x.reason}`).join('');
+}
+
 msg
   .command('send')
   .description(
@@ -2395,7 +2400,7 @@ msg
       const r = await caller.send({ to: args.slice(0, -1), text, summary: opts.summary, re: opts.re });
       if (opts.json) return console.log(JSON.stringify(r));
       console.log(
-        `sent ${r.id}${r.delivered.length ? `; handed to ${r.delivered.join(', ')}` : ''}${r.queued.length ? `; waits for ${r.queued.join(', ')} (handed over as soon as they can take it)` : ''}`,
+        `sent ${r.id}${r.delivered.length ? `; handed to ${r.delivered.join(', ')}` : ''}${r.queued.length ? `; waits for ${r.queued.join(', ')} (handed over as soon as they can take it)` : ''}${refusedText(r.refused)}`,
       );
     } catch (err) {
       fail((err as Error).message);
@@ -2415,7 +2420,9 @@ msg
     try {
       const r = await caller.reply(id, text);
       if (opts.json) return console.log(JSON.stringify(r));
-      console.log(`sent ${r.id}${r.queued.length ? `; waits for ${r.queued.join(', ')}` : ''}`);
+      console.log(
+        `sent ${r.id}${r.queued.length ? `; waits for ${r.queued.join(', ')}` : ''}${refusedText(r.refused)}`,
+      );
     } catch (err) {
       fail((err as Error).message);
     }
@@ -2519,6 +2526,13 @@ async function tailscaleIp(): Promise<string | undefined> {
   });
 }
 
+/** What `peer list` and `peer show` print of an inbound link: everything but its token's hash. */
+function inboundView(link: import('../src/messaging/peers.js').InboundLink, state: string) {
+  const view: Partial<typeof link> & { state: string } = { ...link, state };
+  delete view.tokenHash;
+  return view as Omit<typeof link, 'tokenHash'> & { state: string };
+}
+
 /** A token on stdin: the first line, read from a pipe or typed. */
 async function tokenFromStdin(): Promise<string> {
   if (process.stdin.isTTY) process.stderr.write('Token: ');
@@ -2537,26 +2551,45 @@ peer
   )
   .argument('<name>', 'What this clawo calls the peer: lowercase letters, digits and dashes, at most 32')
   .option('--publish <members>', "The members it may reach: a,b or '*' (none by default)")
+  .option('--wake', 'Its messages may start a turn of an idle member (the default)')
   .option('--no-wake', 'Its messages never start a turn of an idle member; they wait for the next one')
-  .option('--rate <n>', 'Messages an hour it may send', String(30))
-  .option('--max-bytes <n>', 'The largest message it may send', String(16384))
-  .option('--expires <duration>', 'The token stops working after this long (30d, 12h)')
-  .option('--url <url>', "This clawo's door as the peer reaches it (default: this machine's Tailscale address)")
+  .option('--rate <n>', 'Messages an hour it may send (default 30)')
+  .option('--max-bytes <n>', 'The largest message it may send, in bytes (default 16384)')
+  .option('--expires <duration>', "The token stops working after this long (30d, 12h), or 'never' (the default)")
+  .option(
+    '--url <url>',
+    "This clawo's door as the peer reaches it (default: this machine's Tailscale address, if Tailscale runs here)",
+  )
   .option('--port <port>', 'The port clawo serve listens on, for the default URL', '18796')
   .option('--as <name>', 'What the peer should call this clawo, in the command it is given (default: this host name)')
   .option('--json', 'JSON output')
   .action(async (name: string, opts) => {
     const { peerStore, parseDuration, checkTransport } = await import('../src/messaging/peers.js');
     try {
-      const url =
-        opts.url ?? `http://${(await tailscaleIp()) ?? '<this machine’s address>'}:${opts.port}/a2a/forums/agents`;
-      if (opts.url) checkTransport(opts.url);
+      let url: string = opts.url;
+      if (url) checkTransport(url);
+      else {
+        const ip = await tailscaleIp();
+        if (!ip) {
+          return usage(
+            "no Tailscale address found on this machine: give this clawo's door as the peer reaches it with --url (https://…/a2a/forums/agents)",
+          );
+        }
+        url = `http://${ip}:${opts.port}/a2a/forums/agents`;
+      }
+      const count = (flag: string, v: string | undefined): number | undefined => {
+        if (v === undefined) return undefined;
+        if (!/^\d+$/.test(v.trim()) || Number(v) <= 0)
+          throw new Error(`${flag} takes a whole number above 0, not ${v}`);
+        return Number(v);
+      };
+      // What this invite does not say, a rotated token keeps.
       const { token, link } = peerStore().invite(name, {
         publish: publishList(opts.publish),
         canWake: opts.wake,
-        ratePerHour: Number(opts.rate),
-        maxBytes: Number(opts.maxBytes),
-        ...(opts.expires ? { expiresInMs: parseDuration(opts.expires) } : {}),
+        ratePerHour: count('--rate', opts.rate),
+        maxBytes: count('--max-bytes', opts.maxBytes),
+        ...(opts.expires ? { expiresInMs: opts.expires.trim() === 'never' ? null : parseDuration(opts.expires) } : {}),
       });
       const os = await import('node:os');
       const me =
@@ -2572,6 +2605,9 @@ peer
       if (opts.json) return console.log(JSON.stringify({ name, url, token, link }, null, 2));
       const published = link.publish === '*' ? 'every member' : link.publish.join(', ') || 'nobody yet';
       console.log(`Invited ${name}. It may reach: ${published}.`);
+      console.log(
+        `Its messages ${link.canWake ? 'may' : 'never'} start a turn of an idle member; at most ${link.ratePerHour} an hour, ${link.maxBytes} bytes each; the token ${link.expiresAt ? `expires ${link.expiresAt}` : 'does not expire'}.`,
+      );
       console.log('Give it these over a channel you trust. The token is shown only now.\n');
       console.log(`  URL:   ${url}`);
       console.log(`  Token: ${token}\n`);
@@ -2621,18 +2657,42 @@ peer
 
 peer
   .command('list')
-  .description('The peers: what each may reach here, and where each is reached')
+  .description('The peers: what each may reach here, and where each is reached and whether it answers now')
   .option('--json', 'JSON output')
   .action(async (opts) => {
-    const { peerStore, linkState } = await import('../src/messaging/peers.js');
-    const list = peerStore().list();
+    const { peerStore, linkState, connectPeer, peerFailure } = await import('../src/messaging/peers.js');
+    const store = peerStore();
+    let list;
+    try {
+      list = store.list();
+    } catch (err) {
+      return fail((err as Error).message);
+    }
+    // Each peer this clawo reaches, asked for its card now.
+    const reach = new Map<string, { reachable: boolean; error?: string }>();
+    await Promise.all(
+      list
+        .filter((p) => p.outbound)
+        .map(async (p) => {
+          try {
+            const token = store.outboundToken(p.name);
+            if (!token) throw new Error(`the token for ${p.name} cannot be read`);
+            await connectPeer(p.name, p.outbound!.url, token);
+            reach.set(p.name, { reachable: true });
+          } catch (err) {
+            reach.set(p.name, { reachable: false, error: peerFailure(p.name, '', err) });
+          }
+        }),
+    );
     if (opts.json) {
       return console.log(
         JSON.stringify(
           list.map((p) => ({
             name: p.name,
-            ...(p.inbound ? { inbound: { ...p.inbound, tokenHash: undefined, state: linkState(p.inbound) } } : {}),
-            ...(p.outbound ? { outbound: { url: p.outbound.url, addedAt: p.outbound.addedAt } } : {}),
+            ...(p.inbound ? { inbound: inboundView(p.inbound, linkState(p.inbound)) } : {}),
+            ...(p.outbound
+              ? { outbound: { url: p.outbound.url, addedAt: p.outbound.addedAt, ...reach.get(p.name) } }
+              : {}),
           })),
           null,
           2,
@@ -2644,7 +2704,10 @@ peer
       const inbound = p.inbound
         ? `may reach ${p.inbound.publish === '*' ? 'everyone' : p.inbound.publish.join(', ') || 'nobody'} (${linkState(p.inbound)}${p.inbound.canWake ? '' : ', no wake'})`
         : 'not invited';
-      const outbound = p.outbound ? `reached at ${p.outbound.url}` : 'not added';
+      const r = reach.get(p.name);
+      const outbound = p.outbound
+        ? `reached at ${p.outbound.url} (${r?.reachable ? 'answers' : `unreachable: ${r?.error ?? 'unknown'}`})`
+        : 'not added';
       console.log(`- ${p.name}: ${inbound}; ${outbound}`);
     }
   });
@@ -2653,13 +2716,19 @@ peer
   .command('show')
   .description('One peer in full (never its tokens)')
   .argument('<name>')
-  .action(async (name: string) => {
+  .option('--json', 'JSON output')
+  .action(async (name: string, opts) => {
     const { peerStore, linkState } = await import('../src/messaging/peers.js');
-    const p = peerStore().get(name);
+    let p;
+    try {
+      p = peerStore().get(name);
+    } catch (err) {
+      return fail((err as Error).message);
+    }
     if (!p) return fail(`no peer ${name}`);
     const view = {
       name: p.name,
-      ...(p.inbound ? { inbound: { ...p.inbound, tokenHash: undefined, state: linkState(p.inbound) } } : {}),
+      ...(p.inbound ? { inbound: inboundView(p.inbound, linkState(p.inbound)) } : {}),
       ...(p.outbound
         ? {
             outbound: {
@@ -2671,7 +2740,18 @@ peer
         : {}),
       conversations: Object.keys(p.contexts ?? {}).length,
     };
-    console.log(JSON.stringify(view, null, 2));
+    if (opts.json) return console.log(JSON.stringify(view, null, 2));
+    console.log(p.name);
+    if (view.inbound) {
+      const i = view.inbound;
+      console.log(
+        `  inbound: ${i.state}; may reach ${i.publish === '*' ? 'every member' : i.publish.join(', ') || 'nobody'}; ${i.canWake ? 'may' : 'never'} start a turn of an idle member; ${i.ratePerHour} messages an hour, ${i.maxBytes} bytes each; invited ${i.createdAt}${i.expiresAt ? `, expires ${i.expiresAt}` : ''}${i.revokedAt ? `, revoked ${i.revokedAt}` : ''}`,
+      );
+    } else console.log('  inbound: not invited');
+    if (view.outbound) {
+      console.log(`  outbound: ${view.outbound.url} (token ${view.outbound.token}), added ${view.outbound.addedAt}`);
+    } else console.log('  outbound: not added');
+    console.log(`  conversations: ${view.conversations}`);
   });
 
 peer
