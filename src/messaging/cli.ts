@@ -23,6 +23,7 @@ import { codexDaemonOf, psTable } from './tty.js';
 import { runHook, sessionClaimer, type HookClaimer, type HookEngine, type HookEvent } from './hooks.js';
 import { Messaging, type MemberView, type MessageView } from './index.js';
 import { noteAgyChannel } from './adapters/native.js';
+import { peerStore } from './peers.js';
 import { clearBusy, clearPending, codexThreadPath, markBusy, paneKey } from './markers.js';
 import { ensureStandingForum, renderMessages, standingForumId } from './standing.js';
 
@@ -105,6 +106,8 @@ function someoneDelivers(forumId: string): boolean {
 function forumSender(forumId: string, messaging: Messaging) {
   const deliverNow = async (to: string[]): Promise<void> => {
     if (someoneDelivers(forumId)) return;
+    // A message to a peer's member is followed until it is answered: a deliverer that stays does it.
+    if (to.some((n) => messaging.peers.isOutboundMember(n))) spawnDeliverer();
     const terminals = to.filter((n) => readMembers(forumId)[n]?.kind === 'tty');
     if (!terminals.length) return;
     messaging.startTtyDelivery();
@@ -158,6 +161,8 @@ async function ttyCaller(): Promise<Caller | undefined> {
   if (existing && existing.kind !== 'tty' && existing.host && pidAlive(existing.host.pid)) {
     name = `${name}~${paneKey(me.record.tty.pane)}`;
   }
+  // A name that starts with a peer's (`henry.x`) belongs to that peer's agents.
+  if (peerStore().collides(name)) name = `${name.replace(/\./g, '-')}~${paneKey(me.record.tty.pane)}`;
   upsertMember(forumId, { ...me.record, name });
   // A command agy runs for its model carries its language server's channel: written down for the pane.
   if (me.record.tty.agent === 'agy') noteAgyChannel(forumId, me.record.tty.pane, me.record.tty.agentPid, process.env);
@@ -281,9 +286,13 @@ export async function runDeliverer(opts: { idleMs?: number; log?: (msg: string) 
         continue;
       }
       await messaging.deliverToTerminals();
-      const waiting = Object.values(readMembers(forumId)).some(
-        (m) => m.kind === 'tty' && pendingFor(forumId, m.name).pending.length > 0,
-      );
+      // A peer's answer still awaited keeps this deliverer, as a message still waiting does.
+      const following = await messaging.deliverToPeers();
+      const waiting =
+        following ||
+        Object.values(readMembers(forumId)).some(
+          (m) => m.kind === 'tty' && pendingFor(forumId, m.name).pending.length > 0,
+        );
       if (waiting) idleSince = Date.now();
       else if (Date.now() - idleSince > idleMs) return;
     }

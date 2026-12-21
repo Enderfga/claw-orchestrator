@@ -188,6 +188,11 @@ export function pickInterface(card: AgentCard, agent: string, origins?: Readonly
 export interface A2aClientOptions {
   env?: NodeJS.ProcessEnv;
   fetch?: FetchLike;
+  /**
+   * Hosts the credential may go to over plain HTTP besides this machine: a private overlay that
+   * encrypts on its own (a peer's door on Tailscale). Absent: loopback only.
+   */
+  plainHttp?: (hostname: string) => boolean;
 }
 
 export class A2aClient {
@@ -240,7 +245,7 @@ export class A2aClient {
       // The agent's endpoint, not only its card, has to be where the credential may go.
       for (const target of [cardUrl, iface.url]) {
         const u = new URL(target);
-        if (u.protocol === 'http:' && !isLoopback(u.hostname)) {
+        if (u.protocol === 'http:' && !isLoopback(u.hostname) && !opts.plainHttp?.(u.hostname)) {
           throw new Error(
             `A2A agent ${name}: its credential would go over plain HTTP to ${u.host}; an agent on another host is reached over HTTPS`,
           );

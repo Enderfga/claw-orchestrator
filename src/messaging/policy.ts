@@ -6,6 +6,7 @@
  * - A `reply` starts one only when it answers a message its recipient sent: a
  *   question asked and gone idle is woken by its answer. An answer to an answer
  *   waits for the recipient's next turn.
+ * - A peer's post whose link may not wake (`noWake`, peers.ts) never starts a turn.
  * - A `notice` never starts a turn, except clawo's notice that a job a session
  *   delegated has ended, when the session asked to be woken for it
  *   (`delegation.notify`, on by default).
@@ -56,6 +57,8 @@ export class WakePolicy {
    */
   wakers(recipient: string, posts: ForumPost[], lookup: (id: string) => ForumPost | undefined, now = Date.now()) {
     return posts.filter((p) => {
+      // A peer whose link may not wake: its posts wait for the member's next turn.
+      if (p.data?.noWake === true) return false;
       const kind = kindOf(p);
       if (kind === 'notice' && !isDelegateWake(p)) return false;
       if (kind === 'reply') {

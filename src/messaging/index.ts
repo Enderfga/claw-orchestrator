@@ -29,7 +29,7 @@ import {
 } from '../kernel/forum/members.js';
 import { NEW_POST_TAG, replyBlockOf, type ReplyBlock } from '../kernel/forum/post.js';
 import { forumRuntimeAppend } from '../kernel/forum/post.js';
-import { recordRuntimeEvents, viewOf } from '../kernel/forum/store.js';
+import { addStandaloneMember, recordRuntimeEvents, viewOf } from '../kernel/forum/store.js';
 import type { ForumPost } from '../kernel/forum/types.js';
 import { isReservedForumName } from '../kernel/forum/types.js';
 import { isVouched } from '../kernel/forum/view.js';
@@ -41,6 +41,7 @@ import { claudeSessionStatus } from './tty.js';
 import { Deliverer } from './deliverer.js';
 import { clearPending, isBusyMarked, memberKey, paneKey, pendingMarkerPath } from './markers.js';
 import { WakePolicy } from './policy.js';
+import { PeerLinks, peerStore, splitPeerMember, type PeerEndpoint, type PeerStore } from './peers.js';
 import {
   ensureStandingForum,
   isScriptPost,
@@ -110,6 +111,10 @@ export interface MessagingOptions {
   logger?: { warn(msg: string): void; info?(msg: string): void };
   expireMs?: number;
   forumId?: string;
+  /** This clawo's peers (peers.ts); default the store at `peersFile()`. */
+  peers?: PeerStore;
+  /** How the peer links reach a peer's door (tests). */
+  peerFetch?: (url: string, init: RequestInit) => Promise<Response>;
 }
 
 export interface SendResult {
@@ -123,7 +128,10 @@ export interface SendResult {
 /** A member as `who` lists it. */
 export interface MemberView {
   name: string;
-  kind: MemberRecord['kind'];
+  /** `peer`: a member of a peer's forum, as the peer publishes it to this one (`<peer>.<member>`). */
+  kind: MemberRecord['kind'] | 'peer';
+  /** The peer a `peer` member is reached at, or a remote member came from. */
+  peer?: string;
   state: MemberState;
   /** A session's name, when it differs from its member name (`name~pid`). */
   session?: string;
@@ -181,11 +189,27 @@ export class Messaging {
   private readonly ttyRegistered = new Map<string, number>();
   private leaseTimer?: NodeJS.Timeout;
   private holdsLease = false;
+  /** This clawo's peers, and the links to their doors. */
+  readonly peers: PeerStore;
+  readonly peerLinks: PeerLinks;
+  /** The endpoints of the peer members this process has sent to. */
+  private readonly peerEndpoints = new Map<string, PeerEndpoint>();
 
   constructor(opts: MessagingOptions = {}) {
     this.forumId = opts.forumId ?? standingForumId();
     this.expireMs = opts.expireMs ?? expireMsFromEnv() ?? DEFAULT_EXPIRE_MS;
     this.logger = opts.logger;
+    this.peers = opts.peers ?? peerStore();
+    this.peerLinks = new PeerLinks(
+      this.peers,
+      {
+        forumId: this.forumId,
+        post: (input) => this.send(input, { admit: false }).post,
+        findPost: (id) => viewOf(this.forumId).posts.find((p) => p.id === id),
+        logger: opts.logger,
+      },
+      opts.peerFetch ? { fetch: opts.peerFetch } : {},
+    );
     this.deliverer = new Deliverer(this.forumId, {
       expireMs: this.expireMs,
       policy: new WakePolicy(),
@@ -220,6 +244,8 @@ export class Messaging {
     } else if (other && other.kind !== 'session') {
       name = `${session}~${process.pid}`;
     }
+    // A name that starts with a peer's (`henry.x`) belongs to that peer's agents.
+    if (this.peers.collides(name)) name = `${session.replace(/\./g, '-')}~${process.pid}`;
     const d = host.describe(session) ?? { engine: opts.engine, readOnly: opts.readOnly };
     upsertMember(this.forumId, {
       name,
@@ -302,8 +328,10 @@ export class Messaging {
     const beat = (): void => {
       try {
         this.holdsLease = this.takeLease();
-        if (this.holdsLease) this.syncTtyMembers();
-        else this.dropTtyMembers();
+        if (this.holdsLease) {
+          this.syncTtyMembers();
+          this.syncPeerMembers();
+        } else this.dropTtyMembers();
       } catch (err) {
         this.logger?.warn(`[messaging] terminal delivery: ${(err as Error).message}`);
       }
@@ -383,6 +411,54 @@ export class Messaging {
   private dropTtyMembers(): void {
     for (const name of this.ttyRegistered.keys()) this.deliverer.remove(name);
     this.ttyRegistered.clear();
+    for (const [name, ep] of this.peerEndpoints) if (this.deliverer.endpoint(name) === ep) this.deliverer.remove(name);
+  }
+
+  /** Recent posts to members of the peers this clawo reaches: their endpoints, registered once. */
+  private syncPeerMembers(): void {
+    if (!this.peers.list().some((p) => p.outbound)) return;
+    for (const p of viewOf(this.forumId).posts.slice(-500)) {
+      for (const name of p.direct ?? []) this.addPeerEndpoint(name);
+    }
+  }
+
+  /** The endpoint of a member of a peer this clawo reaches (`<peer>.<member>`). */
+  peerEndpoint(name: string): PeerEndpoint | undefined {
+    if (!this.peers.isOutboundMember(name)) return undefined;
+    let ep = this.peerEndpoints.get(name);
+    if (!ep) {
+      ep = this.peerLinks.endpoint(name);
+      this.peerEndpoints.set(name, ep);
+    }
+    return ep;
+  }
+
+  /**
+   * Deliver to the peer member `name` from this process. A door's endpoint for the same name (the
+   * peer's agent wrote here first) is kept: it sends on through this one what answers no open task.
+   */
+  private addPeerEndpoint(name: string): boolean {
+    if (this.deliverer.has(name)) return true;
+    const ep = this.peerEndpoint(name);
+    if (!ep) return false;
+    this.deliverer.add(name, ep);
+    return true;
+  }
+
+  /** A door let `name` go: deliver to it as a peer member again, if this process delivers. */
+  resumePeerDelivery(name: string): void {
+    if (this.holdsLease) this.addPeerEndpoint(name);
+  }
+
+  /**
+   * Hand peer members what waits for them now, from this process (a `clawo msg deliver`), and
+   * whether this process still follows a task of a peer for its answer.
+   */
+  async deliverToPeers(names?: string[]): Promise<boolean> {
+    this.syncPeerMembers();
+    for (const n of names ?? []) this.addPeerEndpoint(n);
+    await Promise.all([...this.peerEndpoints.keys()].map((n) => this.deliverer.pump(n)));
+    return this.peerLinks.openTasks > 0;
   }
 
   /** Hand terminal agents what waits for them now, from this process (a `clawo msg` with no clawo running). */
@@ -574,7 +650,10 @@ export class Messaging {
 
   // ─── Sending ────────────────────────────────────────────────────────────
 
-  /** A name as a recipient: a member's name, or a session of this process by its own name. */
+  /**
+   * A name as a recipient: a member's name, a session of this process by its own name, or a member
+   * of a peer this clawo reaches (`<peer>.<member>`; the peer says whether it is published).
+   */
   resolve(name: string, members: Record<string, MemberRecord> = readMembers(this.forumId)): string | undefined {
     const n = name.replace(/^@/, '').trim();
     if (!n) return undefined;
@@ -582,6 +661,7 @@ export class Messaging {
     if (local) return local;
     if (members[n]) return n;
     if (isReservedForumName(n)) return n;
+    if (this.peers.isOutboundMember(n)) return n;
     return undefined;
   }
 
@@ -594,7 +674,12 @@ export class Messaging {
     if (opts.admit !== false && input.kind !== 'notice' && !isReservedForumName(input.from)) {
       this.policy.admit(input.from);
     }
+    // A member of a peer is on this forum's team for as long as it is written to; it has no record here.
+    for (const n of [input.from, ...input.to]) {
+      if (this.peers.isOutboundMember(n)) addStandaloneMember(this.forumId, n);
+    }
     const post = postMessage(this.forumId, input);
+    if (this.holdsLease) for (const n of post.direct ?? []) this.addPeerEndpoint(n);
     if (opts.kick !== false) for (const n of post.direct ?? []) this.deliverer.kick(n);
     return { post, delivered: [], queued: [...(post.direct ?? [])] };
   }
@@ -687,7 +772,7 @@ export class Messaging {
   /** Everyone on the forum. */
   who(): MemberView[] {
     const members = readMembers(this.forumId);
-    return Object.values(members).map((m) => {
+    const onRecord = Object.values(members).map((m): MemberView => {
       const local = this.sessionOf.has(m.name);
       const session = local ? this.sessionOf.get(m.name) : m.session?.session;
       let state: MemberState = 'absent';
@@ -704,10 +789,35 @@ export class Messaging {
         ...(m.tty
           ? { agent: m.tty.agent, where: m.tty.tmuxSession ? `${m.tty.tmuxSession}:${m.tty.window ?? ''}` : m.tty.pane }
           : {}),
+        ...(m.remote?.peer ? { peer: m.remote.peer } : {}),
         pending: pendingFor(this.forumId, m.name, { expireMs: this.expireMs }).pending.length,
         local,
       };
     });
+    return [...onRecord, ...this.peerMembers()];
+  }
+
+  /** The members each peer this clawo reaches publishes to it, as last read (`whoNow` reads them). */
+  private peerMembers(): MemberView[] {
+    const out: MemberView[] = [];
+    for (const rec of this.peers.list()) {
+      if (!rec.outbound) continue;
+      const known = this.peerLinks.cachedMembers(rec.name);
+      for (const member of known?.members ?? []) {
+        const name = `${rec.name}.${member}`;
+        if (!splitPeerMember(name)) continue;
+        out.push({
+          name,
+          kind: 'peer',
+          peer: rec.name,
+          state: known?.error ? 'absent' : 'idle',
+          where: rec.name,
+          pending: pendingFor(this.forumId, name, { expireMs: this.expireMs }).pending.length,
+          local: false,
+        });
+      }
+    }
+    return out;
   }
 
   /** A terminal agent's state from what costs nothing to read: its pid, Claude Code's own record, the hooks' marker. */
@@ -726,6 +836,13 @@ export class Messaging {
    */
   async whoNow(): Promise<MemberView[]> {
     const members = readMembers(this.forumId);
+    // The members each peer publishes to this one, asked of the peer.
+    await Promise.all(
+      this.peers
+        .list()
+        .filter((p) => p.outbound)
+        .map((p) => this.peerLinks.members(p.name)),
+    );
     const quick = this.who();
     return Promise.all(
       quick.map(async (v) => {

@@ -37,8 +37,8 @@ export interface MemberRecord {
     /** An interactive Claude Code's message socket. */
     sock?: string;
   };
-  /** A remote agent, by the A2A door it came in through and its context there. */
-  remote?: { door: string; contextId: string };
+  /** A remote agent, by the A2A door it came in through and its context there; `peer`: the peer its token authenticated. */
+  remote?: { door: string; contextId: string; peer?: string };
 }
 
 interface MembersFile {

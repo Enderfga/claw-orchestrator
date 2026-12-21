@@ -80,6 +80,11 @@ export class Deliverer {
     return this.members.has(name);
   }
 
+  /** The endpoint `name` is delivered through. */
+  endpoint(name: string): Endpoint | undefined {
+    return this.members.get(name)?.endpoint;
+  }
+
   names(): string[] {
     return [...this.members.keys()];
   }

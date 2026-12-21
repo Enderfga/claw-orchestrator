@@ -246,6 +246,11 @@ export interface A2aCatalog {
   resolveSkill(skillId: string | undefined): ResolvedSkill;
   /** The session extension as the card declares it. */
   extension(view: CardView): { description: string; params?: Record<string, unknown> };
+  /**
+   * Called with each message's text before it is taken (a new task, or a message to a running
+   * one); throws an `A2aError` to refuse it (a peer's rate or size, peers.ts).
+   */
+  admit?(text: string): void;
 }
 
 export interface CardOptions extends CardView {
@@ -459,6 +464,8 @@ interface ContextRecord {
 /** Message metadata under the session extension, checked. */
 interface SessionExtension {
   skill?: string;
+  /** The sending member, as the client's own forum names it (a forum door's catalog only). */
+  from?: string;
   fields: Record<string, unknown>;
   turn: TaskRecord['turn'];
 }
@@ -569,10 +576,17 @@ function readExtension(message: Message, requestMetadata: unknown, sessionFields
   if (!isObject(raw)) throw invalid(`metadata["${CLAWO_SESSION_EXTENSION}"] must be an object`);
   const out: SessionExtension = { fields: {}, turn: {} };
   for (const [key, value] of Object.entries(raw)) {
-    if (!sessionFields && key !== 'skill' && key !== 'timeout') {
-      throw invalid(`"${key}" is not a field of this agent's session extension: it takes "skill" and "timeout"`);
+    if (!sessionFields && key !== 'skill' && key !== 'timeout' && key !== 'from') {
+      throw invalid(
+        `"${key}" is not a field of this agent's session extension: it takes "skill", "from" and "timeout"`,
+      );
     }
-    if (key === 'skill') {
+    if (key === 'from' && !sessionFields) {
+      if (typeof value !== 'string' || !value.trim() || value.length > 128) {
+        throw invalid('the session extension\'s "from" must be the sender\'s name, at most 128 characters');
+      }
+      out.from = value.trim();
+    } else if (key === 'skill') {
       if (typeof value !== 'string' || !value) throw invalid('the session extension\'s "skill" must be a skill id');
       out.skill = value;
     } else if (TURN_KEYS.has(key)) {
@@ -916,6 +930,7 @@ export class A2aServer {
         return imageDir;
       });
       if (!parts.text.trim() && parts.images.length === 0) throw invalid('the message has no content');
+      this.catalog.admit?.(parts.text);
       context = this.contextFor(contextId, ext);
     } catch (err) {
       if (imageDir) fs.rmSync(imageDir, { recursive: true, force: true });
@@ -1001,6 +1016,7 @@ export class A2aServer {
         ...fields,
         name: sessionName,
         ...resolved.start,
+        ...(ext.from ? { from: ext.from } : {}),
         ...(ext.turn.model && fields.model === undefined ? { model: ext.turn.model } : {}),
         ...(ext.turn.effort && fields.effort === undefined ? { effort: ext.turn.effort } : {}),
       };
@@ -1071,6 +1087,7 @@ export class A2aServer {
         'images start a turn of their own: send them without taskId',
       );
     });
+    this.catalog.admit?.(parts.text);
     const stored: Message = { ...msg, role: 'ROLE_USER', contextId: task.contextId, taskId: task.id };
     if (task.status.state === 'TASK_STATE_SUBMITTED') {
       record.input = `${record.input}\n\n${parts.text}`;

@@ -41,7 +41,8 @@ import { streamSend, wantsEventStream } from './turn-stream.js';
 import { A2A_MAX_BODY_BYTES, A2aServer, serveAgentCard, writeRpcError } from './a2a/server.js';
 import { A2A_ERROR, A2A_RPC_PATH, AGENT_CARD_PATH } from './a2a/protocol.js';
 import { ForumA2aManager, ForumDoorCatalog, forumDoorPath } from './messaging/a2a-door.js';
-import { standingForumId, type Messaging } from './messaging/index.js';
+import type { PeerAuth } from './messaging/peers.js';
+import type { Messaging } from './messaging/index.js';
 
 import {
   DEFAULT_SERVER_PORT,
@@ -416,24 +417,53 @@ export class EmbeddedServer {
   /**
    * The A2A door of the forum a door route names (`agents`: the standing forum),
    * opened on first use; undefined when the forum is not on the allowlist, or is
-   * not the forum this server's messaging carries.
+   * not the forum this server's messaging carries. With `peer`, that peer's own
+   * door: the same forum, scoped to what its link allows (peers.ts), its
+   * contexts and tasks apart from the owner's and every other peer's.
    */
-  private forumDoor(segment: string): A2aServer | undefined {
+  private forumDoor(segment: string, peer?: PeerAuth): A2aServer | undefined {
     const messaging = (this.manager as { messaging?: Messaging }).messaging;
     if (!messaging) return undefined;
-    const idOf = (name: string) => (name === 'agents' ? standingForumId() : name);
+    // `agents` is the standing forum this server's messaging carries.
+    const idOf = (name: string) => (name === 'agents' ? messaging.forumId : name);
     const forumId = idOf(segment);
     if (forumId !== messaging.forumId || !this.a2aForums.some((f) => idOf(f) === forumId)) return undefined;
-    let door = this.doors.get(forumId);
+    const key = peer ? `${forumId}\npeer:${peer.peer.name}` : forumId;
+    let door = this.doors.get(key);
     if (!door) {
-      door = new A2aServer(new ForumA2aManager(messaging, { getVersion: () => this.manager.getVersion() }), {
-        auth: () => !!this.authToken,
-        fallbackHost: `${this.host}:${this.port}`,
-        catalog: new ForumDoorCatalog(messaging, { rpcPath: forumDoorPath(forumId) }),
-      });
-      this.doors.set(forumId, door);
+      const scope = peer ? { name: peer.peer.name, store: messaging.peers } : undefined;
+      door = new A2aServer(
+        new ForumA2aManager(messaging, {
+          getVersion: () => this.manager.getVersion(),
+          ...(scope ? { peer: scope } : {}),
+        }),
+        {
+          // A peer's door is reached only with its token: it is always authenticated.
+          auth: () => (peer ? true : !!this.authToken),
+          fallbackHost: `${this.host}:${this.port}`,
+          catalog: new ForumDoorCatalog(messaging, {
+            rpcPath: forumDoorPath(forumId),
+            ...(scope ? { peer: scope } : {}),
+          }),
+        },
+      );
+      this.doors.set(key, door);
     }
     return door;
+  }
+
+  /**
+   * The peer a request on a door path authenticates with its bearer token (peers.ts): a live
+   * inbound link's token opens that peer's door and nothing else. Undefined on any other path,
+   * for the control token, and for a token that is no live link's.
+   */
+  private doorPeer(path: string, authorization: string | undefined): PeerAuth {
+    if (!FORUM_DOOR_ROUTE.test(path)) return undefined;
+    const messaging = (this.manager as { messaging?: Messaging }).messaging;
+    if (!messaging) return undefined;
+    const token = this.controlToken();
+    if (token && sameSecret(authorization, `Bearer ${token}`)) return undefined;
+    return messaging.peers.authenticate(authorization);
   }
 
   private _checkRateLimit(ip: string): boolean {
@@ -733,9 +763,11 @@ export class EmbeddedServer {
     // A forum door's card, the same way: public without the token. The members,
     // its skills, are in the extended card: given here to a request that carries
     // the token as a bearer, and to GetExtendedAgentCard.
+    // A peer's token (peers.ts) is read on door paths only: there it opens that peer's door.
+    const peer = this.doorPeer(path, req.headers.authorization);
     const doorCard = FORUM_DOOR_ROUTE.exec(path);
     if (doorCard?.[2]) {
-      const door = this.forumDoor(doorCard[1]);
+      const door = this.forumDoor(doorCard[1], peer);
       if (!door) {
         req.resume();
         res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -744,8 +776,8 @@ export class EmbeddedServer {
       }
       const token = this.controlToken();
       serveAgentCard(req, res, {
-        auth: !!this.authToken,
-        extended: !!token && sameSecret(req.headers.authorization, `Bearer ${token}`),
+        auth: peer ? true : !!this.authToken,
+        extended: !!peer || (!!token && sameSecret(req.headers.authorization, `Bearer ${token}`)),
         version: this.manager.getVersion(),
         fallbackHost: `${this.host}:${this.port}`,
         catalog: door.catalog,
@@ -760,7 +792,9 @@ export class EmbeddedServer {
     // mid-life; a reverse proxy that reads the file fresh on every request
     // would then inject a token we no longer hold, and we would 401 everything
     // it forwards.
-    if (this.authToken) {
+    // A peer's token passes here on its door's JSON-RPC path, and on no other.
+    const peerOnDoor = !!peer && req.method === 'POST' && isA2aRpcPath(path) && path !== A2A_RPC_PATH;
+    if (this.authToken && !peerOnDoor) {
       const liveToken = this.controlToken() as string;
 
       const authHeader = req.headers.authorization || '';
@@ -878,7 +912,9 @@ export class EmbeddedServer {
           res.end(JSON.stringify({ ok: false, error: 'Invalid JSON' }));
           return;
         }
-        this.route(path, parsed, url.searchParams, res, req.headers).catch((err) => failRequest(res, err));
+        this.route(path, parsed, url.searchParams, res, req.headers, peerOnDoor ? peer : undefined).catch((err) =>
+          failRequest(res, err),
+        );
       });
     } else {
       this.route(path, {}, url.searchParams, res, req.headers).catch((err) => failRequest(res, err));
@@ -891,6 +927,8 @@ export class EmbeddedServer {
     query: URLSearchParams,
     res: http.ServerResponse,
     headers: http.IncomingHttpHeaders = {},
+    /** The peer a door request authenticated as (peers.ts): its door is the one taken. */
+    peer?: PeerAuth,
   ): Promise<void> {
     try {
       const json = (status: number, data: unknown) => {
@@ -1158,7 +1196,7 @@ export class EmbeddedServer {
       // A forum's door: its members as the skills of one A2A agent (src/messaging/a2a-door.ts).
       const doorRpc = FORUM_DOOR_ROUTE.exec(path);
       if (doorRpc && !doorRpc[2]) {
-        const door = this.forumDoor(doorRpc[1]);
+        const door = this.forumDoor(doorRpc[1], peer);
         if (!door) {
           json(404, { ok: false, error: `No A2A door for forum ${doorRpc[1]}` });
           return;

@@ -19,6 +19,15 @@
  * for the client (INPUT_REQUIRED; the client is an agent, and answers with a
  * message naming the task), anything else a WORKING status carrying its text.
  * Posts that arrive while no task is open wait on the forum for the next one.
+ *
+ * A peer's door (peers.ts) is the same door behind the peer's own token: it
+ * shows and reaches only the members published to that peer, refuses past the
+ * link's rate and size, and names each context's remote member
+ * `<peer>.<sender>` (the sender as the peer's forum names it, from the session
+ * extension's `from`), the prefix taken from the authenticated token, so the
+ * peer cannot speak as a local member or another peer. Every post it makes
+ * carries `data.peer`. One remote member may hold several contexts (a peer's
+ * agent writing to two members here), each answered in its own task.
  */
 
 import {
@@ -28,15 +37,16 @@ import {
   type A2aStatusEvent,
   type CardView,
 } from '../a2a/server.js';
-import { CLAWO_SESSION_EXTENSION, type AgentSkill } from '../a2a/protocol.js';
+import { A2A_ERROR, A2aError, CLAWO_SESSION_EXTENSION, type AgentSkill } from '../a2a/protocol.js';
 import { recordDelivered } from '../kernel/forum/ledger.js';
 import { readMembers, removeMember, upsertMember, type MemberRecord } from '../kernel/forum/members.js';
 import type { ForumPost } from '../kernel/forum/types.js';
 import type { Messaging, MemberView } from './index.js';
+import { sanitizeMemberPart, type InboundLink, type PeerStore } from './peers.js';
 import { ensureStandingForum, kindOf, textOf } from './standing.js';
 import type { Batch, DeliverOutcome, Endpoint, MemberState } from './types.js';
 
-/** A context's member name: `a2a-<contextId>`, as `/a2a` names a context's session. */
+/** A context's session name, `a2a-<contextId>`, as `/a2a` names a context's session. */
 const PREFIX = 'a2a-';
 /** How long a task waits for the answer when its message names no `timeout`. */
 const DEFAULT_WAIT_MS = 1_800_000;
@@ -46,6 +56,17 @@ const MAX_LIVE_CONTEXTS = 200;
 /** The JSON-RPC path of a forum's door. */
 export function forumDoorPath(forumId: string): string {
   return `/a2a/forums/${forumId}`;
+}
+
+/** The peer a door is for: its name, and the store its link is read from on every request. */
+export interface DoorPeer {
+  name: string;
+  store: PeerStore;
+}
+
+/** A peer's inbound link as it is now; a door for a peer whose link is gone reaches nobody. */
+function linkOf(peer: DoorPeer): InboundLink | undefined {
+  return peer.store.get(peer.name)?.inbound;
 }
 
 function memberSkill(m: MemberView): AgentSkill {
@@ -71,12 +92,14 @@ export class ForumDoorCatalog implements A2aCatalog {
   readonly contextsDir: string;
   readonly sessionFields = false;
   private readonly forumId: string;
+  private readonly peer?: DoorPeer;
 
   constructor(
     private readonly messaging: Messaging,
-    opts: { rpcPath?: string } = {},
+    opts: { rpcPath?: string; peer?: DoorPeer } = {},
   ) {
     this.forumId = messaging.forumId;
+    this.peer = opts.peer;
     this.name = `claw-orchestrator forum ${this.forumId}`;
     this.description =
       `The members of clawo's forum ${this.forumId} — clawo sessions, agents in terminals — behind one A2A agent, a skill each. ` +
@@ -84,15 +107,26 @@ export class ForumDoorCatalog implements A2aCatalog {
       "and its task completes with the member's answer. A question the member asks back puts the task in INPUT_REQUIRED; " +
       'a message naming the task answers it.';
     this.rpcPath = opts.rpcPath ?? forumDoorPath(this.forumId);
-    this.contextsDir = `contexts-${this.forumId}`;
+    // A peer's contexts are kept apart from the owner's and from every other peer's.
+    this.contextsDir = this.peer ? `contexts-${this.forumId}-peer-${this.peer.name}` : `contexts-${this.forumId}`;
+  }
+
+  /** Whether the door's client may reach `member`: the owner any, a peer those published to it. */
+  private reaches(member: string): boolean {
+    if (!this.peer) return true;
+    const link = linkOf(this.peer);
+    return !!link && this.peer.store.mayReach(link, member);
   }
 
   /**
-   * The members a context can talk to: on the forum and reachable now. Remote
-   * agents are not: they answer nobody through a door.
+   * The members a context can talk to: on the forum, reachable now, and (for a
+   * peer) published to it. Remote agents are not, and neither are the members of
+   * this clawo's own peers: a door never passes anyone on to a third party.
    */
   members(): MemberView[] {
-    return this.messaging.who().filter((m) => m.state !== 'absent' && m.kind !== 'remote');
+    return this.messaging
+      .who()
+      .filter((m) => m.state !== 'absent' && m.kind !== 'remote' && m.kind !== 'peer' && this.reaches(m.name));
   }
 
   skills(view: CardView): AgentSkill[] {
@@ -125,6 +159,15 @@ export class ForumDoorCatalog implements A2aCatalog {
       };
     }
     const member = this.messaging.resolve(skillId) ?? skillId;
+    if (this.peer) {
+      // Unpublished and missing answer alike, and list nobody: a peer learns nothing about who is not published.
+      return {
+        skill: skillId,
+        target: member,
+        start: { member },
+        ...(names.includes(member) ? {} : { error: `no member "${skillId}" to talk to` }),
+      };
+    }
     return {
       skill: skillId,
       target: member,
@@ -136,9 +179,17 @@ export class ForumDoorCatalog implements A2aCatalog {
   extension(): { description: string; params: Record<string, unknown> } {
     return {
       description:
-        "Message metadata under this URI: `skill`, the member of the forum a context talks to (its first message names it), and per message `timeout`, how long its task waits for the member's answer, in milliseconds. A status message's metadata under it names the forum post it carries (`post`: id, from, kind, re).",
+        "Message metadata under this URI: `skill`, the member of the forum a context talks to (its first message names it), `from`, the sending agent as the client's own forum names it, and per message `timeout`, how long its task waits for the member's answer, in milliseconds. A status message's metadata under it names the forum post it carries (`post`: id, from, kind, re).",
       params: { forum: this.forumId },
     };
+  }
+
+  /** A peer's message, held to its link: refused past the rate or size, or once the link is gone. */
+  admit(text: string): void {
+    if (!this.peer) return;
+    const link = linkOf(this.peer);
+    if (!link) throw new A2aError(A2A_ERROR.InvalidParams, 'this link is closed');
+    this.peer.store.admit(this.peer.name, link, text);
   }
 }
 
@@ -159,8 +210,10 @@ interface Wait {
 }
 
 export interface DoorContext {
-  /** Its member name, `a2a-<contextId>`. */
+  /** Its remote member's name: `a2a-<contextId>`, or `<peer>.<sender>` behind a peer's door. */
   name: string;
+  /** Its session name for the A2A server, `a2a-<contextId>`. */
+  session: string;
   /** The member it talks to. */
   member: string;
   wait?: Wait;
@@ -168,33 +221,77 @@ export interface DoorContext {
   used: number;
 }
 
-/** How posts for a context's remote member reach its client: into the task open now. */
+/**
+ * How posts for a remote member reach its client: into the open task of the context they belong
+ * to. A peer's agent this clawo also reaches (`outbound`) is sent the rest as new messages.
+ */
 class DoorEndpoint implements Endpoint {
   readonly kind = 'remote' as const;
   readonly answerBy = 'block' as const;
+  /** The member's contexts, by session name. */
+  readonly contexts = new Map<string, DoorContext>();
 
   constructor(
     private readonly door: ForumA2aManager,
-    private readonly ctx: DoorContext,
+    private readonly name: string,
+    private readonly outbound: () => Endpoint | undefined,
   ) {}
 
   state(): MemberState {
-    return this.ctx.wait && !this.ctx.wait.done ? 'busy' : 'idle';
+    return [...this.contexts.values()].some((c) => c.wait && !c.wait.done) ? 'busy' : 'idle';
   }
 
-  async deliver(batch: Batch): Promise<DeliverOutcome> {
-    return this.door.take(this.ctx, batch.posts);
+  /**
+   * Each post to the context it belongs to: the one whose open task its `re` answers, else the one
+   * talking to its sender, else (another member writing) any context with a task open.
+   */
+  async deliver(batch: Batch, opts: { wake: boolean }): Promise<DeliverOutcome> {
+    const ctxs = [...this.contexts.values()];
+    const outbound = this.outbound();
+    const byCtx = new Map<DoorContext, ForumPost[]>();
+    const onward: ForumPost[] = [];
+    for (const p of batch.posts) {
+      const open = (c: DoorContext) => !!c.wait && !c.wait.done;
+      const ctx =
+        ctxs.find((c) => open(c) && p.re.some((id) => c.wait!.awaiting.has(id))) ??
+        ctxs.find((c) => c.member === p.from && open(c)) ??
+        (outbound ? undefined : (ctxs.find((c) => c.member === p.from) ?? ctxs.find(open)));
+      if (ctx) byCtx.set(ctx, [...(byCtx.get(ctx) ?? []), p]);
+      else if (outbound) onward.push(p);
+    }
+    let taken = false;
+    for (const [ctx, posts] of byCtx) {
+      if (this.door.take(ctx, posts) !== 'pending') taken = true;
+    }
+    if (outbound && onward.length) {
+      const out = await outbound.deliver({ ...batch, posts: onward }, opts);
+      if (typeof out === 'object') {
+        recordDelivered(
+          this.door.forumId,
+          this.name,
+          onward.map((p) => p.id),
+          out.via,
+        );
+        taken = true;
+      }
+    }
+    return taken ? { via: 'push', recorded: true } : 'pending';
   }
 }
 
 export interface ForumA2aManagerOptions {
   getVersion: () => string;
+  /** The peer this door is for (peers.ts); absent: the owner's door. */
+  peer?: DoorPeer;
 }
 
 /** The A2A manager of a forum's door: a context is a remote member, a turn a message to a member and the wait for its answer. */
 export class ForumA2aManager implements A2aManager {
   readonly forumId: string;
+  /** Contexts by session name. */
   private readonly contexts = new Map<string, DoorContext>();
+  /** Endpoints by remote member name. */
+  private readonly endpoints = new Map<string, DoorEndpoint>();
 
   constructor(
     private readonly messaging: Messaging,
@@ -207,19 +304,29 @@ export class ForumA2aManager implements A2aManager {
     return this.opts.getVersion();
   }
 
-  private isOurs(m: MemberRecord, contextId?: string): boolean {
-    return (
-      m.kind === 'remote' &&
-      m.remote?.door === this.forumId &&
-      (contextId === undefined || m.remote.contextId === contextId)
-    );
+  private get peer(): DoorPeer | undefined {
+    return this.opts.peer;
+  }
+
+  /** A remote member this door made: its door, and the same peer (or none, for the owner's). */
+  private isOurs(m: MemberRecord): boolean {
+    return m.kind === 'remote' && m.remote?.door === this.forumId && (m.remote.peer ?? '') === (this.peer?.name ?? '');
+  }
+
+  /** The member name a context of `contextId` speaks under. */
+  private memberNameOf(contextId: string, from: unknown): string {
+    if (!this.peer) return `${PREFIX}${contextId}`;
+    const sender = typeof from === 'string' ? sanitizeMemberPart(from) : '';
+    // The prefix is the authenticated peer's, whatever the message says.
+    return `${this.peer.name}.${sender || `${PREFIX}${contextId}`}`;
   }
 
   /** A context's remote member on the forum, and its endpoint with the deliverer. */
   async startSession(config: Record<string, unknown>): Promise<{ name: string }> {
-    const name = typeof config.name === 'string' ? config.name : '';
-    if (!name.startsWith(PREFIX)) throw new Error(`a context of a door is named ${PREFIX}<contextId>, not "${name}"`);
-    const contextId = name.slice(PREFIX.length);
+    const session = typeof config.name === 'string' ? config.name : '';
+    if (!session.startsWith(PREFIX))
+      throw new Error(`a context of a door is named ${PREFIX}<contextId>, not "${session}"`);
+    const contextId = session.slice(PREFIX.length);
     const member = typeof config.member === 'string' ? config.member : '';
     if (!member) {
       throw new Error(
@@ -227,16 +334,40 @@ export class ForumA2aManager implements A2aManager {
       );
     }
     ensureStandingForum(this.forumId);
+    const name = this.memberNameOf(contextId, config.from);
     const held = readMembers(this.forumId)[name];
-    if (held && !this.isOurs(held, contextId)) {
+    if (held && !this.isOurs(held)) {
       throw new Error(`${name} is another member of forum ${this.forumId}; send with another contextId`);
     }
-    upsertMember(this.forumId, { name, kind: 'remote', remote: { door: this.forumId, contextId } });
-    const ctx: DoorContext = { name, member, used: Date.now() };
-    this.contexts.set(name, ctx);
-    this.messaging.delivery.add(name, new DoorEndpoint(this, ctx));
+    upsertMember(this.forumId, {
+      name,
+      kind: 'remote',
+      remote: { door: this.forumId, contextId, ...(this.peer ? { peer: this.peer.name } : {}) },
+    });
+    const ctx: DoorContext = { name, session, member, used: Date.now() };
+    this.contexts.set(session, ctx);
+    let ep = this.endpoints.get(name);
+    if (!ep) {
+      ep = new DoorEndpoint(this, name, () => (this.peer ? this.messaging.peerEndpoint(name) : undefined));
+      this.endpoints.set(name, ep);
+      this.messaging.delivery.add(name, ep);
+    }
+    ep.contexts.set(session, ctx);
     this.letIdleGo(ctx);
-    return { name };
+    return { name: session };
+  }
+
+  /** Let a context go from its endpoint; the endpoint goes when it holds none. */
+  private drop(ctx: DoorContext): void {
+    this.contexts.delete(ctx.session);
+    const ep = this.endpoints.get(ctx.name);
+    if (!ep) return;
+    ep.contexts.delete(ctx.session);
+    if (ep.contexts.size === 0) {
+      this.endpoints.delete(ctx.name);
+      this.messaging.delivery.remove(ctx.name);
+      if (this.peer) this.messaging.resumePeerDelivery(ctx.name);
+    }
   }
 
   /** Past MAX_LIVE_CONTEXTS, let the longest idle contexts go (never `keep`, the one starting now). */
@@ -245,8 +376,7 @@ export class ForumA2aManager implements A2aManager {
     const idle = [...this.contexts.values()].filter((c) => !c.wait && c !== keep).sort((a, b) => a.used - b.used);
     for (const c of idle) {
       if (this.contexts.size <= MAX_LIVE_CONTEXTS) break;
-      this.contexts.delete(c.name);
-      this.messaging.delivery.remove(c.name);
+      this.drop(c);
     }
   }
 
@@ -254,11 +384,11 @@ export class ForumA2aManager implements A2aManager {
     return this.contexts.has(name);
   }
 
-  /** The door's remote members on the forum's record. */
+  /** The door's remote members on the forum's record, by their contexts' session names. */
   listPersistedSessions(): Array<{ name: string; cwd: string }> {
     return Object.values(readMembers(this.forumId))
       .filter((m) => this.isOurs(m))
-      .map((m) => ({ name: m.name, cwd: '' }));
+      .map((m) => ({ name: `${PREFIX}${m.remote!.contextId}`, cwd: '' }));
   }
 
   /** Post `message` to the context's member and wait for its answer. */
@@ -278,7 +408,11 @@ export class ForumA2aManager implements A2aManager {
       return { output: '', error: 'a message to a forum member is text; images are not taken' };
     if (ctx.wait) return { output: '', error: `${name} already waits for an answer from ${ctx.member}` };
     const to = this.messaging.resolve(ctx.member);
-    if (!to) return { output: '', error: `${ctx.member} is no longer on forum ${this.forumId}` };
+    // A member unpublished since the context started is answered as one that is not here.
+    const link = this.peer ? linkOf(this.peer) : undefined;
+    if (!to || (this.peer && (!link || !this.peer.store.mayReach(link, ctx.member)))) {
+      return { output: '', error: `no member "${ctx.member}" to talk to` };
+    }
     ctx.used = Date.now();
     const ms = options.timeout && options.timeout > 0 ? options.timeout : DEFAULT_WAIT_MS;
     return new Promise((resolve) => {
@@ -302,7 +436,7 @@ export class ForumA2aManager implements A2aManager {
       ctx.wait = wait;
       let post: ForumPost;
       try {
-        post = this.messaging.send({ from: name, to: [to], text: message }).post;
+        post = this.messaging.send({ from: ctx.name, to: [to], text: message, ...this.provenance(link) }).post;
       } catch (err) {
         wait.finish({ output: '', error: (err as Error).message });
         return;
@@ -319,8 +453,14 @@ export class ForumA2aManager implements A2aManager {
       );
       wait.timer.unref();
       // What came for the remote member while no task was open comes into this one.
-      this.messaging.delivery.kick(name);
+      this.messaging.delivery.kick(ctx.name);
     });
+  }
+
+  /** What a peer's post carries: the peer, and whether it may start a turn of an idle member. */
+  private provenance(link: InboundLink | undefined): { peer?: string; noWake?: boolean } {
+    if (!this.peer) return {};
+    return { peer: this.peer.name, ...(link && !link.canWake ? { noWake: true } : {}) };
   }
 
   /**
@@ -375,7 +515,15 @@ export class ForumA2aManager implements A2aManager {
     if (!ctx || !wait || wait.done || !wait.postId) return false;
     const to = this.messaging.resolve(ctx.member);
     if (!to) return false;
-    const post = this.messaging.send({ from: name, to: [to], text, re: [wait.postId, ...wait.asked] }).post;
+    const link = this.peer ? linkOf(this.peer) : undefined;
+    if (this.peer && (!link || !this.peer.store.mayReach(link, ctx.member))) return false;
+    const post = this.messaging.send({
+      from: ctx.name,
+      to: [to],
+      text,
+      re: [wait.postId, ...wait.asked],
+      ...this.provenance(link),
+    }).post;
     wait.awaiting.add(post.id);
     wait.asked = [];
     return true;
@@ -389,13 +537,14 @@ export class ForumA2aManager implements A2aManager {
     return { interrupted: true };
   }
 
-  /** The context let go: its endpoint, and its remote member unless `keepPersisted`. */
+  /** The context let go: its endpoint, and its remote member unless `keepPersisted` or another context holds it. */
   async stopSession(name: string, opts: { keepPersisted?: boolean } = {}): Promise<void> {
-    this.contexts.get(name)?.wait?.finish({ output: '', error: 'stopped' });
-    this.contexts.delete(name);
-    this.messaging.delivery.remove(name);
-    if (opts.keepPersisted) return;
-    const held = readMembers(this.forumId)[name];
-    if (held && this.isOurs(held)) removeMember(this.forumId, name);
+    const ctx = this.contexts.get(name);
+    ctx?.wait?.finish({ output: '', error: 'stopped' });
+    if (!ctx) return;
+    this.drop(ctx);
+    if (opts.keepPersisted || this.endpoints.has(ctx.name)) return;
+    const held = readMembers(this.forumId)[ctx.name];
+    if (held && this.isOurs(held)) removeMember(this.forumId, ctx.name);
   }
 }
