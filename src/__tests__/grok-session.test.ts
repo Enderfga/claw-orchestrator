@@ -24,6 +24,10 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
   killEngineTree: (...args: unknown[]) => mockKillTree(...args),
 }));
 
+// A project outside the temp directory wherever the checkout is (the tests' HOME is a temp one): grok's
+// read-only is refused under it.
+const PROJECT = '/usr';
+
 const { PersistentGrokSession } = await import('../persistent-grok-session.js');
 const { getModelPricing } = await import('../models.js');
 
@@ -299,7 +303,7 @@ describe('PersistentGrokSession — flags', () => {
   it("runs read-only inside grok's read-only sandbox profile", async () => {
     const s = new PersistentGrokSession({
       name: 't',
-      cwd: process.cwd(),
+      cwd: PROJECT,
       permissionMode: 'bypassPermissions',
       sandboxMode: 'read-only',
     });
@@ -583,7 +587,7 @@ describe('PersistentGrokSession — failure handling', () => {
   it('stops the turn when grok says the sandbox could not be applied', async () => {
     const s = new PersistentGrokSession({
       name: 't',
-      cwd: process.cwd(),
+      cwd: PROJECT,
       permissionMode: 'bypassPermissions',
       sandboxMode: 'read-only',
     });
@@ -603,7 +607,7 @@ describe('PersistentGrokSession — failure handling', () => {
     try {
       const s = new PersistentGrokSession({
         name: 't',
-        cwd: process.cwd(),
+        cwd: PROJECT,
         permissionMode: 'bypassPermissions',
         sandboxMode: 'read-only',
       });
