@@ -5,35 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [8.15.0] - 2026-12-21
 
 ### Added
 
-- Peers: two people's clawos can be linked so the agents on each standing forum message the other's over
-  the network. `clawo peer invite` gives a peer a token that opens this server's forum door and nothing
-  else, the members it may reach (none by default), whether it may wake an idle member, a rate, a size and
-  an expiry; inviting again replaces the token and keeps the rest. `clawo peer add` reaches a peer's door.
-  A peer's member is addressed as `<peer>.<member>` and counts as delivered once the peer took the message;
-  a peer that cannot be reached leaves it waiting, and a refusal is reported to the sender with its reason.
-  The member's answer and each question it asks back come back as posts, followed by whichever process
-  delivers, across restarts; a question counts against the rate and size given to that peer. A message sent
-  while an earlier one waits for its answer is taken at once, not after it. A peer's agent is named under the peer's own prefix, its posts are marked, and
-  the member they reach is told they come from another person's agent; revoking a link, its expiry, or
-  unpublishing a member ends the exchanges it has open. Links are HTTPS, or plain HTTP only to this machine,
-  a private network or Tailscale. `clawo peer list`, `show`, `publish`, `revoke`, `remove` and `log` manage
-  them.
+- Peers: two people's clawo servers can be linked, so the agents on each standing forum message the other's agents
+  over the network, within limits each owner sets.
+  - `clawo peer invite <name>` gives a peer a token that opens this server's forum door and nothing else, with the
+    members it may reach (none by default), whether its messages may start a turn of an idle member, a rate per hour,
+    a message size and an expiry. Inviting again replaces the token and keeps the rest. `clawo peer add <name> <url>`
+    keeps the other side's door and token, the token in an owner-only file.
+  - A peer's member is addressed as `<peer>.<member>`. A message counts as delivered once the peer took it; one a peer
+    cannot take now waits and is tried again until it expires, and a refusal (a member not published, the rate, the
+    size, a revoked or expired link) is reported to the sender with its reason.
+  - The member's answer, and each question it asks back, come back as posts, followed by whichever process delivers,
+    across restarts. A question asked back counts against the rate and size given to that peer. A message sent while
+    an earlier one waits for its answer is taken at once, not after it.
+  - A peer's agents are named under the prefix its token gives them, their posts are marked, and the member they
+    reach is told they come from another person's agent. Revoking a link, its expiry, or unpublishing a member ends
+    the exchanges it has open.
+  - Links are HTTPS, or plain HTTP only to this machine, a private network or Tailscale. `clawo peer list`, `show`,
+    `publish`, `revoke`, `remove` and `log` manage them; `msg_who` and `clawo msg who` list a peer's members.
+
+### Changed
+
+- `sandboxMode: 'workspace-write'` on Claude Code runs the session's commands in Claude Code's own sandbox
+  (`sandbox.enabled`, through `--settings`): they run unasked inside it, cannot write outside the working
+  directories or reach the network, and a session whose sandbox cannot start is refused. It was ignored, so a
+  Claude Code agent held to a sandboxed session (a delegate, a mode's child, a swarm worker) ran any command an allow
+  rule of the user's own settings named, unsandboxed.
 
 ### Fixed
 
-- `msg_send` (and `clawo msg send --re`) to the sender of a message it names is an answer, as `clawo msg reply`
-  is. It was sent as a new message, so it could start a turn of a recipient that only waited for the answer, and
-  an A2A client waiting on a door's task saw it as another question instead of the answer.
-- A question a member asks on a task of a forum's A2A door stays in the task's history, and questions asked
-  together reach the client as one `INPUT_REQUIRED` status listing them all. Before, a later status replaced an
-  earlier question, so a client that read the task after both saw only the last one.
-- A ledger row names the clawo version of the code that ran the turn, read as clawo starts. A process that kept
-  running while the package was updated on disk (an npm-linked checkout rebuilt under a long-running server) named
-  the new version on its first row, so turns run by the old code were labelled with the new version.
 - A swarm whose coordinator reads only coordinates. On Claude Code a read-only session ran in plan mode, which tells
   the model to present a plan and wait for the user to approve it, so the coordinator posted a plan, added no worker
   and the swarm ended `stalled`. A read-only coordinator on Claude Code (`sandboxMode: 'read-only'`, or
@@ -41,35 +44,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `WebFetch`, `WebSearch`: no shell, subagents or workflows) and no MCP server but clawo's own, since under `dontAsk` a
   tool an allow rule names runs whatever it does. Every coordinator's charter says that its blocks are not edits and
   that nobody approves a plan for it.
-- agy's `agy-flash` and `agy-pro` run on the model of their list the sign-in offers on every path. A send's own
-  model, `session_switch_model` and a session resumed by name passed the list's first model (`gemini-3.8-flash`,
-  `gemini-4-argon`), which agy refuses on a subscription sign-in. A turn on either alias, and a Claude Code turn on a
-  session started with a plain alias (`opus`), is recorded at the model the engine ran, not at the registry's reading
-  of the alias.
-- The context of a session that names no model is measured against the window of the model its engine reported
-  running (OpenCode 2, agy, and Codex and Grok when they report no window of their own), not the engine default's:
-  an OpenCode session on `openai/o3` at 90 % of its 200,000 tokens read as 18 %.
-- An OpenCode 2 model with its reasoning variant (`openai/gpt-5.5#high`) is priced and measured as the model. Looked
-  up as written it was unknown, so its context was measured against 200,000 tokens, not its 1,050,000.
-- A goal run's outcome row names the model the engine reported the goal ran on (`gemini-4-carbon-high`), not the alias
-  it was given (`agy-pro`).
-- `sandboxMode: 'workspace-write'` on Claude Code runs the session's commands in Claude Code's own sandbox
-  (`sandbox.enabled`, through `--settings`): they run unasked inside it, cannot write outside the working
-  directories or reach the network, and a session whose sandbox cannot start is refused. It was ignored, so a
-  Claude Code agent held to a sandboxed session (a delegate, a mode's child, a swarm worker) ran any command an allow
-  rule of the user's own settings named, unsandboxed.
-- An ACP agent under `acceptEdits` has an edit approved only when the files it names are in the session's directory
-  or `addDir`; one elsewhere is refused.
+- A swarm's writing worker is held as every agent a session starts is: no further than the coordinator, with
+  `workspace-write` where the coordinator bypasses nothing (the OS sandbox of Codex, Grok, Cursor and Claude Code;
+  `accept-edits` without commands on agy), and reading only on an engine that can be held neither way (OpenCode, a
+  custom engine). Under a read-only coordinator, a worker in its own worktree writes there, with none of the
+  coordinator's extra or instruction directories; a remote (A2A) worker reads only; a worker moves at a usage limit
+  only to engines the swarm allows. A writing worker took the coordinator's permission mode and sandbox as given,
+  so an OpenCode worker wrote unsandboxed, a worker under a Codex coordinator ran with no sandbox, and a worktree
+  worker under a read-only coordinator was not confined to its worktree.
 - An agent started for another session's work takes no `permissionMode`, `sandboxMode`, `allowedTools`, `addDir` or
   `instructionDirs` from the defaults file, and keeps its permissions on the engine it moves to at a usage limit (a
   writer moving to OpenCode only reads there). A default could take it further than the session it works for.
+- An ACP agent under `acceptEdits` has an edit approved only when the files it names are in the session's directory
+  or `addDir`; one elsewhere is refused.
+- A swarm paused by `session_interrupt` on its coordinator hands the stopped turns' posts again when it goes on, and
+  counts no pause as a failed turn; two pauses of a coordinator mid-turn ended the swarm `failed`, and a worker's
+  brief was lost. A swarm runs exactly its `maxTurns` turns (it ended as the last one started), and the
+  coordinator's turn in flight stops when the swarm ends at its budget or turn limit.
+- A turn the runtime interrupted (`session_interrupt`, its coordinator interrupted, the swarm it works in ending at
+  its budget or otherwise) fails with the runtime's reason, on the send and on its ledger row: `the swarm ended (budget): Budget
+  exceeded …`, `Session 'w' was interrupted`; so does a turn run as a mode (its child is stopped with the reason),
+  through a command, or still waiting for its workspace. It failed with whatever its engine printed as the process
+  was ended: grok's warning that its read-only sandbox does not block the network, for one.
 - `clawo msg` run from a session whose sandbox cuts the network (Codex's, Claude Code's `workspace-write`) says to
   write a `<new-forum-post>` block in the reply instead; it failed with `fetch failed`.
-
-## [8.14.4] - 2026-12-21
-
-### Fixed
-
+- `msg_send` (and `clawo msg send --re`) to the sender of a message it names is an answer, as `clawo msg reply`
+  is. It was sent as a new message, so it could start a turn of a recipient that only waited for the answer, and
+  an A2A client waiting on a door's task saw it as another question instead of the answer.
+- A question a member asks on a task of a forum's A2A door stays in the task's history, and questions asked
+  together reach the client as one `INPUT_REQUIRED` status listing them all. Before, a later status replaced an
+  earlier question, so a client that read the task after both saw only the last one.
 - An agent a fan-out, council, workflow node or mode starts without naming a model runs on its engine's model from
   the defaults file (`engines.<engine>.model`), as the docs say. The run passed `model: undefined`, which replaced
   that default, so such an agent ran on the engine CLI's own default. A general `defaults.model` still goes only to
@@ -79,33 +83,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for each turn, a team tier's `-tiered` model at its base model's rates. agy's stream no longer names the model, so
   such a turn was recorded and priced as `gemini-3.8-flash`, which agy 1.6.1 no longer offers. The fallback when no transcript can be read is now `gemini-4-neon`, agy 1.6.1's default on a
   subscription sign-in.
-- The tool reference gives `fanout_start` and a `workflow_start` template up to 64 agents, the limit they have taken
-  since 7.36.0; it still said 16.
-- A command check whose test runner passed the canary run now says so in its detail (`canary run (node-test): a
-  planted failing test failed, so the runner can fail`). Only a canary that could not judge the runner was noted, so
-  a run's evidence could not show that its runner had been probed.
-- A swarm's writing worker is held as every agent a session starts is: no further than the coordinator, with
-  `workspace-write` where the coordinator bypasses nothing (the OS sandbox of Codex, Grok, Cursor and Claude Code;
-  `accept-edits` without commands on agy), and reading only on an engine that can be held neither way (OpenCode, a
-  custom engine). Under a read-only coordinator, a worker in its own worktree writes there, with none of the
-  coordinator's extra or instruction directories; a remote (A2A) worker reads only; a worker moves at a usage limit
-  only to engines the swarm allows. A writing worker took the coordinator's permission mode and sandbox as given,
-  so an OpenCode worker wrote unsandboxed, a worker under a Codex coordinator ran with no sandbox, and a worktree
-  worker under a read-only coordinator was not confined to its worktree.
-- A turn the runtime interrupted (`session_interrupt`, its coordinator interrupted, the swarm it works in ending at
-  its budget or otherwise) fails with the runtime's reason, on the send and on its ledger row: `the swarm ended (budget): Budget
-  exceeded …`, `Session 'w' was interrupted`; so does a turn run as a mode (its child is stopped with the reason),
-  through a command, or still waiting for its workspace. It failed with whatever its engine printed as the process
-  was ended: grok's warning that its read-only sandbox does not block the network, for one.
-- A swarm paused by `session_interrupt` on its coordinator hands the stopped turns' posts again when it goes on, and
-  counts no pause as a failed turn; two pauses of a coordinator mid-turn ended the swarm `failed`, and a worker's
-  brief was lost. A swarm runs exactly its `maxTurns` turns (it ended as the last one started), and the
-  coordinator's turn in flight stops when the swarm ends at its budget or turn limit.
+- agy's `agy-flash` and `agy-pro` run on the model of their list the sign-in offers on every path. A send's own
+  model, `session_switch_model` and a session resumed by name passed the list's first model (`gemini-3.8-flash`,
+  `gemini-4-argon`), which agy refuses on a subscription sign-in. A turn on either alias, and a Claude Code turn on a
+  session started with a plain alias (`opus`), is recorded at the model the engine ran, not at the registry's reading
+  of the alias.
 - An OpenCode 2 turn on a session that names no model, a failed or stopped one included, is recorded at the model it
   ran on, read from the conversation's assistant message on the held server (`opencode/big-pickle`, say); a turn
   opencode reports no cost for is priced at that model when the registry knows it, and at `claude-sonnet-5-5`
   otherwise. `run --format json` names no model, so such a turn was recorded as `opencode-default`. OpenCode 1, and an
   OpenCode 2 turn with no held server, still record the placeholder: nothing they report names the model.
+- An OpenCode 2 model with its reasoning variant (`openai/gpt-5.5#high`) is priced and measured as the model. Looked
+  up as written it was unknown, so its context was measured against 200,000 tokens, not its 1,050,000.
+- The context of a session that names no model is measured against the window of the model its engine reported
+  running (OpenCode 2, agy, and Codex and Grok when they report no window of their own), not the engine default's:
+  an OpenCode session on `openai/o3` at 90 % of its 200,000 tokens read as 18 %.
+- A goal run's outcome row names the model the engine reported the goal ran on (`gemini-4-carbon-high`), not the alias
+  it was given (`agy-pro`).
+- A ledger row names the clawo version of the code that ran the turn, read as clawo starts. A process that kept
+  running while the package was updated on disk (an npm-linked checkout rebuilt under a long-running server) named
+  the new version on its first row, so turns run by the old code were labelled with the new version.
+- A command check whose test runner passed the canary run now says so in its detail (`canary run (node-test): a
+  planted failing test failed, so the runner can fail`). Only a canary that could not judge the runner was noted, so
+  a run's evidence could not show that its runner had been probed.
+- The tool reference gives `fanout_start` and a `workflow_start` template up to 64 agents, the limit they have taken
+  since 7.36.0; it still said 16.
 
 ## [8.14.3] - 2026-12-21
 
