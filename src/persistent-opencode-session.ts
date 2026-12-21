@@ -94,6 +94,7 @@ import {
   assistantText,
   foldMessages,
   followSessionWork,
+  messageModel,
   messagesAfter,
   newestMessageId,
   promptTokens,
@@ -468,6 +469,11 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
    * had before it (or the server's default).
    */
   private _modelAfterOverride?: string;
+  /**
+   * The model the conversation's last assistant message ran on, when the session names none: `run --format json`
+   * does not say (2.6.4), and OpenCode 2's messages do. The ledger and the price take it instead of the placeholder.
+   */
+  private _ranModel?: string;
   /** Engine commands the held server listed, once it listed any. */
   private _engineCommands?: { server: OpencodeServer; commands: EngineCommand[] };
 
@@ -653,6 +659,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
     this._forkPending = false;
     this._ownsSession = false;
     this._modelAfterOverride = undefined;
+    this._ranModel = undefined;
     this._agentAfterPlan = undefined;
     this._lastPromptTokens = 0;
     this._resetContextReading();
@@ -695,10 +702,40 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
           this._noteOnce('modelAfterOverride', "the turns after a send's own model keep running on that model");
         }
       }
-      return await this._runProcess(message, options, lease?.server);
+      const result = await this._runProcess(message, options, lease?.server);
+      if (lease) await this._noteRanModel(lease.server);
+      return result;
     } finally {
       lease?.release();
     }
+  }
+
+  /**
+   * Read the model the conversation's newest assistant message ran on, when the session names no model of its own.
+   * A turn that ran on a send's own model leaves it to that model. Nothing to read (an old server, no message) leaves
+   * the placeholder.
+   */
+  private async _noteRanModel(server: OpencodeServer): Promise<void> {
+    const id = this.opencodeSessionId;
+    if (!id || this.options.model || this._modelAfterOverride) return;
+    const res = await server
+      .call<{ data?: OpencodeMessage[] }>('GET', `/api/session/${id}/message`, undefined, {
+        query: { limit: '10', order: 'desc' },
+      })
+      .catch(() => undefined);
+    const ran = (res?.data ?? []).map(messageModel).find((m) => m !== undefined);
+    if (ran) this._notedModel(ran);
+  }
+
+  /** The model a turn or the server's work ran on, for a session that names none. */
+  private _notedModel(model: string): void {
+    if (this.options.model || this._modelAfterOverride) return;
+    this._ranModel = model;
+    this._updateCost();
+  }
+
+  protected override _billedModel(): string | undefined {
+    return this.options.model || this._modelAfterOverride || this._ranModel;
   }
 
   /**
@@ -1471,6 +1508,8 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
         }
         this.emit(SESSION_EVENT.TEXT, text);
       }
+      const ran = messageModel(m);
+      if (ran) this._notedModel(ran);
       if (m.tokens) this._addUsage(m.tokens, m.cost, true);
     } else if (m.type === 'compaction' && m.tokens) {
       this._addUsage(m.tokens, m.cost, false);

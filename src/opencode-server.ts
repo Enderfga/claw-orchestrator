@@ -222,6 +222,8 @@ export interface OpencodeMessage {
   time?: { created?: number; completed?: number };
   text?: string;
   agent?: string;
+  /** assistant: the model the message ran on (measured on 2.6.4: `{ id: "big-pickle", providerID: "opencode" }`). */
+  model?: { id?: string; providerID?: string; variant?: string };
   content?: Array<{ type: string; text?: string; name?: string; state?: { status?: string } }>;
   finish?: string;
   tokens?: OpencodeTokens;
@@ -245,6 +247,13 @@ export function messageComplete(m: OpencodeMessage): boolean {
   if (m.type === 'compaction') return m.status !== 'running';
   if (m.type === 'shell') return m.status !== 'running';
   return true;
+}
+
+/** The model an assistant message ran on, as `provider/model`, or undefined when it names none. */
+export function messageModel(m: OpencodeMessage): string | undefined {
+  const id = m.model?.id;
+  const provider = m.model?.providerID;
+  return m.type === 'assistant' && id && provider ? `${provider}/${id}` : undefined;
 }
 
 /** The text an assistant message wrote, its parts joined. */

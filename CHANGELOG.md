@@ -33,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its budget or otherwise) fails with the runtime's reason, on the send and on its ledger row: `the swarm ended (budget): Budget
   exceeded …`, `Session 'w' was interrupted`. It failed with whatever its engine printed as the process was ended:
   grok's warning that its read-only sandbox does not block the network, for one.
+- An OpenCode 2 turn on a session that names no model is recorded and priced at the model it ran on, read from the
+  conversation's assistant message on the held server (`opencode/big-pickle`, say). `run --format json` names no
+  model, so such a turn was recorded as `opencode-default`. OpenCode 1, and an OpenCode 2 turn with no held server,
+  still record the placeholder: nothing they report names the model.
 
 ## [8.14.3] - 2026-12-21
 
