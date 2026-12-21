@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agy's stream no longer names the model, so such a turn was recorded and priced as `gemini-3.8-flash`, which agy
   1.6.1 no longer offers. The fallback when no transcript can be read is now `gemini-4-neon`, agy 1.6.1's default on a
   subscription sign-in.
+- The tool reference gives `fanout_start` and a `workflow_start` template up to 64 agents, the limit they have taken
+  since 7.36.0; it still said 16.
 
 ## [8.14.3] - 2026-12-21
 
