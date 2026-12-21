@@ -1073,6 +1073,26 @@ describe('an exchange with a peer, question by question', () => {
     ).toBe(true);
   });
 
+  it('a message to a peer that waited behind 500 later posts is still sent once a process delivers', async () => {
+    const { alice } = await pairWith(() => 'found it');
+    alice.mgr.messaging.stopTtyDelivery();
+    const sent = alice.mgr.messaging.send({ from: 'writer', to: ['bob.reviewer'], text: 'old one' }).post;
+    const forum = alice.mgr.messaging.forumId;
+    for (const m of ['x', 'y']) addStandaloneMember(forum, m);
+    for (let i = 0; i < 501; i++) postMessage(forum, { from: 'x', to: ['y'], text: `noise ${i}` });
+    const next = new Messaging({
+      forumId: forum,
+      peers: alice.store,
+      peerTiming: { pollMs: 20, sendTimeoutMs: 20_000 },
+    });
+    next.startTtyDelivery();
+    try {
+      expect(await until(() => fromBob(alice, 'reply').some((p) => p.re.includes(sent.id)), 8_000)).toBe(true);
+    } finally {
+      next.close();
+    }
+  });
+
   it("a door in another delivering process keeps its peer's conversation: the answer completes the task", async () => {
     const { alice, bob } = await pairWith(() => 'Answered through the door.');
     // Bob's server holds the door; another messaging (an MCP server, say) holds the delivery lease.
