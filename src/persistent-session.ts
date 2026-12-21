@@ -248,6 +248,13 @@ function imageBlock(file: string): ImageBlock {
  * agents in a forked command (measured on 2.1.332) and only reads. A named
  * deep-research workflow is declared, not measured.
  */
+/**
+ * The tools a read-only swarm coordinator on Claude Code is denied. It runs `dontAsk`, where a tool an allow rule
+ * names runs whatever it does, so the tools that write (and the shell, which can) are denied outright. Reading,
+ * searching and the reply blocks it coordinates by are all it needs.
+ */
+export const READ_ONLY_COORDINATOR_DENIED: readonly string[] = ['Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
+
 export const CLAUDE_NATIVE_MODES: NativeModes = {
   workflow: {
     setting: 'ultracode',
@@ -672,8 +679,17 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     // permissionMode the caller also passed, otherwise the DEFAULT engine
     // would accept the flag and still run write-enabled (acceptEdits) — a
     // silent no-op on the most likely call.
+    // A swarm's coordinator that reads only is the exception: plan mode tells the model to present a plan and
+    // wait for the user to approve it, and a coordinator acts by the blocks it writes (adding, briefing and
+    // landing workers), so in plan mode it waits for an approval nobody gives and the swarm stalls. It runs
+    // `dontAsk`, as an orchestrated session's planner does, with every tool that writes denied
+    // (`READ_ONLY_COORDINATOR_DENIED`).
     this._permissionMode =
-      this.options.sandboxMode === 'read-only' ? 'plan' : this.options.permissionMode || 'acceptEdits';
+      this.options.sandboxMode === 'read-only'
+        ? this._readOnlyCoordinator()
+          ? 'dontAsk'
+          : 'plan'
+        : this.options.permissionMode || 'acceptEdits';
     const args = [
       '-p',
       '--input-format',
@@ -727,7 +743,13 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     // Tool control
     const allowed = this._allowedTools();
     if (allowed.length) args.push('--allowed-tools', allowed.join(','));
-    if (this.options.disallowedTools?.length) args.push('--disallowed-tools', this.options.disallowedTools.join(','));
+    const disallowed = [
+      ...new Set([
+        ...(this.options.disallowedTools ?? []),
+        ...(this._readOnlyCoordinator() ? READ_ONLY_COORDINATOR_DENIED : []),
+      ]),
+    ];
+    if (disallowed.length) args.push('--disallowed-tools', disallowed.join(','));
     if (this.options.tools !== undefined && this.options.tools !== null) {
       const t = Array.isArray(this.options.tools) ? this.options.tools.join(',') : this.options.tools;
       args.push('--tools', t);
@@ -751,10 +773,11 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     if (this.options.maxBudgetUsd) args.push('--max-budget-usd', String(this.options.maxBudgetUsd));
     if (this.options.autoCompactWindow != null) args.push('--autocompact', String(this.options.autoCompactWindow));
 
-    // Permissions. Never beside plan mode: Claude Code resolves the flag to
-    // bypassPermissions ahead of --permission-mode (2.1.332), so a read-only
-    // session would run with every permission bypassed.
-    if (this.options.dangerouslySkipPermissions && this._permissionMode !== 'plan') {
+    // Permissions. Never beside plan mode, nor on a session that reads only:
+    // Claude Code resolves the flag to bypassPermissions ahead of
+    // --permission-mode (2.1.332), so a read-only session would run with every
+    // permission bypassed.
+    if (this.options.dangerouslySkipPermissions && this._permissionMode !== 'plan' && !this._readOnlyCoordinator()) {
       args.push('--dangerously-skip-permissions');
     }
 
@@ -1718,6 +1741,11 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     }
   }
 
+  /** A swarm's coordinator that reads only: held by `dontAsk` and denied every writing tool, not by plan mode. */
+  private _readOnlyCoordinator(): boolean {
+    return this.options.sandboxMode === 'read-only' && !!this.options.swarm;
+  }
+
   /**
    * The tools auto-approved at spawn. With ultracode on, the Workflow tool its
    * workflows run through is one of them, unless the caller denied it: under the
@@ -1738,7 +1766,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     // for an orchestrated session's planner under dontAsk, the mode that holds
     // it to reading: there an allowed MCP tool runs whether it writes or not.
     // clawo's delegation tools are the exception: a planner's agents are read-only.
-    const planner = !!this.options.executor && this._permissionMode === 'dontAsk';
+    const planner = (!!this.options.executor && this._permissionMode === 'dontAsk') || this._readOnlyCoordinator();
     const denied = new Set(this.options.disallowedTools ?? []);
     for (const rule of this.options.mcpServers ? claudeMcpAllowRules(this.options.mcpServers) : []) {
       if (planner && rule !== `mcp__${DELEGATE_SERVER}`) continue;

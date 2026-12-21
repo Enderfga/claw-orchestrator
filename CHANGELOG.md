@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A ledger row names the clawo version of the code that ran the turn, read as clawo starts. A process that kept
   running while the package was updated on disk (an npm-linked checkout rebuilt under a long-running server) named
   the new version on its first row, so turns run by the old code were labelled with the new version.
+- A swarm whose coordinator reads only coordinates. On Claude Code a read-only session ran in plan mode, which tells
+  the model to present a plan and wait for the user to approve it, so the coordinator posted a plan, added no worker
+  and the swarm ended `stalled`. A read-only coordinator on Claude Code now runs `dontAsk` with `Bash`, `Edit`,
+  `Write`, `MultiEdit` and `NotebookEdit` denied, and every coordinator's charter says that its blocks are not edits
+  and that nobody approves a plan for it.
 
 ## [8.14.4] - 2026-12-21
 

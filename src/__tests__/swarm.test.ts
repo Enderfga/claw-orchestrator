@@ -142,6 +142,8 @@ describe('what a member is handed', () => {
   it('charters say how to act', () => {
     expect(coordinatorCharter({ maxWorkers: 3 })).toMatch(/at most 3\s+workers/);
     expect(coordinatorCharter({})).toContain('<swarm-add');
+    // A coordinator that may only read still acts: its blocks are not edits, and nobody approves a plan for it.
+    expect(coordinatorCharter({})).toMatch(/not edits: write them also when your session may only read/);
     expect(workerCharter('parser', '/wt', false)).toContain('<swarm-sync/>');
     expect(workerCharter('verifier', '/wt', true)).not.toContain('<swarm-sync/>');
   });

@@ -735,6 +735,10 @@ workspace:
 - `read-only="true"` makes any worker read-only. Under a read-only coordinator, workers in its directory read only,
   workers in worktrees write there and nowhere else, and nothing is landed.
 
+A coordinator that reads only still coordinates: its blocks are not edits, and its charter says so. On Claude Code it
+runs `dontAsk` with `Bash`, `Edit`, `Write`, `MultiEdit` and `NotebookEdit` denied, not in plan mode, which tells the
+model to present a plan and wait for an approval nobody gives.
+
 A worker is held as every agent a session starts is (a delegate, a mode's agent): a read-only worker reads only on
 its engine. A writing worker goes no further than the coordinator: it bypasses permissions only where the coordinator
 does; otherwise it takes the coordinator's permission mode (accepting edits at most where the coordinator is

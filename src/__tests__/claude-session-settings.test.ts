@@ -208,6 +208,34 @@ describe('PersistentClaudeSession --settings / ultracode', () => {
     }
   });
 
+  // Plan mode tells the model to present a plan and wait for the user's approval. A read-only swarm coordinator
+  // acts by its reply blocks, so in plan mode it waited for an approval nobody gives and the swarm stalled
+  // (recorded on 2.1.353). It runs dontAsk with the writing tools and the shell denied instead.
+  it('holds a read-only swarm coordinator by dontAsk and denied writing tools, not plan mode', async () => {
+    const session = new PersistentClaudeSession({
+      name: 'c',
+      cwd: '/tmp',
+      sandboxMode: 'read-only',
+      dangerouslySkipPermissions: true,
+      disallowedTools: ['WebFetch'],
+      swarm: { engines: ['agy'] },
+    });
+    await startReady(session, mockProc);
+    const argv = mockSpawn.mock.calls[0][1] as string[];
+    expect(argv[argv.indexOf('--permission-mode') + 1]).toBe('dontAsk');
+    expect(argv).not.toContain('--dangerously-skip-permissions');
+    const denied = argv[argv.indexOf('--disallowed-tools') + 1].split(',');
+    expect(denied).toEqual(expect.arrayContaining(['WebFetch', 'Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit']));
+  });
+
+  it('keeps plan mode for a read-only session that coordinates nothing', async () => {
+    const session = new PersistentClaudeSession({ name: 't', cwd: '/tmp', sandboxMode: 'read-only' });
+    await startReady(session, mockProc);
+    const argv = mockSpawn.mock.calls[0][1] as string[];
+    expect(argv[argv.indexOf('--permission-mode') + 1]).toBe('plan');
+    expect(argv).not.toContain('--disallowed-tools');
+  });
+
   it('passes --dangerously-skip-permissions on a session that may write', async () => {
     const session = new PersistentClaudeSession({ name: 't', cwd: '/tmp', dangerouslySkipPermissions: true });
     await startReady(session, mockProc);

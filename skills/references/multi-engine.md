@@ -75,7 +75,8 @@ On Windows, Claude Code and persistent custom engines start as attached child pr
   With a prompt tool configured, the CLI's default (`host`) is kept so the tool is asked
 - `restricted` → `--restricted`: removes the command- and code-running tools and `WebFetch` from
   the session, and ignores user/project/local settings files (including CLAUDE.md). It is separate
-  from `sandboxMode: 'read-only'`, which maps to plan mode
+  from `sandboxMode: 'read-only'`, which maps to plan mode (a swarm's read-only coordinator runs `dontAsk` with the
+  writing tools and the shell denied instead, since plan mode waits for an approval)
 - A plan-mode turn's plan is part of its reply. In plan mode (a read-only session, a session started
   in `plan`, or a `plan` send) the model writes its answer to the CLI's plan file with `Write` or
   `Edit` and ends with a short summary; headless, it has no `ExitPlanMode` to hand the plan over
