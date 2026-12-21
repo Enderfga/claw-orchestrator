@@ -2468,9 +2468,13 @@ msg
       const what =
         m.kind === 'tty'
           ? `${m.agent ?? 'agent'} in ${m.where ?? 'a terminal'}`
-          : m.kind === 'remote'
-            ? 'remote agent'
-            : `${m.engine ?? 'session'}${m.local ? '' : ''}`;
+          : m.kind === 'peer'
+            ? `an agent of ${m.peer}, over the network`
+            : m.kind === 'remote'
+              ? m.peer
+                ? `an agent of ${m.peer}, over the network`
+                : 'remote agent'
+              : `${m.engine ?? 'session'}${m.local ? '' : ''}`;
       console.log(`- ${m.name}: ${what}, ${m.state}${m.pending ? `, ${m.pending} waiting` : ''}`);
     }
   });
@@ -2484,6 +2488,258 @@ msg
   .action(async (opts) => {
     const { runDeliverer } = await import('../src/messaging/cli.js');
     await runDeliverer({ idleMs: Number(opts.idle) * 1000 });
+  });
+
+// ─── Peers: agents of other people (src/messaging/peers.ts) ──────────────────
+
+const peer = program
+  .command('peer')
+  .description(
+    "Link this clawo with another person's, so the agents on both standing forums message each other over the network, each owner deciding what the other may reach",
+  );
+
+/** `a,b` or `*`: the members a peer may reach. */
+function publishList(text: string | undefined): string[] | '*' | undefined {
+  if (text === undefined) return undefined;
+  if (text.trim() === '*') return '*';
+  return text
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+/** This machine's Tailscale IPv4 address, if Tailscale runs here. */
+async function tailscaleIp(): Promise<string | undefined> {
+  const { execFile } = await import('node:child_process');
+  return new Promise((resolve) => {
+    execFile('tailscale', ['ip', '-4'], { timeout: 3000 }, (err, stdout) => {
+      const ip = err ? '' : String(stdout).trim().split('\n')[0];
+      resolve(/^\d+\.\d+\.\d+\.\d+$/.test(ip) ? ip : undefined);
+    });
+  });
+}
+
+/** A token on stdin: the first line, read from a pipe or typed. */
+async function tokenFromStdin(): Promise<string> {
+  if (process.stdin.isTTY) process.stderr.write('Token: ');
+  const chunks: Buffer[] = [];
+  for await (const c of process.stdin) {
+    chunks.push(c as Buffer);
+    if (process.stdin.isTTY && Buffer.concat(chunks).includes(10)) break;
+  }
+  return Buffer.concat(chunks).toString('utf8').split('\n')[0].trim();
+}
+
+peer
+  .command('invite')
+  .description(
+    'Let a peer reach this clawo: a token for it (shown once; a new invite replaces the old token), the members it may reach, and the command it runs',
+  )
+  .argument('<name>', 'What this clawo calls the peer: lowercase letters, digits and dashes, at most 32')
+  .option('--publish <members>', "The members it may reach: a,b or '*' (none by default)")
+  .option('--no-wake', 'Its messages never start a turn of an idle member; they wait for the next one')
+  .option('--rate <n>', 'Messages an hour it may send', String(30))
+  .option('--max-bytes <n>', 'The largest message it may send', String(16384))
+  .option('--expires <duration>', 'The token stops working after this long (30d, 12h)')
+  .option('--url <url>', "This clawo's door as the peer reaches it (default: this machine's Tailscale address)")
+  .option('--port <port>', 'The port clawo serve listens on, for the default URL', '18796')
+  .option('--as <name>', 'What the peer should call this clawo, in the command it is given (default: this host name)')
+  .option('--json', 'JSON output')
+  .action(async (name: string, opts) => {
+    const { peerStore, parseDuration, checkTransport } = await import('../src/messaging/peers.js');
+    try {
+      const url =
+        opts.url ?? `http://${(await tailscaleIp()) ?? '<this machine’s address>'}:${opts.port}/a2a/forums/agents`;
+      if (opts.url) checkTransport(opts.url);
+      const { token, link } = peerStore().invite(name, {
+        publish: publishList(opts.publish),
+        canWake: opts.wake,
+        ratePerHour: Number(opts.rate),
+        maxBytes: Number(opts.maxBytes),
+        ...(opts.expires ? { expiresInMs: parseDuration(opts.expires) } : {}),
+      });
+      const os = await import('node:os');
+      const me =
+        opts.as ??
+        (os
+          .hostname()
+          .split('.')[0]
+          .toLowerCase()
+          .replace(/[^a-z0-9-]/g, '-')
+          .replace(/^-+/, '')
+          .slice(0, 32) ||
+          'peer');
+      if (opts.json) return console.log(JSON.stringify({ name, url, token, link }, null, 2));
+      const published = link.publish === '*' ? 'every member' : link.publish.join(', ') || 'nobody yet';
+      console.log(`Invited ${name}. It may reach: ${published}.`);
+      console.log('Give it these over a channel you trust. The token is shown only now.\n');
+      console.log(`  URL:   ${url}`);
+      console.log(`  Token: ${token}\n`);
+      console.log(`${name} runs (and pastes the token when asked, which keeps it out of shell history):\n`);
+      console.log(`  clawo peer add ${me} ${url} --token -\n`);
+      if (!link.publish.length) console.log(`Nothing is published yet: clawo peer publish ${name} <member,...>`);
+    } catch (err) {
+      fail((err as Error).message);
+    }
+  });
+
+peer
+  .command('add')
+  .description("Reach a peer: its door's URL and the token it gave; its card is read to check both")
+  .argument('<name>', 'What this clawo calls the peer')
+  .argument('<url>', "The peer's door, as its invite printed it")
+  .option('--token-file <file>', 'Read the token from this file')
+  .option('--token-env <var>', 'Read the token from this environment variable, on every send')
+  .option('--token <value>', "'-': read the token from stdin")
+  .action(async (name: string, url: string, opts) => {
+    const { peerStore, connectPeer, publishedMembers, checkTransport } = await import('../src/messaging/peers.js');
+    const fs = await import('node:fs');
+    try {
+      checkTransport(url);
+      if (opts.token !== undefined && opts.token !== '-') {
+        return usage('--token takes only "-" (stdin): a token on the command line is kept in shell history');
+      }
+      const value = opts.tokenFile
+        ? fs.readFileSync(opts.tokenFile, 'utf8').trim()
+        : opts.token === '-'
+          ? await tokenFromStdin()
+          : undefined;
+      const fromEnv = opts.tokenEnv ? process.env[opts.tokenEnv] : undefined;
+      const token = value ?? fromEnv;
+      if (!token) return usage('give the token: --token-file <file>, --token-env <var> or --token -');
+      const client = await connectPeer(name, url, token);
+      const members = publishedMembers(client);
+      peerStore().add(name, url, value !== undefined ? { value } : { env: opts.tokenEnv });
+      console.log(`Added ${name}. It publishes to this clawo: ${members.join(', ') || 'nobody yet'}.`);
+      if (members.length)
+        console.log(`An agent here writes to one as ${name}.<member>, e.g. clawo msg send ${name}.${members[0]} "…"`);
+    } catch (err) {
+      const { peerFailure } = await import('../src/messaging/peers.js');
+      fail(`${name} could not be reached: ${peerFailure(name, '', err)}`);
+    }
+  });
+
+peer
+  .command('list')
+  .description('The peers: what each may reach here, and where each is reached')
+  .option('--json', 'JSON output')
+  .action(async (opts) => {
+    const { peerStore, linkState } = await import('../src/messaging/peers.js');
+    const list = peerStore().list();
+    if (opts.json) {
+      return console.log(
+        JSON.stringify(
+          list.map((p) => ({
+            name: p.name,
+            ...(p.inbound ? { inbound: { ...p.inbound, tokenHash: undefined, state: linkState(p.inbound) } } : {}),
+            ...(p.outbound ? { outbound: { url: p.outbound.url, addedAt: p.outbound.addedAt } } : {}),
+          })),
+          null,
+          2,
+        ),
+      );
+    }
+    if (!list.length) return console.log('No peers. clawo peer invite <name> lets one in; clawo peer add reaches one.');
+    for (const p of list) {
+      const inbound = p.inbound
+        ? `may reach ${p.inbound.publish === '*' ? 'everyone' : p.inbound.publish.join(', ') || 'nobody'} (${linkState(p.inbound)}${p.inbound.canWake ? '' : ', no wake'})`
+        : 'not invited';
+      const outbound = p.outbound ? `reached at ${p.outbound.url}` : 'not added';
+      console.log(`- ${p.name}: ${inbound}; ${outbound}`);
+    }
+  });
+
+peer
+  .command('show')
+  .description('One peer in full (never its tokens)')
+  .argument('<name>')
+  .action(async (name: string) => {
+    const { peerStore, linkState } = await import('../src/messaging/peers.js');
+    const p = peerStore().get(name);
+    if (!p) return fail(`no peer ${name}`);
+    const view = {
+      name: p.name,
+      ...(p.inbound ? { inbound: { ...p.inbound, tokenHash: undefined, state: linkState(p.inbound) } } : {}),
+      ...(p.outbound
+        ? {
+            outbound: {
+              url: p.outbound.url,
+              token: p.outbound.tokenFile ? 'in an owner-only file' : `from $${p.outbound.tokenEnv}`,
+              addedAt: p.outbound.addedAt,
+            },
+          }
+        : {}),
+      conversations: Object.keys(p.contexts ?? {}).length,
+    };
+    console.log(JSON.stringify(view, null, 2));
+  });
+
+peer
+  .command('publish')
+  .description("Set the members a peer may reach: a,b or '*' ('' for none)")
+  .argument('<name>')
+  .argument('<members>')
+  .action(async (name: string, members: string) => {
+    const { peerStore } = await import('../src/messaging/peers.js');
+    try {
+      const list = publishList(members)!;
+      peerStore().publish(name, list);
+      console.log(`${name} may reach: ${list === '*' ? 'every member' : list.join(', ') || 'nobody'}.`);
+    } catch (err) {
+      fail((err as Error).message);
+    }
+  });
+
+peer
+  .command('revoke')
+  .description("Close a peer's token at once; its record stays (invite again for a new token)")
+  .argument('<name>')
+  .action(async (name: string) => {
+    const { peerStore } = await import('../src/messaging/peers.js');
+    try {
+      peerStore().revoke(name);
+      console.log(`${name}'s token no longer opens this clawo.`);
+    } catch (err) {
+      fail((err as Error).message);
+    }
+  });
+
+peer
+  .command('remove')
+  .description('Forget a peer: both links, and the token this clawo kept for it')
+  .argument('<name>')
+  .action(async (name: string) => {
+    const { peerStore } = await import('../src/messaging/peers.js');
+    try {
+      peerStore().remove(name);
+      console.log(`Removed ${name}.`);
+    } catch (err) {
+      fail((err as Error).message);
+    }
+  });
+
+peer
+  .command('log')
+  .description("The messages to and from a peer's agents on the standing forum, newest last")
+  .argument('<name>')
+  .option('--limit <n>', 'How many', '20')
+  .option('--json', 'JSON output')
+  .action(async (name: string, opts) => {
+    const { standingForumId } = await import('../src/messaging/standing.js');
+    const { viewOf } = await import('../src/kernel/forum/store.js');
+    const { kindOf, textOf } = await import('../src/messaging/standing.js');
+    const prefix = `${name}.`;
+    const posts = viewOf(standingForumId())
+      .posts.filter(
+        (p) => p.data?.peer === name || p.from.startsWith(prefix) || (p.direct ?? []).some((d) => d.startsWith(prefix)),
+      )
+      .slice(-Math.max(1, Number(opts.limit) || 20));
+    if (opts.json) return console.log(JSON.stringify(posts, null, 2));
+    if (!posts.length) return console.log(`No messages with ${name}.`);
+    for (const p of posts) {
+      const line = textOf(p).split('\n')[0].slice(0, 100);
+      console.log(`${p.id} ${p.ts} ${p.from} → ${(p.direct ?? []).join(', ')} (${kindOf(p)}): ${line}`);
+    }
   });
 
 program
