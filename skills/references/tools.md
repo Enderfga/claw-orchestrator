@@ -940,12 +940,12 @@ Antigravity agent in a tmux pane (known by its pane), or the clawo session whose
 server. On a session's own member MCP server (`messaging: {"tools": true}`), as that session. The
 identity is never an argument.
 
-| Parameter | Type               | Required | Description                              |
-| --------- | ------------------ | -------- | ---------------------------------------- |
-| `to`      | string \| string[] | yes      | Member names (or tmux targets of agents) |
-| `text`    | string             | yes      | The message, complete in itself          |
-| `summary` | string             |          | A one-line summary                       |
-| `re`      | string \| string[] |          | The message(s) this answers (`pNNNNN`)   |
+| Parameter | Type               | Required | Description                                                                                      |
+| --------- | ------------------ | -------- | ------------------------------------------------------------------------------------------------ |
+| `to`      | string \| string[] | yes      | Member names (or tmux targets of agents); `<peer>.<member>` for a member a linked peer publishes |
+| `text`    | string             | yes      | The message, complete in itself                                                                  |
+| `summary` | string             |          | A one-line summary                                                                               |
+| `re`      | string \| string[] |          | The message(s) this answers (`pNNNNN`)                                                           |
 
 Returns `{ ok, you, id, delivered, queued }`.
 
@@ -963,7 +963,9 @@ The messages sent to the caller: those not handed over yet, every one with `all`
 ### `msg_who`
 
 Who is on the standing forum: `{ ok, you, members }`, each member
-`{ name, kind: session|tty|remote, state: idle|busy|absent, engine?, agent?, where?, session?, pending, local }`.
+`{ name, kind: session|tty|remote|peer, state: idle|busy|absent, engine?, agent?, where?, session?, peer?, pending, local }`.
+A `peer` member is one a linked peer publishes, named `<peer>.<member>`, with `peer` naming the peer; a remote
+member reached through a peer carries `peer` too.
 
 ---
 

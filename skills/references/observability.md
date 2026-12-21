@@ -288,11 +288,15 @@ no separate token or turn ceiling behind it.
 - In a council the cap cannot bite before an agent's second turn in any case: the first
   enters with nothing accrued, and one `sendMessage` runs up to `maxTurnsPerAgent` turns
   inside the CLI, so it can pass the whole cap on its own.
-- An `opencode` session started without a model, on turns opencode reports no cost for,
-  prices at its engine default `claude-sonnet-5-5`. Zeroing a Claude subscription therefore
-  zeroes those turns too, and its reported id (`opencode-default`) is a display name that
-  cannot itself be overridden. A `cursor` session bills the model Cursor reports; `auto`
-  and models the registry does not know price as `composer-2.5`.
+- An `opencode` session started without a model records the model each turn ran on, read
+  from the conversation on OpenCode 2's held server, its failed and stopped turns included.
+  On OpenCode 1 and on turns run `--standalone` it records `opencode-default`, a display name
+  that cannot itself be overridden. opencode reports a cost with each model call; a turn it
+  reported none for (its usage estimated) prices at the model it ran on when the registry
+  knows it, and at the engine default `claude-sonnet-5-5` otherwise (`opencode-default`, or a
+  model such as `opencode/big-pickle`), so zeroing a Claude subscription zeroes those turns
+  too. A `cursor` session bills the model Cursor reports; `auto` and models the registry
+  does not know price as `composer-2.5`.
 
 The override is read once, in the `SessionManager` constructor, from the plugin config.
 `clawo serve`, `clawo-acp` and `clawo-mcp` do not pass one, so a ledger written by those

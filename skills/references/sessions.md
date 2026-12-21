@@ -1045,9 +1045,12 @@ reads and writes, readable by its owner only:
 `session_start` field can be a default for every engine (`defaults`) or for one (`engines.<engine>`). A field
 comes from, in order: the caller; for a name restarted from the resume registry, what it ran with;
 `engines.<its engine>`; `defaults`; the server's built-in defaults (`defaultModel`, `defaultPermissionMode`,
-`defaultEffort`). A general `defaults.model` goes only to an engine that runs it. A key a caller passes as
-`undefined` keeps the engine's own default rather than the file's. The server reads the file on each session
-start, so a change applies without a restart; unknown fields and values are ignored with a warning.
+`defaultEffort`). A general `defaults.model` goes only to an engine that runs it: a GPT model stays off `claude`
+as it does off `agy` (set `engines.claude.model` to run one through a gateway). A key a caller passes as
+`undefined` keeps the engine's own default rather than the file's, except `model`: an agent of a fan-out, council
+or workflow that names none still takes `engines.<its engine>.model`, or a general model that fits its engine. The
+server reads the file on each session start, so a change applies without a restart; unknown fields and values are
+ignored with a warning.
 
 `swarm` and `mode` are never defaults: every session a mode starts would run as a mode again. Subagent definitions (`agents`) and `ultracode` set under `defaults` reach every engine: `agents` fails the start
 of a session on an engine that cannot take them, so set it under `engines.<engine>`, and `ultracode` is dropped on

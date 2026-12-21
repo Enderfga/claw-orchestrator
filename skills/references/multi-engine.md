@@ -623,14 +623,18 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.6.1*
   model runs on agy's own default, which depends on the sign-in (Gemini 4 Neon
   on a subscription sign-in with agy 1.6.1) and which agy's stream does not name:
   each such turn is recorded and priced at the model its transcript says it ran
-  on, and at `gemini-4-neon` when the transcript cannot be read. The two aliases run on the first model of their list that
+  on, request by request (a team tier's `-tiered` model at its base model's
+  rates), and at `gemini-4-neon` when the transcript cannot be read. The two aliases run on the first model of their list that
   the sign-in's `agy models` lists, read once per session: `agy-pro` on
   `gemini-4-argon`, else `gemini-4-carbon`, else `gemini-4-neon`; `agy-flash` on
   `gemini-3.8-flash`, else `gemini-4-hydrogen`. A `GEMINI_API_KEY` lists Argon
   and 3.8 Flash; a subscription sign-in lists neither since 2026-12-01 (agy
   refuses them as an invalid model selection), so there the aliases run on Carbon
-  and Hydrogen, and the session's log says so. The session is reported and priced
-  as the model it ran on. `gemini-4-hydrogen`, `gemini-4-carbon` and
+  and Hydrogen, and the session's log says so. The alias reaches the agy session
+  as named on every path (a send's own model, `session_switch_model`, a session
+  resumed by name), and the session is priced, and its turns recorded, as the
+  model it ran on; its status keeps the alias as `model` and names the model as
+  `reportedModel`. `gemini-4-hydrogen`, `gemini-4-carbon` and
   `gemini-4-neon` are registered too; agy offers Carbon and Neon with a
   `GEMINI_API_KEY`, with Application Default Credentials, and on a sign-in whose
   plan includes them (`agy models` lists what the account has).
@@ -1240,7 +1244,7 @@ Wraps the [OpenCode](https://github.com/anomalyco/opencode) CLI with `run --form
 - Event types: `text`, `reasoning`, `tool_use`, `step_start`, `step_finish`, `error`
 - `text` and `tool_use` are **cumulative snapshots** keyed by `part.id` / `part.callID`; the wrapper diffs them to produce streaming deltas for `onText` callbacks and counts each tool invocation once
 - Real token counts from `step_finish.part.tokens.{input,output,cache.{read,write}}`. **`input` is the uncached remainder only** — opencode's own `total` is `input + output + cache.read + cache.write` — so the cached part is billed on top of it, not carved out of it, and `contextPercent` is measured against the whole input side. On a resumed turn the uncached remainder is usually a small fraction of the cached part
-- Cost is what opencode reports on each `step_finish` (`part.cost`), so a free model costs $0; the registry estimate applies only when no cost is reported. `opencode run --format json` does not name the model it ran
+- Cost is what opencode reports on each `step_finish` (`part.cost`), so a free model costs $0; the registry estimate applies only when no cost is reported. `opencode run --format json` does not name the model it ran: a session that names none records `opencode-default`, except on OpenCode 2's held server (see below)
 - A failed turn reports the message of opencode's `error` event when there is one
 - Reasoning effort maps to `--variant`, opencode's provider-specific effort knob. opencode does not validate the value: a level the provider does not offer runs the turn at its default rather than failing
 - Every turn runs with `--thinking`, without which opencode sends no `reasoning` events; reasoning goes to the log channel, never into the result
@@ -1284,7 +1288,8 @@ OpenCode 2 keeps `run --format json` and the same event stream, including `step_
 
 - The session holds a private server, `opencode serve --stdio --port 0`, started on first use in the session's directory with the session's environment (the read-only agent's `OPENCODE_CONFIG_CONTENT` included), on 127.0.0.1 behind a random `OPENCODE_PASSWORD`. Turns run as `run --server <url>` clients of it. It is stopped once nothing has used it for 30 seconds and started again when needed, so an idle session holds no process (a server is about 0.5 GB resident). A server that does not start leaves the turn on `--standalone`, a private server for that one run; after two failures in a row the session stops trying. `CLAWO_OPENCODE_STANDALONE=1` runs every turn on `--standalone`. Never the background service: without `--server` or `--standalone`, `run` hands the turn to OpenCode's background service when one is running (the desktop app starts one), and that service uses its own configuration and environment instead of the session's
 - An `--agent` or `--model` stays the conversation's for the turns after it. The turn after a `plan` turn passes the session's agent (`build` when it names none); after a send with its own model, a session that names no model passes the model the conversation had before (or the server's default)
-- Effort is sent as part of the model, `--model provider/model#effort`; there is no `--variant`. A variant the model does not offer fails the turn before the model is called (`Variant unavailable`), so the wrapper runs the turn again without it and does not ask for that variant again in the session; the level degrades as it does on 1.x. A model already written as `provider/model#variant` is passed as is. Without a `provider/model`, effort is not sent, and the session logs that once
+- Effort is sent as part of the model, `--model provider/model#effort`; there is no `--variant`. A variant the model does not offer fails the turn before the model is called (`Variant unavailable`), so the wrapper runs the turn again without it and does not ask for that variant again in the session; the level degrades as it does on 1.x. A model already written as `provider/model#variant` is passed as is, and priced and measured as `provider/model`. Without a `provider/model`, effort is not sent, and the session logs that once
+- The model a turn ran on: `run` does not name it, so on a session that names no model the wrapper reads it from the conversation's newest assistant message on the held server after each turn, a failed or stopped one included. The ledger records it, the session is priced at it when opencode reports no cost, and the context is measured against its window. A turn run `--standalone` has no server to read it from and keeps the last model read, or `opencode-default`
 - The read-only agent is defined in the V2 format: ordered `permissions` rules that deny every action and then allow only `read`, `glob` and `grep`, with `.env` reads left to ask (a non-interactive run rejects an ask). Agent rules apply after the user's global and project rules, so a user's `allow` cannot reopen them. Measured: a write, a shell heredoc, a delegation to a subagent and a read outside the project were each refused, and the denied tools are not offered to the model
 - An `--agent` that does not exist fails the turn, rather than falling back to the default agent as 1.x does
 - Images are passed as `-f <path>` and sent to the model as data URLs; OpenCode 2 refuses a file over 10 MiB, which fails the turn

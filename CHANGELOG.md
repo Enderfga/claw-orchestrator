@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the swarm ended `stalled`. A read-only coordinator on Claude Code now runs `dontAsk` with `Bash`, `Edit`,
   `Write`, `MultiEdit` and `NotebookEdit` denied, and every coordinator's charter says that its blocks are not edits
   and that nobody approves a plan for it.
+- agy's `agy-flash` and `agy-pro` run on the model of their list the sign-in offers on every path. A send's own
+  model, `session_switch_model` and a session resumed by name passed the list's first model (`gemini-3.8-flash`,
+  `gemini-4-argon`), which agy refuses on a subscription sign-in. A turn on either alias, and a Claude Code turn on a
+  session started with a plain alias (`opus`), is recorded at the model the engine ran, not at the registry's reading
+  of the alias.
+- The context of a session that names no model is measured against the window of the model its engine reported
+  running (OpenCode 2, agy, and Codex and Grok when they report no window of their own), not the engine default's:
+  an OpenCode session on `openai/o3` at 90 % of its 200,000 tokens read as 18 %.
+- An OpenCode 2 model with its reasoning variant (`openai/gpt-5.5#high`) is priced and measured as the model. Looked
+  up as written it was unknown, so its context was measured against 200,000 tokens, not its 1,050,000.
 
 ## [8.14.4] - 2026-12-21
 
@@ -35,11 +45,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - An agent a fan-out, council, workflow node or mode starts without naming a model runs on its engine's model from
   the defaults file (`engines.<engine>.model`), as the docs say. The run passed `model: undefined`, which replaced
-  that default, so such an agent ran on the engine CLI's own default. A general default that does not fit the
-  engine still stays off it.
-- An agy turn on agy's own default model is recorded and priced at the model it ran on, read from agy's transcript.
-  agy's stream no longer names the model, so such a turn was recorded and priced as `gemini-3.8-flash`, which agy
-  1.6.1 no longer offers. The fallback when no transcript can be read is now `gemini-4-neon`, agy 1.6.1's default on a
+  that default, so such an agent ran on the engine CLI's own default. A general `defaults.model` still goes only to
+  an engine that runs it, and now that includes `claude`: a GPT or Gemini default was handed to Claude Code, which
+  sent it to Anthropic.
+- An agy turn on agy's own default model is recorded and priced at the model it ran on, read from agy's transcript
+  for each turn, a team tier's `-tiered` model at its base model's rates. agy's stream no longer names the model, so
+  such a turn was recorded and priced as `gemini-3.8-flash`, which agy 1.6.1 no longer offers. The fallback when no transcript can be read is now `gemini-4-neon`, agy 1.6.1's default on a
   subscription sign-in.
 - The tool reference gives `fanout_start` and a `workflow_start` template up to 64 agents, the limit they have taken
   since 7.36.0; it still said 16.
@@ -57,10 +68,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its budget or otherwise) fails with the runtime's reason, on the send and on its ledger row: `the swarm ended (budget): Budget
   exceeded …`, `Session 'w' was interrupted`. It failed with whatever its engine printed as the process was ended:
   grok's warning that its read-only sandbox does not block the network, for one.
-- An OpenCode 2 turn on a session that names no model is recorded and priced at the model it ran on, read from the
-  conversation's assistant message on the held server (`opencode/big-pickle`, say). `run --format json` names no
-  model, so such a turn was recorded as `opencode-default`. OpenCode 1, and an OpenCode 2 turn with no held server,
-  still record the placeholder: nothing they report names the model.
+- An OpenCode 2 turn on a session that names no model, a failed or stopped one included, is recorded at the model it
+  ran on, read from the conversation's assistant message on the held server (`opencode/big-pickle`, say); a turn
+  opencode reports no cost for is priced at that model when the registry knows it, and at `claude-sonnet-5-5`
+  otherwise. `run --format json` names no model, so such a turn was recorded as `opencode-default`. OpenCode 1, and an
+  OpenCode 2 turn with no held server, still record the placeholder: nothing they report names the model.
 
 ## [8.14.3] - 2026-12-21
 

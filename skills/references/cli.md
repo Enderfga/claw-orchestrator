@@ -767,7 +767,7 @@ it ran with; `engines.<its engine>`; `defaults`; the server's built-in defaults.
 defaults. The file's top-level `modes` key — per verb, the `route` `auto` takes and the `engines` of clawo's route
 ([sessions.md](./sessions.md#defaults)) — is written in the file itself; `clawo config set` takes `defaults.*` and
 `engines.*` keys. A general `defaults.model` goes
-only to an engine that runs that model. A workflow fixes each node's engine when the run starts, so a run keeps
+only to an engine that runs that model (a GPT model stays off `claude`). A workflow fixes each node's engine when the run starts, so a run keeps
 its engines when the default changes (see [workflow.md](./workflow.md)).
 
 ## `clawo engines`
