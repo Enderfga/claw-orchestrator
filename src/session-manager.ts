@@ -5493,6 +5493,7 @@ export class SessionManager {
     // The engines tasks that name none take in turn, across this send's rounds.
     let nextEngine = 0;
     managed.orchestration = state;
+    this._messaging.syncBusy(name);
     const total = { tokensIn: 0, tokensOut: 0, costUsd: 0 };
     const add = (r: SendResult): void => {
       total.tokensIn += r.usage?.tokensIn ?? 0;
@@ -5674,6 +5675,7 @@ export class SessionManager {
       workspaceHold?.release();
       managed.orchestration = undefined;
       releaseLink();
+      this._messaging.syncBusy(name);
       if (managed.orchestrateChain === chained) managed.orchestrateChain = undefined;
     }
   }
@@ -5698,10 +5700,13 @@ export class SessionManager {
     });
     const tail = prior.then(() => link).catch(() => link);
     managed.sendChain = tail;
+    // Other processes' `who` sees it busy from here on (a send that waits counts: the session is not free).
+    this._messaging.syncBusy(name);
     const release = () => {
       resolveLink();
       // The tail of the chain: nothing waits behind this send, and nothing is in flight.
       if (managed.sendChain === tail) managed.sendChain = undefined;
+      this._messaging.syncBusy(name);
     };
     try {
       await prior;

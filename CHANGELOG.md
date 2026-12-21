@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `clawo msg who` and `msg_who` show a clawo session of another process (`clawo serve`, say) as `busy` while its turn
+  runs. It was listed `idle` whenever its process was alive, so an agent reading the list took a session mid-turn
+  for one that would answer at once. The process that runs the session marks it as its turns start and end.
+
 ## [8.15.0] - 2026-12-21
 
 ### Added

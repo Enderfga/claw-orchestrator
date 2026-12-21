@@ -97,6 +97,33 @@ export function clearBusy(forumId: string, pane: string): void {
   remove(busyMarkerPath(forumId, pane));
 }
 
+/**
+ * `busy/<member key>`: a session of a clawo process is in a turn, written by that process as its turns start and
+ * end, so `who` in another process tells it from an idle one. A marker is read only while the process the member
+ * record names is alive, and the process that hosts the member next clears it as it joins.
+ */
+export function sessionBusyMarkerPath(forumId: string, member: string): string {
+  return path.join(forumLocation(forumId).store, 'busy', checkedKey(memberKey(member)));
+}
+
+export function markSessionBusy(forumId: string, member: string): void {
+  touch(sessionBusyMarkerPath(forumId, member));
+}
+
+export function clearSessionBusy(forumId: string, member: string): void {
+  remove(sessionBusyMarkerPath(forumId, member));
+}
+
+/** Whether a session member is marked in a turn (one stat). */
+export function isSessionBusyMarked(forumId: string, member: string): boolean {
+  try {
+    fs.statSync(sessionBusyMarkerPath(forumId, member));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** A busy marker older than this was left by a turn that never ended, and is ignored. */
 export const BUSY_MAX_AGE_MS = 30 * 60_000;
 

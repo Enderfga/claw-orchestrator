@@ -525,6 +525,72 @@ describe('who is on the forum', () => {
     expect(engine('b').turns[0]).toContain('to the local b');
   });
 
+  it("another process's who shows a session busy while its turn runs, idle after, and a dead host's absent", async () => {
+    const { Messaging } = await import('../messaging/index.js');
+    const other = new Messaging({ forumId: forumIdOf(mgr) });
+    const stateOf = (name: string) => other.who().find((v) => v.name === name)?.state;
+    try {
+      await start('a');
+      await start('w');
+      expect(stateOf('w')).toBe('idle');
+
+      // A send of its own: busy while it runs, idle when it ends.
+      let finish: (() => void) | undefined;
+      // Let the engine's turn in flight end (once it has started).
+      const end = async () => {
+        expect(await until(() => !!finish)).toBe(true);
+        const f = finish!;
+        finish = undefined;
+        f();
+      };
+      const w = engine('w');
+      const plain = w.send.bind(w);
+      w.send = async (message, options) => {
+        await new Promise<void>((r) => (finish = r));
+        return plain(message, options);
+      };
+      const sent = mgr.sendMessage('w', 'work');
+      expect(await until(() => stateOf('w') === 'busy')).toBe(true);
+      await end();
+      await sent;
+      expect(await until(() => stateOf('w') === 'idle')).toBe(true);
+
+      // A turn the deliverer starts for a message: the same.
+      const delivered = mgr.sessionSendTo('a', 'w', 'a question');
+      expect(await until(() => stateOf('w') === 'busy')).toBe(true);
+      await end();
+      await delivered;
+      expect(await until(() => stateOf('w') === 'idle')).toBe(true);
+
+      // A send that throws ends busy too.
+      w.send = async () => {
+        await new Promise<void>((r) => (finish = r));
+        throw new Error('engine fell over');
+      };
+      const failed = mgr.sendMessage('w', 'again').catch(() => undefined);
+      expect(await until(() => stateOf('w') === 'busy')).toBe(true);
+      await end();
+      await failed;
+      expect(await until(() => stateOf('w') === 'idle')).toBe(true);
+
+      // A host that died with its marker left: absent, not busy.
+      const { upsertMember } = await import('../kernel/forum/members.js');
+      const { markSessionBusy } = await import('../messaging/markers.js');
+      const { spawnSync } = await import('node:child_process');
+      const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))']).stdout.toString();
+      upsertMember(forumIdOf(mgr), {
+        name: 'gone',
+        kind: 'session',
+        host: { pid: Number(dead) },
+        session: { session: 'gone' },
+      });
+      markSessionBusy(forumIdOf(mgr), 'gone');
+      expect(stateOf('gone')).toBe('absent');
+    } finally {
+      other.close();
+    }
+  });
+
   it("a session named in a message's text is not sent it", async () => {
     await start('a');
     await start('b');

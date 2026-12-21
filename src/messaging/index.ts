@@ -39,7 +39,16 @@ import { forumLocation } from '../kernel/forum/store.js';
 import { TtyEndpoint } from './adapters/tty.js';
 import { claudeSessionStatus } from './tty.js';
 import { Deliverer } from './deliverer.js';
-import { clearPending, isBusyMarked, memberKey, paneKey, pendingMarkerPath } from './markers.js';
+import {
+  clearPending,
+  clearSessionBusy,
+  isBusyMarked,
+  isSessionBusyMarked,
+  markSessionBusy,
+  memberKey,
+  paneKey,
+  pendingMarkerPath,
+} from './markers.js';
 import { WakePolicy } from './policy.js';
 import { PeerLinks, peerStore, splitPeerMember, type PeerEndpoint, type PeerStore } from './peers.js';
 import { deliveryStateOf } from '../kernel/forum/ledger.js';
@@ -188,6 +197,8 @@ export class Messaging {
   private readonly sessionOf = new Map<string, string>();
   /** Posts in a turn being composed, by member: no one else hands them over meanwhile. */
   private readonly inFlight = new Map<string, Set<string>>();
+  /** Members of this process marked in a turn for other processes (`busy/<member key>`). */
+  private readonly busyMarked = new Set<string>();
   private host?: SessionHost;
   private closed = false;
   /** Terminal agents this process delivers to while it holds the forum's delivery lease, by name: their agent pid. */
@@ -265,6 +276,10 @@ export class Messaging {
     });
     this.memberOf.set(session, name);
     this.sessionOf.set(name, session);
+    // A marker an earlier host of the name left as it died says nothing of this one.
+    clearSessionBusy(this.forumId, name);
+    this.busyMarked.delete(name);
+    this.syncBusy(session);
     // A session resumed after its process died gets once more what its unfinished turns took.
     this.deliverer.add(name, new SessionEndpoint(host, session), { includeUnsettled: opts.resumed ?? true });
     return name;
@@ -281,6 +296,8 @@ export class Messaging {
     this.sessionOf.delete(name);
     this.inFlight.delete(name);
     this.deliverer.remove(name);
+    this.busyMarked.delete(name);
+    clearSessionBusy(this.forumId, name);
     try {
       const upTo = opts.expire ? lastPostId(this.forumId) : undefined;
       recordRuntimeEvents(this.forumId, [
@@ -338,6 +355,7 @@ export class Messaging {
     if (this.leaseTimer || this.closed) return;
     const beat = (): void => {
       try {
+        for (const session of this.memberOf.keys()) this.syncBusy(session);
         this.holdsLease = this.takeLease();
         if (this.holdsLease) {
           this.syncTtyMembers();
@@ -614,7 +632,27 @@ export class Messaging {
   /** The session may be idle now: hand it what waits. */
   idle(session: string): void {
     const name = this.memberOf.get(session);
+    this.syncBusy(session);
     if (name) this.deliverer.kick(name);
+  }
+
+  /**
+   * Write down for other processes whether a session of this one is in a turn, as its host says now
+   * (`busy/<member key>`, read by their `who`). Called as a turn starts and ends; the lease beat
+   * catches turns the engine starts itself. Costs a file write only when the state changed.
+   */
+  syncBusy(session: string): void {
+    const name = this.memberOf.get(session);
+    if (!name || !this.host) return;
+    const busy = this.host.state(session) === 'busy';
+    if (busy === this.busyMarked.has(name)) return;
+    if (busy) {
+      markSessionBusy(this.forumId, name);
+      this.busyMarked.add(name);
+    } else {
+      clearSessionBusy(this.forumId, name);
+      this.busyMarked.delete(name);
+    }
   }
 
   // ─── Answers ────────────────────────────────────────────────────────────
@@ -859,7 +897,10 @@ export class Messaging {
       const session = local ? this.sessionOf.get(m.name) : m.session?.session;
       let state: MemberState = 'absent';
       if (local && this.host && session) state = this.host.state(session);
-      else if (m.kind === 'session') state = m.host && pidAlive(m.host.pid) ? 'idle' : 'absent';
+      // Another process's session: in a turn by the marker that process keeps, while that process lives.
+      else if (m.kind === 'session')
+        state =
+          m.host && pidAlive(m.host.pid) ? (isSessionBusyMarked(this.forumId, m.name) ? 'busy' : 'idle') : 'absent';
       else if (m.kind === 'tty') state = this.ttyStateQuick(m);
       else state = 'idle';
       return {
