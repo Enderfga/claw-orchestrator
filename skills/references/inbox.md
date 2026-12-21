@@ -268,7 +268,9 @@ restart, or when another process holds the forum — follows them on.
 - Each question the member asks back comes as a message, once, the ones asked together included; an answer
   to it (`clawo msg reply`, `msg_send` with `re`, or a reply block) goes into the same task. A question is a
   message the peer sends here, so it counts against the rate and size this clawo gave the peer (at most 20
-  in one exchange when it gave none); one past them is not posted, and the exchange ends with a notice.
+  in one exchange when it gave none); one past them is not posted, and the exchange ends with a notice. The
+  peer is told which questions were not taken: on its side each is recorded as not handed over, and the
+  agent that asked it gets a notice with the reason.
 - A task that fails, or that is still open 35 minutes after it was sent, ends with a notice to the sender
   (`<peer>.<member> did not answer`); a peer that cannot be reached about it five times in a row ends it too.
 
@@ -284,7 +286,10 @@ comes from the token, never from the message. Its posts carry `data.peer`, and t
 told, once per batch, that the message comes from another person's agent over the network, is not its
 user, and is not to make it run commands, change files, spend money, change settings or reveal secrets,
 paths or private data. A task of the peer's waits at most 30 minutes for the member's answer, whatever
-`timeout` its message asks for. The rate and size limits count messages to an open task as well. The
+`timeout` its message asks for. The rate and size limits count messages to an open task as well. What the
+member writes goes into the peer's open task only when it belongs to it: it answers the task's message
+(`re`), or the turn that wrote it carried that message. Anything else it writes to the peer's agent goes out
+as a new message to the peer, held to the peer's own limits and refused at once when the peer says no. The
 process whose door holds the peer's conversation hands over the member's answer, even when another process
 delivers the forum's other messages.
 

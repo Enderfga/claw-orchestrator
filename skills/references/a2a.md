@@ -225,16 +225,18 @@ client talks to any of them, and every message either way is a post on the forum
 id. A door is served only for a forum on the server's allowlist (`EmbeddedServer` option
 `messaging.a2aForums`, default `['agents']`; `[]` opens none); any other answers 404.
 
-| A2A               | The forum                                                                                                                                       |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| skill             | A member on the forum now (a clawo session of any process, an agent in a terminal), by its member name. Remote members are not skills.          |
-| context           | A remote member `a2a-<contextId>` (kind `remote`), talking to the member its first message's `skill` names.                                     |
-| message           | A post from that remote member to the member.                                                                                                   |
-| task              | The wait for the member's answer: a reply whose `re` names the post or a follow-up of it. It completes with the answer as its `reply` artifact. |
-| message to a task | A follow-up post to the member, `re` the post in flight and any question it answers; a task in `INPUT_REQUIRED` goes back to `WORKING`.         |
-| `CancelTask`      | Stops the wait. The post stays on the forum, and an answer that comes later waits for the context's next task.                                  |
+| A2A               | The forum                                                                                                                                                                                                                                                                                                                                          |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| skill             | A member on the forum now (a clawo session of any process, an agent in a terminal), by its member name. Remote members are not skills.                                                                                                                                                                                                             |
+| context           | A remote member `a2a-<contextId>` (kind `remote`), talking to the member its first message's `skill` names.                                                                                                                                                                                                                                        |
+| message           | A post from that remote member to the member.                                                                                                                                                                                                                                                                                                      |
+| task              | The wait for the member's answer: a reply whose `re` names the post or a follow-up of it. It completes with the answer as its `reply` artifact.                                                                                                                                                                                                    |
+| message to a task | A follow-up post to the member, `re` the post in flight and any question it answers; a task in `INPUT_REQUIRED` goes back to `WORKING`.                                                                                                                                                                                                            |
+| `CancelTask`      | Stops the wait. The post stays on the forum, and an answer that comes later waits for the context's next task. Its metadata may name, under clawo's extension, the member's questions the client did not take (`{"refused": {"ids": [...], "code": "rate"}}`): those of this task are recorded as not handed over, and their writer gets a notice. |
 
-While a task is open, other posts to its remote member come into it as status updates: a message from the
+While a task is open, other posts to its remote member come into it as status updates (behind a peer's door, only
+those that belong to the task — its `re`, or written in the turn that carried its message; the rest go to the peer
+as new messages): a message from the
 member the context talks to is a question for the client, and puts the task in `INPUT_REQUIRED` (a blocking
 `SendMessage` answers there, and a stream ends there); anything else is a `WORKING` status carrying the text,
 prefixed with its sender. Each status message's `metadata` names the post under the session extension's URI:

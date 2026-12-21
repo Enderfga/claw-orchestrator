@@ -19,8 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     cannot take now waits and is tried again until it expires, and a refusal (a member not published, the rate, the
     size, a revoked or expired link) is reported to the sender with its reason.
   - The member's answer, and each question it asks back, come back as posts, followed by whichever process delivers,
-    across restarts. A question asked back counts against the rate and size given to that peer. A message sent while
-    an earlier one waits for its answer is taken at once, not after it.
+    across restarts. A question asked back counts against the rate and size given to that peer; one that is not taken
+    is reported to the agent that asked it, on its own side, as not delivered. A message that answers nothing in an
+    open exchange goes to the peer as a new message, refused at once past its limits. A message sent while an earlier
+    one waits for its answer is taken at once, not after it.
   - A peer's agents are named under the prefix its token gives them, their posts are marked, and the member they
     reach is told they come from another person's agent. Revoking a link, its expiry, or unpublishing a member ends
     the exchanges it has open.
@@ -63,7 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coordinator's turn in flight stops when the swarm ends at its budget or turn limit.
 - A turn the runtime interrupted (`session_interrupt`, its coordinator interrupted, the swarm it works in ending at
   its budget or otherwise) fails with the runtime's reason, on the send and on its ledger row: `the swarm ended (budget): Budget
-  exceeded …`, `Session 'w' was interrupted`; so does a turn run as a mode (its child is stopped with the reason),
+exceeded …`, `Session 'w' was interrupted`; so does a turn run as a mode (its child is stopped with the reason),
   through a command, or still waiting for its workspace. It failed with whatever its engine printed as the process
   was ended: grok's warning that its read-only sandbox does not block the network, for one.
 - `clawo msg` run from a session whose sandbox cuts the network (Codex's, Claude Code's `workspace-write`) says to
@@ -104,7 +106,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   running while the package was updated on disk (an npm-linked checkout rebuilt under a long-running server) named
   the new version on its first row, so turns run by the old code were labelled with the new version.
 - A command check whose test runner passed the canary run now says so in its detail (`canary run (node-test): a
-  planted failing test failed, so the runner can fail`). Only a canary that could not judge the runner was noted, so
+planted failing test failed, so the runner can fail`). Only a canary that could not judge the runner was noted, so
   a run's evidence could not show that its runner had been probed.
 - The tool reference gives `fanout_start` and a `workflow_start` template up to 64 agents, the limit they have taken
   since 7.36.0; it still said 16.
