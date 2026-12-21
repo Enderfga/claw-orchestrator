@@ -25,6 +25,8 @@ const STDERR_WARNING =
 
 /** A one-shot engine whose turn runs until its process is ended, and then fails with what stderr said. */
 class StoppableSession extends EventEmitter implements ISession {
+  /** Commands go in as message text, as agy's do. */
+  readonly commandStyle = 'text' as const;
   private end?: (err: Error) => void;
   turns = 0;
   constructor(readonly config: SessionConfig) {
@@ -195,6 +197,18 @@ describe('a turn the runtime stopped records the runtime’s reason', () => {
     const row = ledgerRows().find((x) => x.session === 'w')!;
     expect(row.ok).toBe(false);
     expect(row.error).toMatch(/the swarm ended \(budget\)/);
+  });
+
+  // A mode on another engine's child: the child is stopped with the reason too, and so is the session's send.
+  it("a mode run on a child: the child's turn and the session's send fail with the reason", async () => {
+    await mgr.startSession({ name: 'm', cwd: tmpDir, engine: 'grok', noSessionPersistence: true });
+    const sent = mgr.sendMessage('m', 'make it fast', { mode: 'boost@agy' });
+    await until(() => [...byName.keys()].some((n) => n.startsWith('m-boost') && byName.get(n)!.isBusy));
+    await mgr.interruptSession('m', 'the swarm ended (failed): the swarm reached its 3 turns');
+    const err = await failure(sent);
+    expect(err.message).toMatch(/the swarm reached its 3 turns/);
+    const child = ledgerRows().find((x) => x.session.startsWith('m-boost'))!;
+    expect(child.error).toMatch(/the swarm reached its 3 turns/);
   });
 
   it('an interrupt with no reason says the session was interrupted', async () => {

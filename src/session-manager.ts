@@ -853,7 +853,7 @@ interface ManagedSession {
    */
   runs?: Map<string, { lastUsd?: number; endedUsd?: number }>;
   /** A mode running off the session (a child, a run): what an interrupt of the session stops (`mode-runner.ts`). */
-  modeInterrupt?: () => Promise<void>;
+  modeInterrupt?: (reason?: string) => Promise<void>;
   /**
    * A swarm worker's turn runs as its mode or through its command (`_startSwarmRunTurn`), which
    * hands the worker its posts and reads its reply itself: the sends it makes do not.
@@ -2432,7 +2432,7 @@ export class SessionManager {
         );
       }
       const run = (): Promise<SendResult> =>
-        runMode(this._modeHost, name, message, options, mode, onDispatch).then((r) => {
+        this._halting(managed, () => runMode(this._modeHost, name, message, options, mode, onDispatch)).then((r) => {
           this._recordModeTurn(name, message, r);
           return r;
         });
@@ -2442,7 +2442,7 @@ export class SessionManager {
     }
     if (options.command !== undefined) {
       const run = (): Promise<SendResult> =>
-        this._sendWithCommand(name, managed, message, options, onDispatch, replyTo);
+        this._halting(managed, () => this._sendWithCommand(name, managed, message, options, onDispatch, replyTo));
       return this._delegatesByBlocks(managed) && !managed.config.executor
         ? this._orchestrate(name, message, options, undefined, undefined, run)
         : run();
@@ -2451,6 +2451,23 @@ export class SessionManager {
       return this._orchestrate(name, message, options, onDispatch, replyTo);
     }
     return this._sendTurn(name, message, options, onDispatch, replyTo);
+  }
+
+  /**
+   * A send that does not run as one engine turn (a mode, a command): interrupted by the runtime, it fails with the
+   * runtime's reason rather than with what the route made of the stop, as a turn does. The reason is cleared as
+   * it starts; a send that runs as a turn clears it again, as each turn does.
+   */
+  private async _halting(managed: ManagedSession, send: () => Promise<SendResult>): Promise<SendResult> {
+    managed.halted = undefined;
+    let r: SendResult;
+    try {
+      r = await send();
+    } catch (err) {
+      if (managed.halted && !(err instanceof BudgetExceededError)) throw new Error(managed.halted, { cause: err });
+      throw err;
+    }
+    return r.error && managed.halted && !r.budgetLimited ? { ...r, error: managed.halted } : r;
   }
 
   /**
@@ -3245,7 +3262,7 @@ export class SessionManager {
         outcome === 'timeout'
           ? `after ${Math.round((Date.now() - startedAt) / 1000)}s of waiting, at the send's timeout`
           : outcome === 'interrupted'
-            ? 'when the session was interrupted'
+            ? `when the session was interrupted${managed.halted ? ` (${managed.halted})` : ''}`
             : 'when the session stopped or its engine process ended, which ends it';
       notes.push(
         `background work was still running ${why}` +
@@ -4556,8 +4573,8 @@ export class SessionManager {
         };
       },
       stopChild: (name) => this.stopSession(name),
-      interruptChild: async (name) => {
-        if (this.sessions.has(name)) await this.interruptSession(name);
+      interruptChild: async (name, reason) => {
+        if (this.sessions.has(name)) await this.interruptSession(name, reason);
       },
       childName: (parent, verb: ModeVerb) => {
         const managed = this._getSession(parent);
@@ -6757,14 +6774,14 @@ export class SessionManager {
     for (const runId of this._runningRuns(name, managed)) this.kernel.cancel(runId);
     // A mode running off the session (a child on another engine, a workflow run) stops with it.
     if (managed.modeInterrupt) {
-      await managed.modeInterrupt().catch(() => undefined);
+      await managed.modeInterrupt(reason).catch(() => undefined);
       return { interrupted: true };
     }
     // A turn still waiting for its workspace is called off before it starts.
     if (
       this._workspaceLocks.cancelWaits(
         name,
-        `Session '${name}' was interrupted while its turn waited for the workspace`,
+        reason ?? `Session '${name}' was interrupted while its turn waited for the workspace`,
       )
     ) {
       return { interrupted: true };
@@ -7002,7 +7019,10 @@ export class SessionManager {
     };
     const runHeld = async (held: boolean, watch?: LiveBudgetWatch): Promise<CommandOutcome> => {
       const before = this._statsSnapshot(managed);
-      if (held) managed.ledgerMark = before;
+      if (held) {
+        managed.ledgerMark = before;
+        managed.halted = undefined;
+      }
       const startedAt = Date.now();
       let outcome: CommandOutcome;
       try {
@@ -7026,6 +7046,8 @@ export class SessionManager {
       }
       // Stopped at a spend cap: the partial reply stays, the cap is the error, on the ledger row too.
       if (watch?.tripped) Object.assign(outcome, { ok: false, error: watch.tripped.message, budgetLimited: true });
+      // Stopped by the runtime: its reason, as a turn's.
+      else if (!outcome.ok && held && managed.halted) outcome.error = managed.halted;
       if (outcome.startedTurn) {
         this._recordRunTurn(
           name,
