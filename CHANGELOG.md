@@ -22,6 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A command check whose test runner passed the canary run now says so in its detail (`canary run (node-test): a
   planted failing test failed, so the runner can fail`). Only a canary that could not judge the runner was noted, so
   a run's evidence could not show that its runner had been probed.
+- A swarm's writing worker is held as every agent a session starts is: no further than the coordinator, in a
+  `workspace-write` sandbox where the coordinator bypasses nothing, and reading only on an engine that cannot be held
+  to a sandbox (OpenCode, a custom engine). Under a read-only coordinator, a worker in its own worktree writes there
+  in a sandbox and nowhere else, with none of the coordinator's extra directories. A writing worker took the
+  coordinator's permission mode and sandbox as given, so an OpenCode worker wrote unsandboxed, a worker under a
+  Codex coordinator ran with no sandbox, and a worktree worker under a read-only coordinator was not confined to its
+  worktree.
 
 ## [8.14.3] - 2026-12-21
 

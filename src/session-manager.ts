@@ -468,6 +468,7 @@ import {
   runMode,
   sessionLimits,
   type ChildLimits,
+  type SessionLimits,
   type ModeCheckAgent,
   type ModeHost,
   type ModeMemberUsage,
@@ -5095,8 +5096,28 @@ export class SessionManager {
       : undefined;
     if (commandRefused) throw new Error(`worker '${member.name}' cannot start: ${commandRefused}`);
     const lists = TOOL_LIST_ENGINES.has(engine);
-    const allowed =
-      !member.readOnly && !readsOnly(cfg) && lists && cfg.allowedTools?.length ? cfg.allowedTools : undefined;
+    // How far the worker may go: the one rule every agent a session starts is held to (`childLimits`, the
+    // kernel's `heldPermissions`). A reader reads only on its engine. A writer under a coordinator that reads
+    // only writes in its own worktree and nowhere else: held as a writer in a `workspace-write` sandbox there,
+    // accepting edits at most, and read-only on an engine that cannot be held to a sandbox. Any other writer is
+    // held to the coordinator's own limits, with the tools the coordinator denies, on whatever engine it runs.
+    const limits: SessionLimits = {
+      ...sessionLimits(cfg, this._engineOf(coordinator)),
+      ...(denied ? { disallowedTools: [...denied] } : {}),
+    };
+    const held: ChildLimits = member.readOnly
+      ? { ...readOnlyOn(engine), ...(denied && lists ? { disallowedTools: [...denied] } : {}) }
+      : readsOnly(cfg)
+        ? childLimits(
+            {
+              engine: limits.engine,
+              permissionMode: 'acceptEdits',
+              sandboxMode: 'workspace-write',
+              ...(denied ? { disallowedTools: [...denied] } : {}),
+            },
+            engine,
+          )
+        : childLimits(limits, engine);
     const config: Partial<SessionConfig> & { name: string } = {
       name: member.session,
       engine,
@@ -5114,18 +5135,9 @@ export class SessionManager {
       ...(target?.customEngine ? { customEngine: target.customEngine } : {}),
       ...(target?.a2aAgent ? { a2aAgent: target.a2aAgent } : {}),
       cwd: where,
-      ...(cfg.addDir?.length ? { addDir: cfg.addDir } : {}),
-      ...(member.readOnly
-        ? readOnlyOn(engine)
-        : {
-            ...(cfg.sandboxMode && cfg.sandboxMode !== 'read-only' ? { sandboxMode: cfg.sandboxMode } : {}),
-            // A writer works as the coordinator was told to, on whichever engine, as a failover carries
-            // it; a reading coordinator's mode is not a writer's.
-            ...(cfg.permissionMode && !readsOnly(cfg) ? { permissionMode: cfg.permissionMode } : {}),
-            ...(cfg.dangerouslySkipPermissions && !readsOnly(cfg) ? { dangerouslySkipPermissions: true } : {}),
-          }),
-      ...(denied && lists ? { disallowedTools: [...denied] } : {}),
-      ...(allowed ? { allowedTools: [...allowed] } : {}),
+      // A writer under a coordinator that reads only gets no other directory to write in.
+      ...(cfg.addDir?.length && (member.readOnly || !readsOnly(cfg)) ? { addDir: cfg.addDir } : {}),
+      ...held,
       ...(cfg.fallbackEngines?.length ? { fallbackEngines: cfg.fallbackEngines } : {}),
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
       ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),

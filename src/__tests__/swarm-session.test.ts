@@ -418,4 +418,64 @@ describe('a swarm', () => {
     expect(byName.has('c-b')).toBe(false);
     expect(live('c').sends.join('\n')).toMatch(/b could not start: .*denies tools \(Bash\).*engine 'codex'/);
   });
+
+  it('holds a writing worker to the rule every started agent is held to', async () => {
+    script.set('c', [`${ADD('o', ' engine="opencode"')}\n${ADD('w')}`, 'noted', 'noted']);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => byName.has('c-o') && byName.has('c-w'));
+    // The coordinator accepts edits and bypasses nothing: a Claude Code writer is capped there, in a sandbox.
+    expect(live('c-w').config).toMatchObject({ permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' });
+    // OpenCode cannot be held to a sandbox, so it writes nothing: reduced to reading, as a delegate is.
+    expect(live('c-o').config).toMatchObject({ permissionMode: 'plan', sandboxMode: 'read-only' });
+  });
+
+  it("keeps a bypassing coordinator's workers bypassing, and a sandboxed coordinator's workers sandboxed", async () => {
+    script.set('c', [ADD('w'), 'noted']);
+    await startCoordinator({ permissionMode: 'bypassPermissions' });
+    await mgr.sendMessage('c', 'go');
+    await until(() => byName.has('c-w'));
+    expect(live('c-w').config.permissionMode).toBe('bypassPermissions');
+    expect(live('c-w').config.sandboxMode).toBeUndefined();
+    await mgr.shutdown();
+    byName = new Map();
+    mgr = newManager();
+    // Codex runs in a workspace-write sandbox by default: a worker it adds goes no further, on any engine.
+    script.set('c', [ADD('w', ' engine="claude"'), 'noted']);
+    await startCoordinator({ engine: 'codex', permissionMode: 'bypassPermissions' });
+    await mgr.sendMessage('c', 'go');
+    await until(() => byName.has('c-w'));
+    expect(live('c-w').config).toMatchObject({ permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' });
+  });
+
+  it('lets a worker under a read-only coordinator write in its own worktree and nowhere else', async () => {
+    const g = (...args: string[]) =>
+      execFileSync('git', ['-C', tmpDir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' });
+    g('init', '-q', '-b', 'main');
+    fs.writeFileSync(path.join(tmpDir, 'lib.txt'), 'v1\n');
+    g('add', '-A');
+    g('commit', '-qm', 'base');
+    const extra = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-swarm-extra-'));
+    script.set('c', [
+      '<swarm-add name="w" workspace="worktree">\nChange lib.txt.\n</swarm-add>\n' +
+        '<swarm-add name="o" workspace="worktree" engine="opencode">\nChange lib.txt.\n</swarm-add>\n' +
+        '<swarm-add name="r" workspace="inherit" read-only="false">\nRead.\n</swarm-add>',
+      'noted',
+      'noted',
+      'noted',
+    ]);
+    await startCoordinator({ sandboxMode: 'read-only', addDir: [extra] });
+    await mgr.sendMessage('c', 'go');
+    await until(() => byName.has('c-w') && byName.has('c-o') && byName.has('c-r'));
+    const w = live('c-w').config;
+    expect(w.cwd).not.toBe(tmpDir);
+    // Writes in a sandbox rooted at its worktree, accepting edits at most, with no other directory to write in.
+    expect(w).toMatchObject({ permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' });
+    expect(w.addDir).toBeUndefined();
+    // An engine that cannot be confined to the worktree reads only.
+    expect(live('c-o').config).toMatchObject({ permissionMode: 'plan', sandboxMode: 'read-only' });
+    // In the coordinator's directory it reads, whatever the add says.
+    expect(live('c-r').config.sandboxMode).toBe('read-only');
+    fs.rmSync(extra, { recursive: true, force: true });
+  }, 20_000);
 });

@@ -733,13 +733,17 @@ workspace:
   with the coordinator's writing turns (it is not in the coordinator's lineage, unlike a delegate).
 - the name of a worker with a worktree: that worker's worktree, read-only by default — a verifier of its work.
 - `read-only="true"` makes any worker read-only. Under a read-only coordinator, workers in its directory read only,
-  workers in worktrees write there, and nothing is landed.
+  workers in worktrees write there and nowhere else, and nothing is landed.
 
-A writing worker takes the coordinator's `permissionMode` (and `dangerouslySkipPermissions`) on whichever engine it
-runs, as a failover carries them, and the coordinator's `sandboxMode` unless that is read-only; a read-only worker
-reads only on its engine. Every worker on Claude Code or Grok takes the coordinator's `disallowedTools`, and a
-writing one its `allowedTools` too; while the coordinator denies tools, an add on an engine that takes no tool list
-fails. A worker is not on the session forum and not in the registry, and takes no `delegation` or `executor` from
+A worker is held as every agent a session starts is (a delegate, a mode's agent): a read-only worker reads only on
+its engine. A writing worker goes no further than the coordinator: it bypasses permissions only where the coordinator
+does; otherwise it takes the coordinator's permission mode (accepting edits at most where the coordinator is
+sandboxed) in a `workspace-write` sandbox rooted at its workspace, and on an engine that cannot be held to a sandbox
+(OpenCode, a custom engine) it reads only. Under a read-only coordinator, a worker in its own worktree is held as a
+writer accepting edits in a `workspace-write` sandbox there, gets none of the coordinator's extra directories, and
+reads only on an engine that cannot be held to a sandbox. Every worker on Claude Code or Grok takes the coordinator's
+`disallowedTools`, and a writing one its `allowedTools` too; while the coordinator denies tools, an add on an engine
+that takes no tool list fails. A worker is not on the session forum and not in the registry, and takes no `delegation` or `executor` from
 the defaults file: the swarm keeps what starting it again takes.
 
 **Landing.** `<swarm-land>` commits what the worker left uncommitted, then checks the merge without touching any
