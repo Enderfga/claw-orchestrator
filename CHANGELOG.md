@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an OpenCode session on `openai/o3` at 90 % of its 200,000 tokens read as 18 %.
 - An OpenCode 2 model with its reasoning variant (`openai/gpt-5.5#high`) is priced and measured as the model. Looked
   up as written it was unknown, so its context was measured against 200,000 tokens, not its 1,050,000.
+- A goal run's outcome row names the model the engine reported the goal ran on (`gemini-4-carbon-high`), not the alias
+  it was given (`agy-pro`).
 
 ## [8.14.4] - 2026-12-21
 

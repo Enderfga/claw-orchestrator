@@ -538,8 +538,9 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       if (typeof cost === 'number' && carried().costUsd + cost > (data.costUsd ?? 0)) {
         data.costUsd = carried().costUsd + cost;
       }
-      // The model that ran, once the engine has said (Cursor's `auto` with no model given).
-      const model = status?.model ?? status?.reportedModel;
+      // The model that ran, once the engine has said: an alias the session was given (`agy-pro`, Cursor's `auto`)
+      // names the model it resolved to only in what the engine reports.
+      const model = status?.reportedModel ?? status?.model;
       if (model) data.model = model;
     } catch {
       // The session is gone; keep the last figure.

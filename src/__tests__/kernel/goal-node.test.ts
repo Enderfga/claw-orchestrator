@@ -1473,6 +1473,27 @@ describe('a goal on Cursor', () => {
   });
 });
 
+describe('a goal on an aliased model', () => {
+  it('is billed to the model the engine reports it ran on, not the alias it was given', async () => {
+    const m = fakeManager(() => {
+      const s = new FakeGoalSession('conv-1');
+      s.onSet = (_p, self) => self.move('complete', { tokensUsed: 5, timeUsedSeconds: 1 });
+      return s;
+    });
+    Object.assign(m, {
+      goalSession: (name: string) => m.sessions.get(name),
+      getStatus: () => ({ model: 'agy-pro', reportedModel: 'gemini-4-carbon-high', stats: { costUsd: 0.4 } }),
+    });
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal({ engine: 'agy', model: 'agy-pro' }));
+    const done = await kernel.wait(run.runId);
+    expect(done!.state).toBe('completed');
+    const { readRunOutcomes } = await import('../../run-ledger.js');
+    const row = readRunOutcomes().find((r) => r.runId === run.runId);
+    expect(row!.agents).toEqual([{ engine: 'agy', model: 'gemini-4-carbon-high', costUsd: 0.4, turns: 1 }]);
+  });
+});
+
 describe("a Claude goal at its account's usage limit", () => {
   function claudeGoal(rotate: (name: string) => Promise<boolean>) {
     let sets = 0;
