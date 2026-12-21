@@ -280,13 +280,19 @@ class DoorEndpoint implements Endpoint {
     if (outbound && onward.length) {
       const out = await outbound.deliver({ ...batch, posts: onward }, opts);
       if (typeof out === 'object') {
-        recordDelivered(
-          this.door.forumId,
-          this.name,
-          onward.map((p) => p.id),
-          out.via,
-        );
+        // The peer's endpoint records what it handed over and what was refused; recorded again here, a refused post
+        // would read as delivered too.
+        if (!out.recorded) {
+          recordDelivered(
+            this.door.forumId,
+            this.name,
+            onward.map((p) => p.id),
+            out.via,
+          );
+        }
         taken = true;
+      } else if (out === 'failed') {
+        return 'failed';
       }
     }
     return taken ? { via: 'push', recorded: true } : 'pending';
