@@ -137,11 +137,12 @@ describe('a swarm that ends stops its workers with its reason', () => {
     const h = { ...host, interrupt: async (name: string, reason?: string) => void interrupts.push({ name, reason }) };
     const rt = SwarmRuntime.attach(h as never, 'lead2', {}, os.tmpdir());
     await rt.end('budget', 'Budget exceeded for session "lead2" (claude): spent $0.5411 of $0.5000 cap.');
+    // The coordinator's turn in flight stops as well: the cap covers it too.
+    const reason =
+      'the swarm ended (budget): Budget exceeded for session "lead2" (claude): spent $0.5411 of $0.5000 cap.';
     expect(interrupts).toEqual([
-      {
-        name: 'lead2-reviewer',
-        reason: 'the swarm ended (budget): Budget exceeded for session "lead2" (claude): spent $0.5411 of $0.5000 cap.',
-      },
+      { name: 'lead2', reason },
+      { name: 'lead2-reviewer', reason },
     ]);
     rt.detach(true);
   });

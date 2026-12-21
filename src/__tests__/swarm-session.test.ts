@@ -374,6 +374,24 @@ describe('a swarm', () => {
     expect((await mgr.sendMessage('c', 'go on')).output).toBe('fine');
   });
 
+  // `maxTurns` is how many turns the swarm runs: the last one runs to its end, and one past it is not run. A
+  // coordinator's turn in flight when the swarm ends for its limit is stopped with the reason.
+  it('runs exactly its maxTurns turns and stops a turn past them with the reason', async () => {
+    script.set('c', [ADD('w'), 'noted', 'more']);
+    script.set('c-w', ['[done] w']);
+    await startCoordinator({ swarm: { maxTurns: 3 } });
+    await mgr.sendMessage('c', 'go');
+    // Turns: the coordinator's, the worker's, the coordinator's answer to it — the third runs to its end.
+    await until(() => live('c').sends.length === 2);
+    await until(() => !mgr.getStatus('c')?.busy);
+    expect(swarmState()).not.toBe('failed');
+    expect(live('c-w').sends).toHaveLength(1);
+    // A fourth is past the limit: it is not sent to the engine, and fails with the swarm's reason.
+    await expect(mgr.sendMessage('c', 'one more')).rejects.toThrow(/reached its 3 turns/);
+    expect(live('c').sends).toHaveLength(2);
+    expect(swarmState()).toBe('failed');
+  });
+
   it("does not put a worker in the coordinator's lineage, so a writing worker in its directory takes turns with it", async () => {
     script.set('c', [ADD('w')]);
     await startCoordinator();

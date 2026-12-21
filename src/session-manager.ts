@@ -2889,6 +2889,8 @@ export class SessionManager {
           }
           return outgoing;
         };
+        // Cleared before the turn is handed out: a swarm that ends on it stops it with its own reason.
+        managed.halted = undefined;
         onDispatch?.();
         swarm?.handed(name, swarmInbox?.ids ?? [], turnId);
         if (msgInbox) this._messaging.handed(name, msgInbox.ids, turnId);
@@ -2899,12 +2901,13 @@ export class SessionManager {
         let inFlight = false;
         // Under a spend cap the turn is measured while it runs, and stopped once its tree passes the cap.
         budgetWatch = this._watchTurnBudget(name, managed, () => inFlight);
-        managed.halted = undefined;
         // Each of the send's turns, its first, one sent again after a move, a structured-output retry.
         // A cap passed since the last one sends no other: the move (an engine starting, the workspace
         // waited for) ran no turn the watch could stop.
         const sendNow = async (text: string): Promise<Awaited<ReturnType<ISession['send']>>> => {
           if (budgetWatch?.tripped) throw budgetWatch.tripped;
+          // Interrupted before it reached the engine (a swarm that ended as it was handed out): not sent.
+          if (managed.halted) throw new Error(managed.halted);
           inFlight = true;
           try {
             return await runInLineage(lineage, () =>

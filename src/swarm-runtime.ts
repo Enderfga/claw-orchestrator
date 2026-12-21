@@ -356,9 +356,16 @@ export class SwarmRuntime {
     this.relays.set(session, new SwarmPostRelay());
     if (m.name === COORDINATOR) this.coordinatorActed = false;
     this.save();
-    if (this.state.turns >= (this.state.spec.maxTurns ?? DEFAULT_SWARM_TURNS)) {
-      void this.end('failed', `the swarm reached its ${this.state.spec.maxTurns ?? DEFAULT_SWARM_TURNS} turns`);
-    }
+    // A turn past the limit ends the swarm, which stops it before it reaches its engine.
+    if (this.state.turns > this.maxTurns()) void this.end('failed', this.turnsReached());
+  }
+
+  private maxTurns(): number {
+    return this.state.spec.maxTurns ?? DEFAULT_SWARM_TURNS;
+  }
+
+  private turnsReached(): string {
+    return `the swarm reached its ${this.maxTurns()} turns`;
   }
 
   /** A member's reply as it streams: each `<swarm-post>` it completes is posted now. */
@@ -598,6 +605,11 @@ export class SwarmRuntime {
       if (!this.host.isIdle(m.session)) {
         await this.deliverMidTurn(m);
         continue;
+      }
+      // Its turns are spent: the swarm ends rather than start one past them.
+      if (this.state.turns >= this.maxTurns()) {
+        void this.end('failed', this.turnsReached());
+        return;
       }
       this.inTurn.add(m.session);
       m.state = 'working';
@@ -1005,6 +1017,10 @@ export class SwarmRuntime {
     this.save();
     const workers = Object.values(this.state.members).filter((m) => m.name !== COORDINATOR && m.state !== 'killed');
     const reason = `the swarm ended (${state}): ${text.split('\n')[0].slice(0, 200)}`;
+    // Ended by a limit, the coordinator's turn in flight stops too: it would go on spending past it.
+    if ((state === 'budget' || state === 'failed') && !this.host.isIdle(this.state.coordinator)) {
+      await this.host.interrupt(this.state.coordinator, reason).catch(() => undefined);
+    }
     for (const m of workers) await this.retire(m, { kill: state !== 'done', reason });
     const unlanded = Object.values(this.state.members)
       .filter((m) => m.workspace.kind === 'worktree' && m.workspace.branch && !m.landed.length)
