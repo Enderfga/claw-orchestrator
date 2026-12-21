@@ -38,7 +38,8 @@ import {
   type CardView,
 } from '../a2a/server.js';
 import { A2A_ERROR, A2aError, CLAWO_SESSION_EXTENSION, type AgentSkill } from '../a2a/protocol.js';
-import { recordDelivered } from '../kernel/forum/ledger.js';
+import { recordDelivered, recordExpired } from '../kernel/forum/ledger.js';
+import { viewOf } from '../kernel/forum/store.js';
 import { readMembers, removeMember, updateMembers, upsertMember, type MemberRecord } from '../kernel/forum/members.js';
 import type { ForumPost } from '../kernel/forum/types.js';
 import type { Messaging, MemberView } from './index.js';
@@ -209,6 +210,8 @@ interface Wait {
   awaiting: Set<string>;
   /** The member's questions since the last follow-up, which the next one answers, with their text. */
   asked: Array<{ id: string; text: string }>;
+  /** Every question of the member's the task was handed, for a client that says it did not take some. */
+  questions: Set<string>;
   /** Looks at a peer's link again while the task waits. */
   watch?: NodeJS.Timeout;
   onChunk?: (chunk: string) => void;
@@ -256,8 +259,10 @@ class DoorEndpoint implements Endpoint {
   }
 
   /**
-   * Each post to the context it belongs to: the one whose open task its `re` answers, else the one
-   * talking to its sender, else (another member writing) any context with a task open.
+   * Each post to the context it belongs to: the one whose open task its `re` answers, or whose message
+   * was in the turn that wrote it (`during`). A peer's agent this clawo also reaches is sent the rest as
+   * new messages, held to that peer's link and refused at once when it says no. A client reached only
+   * through the door gets the rest in the task talking to its sender, else in any task open.
    */
   async deliver(batch: Batch, opts: { wake: boolean }): Promise<DeliverOutcome> {
     const ctxs = [...this.contexts.values()];
@@ -266,10 +271,18 @@ class DoorEndpoint implements Endpoint {
     const onward: ForumPost[] = [];
     for (const p of batch.posts) {
       const open = (c: DoorContext) => !!c.wait && !c.wait.done;
+      const during = Array.isArray(p.data?.during) ? (p.data.during as unknown[]) : [];
+      const tied = (c: DoorContext) =>
+        open(c) &&
+        (p.re.some((id) => c.wait!.awaiting.has(id)) ||
+          during.some((id) => typeof id === 'string' && c.wait!.awaiting.has(id)));
       const ctx =
-        ctxs.find((c) => open(c) && p.re.some((id) => c.wait!.awaiting.has(id))) ??
-        ctxs.find((c) => c.member === p.from && open(c)) ??
-        (outbound ? undefined : (ctxs.find((c) => c.member === p.from) ?? ctxs.find(open)));
+        ctxs.find(tied) ??
+        (outbound
+          ? undefined
+          : (ctxs.find((c) => c.member === p.from && open(c)) ??
+            ctxs.find((c) => c.member === p.from) ??
+            ctxs.find(open)));
       if (ctx) byCtx.set(ctx, [...(byCtx.get(ctx) ?? []), p]);
       else if (outbound) onward.push(p);
     }
@@ -451,6 +464,7 @@ export class ForumA2aManager implements A2aManager {
         postId: '',
         awaiting: new Set(),
         asked: [],
+        questions: new Set(),
         onChunk: options.onChunk,
         onEvent: options.onEvent,
         done: false,
@@ -571,6 +585,7 @@ export class ForumA2aManager implements A2aManager {
         wait.finish({ output: '', error: textOf(p) });
       } else if (kind === 'message' && p.from === ctx.member) {
         wait.asked.push({ id: p.id, text: textOf(p) });
+        wait.questions.add(p.id);
         asking = p;
       } else {
         emit({
@@ -605,6 +620,36 @@ export class ForumA2aManager implements A2aManager {
     wait.awaiting.add(post.id);
     wait.asked = [];
     return true;
+  }
+
+  /**
+   * The client did not take questions its task was handed (`ids`, posts of the member's): each is recorded
+   * as not handed over, and its writer is told why. Only questions of the context's open task count; the
+   * reason is one of clawo's own (`code`), never text the client wrote.
+   */
+  async refuseQuestions(name: string, ids: string[], code?: string): Promise<void> {
+    const ctx = this.contexts.get(name);
+    const wait = ctx?.wait;
+    if (!ctx || !wait) return;
+    const refused = ids.filter((id) => wait.questions.has(id));
+    if (!refused.length) return;
+    recordExpired(this.forumId, ctx.name, refused);
+    const who = this.peer ? `${this.peer.name} (${ctx.name})` : ctx.name;
+    const why =
+      code === 'rate'
+        ? `the messages an hour ${who} takes from this clawo were used up`
+        : code === 'size'
+          ? `it is larger than ${who} takes from this clawo`
+          : code === 'count'
+            ? `${who} takes no more questions in one exchange`
+            : `${who} did not take it`;
+    const byId = new Map(viewOf(this.forumId).posts.map((p) => [p.id, p]));
+    const writers = new Set(refused.map((id) => byId.get(id)?.from ?? ctx.member));
+    for (const writer of writers) {
+      const mine = refused.filter((id) => (byId.get(id)?.from ?? ctx.member) === writer);
+      const text = `Not delivered to ${ctx.name}: ${why}. The exchange it was asked in has ended.`;
+      this.messaging.send({ from: 'orchestrator', to: [writer], kind: 'notice', re: mine, text, summary: text });
+    }
   }
 
   /** Stop waiting: the posts stay on the forum, and an answer that comes later waits for the context's next task. */

@@ -679,6 +679,13 @@ const INPUT_REQUIRED = 'TASK_STATE_INPUT_REQUIRED';
 
 // ─── Open tasks ────────────────────────────────────────────────────────────
 
+/** Questions of a peer's member not taken here: their ids at the peer, a reason code for the peer, and the reason for the sender. */
+interface Refusal {
+  ids: string[];
+  code: 'rate' | 'size' | 'count';
+  reason: string;
+}
+
 /** A message sent to a peer whose task is still open: followed to its end by whichever process delivers. */
 export interface OpenTask {
   taskId: string;
@@ -1090,7 +1097,9 @@ export class PeerLinks {
     const asked = [...(seen.asked ?? []), ...(a.state === INPUT_REQUIRED && seen.status ? seen.status.questions : [])];
     const refused = asked.length ? this.asked(task, asked) : undefined;
     if (refused) {
-      this.end(task, refused);
+      // The peer is told which of its member's questions were not taken, so its member hears so too.
+      void this.refuse(task, refused.ids, refused.code);
+      this.end(task, refused.reason);
       return true;
     }
     if (!TERMINAL.has(a.state)) return false;
@@ -1116,17 +1125,25 @@ export class PeerLinks {
    * the peer sends here, so it is held to the peer's inbound link (its rate and size) when there is one, and to
    * MAX_QUESTIONS_PER_TASK when there is none. Returns why a question was refused: the task ends with it.
    */
-  private asked(task: OpenTask, questions: Question[]): string | undefined {
-    let refused: string | undefined;
+  private asked(task: OpenTask, questions: Question[]): Refusal | undefined {
+    let refused: Refusal | undefined;
     const now = this.tasks.update((tasks) => {
       const t = tasks[task.taskId];
       if (!t) return undefined;
       for (const q of questions) {
         if (t.seen.includes(q.id)) continue;
         t.seen = [...t.seen, q.id].slice(-100);
+        if (refused) {
+          // Asked after one that was not taken: not taken either.
+          refused.ids.push(q.id);
+          continue;
+        }
         const text = q.text.trim() ? q.text.slice(0, MAX_ANSWER_CHARS) : '(a question with no text)';
-        refused = this.admitQuestion(t, text);
-        if (refused) break;
+        const no = this.admitQuestion(t, text);
+        if (no) {
+          refused = { ...no, ids: [q.id] };
+          continue;
+        }
         t.asks = (t.asks ?? 0) + 1;
         const posted = this.post(t.name, t.sender, text, [t.last], t.peer, 'message');
         if (posted) t.questions = [...t.questions, posted.id].slice(-100);
@@ -1138,7 +1155,7 @@ export class PeerLinks {
   }
 
   /** Why a question of the peer's in `t` is not posted, or undefined when it may be. */
-  private admitQuestion(t: OpenTask, text: string): string | undefined {
+  private admitQuestion(t: OpenTask, text: string): Omit<Refusal, 'ids'> | undefined {
     const link = this.store.get(t.peer)?.inbound;
     if (link && linkState(link) === 'active') {
       try {
@@ -1146,13 +1163,32 @@ export class PeerLinks {
         return undefined;
       } catch (err) {
         return /rate limit/.test((err as Error).message)
-          ? `${t.name} asked back past the ${link.ratePerHour} messages an hour this clawo takes from ${t.peer}`
-          : `${t.name} asked back a message larger than the ${link.maxBytes} bytes this clawo takes from ${t.peer}`;
+          ? {
+              code: 'rate',
+              reason: `${t.name} asked back past the ${link.ratePerHour} messages an hour this clawo takes from ${t.peer}`,
+            }
+          : {
+              code: 'size',
+              reason: `${t.name} asked back a message larger than the ${link.maxBytes} bytes this clawo takes from ${t.peer}`,
+            };
       }
     }
     return (t.asks ?? 0) >= MAX_QUESTIONS_PER_TASK
-      ? `${t.name} asked more than ${MAX_QUESTIONS_PER_TASK} questions in one exchange`
+      ? { code: 'count', reason: `${t.name} asked more than ${MAX_QUESTIONS_PER_TASK} questions in one exchange` }
       : undefined;
+  }
+
+  /** Cancel the peer's task, naming the questions of its member's that were not taken and why; best effort. */
+  private async refuse(task: OpenTask, ids: string[], code: string): Promise<void> {
+    try {
+      const client = await this.client(task.peer);
+      await client.call('CancelTask', {
+        id: task.taskId,
+        metadata: { [CLAWO_SESSION_EXTENSION]: { refused: { ids, code } } },
+      });
+    } catch (err) {
+      this.warn(`[peers] ${task.name}: task ${task.taskId} could not be cancelled: ${(err as Error).message}`);
+    }
   }
 
   /** Take `task` off the record, and post its outcome if this process is the one that took it. */

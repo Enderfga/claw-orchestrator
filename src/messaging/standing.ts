@@ -71,6 +71,11 @@ export interface MessageInput {
   peer?: string;
   /** It never starts a turn of an idle member (a peer whose link may not wake): it waits for the next one. */
   noWake?: boolean;
+  /**
+   * The messages from its recipients that the turn which wrote it carried: what it was written in answer to,
+   * when it names none itself (`re`). Set by the runtime, never by an agent.
+   */
+  during?: string[];
 }
 
 /** Post a message on the forum for the runtime; the post, vouched, in the store before this returns. */
@@ -103,6 +108,7 @@ export function postMessage(forumId: string, input: MessageInput): ForumPost {
       ...(input.wake ? { wake: true } : {}),
       ...(input.peer ? { peer: input.peer } : {}),
       ...(input.noWake ? { noWake: true } : {}),
+      ...(input.during?.length ? { during: input.during } : {}),
     },
   }).post;
   // What an engine hook looks at before it asks: a message may wait for these members now.

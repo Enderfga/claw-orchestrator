@@ -96,6 +96,11 @@ export interface A2aManager {
     usage?: { tokensIn: number; tokensOut: number; costUsd: number };
   }>;
   interruptSession(name: string): Promise<{ interrupted: boolean }>;
+  /**
+   * A client cancelling a task says which questions the session asked it did not take (a forum door
+   * records them as not handed over and tells their writer; clawo's extension, `refused`).
+   */
+  refuseQuestions?(name: string, ids: string[], code?: string): Promise<void>;
   deliverMidTurn(name: string, text: string): Promise<boolean>;
   stopSession(name: string, opts?: { keepPersisted?: boolean }): Promise<void>;
   hasSession(name: string): boolean;
@@ -672,6 +677,19 @@ function optionalInt(params: Record<string, unknown>, key: string, min: number, 
   return v;
 }
 
+/** The questions a client cancelling a task did not take, under clawo's extension: their ids and a reason code. */
+function refusedParam(params: Record<string, unknown>): { ids: string[]; code?: string } | undefined {
+  const ext = isObject(params.metadata) ? params.metadata[CLAWO_SESSION_EXTENSION] : undefined;
+  if (!isObject(ext) || !isObject(ext.refused)) return undefined;
+  const r = ext.refused;
+  const ids = Array.isArray(r.ids)
+    ? r.ids.filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 64).slice(0, 100)
+    : [];
+  if (!ids.length) return undefined;
+  const code = typeof r.code === 'string' && /^[a-z]{1,16}$/.test(r.code) ? r.code : undefined;
+  return { ids, ...(code ? { code } : {}) };
+}
+
 function taskIdParam(params: Record<string, unknown>): string {
   if (typeof params.id !== 'string' || !params.id) throw invalid('params.id must name a task');
   return params.id;
@@ -803,7 +821,7 @@ export class A2aServer {
           reply({ result: this.list(params) });
           return;
         case 'CancelTask':
-          reply({ result: await this.cancel(taskIdParam(params)) });
+          reply({ result: await this.cancel(taskIdParam(params), refusedParam(params)) });
           return;
         case 'SubscribeToTask': {
           const record = this.record(taskIdParam(params));
@@ -1350,11 +1368,14 @@ export class A2aServer {
 
   // ── CancelTask ────────────────────────────────────────────────────────
 
-  private async cancel(id: string): Promise<Task> {
+  private async cancel(id: string, refused?: { ids: string[]; code?: string }): Promise<Task> {
     const record = this.record(id);
     const task = record.task;
     if (isTerminal(task.status.state)) {
       throw new A2aError(A2A_ERROR.TaskNotCancelable, `task ${id} is ${task.status.state}`);
+    }
+    if (refused && this.manager.refuseQuestions) {
+      await this.manager.refuseQuestions(record.sessionName, refused.ids, refused.code).catch(() => undefined);
     }
     record.cancelRequested = true;
     if (task.status.state === 'TASK_STATE_SUBMITTED') {

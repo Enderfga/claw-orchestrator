@@ -642,8 +642,21 @@ export class Messaging {
         this.logger?.warn(`[messaging] ${from}: a message block names nobody on the forum (${block.to.join(', ')})`);
         return undefined;
       }
-      return this.send({ from, to, text: this.blockText(block), kind: 'message', summary: block.title, re: block.re })
-        .post;
+      // Written in a turn that carried messages from its recipients: those are what it was written during.
+      const byId = answers?.length ? new Map(viewOf(this.forumId).posts.map((p) => [p.id, p])) : undefined;
+      const during = (answers ?? []).filter((id) => {
+        const p = byId?.get(id);
+        return !!p && to.includes(p.from);
+      });
+      return this.send({
+        from,
+        to,
+        text: this.blockText(block),
+        kind: 'message',
+        summary: block.title,
+        re: block.re,
+        ...(during.length ? { during } : {}),
+      }).post;
     }
     let to: string | undefined;
     if (block.re.length) {
