@@ -291,6 +291,28 @@ describe('PersistentClaudeSession --settings / ultracode', () => {
     expect(argv).toContain('--tools');
   });
 
+  // workspace-write on Claude Code is its own sandbox: commands run unasked inside it and cannot leave it, and a
+  // session whose sandbox cannot start is refused (measured on 2.1.353).
+  it("runs a workspace-write session's commands in Claude Code's own sandbox", async () => {
+    const session = new PersistentClaudeSession({
+      name: 't',
+      cwd: '/tmp',
+      sandboxMode: 'workspace-write',
+      settings: '{"sandbox":{"excludedCommands":["docker"]},"model":"opus"}',
+    });
+    await startReady(session, mockProc);
+    const argv = mockSpawn.mock.calls[0][1] as string[];
+    const merged = JSON.parse(settingsValues(argv)[0]);
+    expect(merged.model).toBe('opus');
+    expect(merged.sandbox).toEqual({
+      enabled: true,
+      failIfUnavailable: true,
+      autoAllowBashIfSandboxed: true,
+      allowUnsandboxedCommands: false,
+    });
+    expect(argv[argv.indexOf('--permission-mode') + 1]).toBe('acceptEdits');
+  });
+
   it('keeps plan mode for a read-only session that coordinates nothing', async () => {
     const session = new PersistentClaudeSession({ name: 't', cwd: '/tmp', sandboxMode: 'read-only' });
     await startReady(session, mockProc);
