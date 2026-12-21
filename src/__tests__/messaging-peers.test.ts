@@ -393,13 +393,26 @@ describe("a peer's token on the door", () => {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: '{}',
       });
-      expect([401, 404], p).toContain(res.status);
-      expect(res.status === 401 || p === '/a2a/forums/agents/x', p).toBe(true);
+      expect(res.status, p).toBe(401);
     }
+    // Read on any path but the door's, a peer's token is no one's.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const server = bob.server as any;
+    expect(server.doorPeer('/a2a/forums/agents', `Bearer ${token}`)?.peer.name).toBe('alice');
+    for (const p of ['/session/list', '/a2a', '/tool'])
+      expect(server.doorPeer(p, `Bearer ${token}`), p).toBeUndefined();
     const list = await fetch(`http://127.0.0.1:${bob.port}/session/list`, {
       headers: { Authorization: `Bearer ${token}` },
     });
     expect(list.status).toBe(401);
+    // On the door's own path, only its JSON-RPC POST.
+    for (const method of ['GET', 'PUT', 'DELETE']) {
+      const res = await fetch(`http://127.0.0.1:${bob.port}/a2a/forums/agents`, {
+        method,
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(res.status, method).toBe(401);
+    }
     // Not as a query parameter or cookie either, even on the door.
     const q = await fetch(`http://127.0.0.1:${bob.port}/a2a/forums/agents?token=${token}`, {
       method: 'POST',
@@ -431,6 +444,20 @@ describe("a peer's token on the door", () => {
     const none = await rpc(bob, 'SendMessage', toMember(undefined, 'hi'), token);
     expect(none.text).not.toContain('secret-lead');
     expect(posts(bob)).toEqual([]);
+  });
+
+  it('a door made for an earlier record of the peer reaches nobody', async () => {
+    const { bob } = await bobWithAlice();
+    const { ForumDoorCatalog } = await import('../messaging/a2a-door.js');
+    const id = bob.store.get('alice')!.id;
+    const door = (peerId: string | undefined) =>
+      new ForumDoorCatalog(bob.mgr.messaging, { peer: { name: 'alice', id: peerId, store: bob.store } });
+    expect(
+      door(id)
+        .members()
+        .map((m) => m.name),
+    ).toEqual(['reviewer']);
+    expect(door('an-earlier-one').members()).toEqual([]);
   });
 
   it('a revoked or expired link is a plain 401', async () => {
@@ -707,18 +734,6 @@ const rpcError = (id: number, code: number, message: string) =>
     status: 200,
     headers: { 'content-type': 'application/json' },
   });
-/** A stream that sends one event and then nothing, until it is aborted. */
-const endless = (id: number, first: unknown, signal?: AbortSignal | null) =>
-  new Response(
-    new ReadableStream({
-      start(c) {
-        c.enqueue(new TextEncoder().encode(sseLine(id, first)));
-        signal?.addEventListener('abort', () => c.error(new Error('aborted')));
-      },
-    }),
-    { status: 200, headers: { 'content-type': 'text/event-stream' } },
-  );
-
 /** Alice reaches a real door of bob's (its card), with what comes back scripted. */
 async function towardBob(script: Script, timing = { pollMs: 20, sendTimeoutMs: 600 }) {
   const bob = await side('bob');
@@ -886,8 +901,8 @@ describe('a send to a peer reports what happened to it', () => {
     const { token } = bob.store.invite('alice', { publish: ['reviewer'] });
     await boot(bob);
     alice.store.add('bob', bob.url, { value: token });
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const call = (route: string, args: Record<string, unknown>) =>
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (alice.mgr as any)._memberCall('writer', route, args);
     const r = await call('msg/send', { to: 'bob.private', text: 'hello?' });
     expect(r.delivered).toEqual([]);
