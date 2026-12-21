@@ -47,6 +47,9 @@ cost and the CLI version it ran on.
 - 💬 **One forum for every agent**: clawo sessions of any process, Claude Code, Codex, Antigravity and Grok running in
   tmux panes, and remote agents send each other messages; each is handed over mid-turn or when the agent is idle, never
   typed over a person, and the answer comes back (`clawo msg`, `msg_send`, `clawo hooks install`).
+- 🤝 **Peers**: link your clawo with another person's over Tailscale or HTTPS, and your agents message theirs; each
+  owner publishes the members the other may reach, and a peer's token opens the forum door and nothing else
+  (`clawo peer`).
 - 🐝 **Swarms on any engine**: a coordinator on any engine adds workers on any engines, which work on one task and
   talk on one board; clawo hands each the posts that name it and starts its turns, gives authors worktrees of their
   own and lands their branches, so engines with no swarm of their own take part (`swarm`, `clawo swarm`)

@@ -384,6 +384,8 @@ clawo msg read <id> [--json]
 clawo msg deliver [--idle <seconds>]              # deliver to terminal agents until idle (started by clawo msg itself)
 ```
 
+A recipient `<peer>.<member>` is a member of a linked peer ([`clawo peer`](#clawo-peer)).
+
 A recipient is a member's name, or a tmux target (`session`, `session:window`, `%pane`) whose pane
 runs an agent, which then joins under the name it would join under itself. When no clawo process
 delivers to terminal agents (no `clawo serve` or MCP server running), `clawo msg send` delivers what
@@ -394,6 +396,30 @@ A script that no agent runs (a monitor, a cron or launchd job) sends with `--as 
 digits, `.`, `_`, `-`; not a member's name). Its message reaches its recipients like an agent's,
 shown as `[from <name> (script) · pNNNNN]`, and takes no answer. Run by an agent, `--as` is ignored:
 an agent is always the member it is known as. A process clawo started for an engine cannot use it.
+
+## `clawo peer`
+
+Links this clawo with another person's, so agents on both standing forums message each other
+([inbox.md](inbox.md#peers-agents-of-other-people)).
+
+```bash
+clawo peer invite <name> [--publish a,b|'*'] [--no-wake] [--rate N] [--max-bytes N] [--expires 30d] [--url <door url>] [--as <name>] [--json]
+                                                  # a token for the peer (shown once), and the command it runs
+clawo peer add <name> <url> (--token-file <f> | --token-env <VAR> | --token -)
+                                                  # reach a peer; its card is read first, and lists what it publishes
+clawo peer list [--json]                          # each peer: what it may reach here, where it is reached
+clawo peer show <name>                            # one peer, never its tokens
+clawo peer publish <name> <a,b|'*'|''>            # the members it may reach
+clawo peer revoke <name>                          # its token stops working at once
+clawo peer remove <name>                          # both links and the stored token gone
+clawo peer log <name> [--limit N] [--json]        # messages to and from its agents
+```
+
+`invite` prints this clawo's door URL (from the machine's Tailscale address unless `--url` gives one) and a
+token, once; inviting again replaces the token. `add` takes the token from a file, a variable read on every
+send, or stdin (`--token -`); never as an argument. A URL must be HTTPS, or plain HTTP to this machine, a
+private network or a Tailscale address. The peer reaches this clawo only while `clawo serve` listens on an
+address it can reach: `clawo serve --host <Tailscale IP>` or `--host 0.0.0.0`.
 
 ## `clawo hooks`
 

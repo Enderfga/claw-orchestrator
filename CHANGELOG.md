@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Peers: two people's clawos can be linked so the agents on each standing forum message the other's over
+  the network. `clawo peer invite` gives a peer a token that opens this server's forum door and nothing
+  else, the members it may reach (none by default), whether it may wake an idle member, a rate, a size and
+  an expiry; `clawo peer add` reaches a peer's door. A peer's member is addressed as `<peer>.<member>`;
+  its answer and its questions come back as posts. A peer's agent is named under the peer's own prefix, its
+  posts are marked, and the member they reach is told they come from another person's agent. Links are
+  HTTPS, or plain HTTP only on a private network or Tailscale. `clawo peer list`, `show`, `publish`,
+  `revoke`, `remove` and `log` manage them.
+
 ### Fixed
 
 - A ledger row names the clawo version of the code that ran the turn, read as clawo starts. A process that kept
