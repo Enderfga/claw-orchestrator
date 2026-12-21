@@ -94,6 +94,16 @@ export function pendingFor(id: string, who: string, opts: PendingOptions = {}): 
   return { pending, expired };
 }
 
+/**
+ * Where one post stands for `who`: handed over (with a turn that never ended, too), recorded as
+ * not handed over (`expired`: it ran out of time, or its recipient refused it), or still waiting.
+ */
+export function deliveryStateOf(id: string, who: string, postId: string): 'delivered' | 'expired' | 'pending' {
+  const { byPost, expired } = deliveries(forumRuntimeEvents(id), who);
+  if (expired.has(postId)) return 'expired';
+  return byPost.has(postId) ? 'delivered' : 'pending';
+}
+
 /** Every message `who` has had in its current membership, newest `max`: what an inbox listing shows. */
 export function messagesFor(id: string, who: string, max = 50): Array<{ post: ForumPost; handed: boolean }> {
   const { posts } = viewOf(id);

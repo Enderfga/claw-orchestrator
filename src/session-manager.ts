@@ -3437,14 +3437,23 @@ export class SessionManager {
           if (!m) throw new Error(`nobody named '${n}' is on the forum (clawo msg who lists who is)`);
           return m;
         });
+        const re = list(args.re);
         const r = await messaging.sendAndDeliver({
           from: member,
           to,
           text,
+          // An answer to a message its recipient sent is a reply, as msg/reply sends it.
+          kind: messaging.answerKind(member, to, re),
           ...(str(args.summary) ? { summary: str(args.summary) } : {}),
-          ...(list(args.re).length ? { re: list(args.re) } : {}),
+          ...(re.length ? { re } : {}),
         });
-        return { ok: true, id: r.post.id, delivered: r.delivered, queued: r.queued };
+        return {
+          ok: true,
+          id: r.post.id,
+          delivered: r.delivered,
+          queued: r.queued,
+          ...(r.refused ? { refused: r.refused } : {}),
+        };
       }
       case 'msg/reply': {
         const id = str(args.id);
@@ -3454,7 +3463,13 @@ export class SessionManager {
         if (!asked || asked.from === member) throw new Error(`no message ${id} was sent to you`);
         if (asked.script) throw new Error(`${id} came from a script (${asked.from}); it takes no answer`);
         const r = await messaging.sendAndDeliver({ from: member, to: [asked.from], text, kind: 'reply', re: [id] });
-        return { ok: true, id: r.post.id, delivered: r.delivered, queued: r.queued };
+        return {
+          ok: true,
+          id: r.post.id,
+          delivered: r.delivered,
+          queued: r.queued,
+          ...(r.refused ? { refused: r.refused } : {}),
+        };
       }
       case 'msg/inbox':
         return { ok: true, member, messages: messaging.inbox(session, args.all !== true) };

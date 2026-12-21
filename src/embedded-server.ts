@@ -428,10 +428,13 @@ export class EmbeddedServer {
     const idOf = (name: string) => (name === 'agents' ? messaging.forumId : name);
     const forumId = idOf(segment);
     if (forumId !== messaging.forumId || !this.a2aForums.some((f) => idOf(f) === forumId)) return undefined;
-    const key = peer ? `${forumId}\npeer:${peer.peer.name}` : forumId;
+    // A peer's door is its record's: a peer removed and invited again under the name gets a new one.
+    const peerKey = peer ? `${forumId}\npeer:${peer.peer.name}\n` : undefined;
+    const key = peer ? `${peerKey}${peer.peer.id ?? ''}` : forumId;
     let door = this.doors.get(key);
     if (!door) {
-      const scope = peer ? { name: peer.peer.name, store: messaging.peers } : undefined;
+      if (peerKey) for (const k of [...this.doors.keys()]) if (k.startsWith(peerKey)) this.doors.delete(k);
+      const scope = peer ? { name: peer.peer.name, id: peer.peer.id, store: messaging.peers } : undefined;
       door = new A2aServer(
         new ForumA2aManager(messaging, {
           getVersion: () => this.manager.getVersion(),

@@ -35,11 +35,19 @@ export interface SendArgs {
 }
 
 /** The agent running a `clawo msg` command, and what it can do. */
+/** What a send did: handed to, waits for, and (a peer's member that said no) refused by, with why. */
+export interface Sent {
+  id: string;
+  delivered: string[];
+  queued: string[];
+  refused?: Array<{ to: string; reason: string }>;
+}
+
 export interface Caller {
   name: string;
   kind: 'session' | 'tty' | 'script';
-  send(a: SendArgs): Promise<{ id: string; delivered: string[]; queued: string[] }>;
-  reply(id: string, text: string): Promise<{ id: string; delivered: string[]; queued: string[] }>;
+  send(a: SendArgs): Promise<Sent>;
+  reply(id: string, text: string): Promise<Sent>;
   inbox(all: boolean): Promise<MessageView[]>;
   read(id: string): Promise<MessageView>;
   who(): Promise<MemberView[]>;
@@ -67,10 +75,11 @@ function sessionCaller(env: NodeJS.ProcessEnv): Caller | undefined {
   const token = env.CLAWO_MEMBER_TOKEN;
   if (!url || !token) return undefined;
   const call = (route: string, args: unknown = {}) => post(url, token, route, args);
-  const sent = (b: Record<string, unknown>) => ({
+  const sent = (b: Record<string, unknown>): Sent => ({
     id: String(b.id),
     delivered: (b.delivered as string[]) ?? [],
     queued: (b.queued as string[]) ?? [],
+    ...(Array.isArray(b.refused) && b.refused.length ? { refused: b.refused as Sent['refused'] } : {}),
   });
   return {
     name: env.CLAWO_MEMBER_NAME ?? '(this session)',
@@ -134,15 +143,10 @@ function forumSender(forumId: string, messaging: Messaging) {
       `nobody named '${n}' is on the forum, and no agent runs in a tmux target by that name (clawo msg who lists who is)`,
     );
   };
-  const sendAs = async (input: Parameters<Messaging['send']>[0]) => {
+  const sendAs = async (input: Parameters<Messaging['send']>[0]): Promise<Sent> => {
     const r = messaging.send(input, { kick: false });
     await deliverNow(r.post.direct ?? []);
-    const delivered: string[] = [];
-    const queued: string[] = [];
-    for (const n of r.post.direct ?? []) {
-      (pendingFor(forumId, n).pending.some((p) => p.id === r.post.id) ? queued : delivered).push(n);
-    }
-    return { id: r.post.id, delivered, queued };
+    return { id: r.post.id, ...messaging.outcome(r.post, r.post.direct ?? []) };
   };
   return { resolve, sendAs };
 }
@@ -171,14 +175,18 @@ async function ttyCaller(): Promise<Caller | undefined> {
   return {
     name,
     kind: 'tty',
-    send: async (a) =>
-      sendAs({
+    send: async (a) => {
+      const to = await Promise.all(a.to.map(resolve));
+      return sendAs({
         from: name,
-        to: await Promise.all(a.to.map(resolve)),
+        to,
         text: a.text,
+        // An answer to a message its recipient sent is a reply, as `clawo msg reply` sends it.
+        kind: messaging.answerKind(name, to, a.re),
         ...(a.summary ? { summary: a.summary } : {}),
         ...(a.re?.length ? { re: a.re } : {}),
-      }),
+      });
+    },
     reply: async (id, text) => {
       const asked = messaging.read(name, id);
       if (!asked || asked.from === name) throw new Error(`no message ${id} was sent to you`);
@@ -233,7 +241,7 @@ export function scriptCaller(label: string, env: NodeJS.ProcessEnv = process.env
     throw new Error(`--as ${JSON.stringify(label)}: a script's name is letters, digits, '.', '_' or '-' (at most 64)`);
   }
   const forumId = ensureStandingForum(standingForumId());
-  if (readMembers(forumId)[label] || isReservedForumName(label)) {
+  if (readMembers(forumId)[label] || isReservedForumName(label) || peerStore().collides(label)) {
     throw new Error(`--as ${label}: that is a member's name on the forum; a script names itself otherwise`);
   }
   const messaging = new Messaging({ forumId });
@@ -244,14 +252,13 @@ export function scriptCaller(label: string, env: NodeJS.ProcessEnv = process.env
   return {
     name: label,
     kind: 'script',
-    send: async (a) =>
-      sendAs({
-        from: label,
-        to: await Promise.all(a.to.map(resolve)),
-        text: a.text,
-        script: true,
-        ...(a.summary ? { summary: a.summary } : {}),
-      }),
+    send: async (a) => {
+      const to = await Promise.all(a.to.map(resolve));
+      // A peer's agent would be asked to answer someone who cannot read it.
+      const peer = to.find((n) => messaging.peers.isOutboundMember(n));
+      if (peer) throw new Error(`--as: a script cannot message ${peer}, another person's agent; it takes no answer`);
+      return sendAs({ from: label, to, text: a.text, script: true, ...(a.summary ? { summary: a.summary } : {}) });
+    },
     reply: onlySends,
     inbox: onlySends,
     read: onlySends,

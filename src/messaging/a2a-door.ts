@@ -39,17 +39,19 @@ import {
 } from '../a2a/server.js';
 import { A2A_ERROR, A2aError, CLAWO_SESSION_EXTENSION, type AgentSkill } from '../a2a/protocol.js';
 import { recordDelivered } from '../kernel/forum/ledger.js';
-import { readMembers, removeMember, upsertMember, type MemberRecord } from '../kernel/forum/members.js';
+import { readMembers, removeMember, updateMembers, upsertMember, type MemberRecord } from '../kernel/forum/members.js';
 import type { ForumPost } from '../kernel/forum/types.js';
 import type { Messaging, MemberView } from './index.js';
-import { sanitizeMemberPart, type InboundLink, type PeerStore } from './peers.js';
+import { linkState, PLACEHOLDER_TAG, sanitizeMemberPart, type InboundLink, type PeerStore } from './peers.js';
 import { ensureStandingForum, kindOf, textOf } from './standing.js';
 import type { Batch, DeliverOutcome, Endpoint, MemberState } from './types.js';
 
 /** A context's session name, `a2a-<contextId>`, as `/a2a` names a context's session. */
 const PREFIX = 'a2a-';
-/** How long a task waits for the answer when its message names no `timeout`. */
+/** How long a task waits for the answer when its message names no `timeout`, and at most for a peer. */
 const DEFAULT_WAIT_MS = 1_800_000;
+/** How often a peer's open waits look at its link again: one closed since ends them. */
+const LINK_CHECK_MS = 2_000;
 /** Contexts whose delivery endpoint the door keeps; past it the longest idle are let go, and registered again on their next message. */
 const MAX_LIVE_CONTEXTS = 200;
 
@@ -58,15 +60,19 @@ export function forumDoorPath(forumId: string): string {
   return `/a2a/forums/${forumId}`;
 }
 
-/** The peer a door is for: its name, and the store its link is read from on every request. */
+/** The peer a door is for: its name, its record's id, and the store its link is read from on every request. */
 export interface DoorPeer {
   name: string;
+  /** The record the door was made for: a peer removed and invited again under the name is another. */
+  id?: string;
   store: PeerStore;
 }
 
-/** A peer's inbound link as it is now; a door for a peer whose link is gone reaches nobody. */
+/** A peer's inbound link as it is now, while it works; a door for a peer whose link is gone, closed or replaced reaches nobody. */
 function linkOf(peer: DoorPeer): InboundLink | undefined {
-  return peer.store.get(peer.name)?.inbound;
+  const rec = peer.store.get(peer.name);
+  if (!rec?.inbound || (rec.id ?? '') !== (peer.id ?? '')) return undefined;
+  return linkState(rec.inbound) === 'active' ? rec.inbound : undefined;
 }
 
 function memberSkill(m: MemberView): AgentSkill {
@@ -108,7 +114,9 @@ export class ForumDoorCatalog implements A2aCatalog {
       'a message naming the task answers it.';
     this.rpcPath = opts.rpcPath ?? forumDoorPath(this.forumId);
     // A peer's contexts are kept apart from the owner's and from every other peer's.
-    this.contextsDir = this.peer ? `contexts-${this.forumId}-peer-${this.peer.name}` : `contexts-${this.forumId}`;
+    this.contextsDir = this.peer
+      ? `contexts-${this.forumId}-peer-${this.peer.name}${this.peer.id ? `-${this.peer.id}` : ''}`
+      : `contexts-${this.forumId}`;
   }
 
   /** Whether the door's client may reach `member`: the owner any, a peer those published to it. */
@@ -140,7 +148,7 @@ export class ForumDoorCatalog implements A2aCatalog {
           view.auth && !view.extended
             ? `Each member of the forum is a skill of the authenticated extended card (GetExtendedAgentCard). A context names one with the session extension: message metadata {"${CLAWO_SESSION_EXTENSION}": {"skill": "<member>"}}.`
             : 'Nobody is on the forum now.',
-        tags: ['forum'],
+        tags: ['forum', PLACEHOLDER_TAG],
       },
     ];
   }
@@ -199,8 +207,10 @@ interface Wait {
   postId: string;
   /** The posts an answer may name: the message and its follow-ups. */
   awaiting: Set<string>;
-  /** The member's questions since the last follow-up, which the next one answers. */
-  asked: string[];
+  /** The member's questions since the last follow-up, which the next one answers, with their text. */
+  asked: Array<{ id: string; text: string }>;
+  /** Looks at a peer's link again while the task waits. */
+  watch?: NodeJS.Timeout;
   onChunk?: (chunk: string) => void;
   onEvent?: (event: { type: string; [key: string]: unknown }) => void;
   /** Ends the wait at the message's `timeout`. */
@@ -237,8 +247,12 @@ class DoorEndpoint implements Endpoint {
     private readonly outbound: () => Endpoint | undefined,
   ) {}
 
+  /**
+   * Always reachable: an open task takes what answers it whatever the member does, and what answers
+   * none goes on as a new message (wake rules decide that one), not held back by the open tasks.
+   */
   state(): MemberState {
-    return [...this.contexts.values()].some((c) => c.wait && !c.wait.done) ? 'busy' : 'idle';
+    return 'idle';
   }
 
   /**
@@ -339,9 +353,11 @@ export class ForumA2aManager implements A2aManager {
     if (held && !this.isOurs(held)) {
       throw new Error(`${name} is another member of forum ${this.forumId}; send with another contextId`);
     }
+    // This process holds the member's conversations: another process that delivers leaves its posts to it.
     upsertMember(this.forumId, {
       name,
       kind: 'remote',
+      host: { pid: process.pid, instance: this.messaging.instance },
       remote: { door: this.forumId, contextId, ...(this.peer ? { peer: this.peer.name } : {}) },
     });
     const ctx: DoorContext = { name, session, member, used: Date.now() };
@@ -366,6 +382,13 @@ export class ForumA2aManager implements A2aManager {
     if (ep.contexts.size === 0) {
       this.endpoints.delete(ctx.name);
       this.messaging.delivery.remove(ctx.name);
+      try {
+        updateMembers(this.forumId, (members) => {
+          if (members[ctx.name]?.host?.instance === this.messaging.instance) delete members[ctx.name].host;
+        });
+      } catch {
+        // Its record says a live process holds it until this one ends.
+      }
       if (this.peer) this.messaging.resumePeerDelivery(ctx.name);
     }
   }
@@ -414,7 +437,9 @@ export class ForumA2aManager implements A2aManager {
       return { output: '', error: `no member "${ctx.member}" to talk to` };
     }
     ctx.used = Date.now();
-    const ms = options.timeout && options.timeout > 0 ? options.timeout : DEFAULT_WAIT_MS;
+    const asked = options.timeout && options.timeout > 0 ? options.timeout : DEFAULT_WAIT_MS;
+    // A peer waits at most the default: it does not choose how long an exchange stays open here.
+    const ms = this.peer ? Math.min(asked, DEFAULT_WAIT_MS) : asked;
     return new Promise((resolve) => {
       const wait: Wait = {
         postId: '',
@@ -427,6 +452,7 @@ export class ForumA2aManager implements A2aManager {
           if (wait.done) return;
           wait.done = true;
           clearTimeout(wait.timer);
+          clearInterval(wait.watch);
           if (ctx.wait === wait) ctx.wait = undefined;
           ctx.used = Date.now();
           resolve(result);
@@ -452,9 +478,23 @@ export class ForumA2aManager implements A2aManager {
         ms,
       );
       wait.timer.unref();
+      if (this.peer) {
+        // A link revoked, expired, replaced or no longer reaching the member ends the exchange at once.
+        wait.watch = setInterval(() => {
+          if (!this.peerMayReach(ctx.member)) wait.finish({ output: '', error: 'this link was closed' });
+        }, LINK_CHECK_MS);
+        wait.watch.unref();
+      }
       // What came for the remote member while no task was open comes into this one.
       this.messaging.delivery.kick(ctx.name);
     });
+  }
+
+  /** Whether this door may reach `member` now: always the owner's, a peer's while its link works and publishes it. */
+  private peerMayReach(member: string): boolean {
+    if (!this.peer) return true;
+    const link = linkOf(this.peer);
+    return !!link && this.peer.store.mayReach(link, member);
   }
 
   /** What a peer's post carries: the peer, and whether it may start a turn of an idle member. */
@@ -471,6 +511,39 @@ export class ForumA2aManager implements A2aManager {
   take(ctx: DoorContext, posts: ForumPost[]): DeliverOutcome {
     const wait = ctx.wait;
     if (!wait || wait.done) return 'pending';
+    // A peer's link closed since the task started: the exchange ends, and nothing more goes to it.
+    if (!this.peerMayReach(ctx.member)) {
+      wait.finish({ output: '', error: 'this link was closed' });
+      return 'pending';
+    }
+    const emit = (event: A2aStatusEvent): void => {
+      try {
+        wait.onEvent?.(event);
+      } catch {
+        // The listener's own failure ends nothing.
+      }
+    };
+    /**
+     * The member's questions not answered yet, as one status: every one of them in its text, and
+     * listed under clawo's extension, so a client that reads only the latest status misses none.
+     */
+    let asking: ForumPost | undefined;
+    const ask = (): void => {
+      if (!asking) return;
+      const p = asking;
+      asking = undefined;
+      emit({
+        type: A2A_STATUS_EVENT,
+        text: wait.asked.map((q) => q.text).join('\n\n'),
+        inputRequired: true,
+        metadata: {
+          [CLAWO_SESSION_EXTENSION]: {
+            post: { id: p.id, from: p.from, kind: kindOf(p), re: p.re },
+            questions: wait.asked,
+          },
+        },
+      });
+    };
     const taken: string[] = [];
     for (const p of posts) {
       if (wait.done) break;
@@ -478,32 +551,31 @@ export class ForumA2aManager implements A2aManager {
       const kind = kindOf(p);
       const names = p.re.some((id) => wait.awaiting.has(id));
       if (kind === 'reply' && names) {
+        ask();
         const text = textOf(p);
         try {
           wait.onChunk?.(text);
         } catch {
-          // The listener's own failure ends nothing.
+          // as above
         }
         wait.finish({ output: text });
       } else if (kind === 'notice' && names) {
         // The message could not be handed over in time (it expired).
+        ask();
         wait.finish({ output: '', error: textOf(p) });
+      } else if (kind === 'message' && p.from === ctx.member) {
+        wait.asked.push({ id: p.id, text: textOf(p) });
+        asking = p;
       } else {
-        const question = kind === 'message' && p.from === ctx.member;
-        if (question) wait.asked.push(p.id);
-        const event: A2aStatusEvent = {
+        emit({
           type: A2A_STATUS_EVENT,
           text: p.from === ctx.member ? textOf(p) : `${p.from}: ${textOf(p)}`,
-          inputRequired: question,
+          inputRequired: false,
           metadata: { [CLAWO_SESSION_EXTENSION]: { post: { id: p.id, from: p.from, kind, re: p.re } } },
-        };
-        try {
-          wait.onEvent?.(event);
-        } catch {
-          // as above
-        }
+        });
       }
     }
+    ask();
     recordDelivered(this.forumId, ctx.name, taken, 'push');
     return { via: 'push', recorded: true };
   }
@@ -521,7 +593,7 @@ export class ForumA2aManager implements A2aManager {
       from: ctx.name,
       to: [to],
       text,
-      re: [wait.postId, ...wait.asked],
+      re: [wait.postId, ...wait.asked.map((q) => q.id)],
       ...this.provenance(link),
     }).post;
     wait.awaiting.add(post.id);

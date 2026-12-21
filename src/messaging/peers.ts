@@ -19,10 +19,16 @@
  * under a member name whose prefix comes from the authenticated token, so a peer
  * cannot speak as a local member or as another peer.
  *
- * Transport: an outbound URL is `https://`, or `http://` to a private overlay or
- * local address (loopback, RFC 1918, 100.64.0.0/10 as Tailscale uses, Tailscale's
- * IPv6 range), which the overlay itself encrypts. It is checked when the link is
- * added and before every send.
+ * Transport: an outbound URL is `https://`, or `http://` to this machine or a
+ * private network (loopback, RFC 1918, 100.64.0.0/10 as Tailscale uses, Tailscale's
+ * IPv6 range). Plain HTTP is encrypted only where the network itself encrypts it
+ * (a Tailscale address is; a LAN is not). It is checked when the link is added and
+ * before every send.
+ *
+ * A message sent to a peer is a task on the peer's door. Its open tasks are kept on
+ * record beside the forum (`peer-tasks.json`), so whichever process delivers follows
+ * them to their end: a question the peer's member asks back, its answer, or a notice
+ * that it ended without one. Each outcome is posted once, however many processes look.
  */
 
 import crypto from 'node:crypto';
@@ -33,6 +39,9 @@ import path from 'node:path';
 import { A2aClient } from '../a2a/client.js';
 import { A2A_ERROR, A2aError, CLAWO_SESSION_EXTENSION } from '../a2a/protocol.js';
 import { withFileLock } from '../kernel/file-lock.js';
+import { recordDelivered, recordExpired } from '../kernel/forum/ledger.js';
+import { pidAlive, readMembers } from '../kernel/forum/members.js';
+import { forumLocation } from '../kernel/forum/store.js';
 import type { ForumPost } from '../kernel/forum/types.js';
 import type { MessageInput } from './standing.js';
 import type { Batch, DeliverOutcome, Endpoint, MemberState } from './types.js';
@@ -41,8 +50,12 @@ import type { Batch, DeliverOutcome, Endpoint, MemberState } from './types.js';
 
 /** A peer's name, as its owner chooses it here. */
 export const PEER_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
-/** A peer member: `<peer>.<member>`. */
-const PEER_MEMBER = /^([a-z0-9][a-z0-9-]{0,31})\.([A-Za-z0-9][A-Za-z0-9._~-]{0,127})$/;
+/**
+ * A peer member: `<peer>.<member>`, the member any name the peer's forum takes (no control
+ * characters), so that every member it publishes has an address here.
+ */
+// eslint-disable-next-line no-control-regex
+const PEER_MEMBER = /^([a-z0-9][a-z0-9-]{0,31})\.([^\x00-\x1f\x7f]{1,95})$/;
 /** The start of every peer token. */
 const TOKEN_PREFIX = 'clawo-peer-';
 
@@ -50,10 +63,16 @@ export const DEFAULT_RATE_PER_HOUR = 30;
 export const DEFAULT_MAX_BYTES = 16_384;
 /** How long a peer's published members are taken as known. */
 const CARD_TTL_MS = 60_000;
-/** How often an open task of a peer is asked about when its stream ended without an answer. */
+/** How often an open task of a peer is asked about when no stream follows it. */
 const POLL_MS = 20_000;
 /** How long an answer is waited for, at most, on the peer's side. */
-const SEND_TIMEOUT_MS = 30 * 60_000;
+export const SEND_TIMEOUT_MS = 30 * 60_000;
+/** Failures in a row to reach a peer about an open task before it is given up. */
+const MAX_FOLLOW_FAILURES = 5;
+/** How long a peer has to accept a message (its first event). */
+const ACCEPT_TIMEOUT_MS = 60_000;
+/** The most of an answer kept: the rest is cut. */
+export const MAX_ANSWER_CHARS = 256_000;
 
 export function peersFile(): string {
   return process.env.CLAWO_PEERS_FILE || path.join(os.homedir(), '.claw-orchestrator', 'peers.json');
@@ -73,12 +92,27 @@ export function splitPeerMember(name: string): { peer: string; member: string } 
   return m ? { peer: m[1], member: m[2] } : undefined;
 }
 
-/** A sender's name as part of a member name: the forum's alphabet, at most 64 characters. */
+/**
+ * A sender's name as part of a member name (`<peer>.<sender>`): its own name, without control
+ * characters, at most 95 characters, so an answer addressed to it reaches the same member.
+ */
 export function sanitizeMemberPart(name: string): string {
-  return name
-    .replace(/[^A-Za-z0-9._~-]/g, '-')
+  return (
+    name
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\x00-\x1f\x7f]/g, '')
+      .trim()
+      .slice(0, 95)
+  );
+}
+
+/** A context id for talks of `sender`: the A2A context alphabet, with a random part. */
+function contextIdFor(sender: string): string {
+  const part = sender
+    .replace(/[^A-Za-z0-9._-]/g, '-')
     .replace(/^[^A-Za-z0-9]+/, '')
-    .slice(0, 64);
+    .slice(0, 48);
+  return `${part || 'c'}-${crypto.randomBytes(6).toString('hex')}`;
 }
 
 // ─── Records ───────────────────────────────────────────────────────────────
@@ -106,6 +140,8 @@ export interface OutboundLink {
 
 export interface PeerRecord {
   name: string;
+  /** Made when the record is, kept across token rotations: a peer removed and invited again is another. */
+  id?: string;
   inbound?: InboundLink;
   outbound?: OutboundLink;
   /** A context id per (local sender, remote member): `<sender>|<member>`. */
@@ -186,7 +222,14 @@ export interface InviteOptions {
   canWake?: boolean;
   ratePerHour?: number;
   maxBytes?: number;
-  expiresInMs?: number;
+  /** How long the token works; `null`: no expiry. Absent: a new peer's never expires, a rotated one's keeps its expiry. */
+  expiresInMs?: number | null;
+}
+
+function positiveInt(what: string, n: number | undefined): void {
+  if (n !== undefined && !(Number.isInteger(n) && n > 0)) {
+    throw new Error(`${what} is a whole number above 0, not ${String(n)}`);
+  }
 }
 
 /** What a bearer token is, on a door path. */
@@ -208,18 +251,30 @@ export class PeerStore {
     this.tokensDir = tokensDir ?? tokensDirOf(file);
   }
 
-  private read(): PeersFile {
+  /**
+   * The file as it is now. One that cannot be read as peers is read as no peers (every token
+   * refused), or, `strict`, thrown, so that nothing writes over it.
+   */
+  private read(strict = false): PeersFile {
+    let st: fs.Stats;
     try {
-      const st = fs.statSync(this.file);
-      if (this.cached && this.cached.mtimeMs === st.mtimeMs && this.cached.size === st.size) return this.cached.data;
+      st = fs.statSync(this.file);
+    } catch {
+      return { schemaVersion: 1, peers: {} };
+    }
+    if (this.cached && this.cached.mtimeMs === st.mtimeMs && this.cached.size === st.size) return this.cached.data;
+    try {
       const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as PeersFile;
-      const data: PeersFile = {
-        schemaVersion: 1,
-        peers: raw && typeof raw.peers === 'object' && raw.peers ? raw.peers : {},
-      };
+      if (!raw || typeof raw.peers !== 'object' || !raw.peers || Array.isArray(raw.peers)) {
+        throw new Error('it has no "peers" object');
+      }
+      const data: PeersFile = { schemaVersion: 1, peers: raw.peers };
       this.cached = { mtimeMs: st.mtimeMs, size: st.size, data };
       return data;
-    } catch {
+    } catch (err) {
+      if (strict) {
+        throw new Error(`${this.file} cannot be read (${(err as Error).message}); fix it or move it away`);
+      }
       return { schemaVersion: 1, peers: {} };
     }
   }
@@ -228,7 +283,7 @@ export class PeerStore {
     fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
     const r = withFileLock(`${this.file}.lock`, () => {
       this.cached = undefined;
-      const data = this.read();
+      const data = this.read(true);
       const out = fn(data.peers);
       const tmp = `${this.file}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
@@ -261,34 +316,38 @@ export class PeerStore {
     return dot > 0 && !!this.get(name.slice(0, dot));
   }
 
-  /** A new inbound link for `name` (a known peer's token is replaced: the old one stops working). Its token, once. */
+  /**
+   * A new inbound link for `name`. A known peer's token is replaced (the old one stops working),
+   * and what this invite does not say is kept: what it may reach, wake, rate, size and expiry.
+   * Its token, once.
+   */
   invite(name: string, opts: InviteOptions = {}): { token: string; link: InboundLink } {
     if (!isPeerName(name)) throw new Error(`a peer's name is ${PEER_NAME.source}, not ${JSON.stringify(name)}`);
+    positiveInt('the rate', opts.ratePerHour);
+    positiveInt('the largest message', opts.maxBytes);
+    if (opts.expiresInMs !== undefined && opts.expiresInMs !== null) positiveInt('the expiry', opts.expiresInMs);
     const token = `${TOKEN_PREFIX}${crypto.randomBytes(32).toString('base64url')}`;
     const now = Date.now();
-    const link: InboundLink = {
-      tokenHash: hashToken(token),
-      publish: opts.publish ?? [],
-      canWake: opts.canWake ?? true,
-      ratePerHour: opts.ratePerHour ?? DEFAULT_RATE_PER_HOUR,
-      maxBytes: opts.maxBytes ?? DEFAULT_MAX_BYTES,
-      createdAt: new Date(now).toISOString(),
-      expiresAt: opts.expiresInMs ? new Date(now + opts.expiresInMs).toISOString() : null,
-      revokedAt: null,
-    };
-    this.update((peers) => {
-      const rec = peers[name] ?? { name };
-      // A rotation keeps what the owner set, unless this invite says otherwise.
+    const link = this.update((peers) => {
+      const rec = peers[name] ?? { name, id: crypto.randomBytes(6).toString('hex') };
       const prev = rec.inbound;
       rec.inbound = {
-        ...link,
-        publish: opts.publish ?? prev?.publish ?? link.publish,
-        canWake: opts.canWake ?? prev?.canWake ?? link.canWake,
-        ratePerHour: opts.ratePerHour ?? prev?.ratePerHour ?? link.ratePerHour,
-        maxBytes: opts.maxBytes ?? prev?.maxBytes ?? link.maxBytes,
+        tokenHash: hashToken(token),
+        publish: opts.publish ?? prev?.publish ?? [],
+        canWake: opts.canWake ?? prev?.canWake ?? true,
+        ratePerHour: opts.ratePerHour ?? prev?.ratePerHour ?? DEFAULT_RATE_PER_HOUR,
+        maxBytes: opts.maxBytes ?? prev?.maxBytes ?? DEFAULT_MAX_BYTES,
+        createdAt: new Date(now).toISOString(),
+        expiresAt:
+          opts.expiresInMs === undefined
+            ? (prev?.expiresAt ?? null)
+            : opts.expiresInMs === null
+              ? null
+              : new Date(now + opts.expiresInMs).toISOString(),
+        revokedAt: null,
       };
-      Object.assign(link, rec.inbound);
       peers[name] = rec;
+      return { ...rec.inbound };
     });
     return { token, link };
   }
@@ -343,7 +402,7 @@ export class PeerStore {
       addedAt: new Date().toISOString(),
     };
     this.update((peers) => {
-      const rec = peers[name] ?? { name };
+      const rec = peers[name] ?? { name, id: crypto.randomBytes(6).toString('hex') };
       rec.outbound = link;
       peers[name] = rec;
     });
@@ -370,9 +429,9 @@ export class PeerStore {
     const known = this.get(peer)?.contexts?.[key];
     if (known) return known;
     return this.update((peers) => {
-      const rec = peers[peer] ?? { name: peer };
+      const rec = peers[peer] ?? { name: peer, id: crypto.randomBytes(6).toString('hex') };
       rec.contexts ??= {};
-      rec.contexts[key] ??= `${sanitizeMemberPart(sender)}-${crypto.randomBytes(6).toString('hex')}`;
+      rec.contexts[key] ??= contextIdFor(sender);
       peers[peer] = rec;
       return rec.contexts[key];
     });
@@ -454,9 +513,14 @@ export async function connectPeer(name: string, url: string, token: string, fetc
   );
 }
 
+/** The tag of a door's stand-in skill, listed when it publishes nobody: not a member. */
+export const PLACEHOLDER_TAG = 'placeholder';
+
 /** The members a door publishes to the holder of `client`'s token: the skills of its extended card. */
 export function publishedMembers(client: A2aClient): string[] {
-  return (client.card.skills ?? []).map((s) => s.id).filter((id) => id && id !== 'members');
+  return (client.card.skills ?? [])
+    .filter((s) => s && typeof s.id === 'string' && s.id && !(s.tags ?? []).includes(PLACEHOLDER_TAG))
+    .map((s) => s.id);
 }
 
 /** Where an inbound link stands now. */
@@ -466,20 +530,14 @@ export function linkState(link: InboundLink, now = Date.now()): 'active' | 'revo
   return 'active';
 }
 
-/** What a peer endpoint does on this forum: post what comes back, mark what went out. */
+/** What a peer endpoint does on this forum: post what comes back. */
 export interface PeerHost {
   readonly forumId: string;
+  /** The messaging this is for (`Messaging.instance`). */
+  readonly instance: string;
   /** Post a message on this forum for the runtime (a reply, a question, a notice). */
   post(input: MessageInput): ForumPost;
-  /** The posts of this forum, for a reply's question. */
-  findPost(id: string): ForumPost | undefined;
   logger?: { warn(msg: string): void };
-}
-
-/** A question a peer's member asked back on an open task: a local reply to it continues the task. */
-interface Asked {
-  taskId: string;
-  contextId: string;
 }
 
 /** The plain reason a send to a peer failed, with no token or URL in it. */
@@ -487,6 +545,9 @@ export function peerFailure(peer: string, member: string, err: unknown): string 
   const text = err instanceof Error ? err.message : String(err);
   if (/credential was refused|HTTP 401|HTTP 403|Unauthorized/i.test(text)) {
     return `${peer} has revoked this link or it expired`;
+  }
+  if (/^the token for \S+ cannot be read/.test(text)) {
+    return `the token for ${peer} cannot be read by the process that delivers (its file, or its variable in that process's environment)`;
   }
   if (/no member .* to talk to/i.test(text)) return `no member ${member} reachable at ${peer}`;
   if (/a peer is reached over HTTPS/.test(text)) return `${peer}'s address is neither HTTPS nor a private network`;
@@ -498,52 +559,257 @@ export function peerFailure(peer: string, member: string, err: unknown): string 
   return `${peer} did not answer`;
 }
 
+/**
+ * Whether a send that failed may go through later (the peer cannot be reached now), rather than
+ * being refused: a refusal by the peer, a closed link, or a link this side cannot use is final.
+ */
+export function isTransientPeerFailure(err: unknown): boolean {
+  if (err instanceof A2aError) return false;
+  const text = err instanceof Error ? err.message : String(err);
+  return !/credential was refused|HTTP 40[13]|Unauthorized|a peer is reached over HTTPS|cannot be read|no outbound link|carries no credentials|must be a URL|over plain HTTP|answered with no task|not a peer member/i.test(
+    text,
+  );
+}
+
+// ─── Reading what a peer's door sends back ─────────────────────────────────
+
+function obj(v: unknown): Record<string, unknown> | undefined {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+}
+
+function str(v: unknown): string | undefined {
+  return typeof v === 'string' ? v : undefined;
+}
+
 /** A remote member's text from a stream or task: the reply artifact, or a status message. */
 function textOfParts(parts: unknown): string {
   if (!Array.isArray(parts)) return '';
-  return parts
-    .map((p) =>
-      p && typeof p === 'object' && typeof (p as { text?: unknown }).text === 'string'
-        ? (p as { text: string }).text
-        : '',
-    )
-    .join('');
+  return parts.map((p) => str(obj(p)?.text) ?? '').join('');
 }
 
-type StreamEvent = {
-  task?: {
-    id: string;
-    contextId: string;
-    status: { state: string; message?: { parts?: unknown } };
-    artifacts?: Array<{ parts?: unknown }>;
-  };
-  statusUpdate?: { taskId: string; contextId: string; status: { state: string; message?: { parts?: unknown } } };
-  artifactUpdate?: { taskId: string; artifact: { parts?: unknown }; append?: boolean };
-  message?: { parts?: unknown };
-};
+/** A question of the peer's member: its post on the peer's forum, and its text. */
+interface Question {
+  id: string;
+  text: string;
+}
+
+interface StatusSeen {
+  state?: string;
+  text: string;
+  /**
+   * The questions open on the task. A clawo door lists them under its extension; any other
+   * agent's status message is one question, known by its message id.
+   */
+  questions: Question[];
+}
+
+/** One event or task from the peer, read field by field: nothing it sends can throw here. */
+interface Seen {
+  taskId?: string;
+  status?: StatusSeen;
+  /** The questions a task's history holds (the peer's own messages in it): none is missed for a later status. */
+  asked?: Question[];
+  artifact?: { text: string; append: boolean };
+  /** A message given as the whole answer, with no task (SendMessage). */
+  message?: string;
+}
+
+/** The questions of one message of the peer's: listed under clawo's extension, else the message itself. */
+function questionsOf(msg: Record<string, unknown> | undefined): Question[] {
+  const text = textOfParts(msg?.parts);
+  const listed = obj(obj(msg?.metadata)?.[CLAWO_SESSION_EXTENSION])?.questions;
+  const questions = Array.isArray(listed)
+    ? listed
+        .map((q) => obj(q))
+        .filter((q): q is Record<string, unknown> => !!q && typeof q.id === 'string' && typeof q.text === 'string')
+        .map((q) => ({ id: q.id as string, text: q.text as string }))
+    : [];
+  if (!questions.length) {
+    const id = str(msg?.messageId) ?? `text:${crypto.createHash('sha256').update(text).digest('hex').slice(0, 16)}`;
+    questions.push({ id, text });
+  }
+  return questions;
+}
+
+function statusOf(v: unknown): StatusSeen | undefined {
+  const s = obj(v);
+  if (!s) return undefined;
+  const msg = obj(s.message);
+  return { state: str(s.state), text: textOfParts(msg?.parts), questions: questionsOf(msg) };
+}
+
+export function readEvent(raw: unknown): Seen {
+  const ev = obj(raw) ?? {};
+  const task = obj(ev.task);
+  if (task) {
+    const arts = Array.isArray(task.artifacts) ? task.artifacts : [];
+    const text = textOfParts(obj(arts[0])?.parts);
+    const history = Array.isArray(task.history) ? task.history : [];
+    const asked = history
+      .map((m) => obj(m))
+      .filter((m) => m?.role === 'ROLE_AGENT')
+      .flatMap((m) => questionsOf(m));
+    return {
+      taskId: str(task.id),
+      status: statusOf(task.status),
+      ...(asked.length ? { asked } : {}),
+      ...(text ? { artifact: { text, append: false } } : {}),
+    };
+  }
+  const su = obj(ev.statusUpdate);
+  if (su) return { taskId: str(su.taskId), status: statusOf(su.status) };
+  const au = obj(ev.artifactUpdate);
+  if (au) {
+    return {
+      taskId: str(au.taskId),
+      artifact: { text: textOfParts(obj(au.artifact)?.parts), append: au.append === true },
+    };
+  }
+  const message = obj(ev.message);
+  if (message) return { message: textOfParts(message.parts) };
+  return {};
+}
 
 const TERMINAL = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
+const INPUT_REQUIRED = 'TASK_STATE_INPUT_REQUIRED';
+
+// ─── Open tasks ────────────────────────────────────────────────────────────
+
+/** A message sent to a peer whose task is still open: followed to its end by whichever process delivers. */
+export interface OpenTask {
+  taskId: string;
+  peer: string;
+  /** The peer's member, and its name here (`<peer>.<member>`). */
+  member: string;
+  name: string;
+  contextId: string;
+  /** The local member that sent it. */
+  sender: string;
+  /** The post that started the task: the answer names it. */
+  origin: string;
+  /** The latest post sent into the task. */
+  last: string;
+  /** The questions the peer's member asked back, as posted here: a reply to one goes into the task while it is open. */
+  questions: string[];
+  /** The peer's questions already posted here, by their id there. */
+  seen: string[];
+  /** When the task is given up. */
+  deadline: number;
+}
+
+/** The open tasks of a forum's messages to peers: one file beside the forum, written whole under a lock. */
+class OpenTasks {
+  constructor(readonly file: string) {}
+
+  private load(): Record<string, OpenTask> {
+    try {
+      return (obj(obj(JSON.parse(fs.readFileSync(this.file, 'utf8')))?.tasks) ?? {}) as Record<string, OpenTask>;
+    } catch {
+      return {};
+    }
+  }
+
+  list(): OpenTask[] {
+    return Object.values(this.load());
+  }
+
+  update<T>(fn: (tasks: Record<string, OpenTask>) => T): T {
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    const r = withFileLock(
+      `${this.file}.lock`,
+      () => {
+        const tasks = this.load();
+        const out = fn(tasks);
+        const tmp = `${this.file}.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify({ tasks }, null, 2), { mode: 0o600 });
+        fs.renameSync(tmp, this.file);
+        return out;
+      },
+      { waitMs: 2_000 },
+    );
+    if (!r.ok) throw new Error(`peer tasks: ${r.error}`);
+    return r.value;
+  }
+}
+
+/** A stream of a peer's door, read with a deadline and stopped for good by `abort`. */
+interface Stream {
+  next(deadline: number): Promise<{ value: unknown } | undefined>;
+  abort(): void;
+}
+
+/** What has come back on a task so far. */
+interface Answer {
+  state: string;
+  statusText: string;
+  reply: string;
+  cut: boolean;
+}
+
+export interface PeerLinksOptions {
+  fetch?: FetchLike;
+  /** How often a task no stream follows is asked about (tests). */
+  pollMs?: number;
+  /** How long a peer's member is given to answer (tests). */
+  sendTimeoutMs?: number;
+}
 
 /**
  * The links of this forum to its peers' doors: an A2A client per peer, the members each
- * publishes to this one (its extended card, cached), the open tasks of messages sent, and the
- * questions asked back on them.
+ * publishes to this one (its extended card, cached), and the open tasks of messages sent,
+ * followed to their end.
  */
 export class PeerLinks {
   private readonly clients = new Map<string, { client: A2aClient; at: number }>();
   private readonly cards = new Map<string, { members: string[]; at: number; error?: string }>();
-  private readonly asked = new Map<string, Asked>();
-  private readonly open = new Set<Promise<void>>();
+  private readonly following = new Map<string, Promise<void>>();
+  private readonly streams = new Set<Stream>();
+  private readonly tasks: OpenTasks;
+  private readonly pollMs: number;
+  private readonly sendTimeoutMs: number;
+  private closed = false;
 
   constructor(
     readonly store: PeerStore,
     private readonly host: PeerHost,
-    private readonly opts: { fetch?: FetchLike } = {},
-  ) {}
+    private readonly opts: PeerLinksOptions = {},
+  ) {
+    this.tasks = new OpenTasks(path.join(forumLocation(host.forumId).store, 'peer-tasks.json'));
+    this.pollMs = opts.pollMs ?? POLL_MS;
+    this.sendTimeoutMs = opts.sendTimeoutMs ?? SEND_TIMEOUT_MS;
+  }
 
-  /** Tasks this process still follows for an answer. */
+  get forumId(): string {
+    return this.host.forumId;
+  }
+
+  get instance(): string {
+    return this.host.instance;
+  }
+
+  /** Tasks this process follows for an answer now. */
   get openTasks(): number {
-    return this.open.size;
+    return this.following.size;
+  }
+
+  /** The open tasks on record, followed here or not. */
+  openOnRecord(): OpenTask[] {
+    return this.tasks.list();
+  }
+
+  /** Until every task this process follows has ended (tests). */
+  async idle(): Promise<void> {
+    while (this.following.size) await Promise.all([...this.following.values()]);
+  }
+
+  /** Stop following: what is open stays on record for the next process that delivers. */
+  close(): void {
+    this.closed = true;
+    for (const s of [...this.streams]) s.abort();
+  }
+
+  warn(msg: string): void {
+    this.host.logger?.warn(msg);
   }
 
   /** The client of `peer`'s door, its URL checked first. */
@@ -560,7 +826,7 @@ export class PeerLinks {
     return client;
   }
 
-  /** The members `peer` publishes to this clawo, from its extended card (cached for a minute). */
+  /** The members `peer` publishes to this clawo, from its extended card (cached for a minute; the last known kept when it cannot be read). */
   async members(peer: string): Promise<{ members: string[]; error?: string }> {
     const cached = this.cards.get(peer);
     if (cached && Date.now() - cached.at < CARD_TTL_MS) return cached;
@@ -570,7 +836,7 @@ export class PeerLinks {
       this.cards.set(peer, v);
       return v;
     } catch (err) {
-      const v = { members: [], at: Date.now(), error: peerFailure(peer, '', err) };
+      const v = { members: cached?.members ?? [], at: Date.now(), error: peerFailure(peer, '', err) };
       this.cards.set(peer, v);
       return v;
     }
@@ -588,119 +854,292 @@ export class PeerLinks {
     return new PeerEndpoint(this, p.peer, p.member, name);
   }
 
-  /** Send one post of a local member to `peer`'s `member`; resolves once the peer accepted it. */
+  /** A stream of `client`, aborted on its deadline, by `abort`, or when the links close. */
+  private open(client: A2aClient, method: string, params: Record<string, unknown>): Stream {
+    const ac = new AbortController();
+    const gen = client.stream(method, params, ac.signal)[Symbol.asyncIterator]();
+    const stream: Stream = {
+      next: async (deadline) => {
+        const step = gen.next();
+        // An abort while it waits rejects it: that is not an error anyone waits for.
+        step.catch(() => undefined);
+        let timer: NodeJS.Timeout | undefined;
+        const late = new Promise<'late'>((resolve) => {
+          timer = setTimeout(() => resolve('late'), Math.max(0, deadline - Date.now()));
+          timer.unref();
+        });
+        try {
+          const r = await Promise.race([step, late]);
+          if (r === 'late') {
+            stream.abort();
+            return undefined;
+          }
+          return r.done ? undefined : { value: r.value };
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+      abort: () => {
+        this.streams.delete(stream);
+        ac.abort();
+      },
+    };
+    this.streams.add(stream);
+    return stream;
+  }
+
+  /**
+   * Send one post of a local member to `peer`'s `member`; resolves once the peer accepted it (its
+   * task is on record and followed), throws when it did not. A reply to a question the member
+   * asked back goes into that question's task.
+   */
   async send(peer: string, member: string, name: string, post: ForumPost, text: string): Promise<void> {
-    const rec = this.store.get(peer);
-    if (!rec?.outbound) throw new Error(`no outbound link to ${peer}`);
-    checkTransport(rec.outbound.url);
     const client = await this.client(peer);
-    const question = post.re.map((id) => this.asked.get(id)).find((a): a is Asked => !!a);
-    const contextId = question?.contextId ?? this.store.contextFor(peer, post.from, member);
-    const message: Record<string, unknown> = {
+    const asked = this.tasks.list().find((t) => t.name === name && t.questions.some((q) => post.re.includes(q)));
+    if (asked && (await this.continueTask(client, asked, post, text))) return;
+    const contextId = this.store.contextFor(peer, post.from, member);
+    const message = {
       messageId: post.id,
       role: 'ROLE_USER',
       contextId,
       parts: [{ text }],
-      ...(question
-        ? { taskId: question.taskId }
-        : { metadata: { [CLAWO_SESSION_EXTENSION]: { skill: member, from: post.from, timeout: SEND_TIMEOUT_MS } } }),
+      metadata: { [CLAWO_SESSION_EXTENSION]: { skill: member, from: post.from, timeout: this.sendTimeoutMs } },
     };
-    const it = client.stream('SendStreamingMessage', { message })[Symbol.asyncIterator]();
-    const first = await it.next();
-    if (first.done) throw new Error(`${peer} accepted nothing`);
-    const ev = first.value as StreamEvent;
-    const taskId = ev.task?.id ?? ev.statusUpdate?.taskId ?? question?.taskId;
-    if (!taskId) throw new Error(`${peer} answered with no task`);
-    // Accepted: the answer is followed in the background.
-    const follow = this.follow(peer, name, post, client, it, taskId, contextId, ev).finally(() =>
-      this.open.delete(follow),
-    );
-    this.open.add(follow);
-  }
-
-  /** Follow a task to its end: its answer, a question asked back, or its failure, each a post here. */
-  private async follow(
-    peer: string,
-    name: string,
-    post: ForumPost,
-    client: A2aClient,
-    it: AsyncIterator<unknown>,
-    taskId: string,
-    contextId: string,
-    first: StreamEvent,
-  ): Promise<void> {
-    let reply = textOfParts(first.task?.artifacts?.[0]?.parts);
-    let state = first.task?.status.state ?? first.statusUpdate?.status.state ?? 'TASK_STATE_SUBMITTED';
-    let statusText = textOfParts(first.task?.status.message?.parts ?? first.statusUpdate?.status.message?.parts);
-    const handle = (ev: StreamEvent): void => {
-      if (ev.artifactUpdate) {
-        const chunk = textOfParts(ev.artifactUpdate.artifact.parts);
-        reply = ev.artifactUpdate.append ? reply + chunk : chunk;
-      }
-      if (ev.statusUpdate) {
-        state = ev.statusUpdate.status.state;
-        statusText = textOfParts(ev.statusUpdate.status.message?.parts);
-      }
-      if (ev.task) {
-        state = ev.task.status.state;
-        statusText = textOfParts(ev.task.status.message?.parts);
-        reply = textOfParts(ev.task.artifacts?.[0]?.parts) || reply;
-      }
-    };
-    try {
-      for (;;) {
-        const next = await it.next();
-        if (next.done) break;
-        handle(next.value as StreamEvent);
-        if (TERMINAL.has(state) || state === 'TASK_STATE_INPUT_REQUIRED') break;
-      }
-    } catch (err) {
-      this.host.logger?.warn(`[peers] ${peer}: the stream of task ${taskId} broke: ${(err as Error).message}`);
+    let first: unknown;
+    let stream: Stream | undefined;
+    if (client.streaming) {
+      stream = this.open(client, 'SendStreamingMessage', { message });
+      const got = await stream.next(Date.now() + ACCEPT_TIMEOUT_MS).catch((err: unknown) => {
+        stream?.abort();
+        throw err;
+      });
+      if (!got) throw new Error(`${peer} did not take the message in time`);
+      first = got.value;
+    } else {
+      // Where streaming is not offered: the task now, followed by asking for it.
+      first = await client.call('SendMessage', { message, configuration: { returnImmediately: true } });
     }
-    // A stream that ended before the task did: ask for it until it does.
-    while (!TERMINAL.has(state) && state !== 'TASK_STATE_INPUT_REQUIRED') {
-      await new Promise((r) => setTimeout(r, POLL_MS).unref());
-      try {
-        handle({ task: (await client.call('GetTask', { id: taskId })) as StreamEvent['task'] });
-      } catch (err) {
-        this.notice(post, `${peer} did not answer`);
-        this.host.logger?.warn(`[peers] ${peer}: task ${taskId}: ${(err as Error).message}`);
+    const seen = readEvent(first);
+    if (!seen.taskId) {
+      stream?.abort();
+      if (seen.message !== undefined) {
+        // The whole answer, with no task.
+        this.post(name, post.from, seen.message, [post.id], peer);
         return;
       }
+      throw new Error(`${peer} answered with no task`);
     }
-    if (state === 'TASK_STATE_INPUT_REQUIRED') {
-      const q = this.host.post({
-        from: name,
-        to: [post.from],
-        text: statusText || '(a question with no text)',
-        kind: 'message',
-        re: [post.id],
-        peer,
-      });
-      this.asked.set(q.id, { taskId, contextId });
+    const task: OpenTask = {
+      taskId: seen.taskId,
+      peer,
+      member,
+      name,
+      contextId,
+      sender: post.from,
+      origin: post.id,
+      last: post.id,
+      questions: [],
+      seen: [],
+      // A sixth more than the peer's wait (35 minutes): its own failure comes first when it has one.
+      deadline: Date.now() + Math.round((this.sendTimeoutMs * 7) / 6),
+    };
+    this.tasks.update((tasks) => {
+      tasks[task.taskId] = task;
+    });
+    this.follow(task, { stream, first });
+  }
+
+  /** A reply to a question, into its task; false when the task no longer takes one (it ended), to send it as a new message. */
+  private async continueTask(client: A2aClient, task: OpenTask, post: ForumPost, text: string): Promise<boolean> {
+    const message = {
+      messageId: post.id,
+      role: 'ROLE_USER',
+      contextId: task.contextId,
+      taskId: task.taskId,
+      parts: [{ text }],
+    };
+    try {
+      await client.call('SendMessage', { message, configuration: { returnImmediately: true } });
+    } catch (err) {
+      if (
+        err instanceof A2aError &&
+        (err.code === A2A_ERROR.UnsupportedOperation || err.code === A2A_ERROR.TaskNotFound)
+      ) {
+        return false;
+      }
+      throw err;
+    }
+    const now = this.tasks.update((tasks) => {
+      const t = tasks[task.taskId];
+      if (t) t.last = post.id;
+      return t;
+    });
+    if (now) this.follow(now);
+    return true;
+  }
+
+  /** Follow every open task on record that this process does not follow yet: a process that took over delivering. */
+  resume(): void {
+    if (this.closed) return;
+    for (const t of this.tasks.list()) this.follow(t);
+  }
+
+  private follow(task: OpenTask, first?: { stream?: Stream; first: unknown }): void {
+    if (this.closed || this.following.has(task.taskId)) {
+      first?.stream?.abort();
       return;
     }
-    if (state === 'TASK_STATE_COMPLETED') {
-      this.host.post({
-        from: name,
-        to: [post.from],
-        text: reply || '(an empty answer)',
-        kind: 'reply',
-        re: [post.id],
-        peer,
-      });
-      return;
+    const run = this.run(task, first)
+      .catch((err: unknown) => this.warn(`[peers] ${task.name}: task ${task.taskId}: ${(err as Error).message}`))
+      .finally(() => this.following.delete(task.taskId));
+    this.following.set(task.taskId, run);
+  }
+
+  /**
+   * Follow a task to its end, by its stream while there is one, else by asking for it and
+   * subscribing to it again: a question asked back, its answer, or its failure, each posted
+   * here once. Given up at its deadline, or after failures in a row to reach the peer.
+   */
+  private async run(task: OpenTask, first?: { stream?: Stream; first: unknown }): Promise<void> {
+    const a: Answer = { state: '', statusText: '', reply: '', cut: false };
+    let stream = first?.stream;
+    if (first && this.apply(task, a, readEvent(first.first))) return stream?.abort();
+    let failures = 0;
+    let subscribe = true;
+    while (!this.closed && Date.now() < task.deadline) {
+      if (!stream) {
+        try {
+          const client = await this.client(task.peer);
+          const got = await client.call('GetTask', { id: task.taskId });
+          failures = 0;
+          if (this.apply(task, a, readEvent({ task: got }))) return;
+          if (subscribe) stream = this.open(client, 'SubscribeToTask', { id: task.taskId });
+        } catch (err) {
+          if (this.closed) return;
+          if (!isTransientPeerFailure(err)) {
+            const lost = err instanceof A2aError && err.code === A2A_ERROR.TaskNotFound;
+            return this.end(task, lost ? `${task.name} did not answer` : peerFailure(task.peer, task.member, err));
+          }
+          this.warn(`[peers] ${task.name}: task ${task.taskId}: ${(err as Error).message}`);
+          if (++failures >= MAX_FOLLOW_FAILURES) break;
+        }
+      }
+      if (stream) {
+        try {
+          for (;;) {
+            const next = await stream.next(task.deadline);
+            if (!next) break;
+            failures = 0;
+            if (this.apply(task, a, readEvent(next.value))) return;
+          }
+        } catch (err) {
+          if (this.closed) return;
+          // A peer that cannot subscribe to a task is asked about it instead.
+          if (err instanceof A2aError) subscribe = false;
+          else this.warn(`[peers] ${task.name}: the stream of task ${task.taskId} broke: ${(err as Error).message}`);
+        } finally {
+          stream.abort();
+          stream = undefined;
+        }
+      }
+      if (this.closed) return;
+      const wait = Math.min(subscribe ? 1_000 : this.pollMs, Math.max(0, task.deadline - Date.now()));
+      await new Promise((r) => setTimeout(r, wait).unref());
     }
-    this.notice(post, statusText ? `${name}: ${statusText}` : `${name} did not answer`);
+    if (!this.closed) this.end(task, `${task.name} did not answer`);
+  }
+
+  /** Take one event of a task; true when the task ended (its outcome posted). */
+  private apply(task: OpenTask, a: Answer, seen: Seen): boolean {
+    if (seen.artifact) {
+      const next = seen.artifact.append ? a.reply + seen.artifact.text : seen.artifact.text;
+      a.cut ||= next.length > MAX_ANSWER_CHARS;
+      a.reply = next.slice(0, MAX_ANSWER_CHARS);
+    }
+    if (seen.status?.state) {
+      a.state = seen.status.state;
+      a.statusText = seen.status.text;
+    }
+    // Every question asked on the task is posted, the ones a later status replaced too, before its answer.
+    const asked = [...(seen.asked ?? []), ...(a.state === INPUT_REQUIRED && seen.status ? seen.status.questions : [])];
+    if (asked.length) this.asked(task, asked);
+    if (!TERMINAL.has(a.state)) return false;
+    this.settle(task, (t) => {
+      const re = t.last === t.origin ? [t.origin] : [t.origin, t.last];
+      if (a.state === 'TASK_STATE_COMPLETED') {
+        const text = a.reply.trim()
+          ? a.cut
+            ? `${a.reply}\n\n[the answer was cut at ${MAX_ANSWER_CHARS} characters]`
+            : a.reply
+          : '(an empty answer)';
+        this.post(t.name, t.sender, text, re, t.peer, 'reply');
+      } else {
+        const why = a.statusText.trim();
+        this.notice(t.sender, re, why ? `${t.name}: ${why.slice(0, 2_000)}` : `${t.name} did not answer`);
+      }
+    });
+    return true;
+  }
+
+  /** The peer's member asks back: each question not posted yet, once, from it to the sender. */
+  private asked(task: OpenTask, questions: Question[]): void {
+    const now = this.tasks.update((tasks) => {
+      const t = tasks[task.taskId];
+      if (!t) return undefined;
+      for (const q of questions) {
+        if (t.seen.includes(q.id)) continue;
+        t.seen = [...t.seen, q.id].slice(-100);
+        const text = q.text.trim() ? q.text.slice(0, MAX_ANSWER_CHARS) : '(a question with no text)';
+        const posted = this.post(t.name, t.sender, text, [t.last], t.peer, 'message');
+        if (posted) t.questions = [...t.questions, posted.id].slice(-100);
+      }
+      return t;
+    });
+    if (now) Object.assign(task, now);
+  }
+
+  /** Take `task` off the record, and post its outcome if this process is the one that took it. */
+  private settle(task: OpenTask, outcome: (t: OpenTask) => void): void {
+    this.tasks.update((tasks) => {
+      const t = tasks[task.taskId];
+      if (!t) return;
+      delete tasks[task.taskId];
+      outcome(t);
+    });
+  }
+
+  /** The task given up, its sender told why. */
+  private end(task: OpenTask, reason: string): void {
+    this.settle(task, (t) => this.notice(t.sender, t.last === t.origin ? [t.origin] : [t.origin, t.last], reason));
+  }
+
+  private post(
+    from: string,
+    to: string,
+    text: string,
+    re: string[],
+    peer: string,
+    kind: 'reply' | 'message' = 'reply',
+  ): ForumPost | undefined {
+    try {
+      return this.host.post({ from, to: [to], text, kind, re, peer });
+    } catch (err) {
+      this.warn(`[peers] ${from} → ${to}: not posted: ${(err as Error).message}`);
+      return undefined;
+    }
+  }
+
+  private notice(to: string, re: string[], text: string): void {
+    try {
+      this.host.post({ from: 'orchestrator', to: [to], kind: 'notice', re, text, summary: text });
+    } catch (err) {
+      this.warn(`[peers] notice to ${to} not posted: ${(err as Error).message}`);
+    }
   }
 
   /** A notice to the sender of `post` from clawo. */
-  notice(post: ForumPost, text: string): void {
-    try {
-      this.host.post({ from: 'orchestrator', to: [post.from], kind: 'notice', re: [post.id], text, summary: text });
-    } catch (err) {
-      this.host.logger?.warn(`[peers] notice to ${post.from} not posted: ${(err as Error).message}`);
-    }
+  noticeFor(post: ForumPost, text: string): void {
+    this.notice(post.from, [post.id], text);
   }
 }
 
@@ -716,25 +1155,54 @@ export class PeerEndpoint implements Endpoint {
     private readonly name: string,
   ) {}
 
-  /** Always reachable from here: the peer's side decides whether its member is woken. */
+  /**
+   * Reachable from here, unless the peer's agent talks to this clawo through the door of another
+   * messaging, in a live process: that one holds the conversation, and hands over what answers it.
+   */
   state(): MemberState {
+    try {
+      const m = readMembers(this.links.forumId)[this.name];
+      const host = m?.kind === 'remote' && m.remote?.peer === this.peer ? m.host : undefined;
+      if (host && host.instance !== this.links.instance && pidAlive(host.pid)) return 'absent';
+    } catch {
+      // No record: reached from here.
+    }
     return 'idle';
   }
 
+  /**
+   * Each post as a message to the peer's door, recorded delivered once the peer took it. A peer
+   * that cannot be reached now leaves the rest waiting ('failed': tried again later, until they
+   * expire); a refusal is final, recorded as not delivered, and its sender is told why.
+   */
   async deliver(batch: Batch, opts: { wake: boolean }): Promise<DeliverOutcome> {
     // Sending is what starts the peer's member: only what may wake one goes (wake rules, policy.ts).
     if (!opts.wake) return 'pending';
-    for (const post of batch.posts) {
-      // What came from a peer is never passed on to one, and clawo's notices stay here.
-      if (post.from === this.name || post.data?.peer || post.data?.kind === 'notice') continue;
-      const text = typeof post.data?.text === 'string' ? post.data.text : post.body;
-      try {
-        await this.links.send(this.peer, this.member, this.name, post, text);
-      } catch (err) {
-        this.links.notice(post, peerFailure(this.peer, this.member, err));
+    const forumId = this.links.forumId;
+    const done: string[] = [];
+    try {
+      for (const post of batch.posts) {
+        // What came from a peer is never passed on to one, and clawo's notices stay here.
+        if (post.from === this.name || post.data?.peer || post.data?.kind === 'notice') {
+          done.push(post.id);
+          continue;
+        }
+        const text = typeof post.data?.text === 'string' ? post.data.text : post.body;
+        try {
+          await this.links.send(this.peer, this.member, this.name, post, text);
+          done.push(post.id);
+        } catch (err) {
+          if (isTransientPeerFailure(err)) {
+            this.links.warn(`[peers] ${this.name}: ${post.id} not taken now: ${(err as Error).message}`);
+            return 'failed';
+          }
+          recordExpired(forumId, this.name, [post.id]);
+          this.links.noticeFor(post, peerFailure(this.peer, this.member, err));
+        }
       }
+    } finally {
+      if (done.length) recordDelivered(forumId, this.name, done, 'push');
     }
-    // Handed over, or answered with a notice: either way it is no longer waiting here.
-    return { via: 'push' };
+    return { via: 'push', recorded: true };
   }
 }

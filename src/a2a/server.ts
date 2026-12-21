@@ -1294,6 +1294,8 @@ export class A2aServer {
       message,
       timestamp: nowIso(),
     };
+    // A question asked of the client stays in the task's history: a later status does not take it away.
+    if (event.inputRequired) task.history = [...(task.history ?? []), message];
     record.changed = ++this.changes;
     this.emit(record, { statusUpdate: { taskId: task.id, contextId: task.contextId, status: task.status } });
   }
