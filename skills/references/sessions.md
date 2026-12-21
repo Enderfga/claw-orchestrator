@@ -400,8 +400,10 @@ the session (`RunRecord.permissionLimits`, [workflow.md](./workflow.md#runs-star
 - A session that only reads: every agent only reads.
 - A session that does not bypass permissions, or whose commands run sandboxed to its workspace: no agent bypasses
   them. An agent runs under the session's permission mode at most (accepting edits at most where the session is
-  sandboxed), with its commands in a `workspace-write` sandbox on an engine that has one (Codex, Grok, Cursor; an
-  A2A agent, which works on a machine of its own, gets none). A writer on OpenCode or a custom engine, which can be
+  sandboxed), with its commands in a `workspace-write` sandbox on an engine that has one (Codex, Grok, Cursor, and
+  Claude Code in its own `sandbox` setting; an A2A agent, which works on a machine of its own, gets none). On
+  Antigravity, which has no OS sandbox, accepting edits is as far as it goes: it edits only in its workspace and runs
+  no command it would be asked about. A writer on OpenCode or a custom engine, which can be
   held neither by a permission mode nor by an OS sandbox, only reads. An agent that asks for `plan` counts as one
   that reads only where its engine has a plan mode: on Codex and OpenCode, which have none, it is held as a writer.
 - A session that bypasses permissions unsandboxed (`bypassPermissions`, `dangerouslySkipPermissions`, or Codex
@@ -411,6 +413,11 @@ the session (`RunRecord.permissionLimits`, [workflow.md](./workflow.md#runs-star
   its allowed tools to the agents there that write. A session that denies tools refuses an agent on any other
   engine, which would run with those tools all the same, and one whose `fallbackEngines` names such an engine; and
   `auto` calls no such engine.
+- The defaults file: an agent started for another session's work takes none of its `permissionMode`,
+  `sandboxMode`, `allowedTools`, `addDir` or `instructionDirs` (its instruction directories are its parent's), so a
+  default cannot take it further than the session it works for.
+- Failover: an agent that writes and moves engine at a usage limit is held on the engine it moves to as it was held
+  (a writer moving to OpenCode only reads there).
 
 **Budget.** A clawo run's cap is the least of the spec's own and what is left under the spend caps over the
 session; with nothing left, the mode is refused before a run starts. `maxBudgetUsd: 0` is no cap. A child's and a
@@ -732,23 +739,47 @@ workspace:
 - `inherit`: the coordinator's directory, read-only unless `read-only="false"`. A writing worker there takes turns
   with the coordinator's writing turns (it is not in the coordinator's lineage, unlike a delegate).
 - the name of a worker with a worktree: that worker's worktree, read-only by default — a verifier of its work.
-- `read-only="true"` makes any worker read-only. Under a read-only coordinator, workers in its directory read only,
-  workers in worktrees write there and nowhere else, and nothing is landed.
+- `read-only="true"` makes any worker read-only. Under a read-only coordinator, workers in its directory and remote
+  (A2A) workers read only, workers in worktrees write there (see below for what holds them on each engine), and
+  nothing is landed.
 
-A coordinator that reads only still coordinates: its blocks are not edits, and its charter says so. On Claude Code it
-runs `dontAsk` with `Bash`, `Edit`, `Write`, `MultiEdit` and `NotebookEdit` denied, not in plan mode, which tells the
-model to present a plan and wait for an approval nobody gives.
+A coordinator that reads only (`sandboxMode: 'read-only'`, or `permissionMode: 'plan'` on Claude Code) still
+coordinates: its blocks are not edits, and its charter says so. On Claude Code it runs `dontAsk`, not in plan mode,
+which tells the model to present a plan and wait for an approval nobody gives. Under `dontAsk` a tool an allow rule
+names runs whatever it does, so the coordinator has only the read-only built-in tools (`--tools
+Read,Grep,Glob,WebFetch,WebSearch`, narrowed further by its own `tools`; no shell, no subagents, no workflows, so no
+`ultracode`), and no MCP server but clawo's own (`--strict-mcp-config`: none of the user's or the project's, nor its
+`mcpConfig`); its `allowedTools` are not passed.
 
 A worker is held as every agent a session starts is (a delegate, a mode's agent): a read-only worker reads only on
 its engine. A writing worker goes no further than the coordinator: it bypasses permissions only where the coordinator
 does; otherwise it takes the coordinator's permission mode (accepting edits at most where the coordinator is
-sandboxed) in a `workspace-write` sandbox rooted at its workspace, and on an engine that cannot be held to a sandbox
-(OpenCode, a custom engine) it reads only. Under a read-only coordinator, a worker in its own worktree is held as a
-writer accepting edits in a `workspace-write` sandbox there, gets none of the coordinator's extra directories, and
-reads only on an engine that cannot be held to a sandbox. Every worker on Claude Code or Grok takes the coordinator's
-`disallowedTools`, and a writing one its `allowedTools` too; while the coordinator denies tools, an add on an engine
-that takes no tool list fails. A worker is not on the session forum and not in the registry, and takes no `delegation` or `executor` from
-the defaults file: the swarm keeps what starting it again takes.
+sandboxed) with `sandboxMode: 'workspace-write'`, and on an engine that can be held neither way (OpenCode, a custom
+engine) it reads only. Under a read-only coordinator, a worker in its own worktree is held as a writer accepting
+edits with `workspace-write` there, and gets none of the coordinator's extra or instruction directories. What holds
+it to the worktree depends on its engine:
+
+- Codex, Grok and Cursor: their OS sandbox. The worker runs commands, its tests included, and nothing it runs writes
+  outside the worktree (or the temporary directory).
+- Claude Code: its own sandbox (`sandbox.enabled`, set through `--settings`): commands run unasked inside it, a
+  command that writes outside the worktree fails even when an allow rule names it, and no command runs outside it.
+  Its file tools edit only in its working directories (`acceptEdits`). A machine where the sandbox cannot start
+  refuses the worker rather than run it unsandboxed.
+- Antigravity: no OS sandbox in print mode. `accept-edits` edits only in its workspace (an edit outside it is denied,
+  measured on 1.6.1) and runs no command agy would ask about, so the worker cannot run its tests; an allow rule of
+  the user's own agy settings still runs the command it names. Pair it with a verifier on a sandboxed engine
+  (`workspace="<author>"`) when its work needs running.
+- An ACP agent: what the agent asks permission for. Edits are approved only for the files it names inside its
+  directory and added ones; commands are refused. An agent that runs tools without asking is not held.
+- An A2A agent works on its own machine: under a read-only coordinator it reads only.
+
+A worker moves at a usage limit only to the coordinator's `fallbackEngines` the swarm's `engines` allow, and is held
+there as it was (on OpenCode, which cannot be held short of bypassing, it reads only). Every worker on Claude Code or
+Grok takes the coordinator's `disallowedTools`, and a writing one its `allowedTools` too; while the coordinator denies
+tools, an add on an engine that takes no tool list fails. A worker is not on the session forum and not in the
+registry, and takes nothing that widens what it may do from the defaults file — no `permissionMode`, `sandboxMode`,
+`allowedTools`, `addDir` or `instructionDirs`, as no agent started for another session's work does — and no
+`delegation` or `executor`: the swarm keeps what starting it again takes.
 
 **Landing.** `<swarm-land>` commits what the worker left uncommitted, then checks the merge without touching any
 tree (`git merge-tree`). A conflict is not merged: clawo merges the coordinator's HEAD into the worker's branch
@@ -760,7 +791,8 @@ branch; the end lists the branches nobody landed.
 
 **Limits and the end.** `true`, or `{ engines?, maxWorkers?, maxTurns?, turnTimeoutMs?, unattended? }`: the engines
 workers may run on (all when absent); workers at a time (default 4, at most 16); turns of all members together
-(default 200); how long one turn may run (default 30 minutes, then it is interrupted). The coordinator's
+(default 200; the last runs to its end, and the swarm ends `failed` rather than start one more); how long one turn
+may run (default 30 minutes, then it is interrupted). The coordinator's
 `maxBudgetUsd` covers every worker, stopped ones included. Two workers trading more than six posts without the
 coordinator in between have the next one sent to the coordinator. A member whose turns fail twice in a row is
 `failing`, and the coordinator is told; one at a usage limit with no engine left waits until it lifts.
@@ -768,7 +800,9 @@ The swarm ends `done` (`<swarm-done>`), `budget`, `failed` (its turns, or a coor
 `stopped` (`session_stop`) or `stalled`: with `unattended` (as `clawo swarm` runs it), when every member is idle
 with nothing to read the coordinator is told once, and a coordinator that then does nothing ends the swarm.
 Attended, the swarm is `waiting` until the user sends. `session_interrupt` on the coordinator interrupts every
-member's turn and starts none until the user sends again.
+member's turn and starts none until the user sends again; a turn so stopped counts as no failure, and the posts it
+was handed are handed again when the swarm goes on. A turn stopped as the swarm ends (`budget`, `failed`) — the
+coordinator's in flight included — fails with the swarm's reason.
 
 **Status and restarts.** `coding_session_status` shows `swarm` on the coordinator — state, members (engine, model,
 effort, mode or command, state, workspace, branch, landed commits, waiting posts, turns, last error), turns and the

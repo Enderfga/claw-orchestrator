@@ -25,9 +25,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the new version on its first row, so turns run by the old code were labelled with the new version.
 - A swarm whose coordinator reads only coordinates. On Claude Code a read-only session ran in plan mode, which tells
   the model to present a plan and wait for the user to approve it, so the coordinator posted a plan, added no worker
-  and the swarm ended `stalled`. A read-only coordinator on Claude Code now runs `dontAsk` with `Bash`, `Edit`,
-  `Write`, `MultiEdit` and `NotebookEdit` denied, and every coordinator's charter says that its blocks are not edits
-  and that nobody approves a plan for it.
+  and the swarm ended `stalled`. A read-only coordinator on Claude Code (`sandboxMode: 'read-only'`, or
+  `permissionMode: 'plan'`) now runs `dontAsk` with only the read-only built-in tools (`Read`, `Grep`, `Glob`,
+  `WebFetch`, `WebSearch`: no shell, subagents or workflows) and no MCP server but clawo's own, since under `dontAsk` a
+  tool an allow rule names runs whatever it does. Every coordinator's charter says that its blocks are not edits and
+  that nobody approves a plan for it.
+- `sandboxMode: 'workspace-write'` on Claude Code runs the session's commands in Claude Code's own sandbox
+  (`sandbox.enabled`, through `--settings`): they run unasked inside it, cannot write outside the working
+  directories or reach the network, and a session whose sandbox cannot start is refused. It was ignored, so a
+  Claude Code agent held to a sandboxed session (a delegate, a mode's child, a swarm worker) ran any command an allow
+  rule of the user's own settings named, unsandboxed.
+- An ACP agent under `acceptEdits` has an edit approved only when the files it names are in the session's directory
+  or `addDir`; one elsewhere is refused.
+- An agent started for another session's work takes no `permissionMode`, `sandboxMode`, `allowedTools`, `addDir` or
+  `instructionDirs` from the defaults file, and keeps its permissions on the engine it moves to at a usage limit (a
+  writer moving to OpenCode only reads there). A default could take it further than the session it works for.
+- `clawo msg` run from a session whose sandbox cuts the network (Codex's, Claude Code's `workspace-write`) says to
+  write a `<new-forum-post>` block in the reply instead; it failed with `fetch failed`.
 
 ## [8.14.4] - 2026-12-21
 
@@ -46,17 +60,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A command check whose test runner passed the canary run now says so in its detail (`canary run (node-test): a
   planted failing test failed, so the runner can fail`). Only a canary that could not judge the runner was noted, so
   a run's evidence could not show that its runner had been probed.
-- A swarm's writing worker is held as every agent a session starts is: no further than the coordinator, in a
-  `workspace-write` sandbox where the coordinator bypasses nothing, and reading only on an engine that cannot be held
-  to a sandbox (OpenCode, a custom engine). Under a read-only coordinator, a worker in its own worktree writes there
-  in a sandbox and nowhere else, with none of the coordinator's extra directories. A writing worker took the
-  coordinator's permission mode and sandbox as given, so an OpenCode worker wrote unsandboxed, a worker under a
-  Codex coordinator ran with no sandbox, and a worktree worker under a read-only coordinator was not confined to its
-  worktree.
+- A swarm's writing worker is held as every agent a session starts is: no further than the coordinator, with
+  `workspace-write` where the coordinator bypasses nothing (the OS sandbox of Codex, Grok, Cursor and Claude Code;
+  `accept-edits` without commands on agy), and reading only on an engine that can be held neither way (OpenCode, a
+  custom engine). Under a read-only coordinator, a worker in its own worktree writes there, with none of the
+  coordinator's extra or instruction directories; a remote (A2A) worker reads only; a worker moves at a usage limit
+  only to engines the swarm allows. A writing worker took the coordinator's permission mode and sandbox as given,
+  so an OpenCode worker wrote unsandboxed, a worker under a Codex coordinator ran with no sandbox, and a worktree
+  worker under a read-only coordinator was not confined to its worktree.
 - A turn the runtime interrupted (`session_interrupt`, its coordinator interrupted, the swarm it works in ending at
   its budget or otherwise) fails with the runtime's reason, on the send and on its ledger row: `the swarm ended (budget): Budget
-  exceeded …`, `Session 'w' was interrupted`. It failed with whatever its engine printed as the process was ended:
-  grok's warning that its read-only sandbox does not block the network, for one.
+  exceeded …`, `Session 'w' was interrupted`; so does a turn run as a mode (its child is stopped with the reason),
+  through a command, or still waiting for its workspace. It failed with whatever its engine printed as the process
+  was ended: grok's warning that its read-only sandbox does not block the network, for one.
+- A swarm paused by `session_interrupt` on its coordinator hands the stopped turns' posts again when it goes on, and
+  counts no pause as a failed turn; two pauses of a coordinator mid-turn ended the swarm `failed`, and a worker's
+  brief was lost. A swarm runs exactly its `maxTurns` turns (it ended as the last one started), and the
+  coordinator's turn in flight stops when the swarm ends at its budget or turn limit.
 - An OpenCode 2 turn on a session that names no model is recorded and priced at the model it ran on, read from the
   conversation's assistant message on the held server (`opencode/big-pickle`, say). `run --format json` names no
   model, so such a turn was recorded as `opencode-default`. OpenCode 1, and an OpenCode 2 turn with no held server,
