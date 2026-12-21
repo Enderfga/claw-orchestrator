@@ -473,7 +473,10 @@ describe('a turn that carries the note', () => {
     expect(deadlineAt).toBeGreaterThanOrEqual(before + 10 * MIN);
     expect(deadlineAt).toBeLessThanOrEqual(after + 10 * MIN);
     const agent = made.find((x) => x.session.sends.length > 0)!.session;
-    expect(agent.sends[0].message).toContain(`this turn's time limit ends at ${clockOf(deadlineAt!)}, in `);
+    // The end carries its date when it falls on another day (a run started just before midnight).
+    expect(agent.sends[0].message).toMatch(
+      new RegExp(`this turn's time limit ends at (\\d{4}-\\d{2}-\\d{2} )?${clockOf(deadlineAt!)}, in `),
+    );
   });
 
   it('says the least spend left over the session and the sessions it works for', async () => {
