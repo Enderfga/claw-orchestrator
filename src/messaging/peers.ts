@@ -73,6 +73,10 @@ const MAX_FOLLOW_FAILURES = 5;
 const ACCEPT_TIMEOUT_MS = 60_000;
 /** The most of an answer kept: the rest is cut. */
 export const MAX_ANSWER_CHARS = 256_000;
+/** The most contexts one local member talks to one peer's member in at once: messages past it queue in the pair's own. */
+const MAX_PARALLEL_CONTEXTS = 32;
+/** The most questions a peer's member asks back in one exchange, when the peer has no inbound link here to hold them to. */
+const MAX_QUESTIONS_PER_TASK = 20;
 
 export function peersFile(): string {
   return process.env.CLAWO_PEERS_FILE || path.join(os.homedir(), '.claw-orchestrator', 'peers.json');
@@ -693,6 +697,8 @@ export interface OpenTask {
   questions: string[];
   /** The peer's questions already posted here, by their id there. */
   seen: string[];
+  /** How many of them were posted. */
+  asks?: number;
   /** When the task is given up. */
   deadline: number;
 }
@@ -897,7 +903,7 @@ export class PeerLinks {
     const client = await this.client(peer);
     const asked = this.tasks.list().find((t) => t.name === name && t.questions.some((q) => post.re.includes(q)));
     if (asked && (await this.continueTask(client, asked, post, text))) return;
-    const contextId = this.store.contextFor(peer, post.from, member);
+    const contextId = this.freeContext(peer, this.store.contextFor(peer, post.from, member));
     const message = {
       messageId: post.id,
       role: 'ROLE_USER',
@@ -947,6 +953,26 @@ export class PeerLinks {
       tasks[task.taskId] = task;
     });
     this.follow(task, { stream, first });
+  }
+
+  /**
+   * The context a new message goes in: the pair's own, unless a task of it is still open. A door runs one task of a
+   * context at a time, so a message behind one that is never answered would wait out that task's whole wait; it goes
+   * in the first of the pair's further contexts (`<context>-2`, …) with no task open instead.
+   */
+  private freeContext(peer: string, base: string): string {
+    const busy = new Set(
+      this.tasks
+        .list()
+        .filter((t) => t.peer === peer)
+        .map((t) => t.contextId),
+    );
+    if (!busy.has(base)) return base;
+    for (let n = 2; n <= MAX_PARALLEL_CONTEXTS; n++) {
+      const id = `${base}-${n}`;
+      if (!busy.has(id)) return id;
+    }
+    return base;
   }
 
   /** A reply to a question, into its task; false when the task no longer takes one (it ended), to send it as a new message. */
@@ -1062,7 +1088,11 @@ export class PeerLinks {
     }
     // Every question asked on the task is posted, the ones a later status replaced too, before its answer.
     const asked = [...(seen.asked ?? []), ...(a.state === INPUT_REQUIRED && seen.status ? seen.status.questions : [])];
-    if (asked.length) this.asked(task, asked);
+    const refused = asked.length ? this.asked(task, asked) : undefined;
+    if (refused) {
+      this.end(task, refused);
+      return true;
+    }
     if (!TERMINAL.has(a.state)) return false;
     this.settle(task, (t) => {
       const re = t.last === t.origin ? [t.origin] : [t.origin, t.last];
@@ -1081,8 +1111,13 @@ export class PeerLinks {
     return true;
   }
 
-  /** The peer's member asks back: each question not posted yet, once, from it to the sender. */
-  private asked(task: OpenTask, questions: Question[]): void {
+  /**
+   * The peer's member asks back: each question not posted yet, once, from it to the sender. A question is a message
+   * the peer sends here, so it is held to the peer's inbound link (its rate and size) when there is one, and to
+   * MAX_QUESTIONS_PER_TASK when there is none. Returns why a question was refused: the task ends with it.
+   */
+  private asked(task: OpenTask, questions: Question[]): string | undefined {
+    let refused: string | undefined;
     const now = this.tasks.update((tasks) => {
       const t = tasks[task.taskId];
       if (!t) return undefined;
@@ -1090,12 +1125,34 @@ export class PeerLinks {
         if (t.seen.includes(q.id)) continue;
         t.seen = [...t.seen, q.id].slice(-100);
         const text = q.text.trim() ? q.text.slice(0, MAX_ANSWER_CHARS) : '(a question with no text)';
+        refused = this.admitQuestion(t, text);
+        if (refused) break;
+        t.asks = (t.asks ?? 0) + 1;
         const posted = this.post(t.name, t.sender, text, [t.last], t.peer, 'message');
         if (posted) t.questions = [...t.questions, posted.id].slice(-100);
       }
       return t;
     });
     if (now) Object.assign(task, now);
+    return refused;
+  }
+
+  /** Why a question of the peer's in `t` is not posted, or undefined when it may be. */
+  private admitQuestion(t: OpenTask, text: string): string | undefined {
+    const link = this.store.get(t.peer)?.inbound;
+    if (link && linkState(link) === 'active') {
+      try {
+        this.store.admit(t.peer, link, text);
+        return undefined;
+      } catch (err) {
+        return /rate limit/.test((err as Error).message)
+          ? `${t.name} asked back past the ${link.ratePerHour} messages an hour this clawo takes from ${t.peer}`
+          : `${t.name} asked back a message larger than the ${link.maxBytes} bytes this clawo takes from ${t.peer}`;
+      }
+    }
+    return (t.asks ?? 0) >= MAX_QUESTIONS_PER_TASK
+      ? `${t.name} asked more than ${MAX_QUESTIONS_PER_TASK} questions in one exchange`
+      : undefined;
   }
 
   /** Take `task` off the record, and post its outcome if this process is the one that took it. */

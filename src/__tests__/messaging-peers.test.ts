@@ -35,6 +35,7 @@ const { EmbeddedServer } = await import('../embedded-server.js');
 const { Messaging } = await import('../messaging/index.js');
 const { forumSnapshot } = await import('../kernel/forum.js');
 const { readMembers } = await import('../kernel/forum/members.js');
+const { forumRuntimeEvents } = await import('../kernel/forum/store.js');
 const { CLAWO_SESSION_EXTENSION: EXT } = await import('../a2a/protocol.js');
 const { WakePolicy } = await import('../messaging/policy.js');
 const { renderMessages, postMessage, ensureStandingForum, textOf } = await import('../messaging/standing.js');
@@ -1107,6 +1108,81 @@ describe('an exchange with a peer, question by question', () => {
     } finally {
       mcp.close();
     }
+  });
+});
+
+// ─── A conversation both ways at once ──────────────────────────────────────
+
+describe('a peer member that talks to this clawo through its door too', () => {
+  /** Alice lets bob send `rate` messages an hour; each side has one session. */
+  async function linked(rate: number) {
+    const alice = await side('alice', undefined, { pollMs: 20, sendTimeoutMs: 20_000 });
+    const bob = await side('bob', undefined, { pollMs: 20, sendTimeoutMs: 20_000 });
+    await startSession(alice, 'reviewer');
+    await startSession(bob, 'writer');
+    await boot(alice);
+    await boot(bob);
+    const toAlice = alice.store.invite('bob', { publish: ['reviewer'], ratePerHour: rate });
+    const toBob = bob.store.invite('alice', { publish: ['writer'] });
+    alice.store.add('bob', bob.url, { value: toBob.token });
+    bob.store.add('alice', alice.url, { value: toAlice.token });
+    return { alice, bob };
+  }
+  const events = (s: Side, who: string, id: string) =>
+    forumRuntimeEvents(s.mgr.messaging.forumId)
+      .filter((e) => e.who === who && 'id' in e && e.id === id)
+      .map((e) => e.type);
+
+  it('each message to it is recorded once: handed over, or refused and never handed over', async () => {
+    const { alice, bob } = await linked(3);
+    alice.engines.get('reviewer')!.reply = () => '';
+    bob.engines.get('writer')!.reply = () => '391';
+    // Alice's reviewer asks first: on bob, alice.reviewer is a member of its door as well as a peer's member.
+    const q = alice.mgr.messaging.send({ from: 'reviewer', to: ['bob.writer'], text: '17 times 23?' }).post;
+    expect(await until(() => posts(alice).some((p) => p.data?.kind === 'reply' && p.re.includes(q.id)))).toBe(true);
+    expect(readMembers(bob.mgr.messaging.forumId)['alice.reviewer']).toMatchObject({ kind: 'remote' });
+
+    const sent = [];
+    for (let i = 1; i <= 4; i++) {
+      sent.push(
+        await bob.mgr.messaging.sendAndDeliver({ from: 'writer', to: ['alice.reviewer'], text: `Ping number ${i}` }),
+      );
+    }
+    expect(sent.slice(0, 3).map((r) => r.delivered)).toEqual([
+      ['alice.reviewer'],
+      ['alice.reviewer'],
+      ['alice.reviewer'],
+    ]);
+    expect(sent[3].refused?.[0].reason).toBe("alice's limit of 3 messages an hour was reached");
+    for (const r of sent.slice(0, 3)) expect(events(bob, 'alice.reviewer', r.post.id)).toEqual(['delivered']);
+    expect(events(bob, 'alice.reviewer', sent[3].post.id)).toEqual(['expired']);
+  });
+
+  it('messages sent one after another are all posted at once, though the first is not answered', async () => {
+    const { alice, bob } = await linked(30);
+    // Alice's reviewer reads and answers nothing.
+    alice.engines.get('reviewer')!.reply = () => '';
+    for (let i = 1; i <= 3; i++) {
+      await bob.mgr.messaging.sendAndDeliver({ from: 'writer', to: ['alice.reviewer'], text: `Ping number ${i}` });
+    }
+    const pings = () => posts(alice).filter((p) => p.from === 'bob.writer' && p.data?.kind === 'message');
+    expect(await until(() => pings().length === 3, 3_000)).toBe(true);
+    expect(pings().map((p) => textOf(p))).toEqual(['Ping number 1', 'Ping number 2', 'Ping number 3']);
+  });
+
+  it("questions asked back in alice's own exchange are held to the link alice gave bob", async () => {
+    const { alice, bob } = await linked(2);
+    bob.engines.get('writer')!.reply = () =>
+      [1, 2, 3]
+        .map((i) => `<new-forum-post to="alice.reviewer" title="Q${i}">Question ${i}?</new-forum-post>`)
+        .join('\n');
+    const q = alice.mgr.messaging.send({ from: 'reviewer', to: ['bob.writer'], text: 'review this' }).post;
+    expect(await until(() => noticesTo(alice, q.id).length > 0)).toBe(true);
+    const asked = posts(alice).filter((p) => p.from === 'bob.writer' && p.data?.kind === 'message');
+    expect(asked.map((p) => textOf(p))).toEqual(['Q1\n\nQuestion 1?', 'Q2\n\nQuestion 2?']);
+    expect(textOf(noticesTo(alice, q.id)[0])).toBe(
+      'bob.writer asked back past the 2 messages an hour this clawo takes from bob',
+    );
   });
 });
 
