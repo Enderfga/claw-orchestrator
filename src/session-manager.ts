@@ -308,6 +308,11 @@ function readsOnly(config: Partial<SessionConfig>): boolean {
   return !!config.executor && (config.engine ?? 'claude') === 'claude' && config.permissionMode === 'dontAsk';
 }
 
+/** What a turn interrupted with no reason given fails with. */
+function interruptedReason(name: string): string {
+  return `Session '${name}' was interrupted`;
+}
+
 /** The defaults-file fields that widen what a session may do or where it may write. */
 const REACH_FIELDS = ['permissionMode', 'sandboxMode', 'allowedTools', 'addDir', 'instructionDirs'] as const;
 
@@ -2432,17 +2437,19 @@ export class SessionManager {
         );
       }
       const run = (): Promise<SendResult> =>
-        this._halting(managed, () => runMode(this._modeHost, name, message, options, mode, onDispatch)).then((r) => {
-          this._recordModeTurn(name, message, r);
-          return r;
-        });
+        this._halting(name, managed, () => runMode(this._modeHost, name, message, options, mode, onDispatch)).then(
+          (r) => {
+            this._recordModeTurn(name, message, r);
+            return r;
+          },
+        );
       return this._delegatesByBlocks(managed)
         ? this._orchestrate(name, message, options, undefined, undefined, run)
         : run();
     }
     if (options.command !== undefined) {
       const run = (): Promise<SendResult> =>
-        this._halting(managed, () => this._sendWithCommand(name, managed, message, options, onDispatch, replyTo));
+        this._halting(name, managed, () => this._sendWithCommand(name, managed, message, options, onDispatch, replyTo));
       return this._delegatesByBlocks(managed) && !managed.config.executor
         ? this._orchestrate(name, message, options, undefined, undefined, run)
         : run();
@@ -2458,16 +2465,21 @@ export class SessionManager {
    * runtime's reason rather than with what the route made of the stop, as a turn does. The reason is cleared as
    * it starts; a send that runs as a turn clears it again, as each turn does.
    */
-  private async _halting(managed: ManagedSession, send: () => Promise<SendResult>): Promise<SendResult> {
+  private async _halting(name: string, managed: ManagedSession, send: () => Promise<SendResult>): Promise<SendResult> {
     managed.halted = undefined;
+    // An interrupt that gave no reason leaves the route's own account of the stop, which says more.
+    const given = (): string | undefined =>
+      managed.halted && managed.halted !== interruptedReason(name) ? managed.halted : undefined;
     let r: SendResult;
     try {
       r = await send();
     } catch (err) {
-      if (managed.halted && !(err instanceof BudgetExceededError)) throw new Error(managed.halted, { cause: err });
+      const reason = given();
+      if (reason && !(err instanceof BudgetExceededError)) throw new Error(reason, { cause: err });
       throw err;
     }
-    return r.error && managed.halted && !r.budgetLimited ? { ...r, error: managed.halted } : r;
+    const reason = given();
+    return r.error && reason && !r.budgetLimited ? { ...r, error: reason } : r;
   }
 
   /**
@@ -3262,7 +3274,7 @@ export class SessionManager {
         outcome === 'timeout'
           ? `after ${Math.round((Date.now() - startedAt) / 1000)}s of waiting, at the send's timeout`
           : outcome === 'interrupted'
-            ? `when the session was interrupted${managed.halted ? ` (${managed.halted})` : ''}`
+            ? `when the session was interrupted${managed.halted && managed.halted !== interruptedReason(name) ? ` (${managed.halted})` : ''}`
             : 'when the session stopped or its engine process ended, which ends it';
       notes.push(
         `background work was still running ${why}` +
@@ -6754,7 +6766,7 @@ export class SessionManager {
   async interruptSession(name: string, reason?: string): Promise<{ interrupted: boolean }> {
     const managed = this._getSession(name);
     managed.interrupts = (managed.interrupts ?? 0) + 1;
-    managed.halted = reason ?? `Session '${name}' was interrupted`;
+    managed.halted = reason ?? interruptedReason(name);
     // A coordinator's swarm stops its members' turns and starts none until the user sends again.
     await this._swarms.get(name)?.interrupted();
     // A task a delegate is running for this session stops too: the agent that asked for it is stopped.
