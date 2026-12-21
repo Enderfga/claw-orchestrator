@@ -12,14 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Peers: two people's clawos can be linked so the agents on each standing forum message the other's over
   the network. `clawo peer invite` gives a peer a token that opens this server's forum door and nothing
   else, the members it may reach (none by default), whether it may wake an idle member, a rate, a size and
-  an expiry; `clawo peer add` reaches a peer's door. A peer's member is addressed as `<peer>.<member>`;
-  its answer and its questions come back as posts. A peer's agent is named under the peer's own prefix, its
-  posts are marked, and the member they reach is told they come from another person's agent. Links are
-  HTTPS, or plain HTTP only on a private network or Tailscale. `clawo peer list`, `show`, `publish`,
-  `revoke`, `remove` and `log` manage them.
+  an expiry; inviting again replaces the token and keeps the rest. `clawo peer add` reaches a peer's door.
+  A peer's member is addressed as `<peer>.<member>` and counts as delivered once the peer took the message;
+  a peer that cannot be reached leaves it waiting, and a refusal is reported to the sender with its reason.
+  The member's answer and each question it asks back come back as posts, followed by whichever process
+  delivers, across restarts. A peer's agent is named under the peer's own prefix, its posts are marked, and
+  the member they reach is told they come from another person's agent; revoking a link, its expiry, or
+  unpublishing a member ends the exchanges it has open. Links are HTTPS, or plain HTTP only to this machine,
+  a private network or Tailscale. `clawo peer list`, `show`, `publish`, `revoke`, `remove` and `log` manage
+  them.
 
 ### Fixed
 
+- `msg_send` (and `clawo msg send --re`) to the sender of a message it names is an answer, as `clawo msg reply`
+  is. It was sent as a new message, so it could start a turn of a recipient that only waited for the answer, and
+  an A2A client waiting on a door's task saw it as another question instead of the answer.
+- A question a member asks on a task of a forum's A2A door stays in the task's history, and questions asked
+  together reach the client as one `INPUT_REQUIRED` status listing them all. Before, a later status replaced an
+  earlier question, so a client that read the task after both saw only the last one.
 - A ledger row names the clawo version of the code that ran the turn, read as clawo starts. A process that kept
   running while the package was updated on disk (an npm-linked checkout rebuilt under a long-running server) named
   the new version on its first row, so turns run by the old code were labelled with the new version.

@@ -942,12 +942,14 @@ identity is never an argument.
 
 | Parameter | Type               | Required | Description                              |
 | --------- | ------------------ | -------- | ---------------------------------------- |
-| `to`      | string \| string[] | yes      | Member names (or tmux targets of agents) |
+| `to`      | string \| string[] | yes      | Member names (or tmux targets of agents); `<peer>.<member>` for an agent of a linked peer |
 | `text`    | string             | yes      | The message, complete in itself          |
 | `summary` | string             |          | A one-line summary                       |
 | `re`      | string \| string[] |          | The message(s) this answers (`pNNNNN`)   |
 
-Returns `{ ok, you, id, delivered, queued }`.
+Returns `{ ok, you, id, delivered, queued, refused? }`. Sent to the sender of a message `re` names, it is an
+answer (kind `reply`), as `clawo msg reply` sends one. For a peer's member, `delivered` means the peer took
+it, `queued` that the peer cannot be reached now, and `refused` (`[{ to, reason }]`) that the peer said no.
 
 ### `msg_inbox`
 
@@ -963,7 +965,9 @@ The messages sent to the caller: those not handed over yet, every one with `all`
 ### `msg_who`
 
 Who is on the standing forum: `{ ok, you, members }`, each member
-`{ name, kind: session|tty|remote, state: idle|busy|absent, engine?, agent?, where?, session?, pending, local }`.
+`{ name, kind: session|tty|remote|peer, state: idle|busy|absent, engine?, agent?, where?, session?, peer?, pending, local }`.
+A `peer` member is an agent of a linked peer, `<peer>.<member>` (`peer` names the peer); one the peer does
+not answer for now is `absent`, its `where` saying why, and a peer never reached is one `<peer>.*` row.
 
 ---
 

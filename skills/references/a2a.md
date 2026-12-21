@@ -238,10 +238,14 @@ While a task is open, other posts to its remote member come into it as status up
 member the context talks to is a question for the client, and puts the task in `INPUT_REQUIRED` (a blocking
 `SendMessage` answers there, and a stream ends there); anything else is a `WORKING` status carrying the text,
 prefixed with its sender. Each status message's `metadata` names the post under the session extension's URI:
-`{ "post": { "id", "from", "kind", "re" } }`. Posts that come while no task is open wait on the forum for the
-next one.
+`{ "post": { "id", "from", "kind", "re" } }`. A question's status holds every question not answered yet: its
+text is theirs joined, and its metadata lists them (`"questions": [{ "id", "text" }]`), so questions asked
+together reach the client as one status. Each question's status message also stays in the task's `history`, so
+a client that reads the task later misses none. Posts that come while no task is open wait on the forum for
+the next one.
 
-The public card lists one placeholder skill, `members`; the members are in the extended card. The session
+The public card lists one placeholder skill, `members`, tagged `placeholder`; the members are in the
+extended card. The session
 extension takes `skill` (a context's first message, required), `from` and `timeout` (how long a task waits
 for its answer, in milliseconds; 30 minutes by default) only. Messages are text: images are refused with
 `ContentTypeNotSupportedError`. clawo's `a2a` engine reaches a member with
@@ -261,10 +265,15 @@ as a query parameter or cookie, and on no other route. Behind it is the peer's o
   not exist, and neither lists the members;
 - its remote member is `<peer>.<from>` (or `<peer>.a2a-<contextId>` without `from`), the prefix taken from
   the token; each post carries `data.peer`, and `data.noWake` for a link invited with `--no-wake`;
-- each message is held to the link's rate and size, refused with `InvalidParams` naming the limit;
-- its tasks and contexts are its own: the owner's and other peers' are not found.
+- each message is held to the link's rate and size, refused with `InvalidParams` naming the limit, a
+  message to an open task included;
+- a task waits at most 30 minutes for the member's answer, whatever its `timeout` asks;
+- its tasks and contexts are its own: the owner's and other peers' are not found, and neither are those of
+  an earlier peer removed and invited again under the same name.
 
-A revoked or expired token, like any other unknown one, is answered `401` with nothing said about why.
+A revoked or expired token, like any other unknown one, is answered `401` with nothing said about why. A task
+open when its link is revoked, expires, or stops publishing its member fails within two seconds (`this link
+was closed`), and nothing more is passed into it.
 
 ## The `a2a` engine
 
