@@ -1737,6 +1737,19 @@ describe('SessionManager', () => {
         // Nor to one whose caller passes `model: undefined`.
         await mgr.startSession({ name: 'cfg-agy-run', cwd: '/tmp', engine: 'agy', model: undefined });
         expect(createdConfigs.at(-1)?.model).not.toBe('opus');
+        // Nor is a GPT default handed to claude, by a caller that leaves the model out or passes undefined: the
+        // claude engine would send it to Anthropic.
+        for (const n of ['cfg-run-agent', 'cfg-run-claude', 'cfg-agy', 'cfg-agy-run']) await mgr.stopSession(n);
+        fs.writeFileSync(
+          process.env.CLAWO_CONFIG,
+          JSON.stringify({ defaults: { engine: 'codex', model: 'gpt-6.2-sol' } }),
+        );
+        await mgr.startSession({ name: 'cfg-gpt-claude', cwd: '/tmp', engine: 'claude' });
+        expect(createdConfigs.at(-1)).toMatchObject({ engine: 'claude', model: undefined });
+        await mgr.startSession({ name: 'cfg-gpt-claude-run', cwd: '/tmp', engine: 'claude', model: undefined });
+        expect(createdConfigs.at(-1)).toMatchObject({ engine: 'claude', model: undefined });
+        await mgr.startSession({ name: 'cfg-gpt-codex', cwd: '/tmp', engine: 'codex', model: undefined });
+        expect(createdConfigs.at(-1)).toMatchObject({ engine: 'codex', model: 'gpt-6.2-sol' });
       } finally {
         delete process.env.CLAWO_CONFIG;
         fs.rmSync(cfgDir, { recursive: true, force: true });

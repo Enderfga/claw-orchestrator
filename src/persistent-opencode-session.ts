@@ -702,10 +702,10 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
           this._noteOnce('modelAfterOverride', "the turns after a send's own model keep running on that model");
         }
       }
-      const result = await this._runProcess(message, options, lease?.server);
-      if (lease) await this._noteRanModel(lease.server);
-      return result;
+      return await this._runProcess(message, options, lease?.server);
     } finally {
+      // A turn that failed or was stopped is recorded and billed as well: read what it ran on either way.
+      if (lease) await this._noteRanModel(lease.server);
       lease?.release();
     }
   }

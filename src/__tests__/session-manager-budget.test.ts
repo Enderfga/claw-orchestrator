@@ -278,6 +278,62 @@ describe('run ledger integration', () => {
     await mgr.shutdown();
   });
 
+  // A plain alias is the CLI's to resolve as much as `opus[1m]` is: the session passes `opus` to Claude Code.
+  it('records the model the engine reports for a plain alias too', async () => {
+    const mgr = makeManager();
+    await mgr.startSession({ name: 'ledger-plain', engine: 'claude', model: 'opus', cwd: tmpDir });
+    engines[0].model = 'claude-opus-5-5-20261001';
+    await mgr.sendMessage('ledger-plain', 'hi');
+    expect(readRunLedger({ session: 'ledger-plain' })[0].model).toBe('claude-opus-5-5-20261001');
+    await mgr.shutdown();
+  });
+
+  // agy-flash and agy-pro run on the first model of their chain this sign-in offers, which only the agy
+  // session can tell: the alias reaches it unresolved, on every path, and the row records what it ran on.
+  it("hands agy's alias chains to the agy session unresolved, and records the model it picked", async () => {
+    const mgr = makeManager();
+    const sent: Array<string | undefined> = [];
+    const live: string[] = [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const create = (mgr as any)._createSession;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (mgr as any)._createSession = (engine: string, config: SessionConfig): ISession => {
+      const s = create(engine, config) as CostingSession & {
+        perSendModel?: boolean;
+        setModelLive?: (m: string) => Promise<boolean>;
+      };
+      s.perSendModel = true;
+      // A conversation agy can resume, so the session is kept in the registry.
+      (s as unknown as { conversationId: string }).conversationId = '7f861d2c-e074-4c04-a581-a648fa4d43c8';
+      // The model the agy session picked for an alias chain on this sign-in.
+      s.resolveModel = (alias: string) => (alias === 'agy-pro' ? 'gemini-4-carbon' : alias);
+      s.setModelLive = async (m: string) => {
+        live.push(m);
+        return true;
+      };
+      const send = s.send.bind(s);
+      s.send = async (message, options) => {
+        sent.push(options?.model);
+        return send(message, options);
+      };
+      return s;
+    };
+    await mgr.startSession({ name: 'agy-alias', engine: 'agy', model: 'agy-flash', cwd: tmpDir });
+    engines[0].model = 'gemini-4-hydrogen';
+    await mgr.sendMessage('agy-alias', 'hi');
+    expect(readRunLedger({ session: 'agy-alias' })[0].model).toBe('gemini-4-hydrogen');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect((mgr as any).persistedSessions.get('agy-alias')?.model).toBe('agy-flash');
+    await mgr.sendMessage('agy-alias', 'again', { model: 'agy-pro' });
+    expect(sent.at(-1)).toBe('agy-pro');
+    expect(readRunLedger({ session: 'agy-alias' })[1].model).toBe('gemini-4-carbon');
+    await mgr.switchModel('agy-alias', 'agy-pro');
+    expect(live).toEqual(['agy-pro']);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect((mgr as any).persistedSessions.get('agy-alias')?.model).toBe('agy-pro');
+    await mgr.shutdown();
+  });
+
   it('marks the turn the model refused and the engine re-ran on another model', async () => {
     const mgr = makeManager();
     await mgr.startSession({ name: 'ledger-refusal', engine: 'claude', cwd: tmpDir });

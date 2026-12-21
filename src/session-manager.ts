@@ -529,6 +529,7 @@ import {
 } from './types.js';
 import { quotaEngines, readEngineQuota } from './engine-quota.js';
 import {
+  AGY_ALIAS_CHAINS,
   resolveAlias,
   isClaudeModel,
   lookupModel,
@@ -1270,13 +1271,20 @@ function validateAutoloopRole(
 }
 
 /**
- * The plugin's `defaultModel` for a session on `engine` that names no model, or
- * undefined to let the engine run its own default. Engines do not share a model
- * namespace, so the default goes only to an engine that runs it; the claude
- * engine takes any model, proxying a non-Claude one to the gateway.
+ * A default model for a session on `engine` that names no model, or undefined
+ * to let the engine run its own default. Engines do not share a model
+ * namespace, so the default goes only to an engine that runs it. The plugin's
+ * `defaultModel` (`claudeTakesAny`) goes to the claude engine whatever it is,
+ * proxied to the gateway when it is not a Claude model; the defaults file's
+ * general `defaults.model` does not: a GPT or Gemini default there is another
+ * engine's, and Claude Code would send it to Anthropic.
  */
-function defaultModelFor(engine: EngineType, defaultModel: string | undefined): string | undefined {
-  if (!defaultModel || engine === 'claude') return defaultModel;
+function defaultModelFor(
+  engine: EngineType,
+  defaultModel: string | undefined,
+  claudeTakesAny = false,
+): string | undefined {
+  if (!defaultModel || (engine === 'claude' && claudeTakesAny)) return defaultModel;
   const owner = resolveEngineAndModel(defaultModel).engine;
   return owner === (engine === 'codex-app' ? 'codex' : engine) ? defaultModel : undefined;
 }
@@ -2030,7 +2038,7 @@ export class SessionManager {
       (persisted && (persisted.engine ?? 'claude') === engine ? persisted.model : undefined) ||
       configured.model ||
       defaultModelFor(engine, generalModel) ||
-      defaultModelFor(engine, this.pluginConfig.defaultModel);
+      defaultModelFor(engine, this.pluginConfig.defaultModel, true);
     const worksFor = config.executorOf ?? config.delegatedBy;
     // Started for another session's work, which holds it: as above, a swarm's worker, and an agent of
     // a run started for a session (a mode, a delegated job).
@@ -2065,7 +2073,7 @@ export class SessionManager {
       fullConfig.resolvedModel =
         engine === 'acp'
           ? (fullConfig.modelOverrides?.[fullConfig.model] ?? fullConfig.model)
-          : this._resolveModel(fullConfig.model, fullConfig.modelOverrides);
+          : this._resolveModel(fullConfig.model, fullConfig.modelOverrides, engine);
     }
 
     // Write the resolved engine back so downstream consumers of the managed
@@ -2679,7 +2687,7 @@ export class SessionManager {
         sendModel =
           managed.config.engine === 'acp'
             ? (managed.config.modelOverrides?.[options.model.trim()] ?? options.model.trim())
-            : this._resolveModel(options.model.trim(), managed.config.modelOverrides);
+            : this._resolveModel(options.model.trim(), managed.config.modelOverrides, managed.config.engine);
       }
 
       // Compact before the send rather than after the previous reply, so the
@@ -4213,7 +4221,7 @@ export class SessionManager {
       };
     }
     const m = this._getSession(ref.session);
-    const model = m.config.resolvedModel || m.config.model || this._reportedModel(m);
+    const model = this._ranModelOf(m);
     return {
       agent: ref.agent,
       session: ref.session,
@@ -4519,7 +4527,7 @@ export class SessionManager {
         const managed = this.sessions.get(name);
         if (!managed) return { tokensIn: 0, tokensOut: 0, costUsd: 0 };
         const stats = this._statsSnapshot(managed);
-        const model = managed.config.resolvedModel || managed.config.model || this._reportedModel(managed);
+        const model = this._ranModelOf(managed);
         return {
           ...(model ? { model } : {}),
           tokensIn: stats.tokensIn,
@@ -5980,15 +5988,7 @@ export class SessionManager {
     const engineVersion = knownEngineVersion(managed.versionCommand);
     if (engineVersion) row.engineVersion = engineVersion;
     if (dims.limited) row.limited = dims.limited;
-    // A model given for this send alone is what the turn ran on. Otherwise fall
-    // back to the engine's own reported model, so a session started without an
-    // explicit `model` still records what actually answered. An alias
-    // (`opus[1m]`) is the CLI's to resolve, so what it reports wins there.
-    const configured = managed.config.resolvedModel || managed.config.model;
-    const bare = configured?.replace(/\[1m\]$/i, '');
-    const isAlias = !!bare && resolveAlias(bare) !== bare;
-    const model =
-      dims.model || (isAlias ? this._reportedModel(managed) : undefined) || configured || this._reportedModel(managed);
+    const model = this._ranModelOf(managed, dims.model);
     if (model) row.model = model;
     if (error) row.error = error.slice(0, 500);
     if (after.refusalFallbacks > before.refusalFallbacks) {
@@ -6104,6 +6104,23 @@ export class SessionManager {
       this._repoLangCache.set(cwd, detectRepoLang(cwd));
     }
     return this._repoLangCache.get(cwd);
+  }
+
+  /**
+   * The model a session's turn ran on, for its ledger row and a mode's or a delegate's spend: a send's own model,
+   * else the session's, else what the engine reported, so a session started without one still records what
+   * answered. An alias the engine resolves itself is its to say: Claude Code is handed `opus` or `opus[1m]` as
+   * named and the agy session an alias chain (`agy-flash`), so what each runs wins over the registry's reading.
+   */
+  private _ranModelOf(managed: ManagedSession, sendModel?: string): string | undefined {
+    const engine = managed.config.engine ?? 'claude';
+    const chain = (m: string | undefined) => !!m && Object.hasOwn(AGY_ALIAS_CHAINS, m.replace(/^agy\//, ''));
+    if (sendModel) return engine === 'agy' && chain(sendModel) ? managed.session.resolveModel(sendModel) : sendModel;
+    const configured = managed.config.resolvedModel || managed.config.model;
+    const bare = managed.config.model?.replace(/\[1m\]$/i, '');
+    const resolvesItself =
+      !!bare && (engine === 'agy' ? chain(bare) : engine === 'claude' && resolveAlias(bare) !== bare);
+    return (resolvesItself ? this._reportedModel(managed) : undefined) || configured || this._reportedModel(managed);
   }
 
   private _reportedModel(managed: ManagedSession): string | undefined {
@@ -7254,7 +7271,7 @@ export class SessionManager {
    */
   setModel(name: string, model: string): void {
     const managed = this._getSession(name);
-    const resolved = this._resolveModel(model, managed.config.modelOverrides);
+    const resolved = this._resolveModel(model, managed.config.modelOverrides, managed.config.engine);
     managed.config.model = model;
     managed.config.resolvedModel = resolved;
   }
@@ -7288,7 +7305,7 @@ export class SessionManager {
     const acpAgent = managed.config.engine === 'acp';
     const resolvedModel = acpAgent
       ? (managed.config.modelOverrides?.[model] ?? model)
-      : this._resolveModel(model, managed.config.modelOverrides);
+      : this._resolveModel(model, managed.config.modelOverrides, managed.config.engine);
     // agy and Cursor name their models their own way (an effort suffix, orchestrators, other vendors' models
     // they serve), mostly not in the registry: `agy models` / `cursor-agent models` know them, and the engine
     // refuses at the next turn a name it doesn't
@@ -9354,8 +9371,14 @@ export class SessionManager {
     return info;
   }
 
-  private _resolveModel(alias: string, overrides?: Record<string, string>): string {
+  /**
+   * A model name as the session's engine is handed it: the caller's override, else the registry's alias resolved.
+   * An alias chain of agy (`agy-flash`, `agy-pro`) reaches the agy session as named: which model of the chain it
+   * runs on depends on what the sign-in offers, which only the session reads (`agy models`).
+   */
+  private _resolveModel(alias: string, overrides?: Record<string, string>, engine?: EngineType): string {
     if (overrides?.[alias]) return overrides[alias];
+    if (engine === 'agy' && Object.hasOwn(AGY_ALIAS_CHAINS, alias.replace(/^agy\//, ''))) return alias;
     return resolveAlias(alias);
   }
 

@@ -328,6 +328,47 @@ describe('OpenCode 2 held server', () => {
       expect(s.getCost().totalUsd).toBe(0);
     });
 
+    it('records a turn that failed at the model it ran on too', async () => {
+      const s = await oc();
+      await turn(s);
+      api.messages.push({ id: 'a1', type: 'assistant', model: { id: 'gpt-5.5', providerID: 'openai' } });
+      const p = createMockProcess();
+      mockSpawn.mockReturnValueOnce(p);
+      const sent = s.send('long', { waitForComplete: true });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(2));
+      finish(
+        p,
+        [
+          line('step_finish', { part: { type: 'step-finish', cost: 0.5, tokens: { input: 100, output: 2 } } }),
+          line('error', { error: { type: 'aborted', message: 'Session interrupted: user' } }),
+        ],
+        1,
+      );
+      await expect(sent).rejects.toThrow(/Session interrupted/);
+      expect(s.getCost().model).toBe('openai/gpt-5.5');
+    });
+
+    it('forgets the model it ran on with the conversation', async () => {
+      const s = await oc();
+      api.messages.push({ id: 'a1', type: 'assistant', model: { id: 'gpt-5.5', providerID: 'openai' } });
+      await turn(s);
+      expect(s.getCost().model).toBe('openai/gpt-5.5');
+      await s.newConversation();
+      expect(s.getCost().model).toBe('opencode-default');
+    });
+
+    it('measures the context against the window of the model it ran on', async () => {
+      const s = await oc();
+      api.messages.push({ id: 'a1', type: 'assistant', model: { id: 'o3', providerID: 'openai' } });
+      await turn(s, {}, [
+        line('step_finish', { part: { type: 'step-finish', cost: 0, tokens: { input: 180_000, output: 2 } } }),
+      ]);
+      expect(s.getCost().model).toBe('openai/o3');
+      // o3's window is 200K: 180K is 90 % of it, not 18 % of the engine default's million.
+      expect(s.getStats().contextPercent).toBe(90);
+      expect((await s.contextBreakdown())?.windowTokens).toBe(200_000);
+    });
+
     it("keeps the session's own model, and the placeholder when nothing names one", async () => {
       api.messages.push({ id: 'a1', type: 'assistant', model: { id: 'big-pickle', providerID: 'opencode' } });
       const named = await oc({ model: 'anthropic/claude-sonnet-4' });

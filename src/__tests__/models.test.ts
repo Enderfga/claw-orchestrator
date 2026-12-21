@@ -257,6 +257,23 @@ describe('getContextWindow', () => {
   });
 });
 
+describe('engine-qualified model names', () => {
+  // OpenCode 2 names a reasoning variant after the model (`openai/gpt-5.5#high`); agy names a team tier's model
+  // `gemini-4-hydrogen-tiered-high`. Neither changes the model's price or window.
+  it('prices and measures an OpenCode 2 variant as the model it qualifies', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(getModelPricing('openai/gpt-5.5#high')).toEqual(getModelPricing('openai/gpt-5.5'));
+    expect(getContextWindow('openai/gpt-5.5#high')).toBe(1_050_000);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("measures an agy team tier's model as its base model", () => {
+    expect(getContextWindow('gemini-4-hydrogen-tiered-high')).toBe(getContextWindow('gemini-4-hydrogen'));
+    expect(knownContextWindow('gemini-4-hydrogen-tiered')).toBe(1_000_000);
+  });
+});
+
 describe("Claude Code's [1m] model suffix", () => {
   // Claude Code reports a 1M-context selection as `claude-opus-5[1m]` in its init
   // event; the model is the same, only the window differs.

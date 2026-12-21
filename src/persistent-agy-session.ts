@@ -52,7 +52,7 @@ import type {
   StreamEvent,
   TurnResult,
 } from './types.js';
-import { AGY_ALIAS_CHAINS, estimateTokens, getModelPricing } from './models.js';
+import { AGY_ALIAS_CHAINS, estimateTokens, getContextWindow, getModelPricing } from './models.js';
 import type { NativeModes } from './modes.js';
 import { sanitizeSecrets } from './sanitize.js';
 import {
@@ -75,6 +75,7 @@ import {
   AgyTranscriptTail,
   agyBrainDir,
   agyBrainDirOf,
+  agyPricedModel,
   agyTranscriptPath,
   priceAgyRequests,
   readAgyTranscript,
@@ -1646,17 +1647,20 @@ export class PersistentAgySession extends BaseOneShotSession {
 
   // ── Pricing ────────────────────────────────────────────────
 
-  /**
-   * An effort-qualified slug (`gemini-4-argon-high`) is priced as the base
-   * model it qualifies. Looked up verbatim it is unknown, and fell back to
-   * the Flash default: a Pro turn billed at Flash rates.
-   */
+  /** The model an effort-qualified slug (`gemini-4-argon-high`) qualifies, as an alias chain names it. */
   private _baseModel(model: string | undefined): string | undefined {
     return model?.replace(/-(low|medium|high|xhigh)$/, '');
   }
 
+  /**
+   * An effort-qualified slug (`gemini-4-argon-high`) and a team tier's model
+   * (`gemini-4-hydrogen-tiered-high`) are priced as the base model, as a
+   * transcript's requests are. Looked up verbatim they are unknown, and fell
+   * back to the default's rates.
+   */
   private _pricing(model: string | undefined): ModelPricing {
-    return getModelPricing(this._baseModel(model || this._reportedModel), this.engineCfg.defaultModel);
+    const named = model || this._reportedModel;
+    return getModelPricing(named && agyPricedModel(named), this.engineCfg.defaultModel);
   }
 
   /**
@@ -1675,27 +1679,28 @@ export class PersistentAgySession extends BaseOneShotSession {
     const input = usage.input_tokens ?? 0;
     const output = usage.output_tokens ?? 0;
     const cache = usage.cache_read_tokens ?? 0;
-    const pricing = this._pricing(model);
-    const ran = model || this._reportedModel;
     // A turn on agy's own default names no model anywhere in its stream (agy 1.6.1's `init` carries none), and
     // that default depends on the sign-in: the transcript says what it ran on, as it does for an orchestrator.
-    const fromTranscript = !ran || AGY_ORCHESTRATOR_MODELS.test(ran);
+    // Each such turn is read: what an earlier one ran on does not say what this one did.
+    const fromTranscript = !model || AGY_ORCHESTRATOR_MODELS.test(model);
     if (!fromTranscript || !this.agyConversationId || firstStep === undefined) {
-      return priceTokens(pricing, input, cache, output);
+      return priceTokens(this._pricing(model), input, cache, output);
     }
     const file = agyTranscriptPath(this.agyConversationId, agyBrainDir());
     const transcript = live ? live.read(file) : readAgyTranscript(file);
     const requests = (transcript?.requests ?? []).filter((r) => r.step >= firstStep);
+    const last = [...requests].reverse().find((r) => r.model)?.model;
     if (!live) {
-      if (ran) {
+      if (model) {
         // A turn still running has not shown both of its roles yet.
         this._noteOrchestratorRoles(requests);
-      } else {
+      } else if (last) {
         // The model the turn ran on is the one the ledger and the result name.
-        const last = [...requests].reverse().find((r) => r.model)?.model;
-        if (last) this._reportedModel = last;
+        this._reportedModel = last;
       }
     }
+    // What the transcript has not written yet ran on the turn's model: the orchestrator's, else the one it names.
+    const pricing = this._pricing(model || last);
     const seen = requests.reduce(
       (t, r) => ({
         input: t.input + r.inputTokens,
@@ -1738,6 +1743,12 @@ export class PersistentAgySession extends BaseOneShotSession {
     }
   }
 
+  /** An alias chain (`agy-pro`) as the model this sign-in runs it on, once read; any other name as the registry reads it. */
+  override resolveModel(alias: string): string {
+    const name = alias.replace(/^agy\//, '');
+    return (Object.hasOwn(AGY_ALIAS_CHAINS, name) && this._aliasModels.get(name)) || super.resolveModel(alias);
+  }
+
   /** The session's model as it runs: an alias of AGY_ALIAS_CHAINS as the model it was picked to run on. */
   private _sessionModel(): string | undefined {
     const alias = this._chainAlias({});
@@ -1750,6 +1761,11 @@ export class PersistentAgySession extends BaseOneShotSession {
 
   protected override _getModelPricing() {
     return this._pricing(this._sessionModel());
+  }
+
+  /** The window of the model the session runs on: an alias chain's pick, else the one the transcript named. */
+  protected override _effectiveContextWindow(): number {
+    return getContextWindow(this._billedModel() || this.engineCfg.defaultModel);
   }
 
   /** Clean up the per-session log file along with the base teardown. */

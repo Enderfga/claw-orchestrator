@@ -939,6 +939,8 @@ export function resolveProvider(model: string): { provider: ProviderName; apiMod
  * not a different model, so lookups drop it.
  */
 const ONE_M_SUFFIX = /\[1m\]$/i;
+/** OpenCode 2's reasoning variant (`openai/gpt-5.5#high`): the model's price and window are the model's own. */
+const VARIANT_SUFFIX = /#[^#/]*$/;
 
 export function getContextWindow(model: string): number {
   return knownContextWindow(model) ?? 200_000;
@@ -949,11 +951,14 @@ export function getContextWindow(model: string): number {
  * suffix names it; undefined for any other, where getContextWindow() assumes 200,000.
  */
 export function knownContextWindow(model: string): number | undefined {
-  const clean = model.replace(/^(anthropic|openai|openai-codex|google|gemini|agy|cursor|grok|xai)\//g, '');
+  const clean = model
+    .replace(/^(anthropic|openai|openai-codex|google|gemini|agy|cursor|grok|xai)\//g, '')
+    .replace(VARIANT_SUFFIX, '');
   const bare = resolveAlias(clean.replace(ONE_M_SUFFIX, ''));
-  // agy names a model with its thinking effort (gemini-4-hydrogen-high): the window is the base model's.
+  // agy names a model with its thinking effort (gemini-4-hydrogen-high), and a team tier's model with
+  // `-tiered` (gemini-4-hydrogen-tiered-high): the window is the base model's.
   // Unfound, it fell back to 200,000 and a conversation at 19 % of a million read as 95 % full.
-  const known = lookupModel(bare) ?? lookupModel(bare.replace(/-(low|medium|high|xhigh)$/, ''));
+  const known = lookupModel(bare) ?? lookupModel(bare.replace(/-(low|medium|high|xhigh)$/, '').replace(/-tiered$/, ''));
   return ONE_M_SUFFIX.test(clean) ? Math.max(known?.contextWindow ?? 0, 1_000_000) : known?.contextWindow;
 }
 
@@ -967,6 +972,7 @@ function pricingKey(model: string): string {
   return resolveAlias(
     model
       .replace(/^(anthropic|openai|openai-codex|google|gemini|agy|cursor|grok|xai)\//g, '')
+      .replace(VARIANT_SUFFIX, '')
       .replace(ONE_M_SUFFIX, ''),
   );
 }

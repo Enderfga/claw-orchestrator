@@ -301,8 +301,11 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
     // catch-all 200K: a session that named no model still runs on something,
     // and that something is what `_getModelPricing()` already bills it as.
     // Measuring a grok session against 200K while pricing it as grok-4.6 (500K)
-    // reported a half-full context as full.
-    return getContextWindow(this.options.resolvedModel || this.options.model || this.engineCfg.defaultModel);
+    // reported a half-full context as full. A session that names none is measured
+    // against the model the engine reported running, once it has (`_billedModel`).
+    return getContextWindow(
+      this.options.resolvedModel || this.options.model || this._billedModel() || this.engineCfg.defaultModel,
+    );
   }
 
   /**
