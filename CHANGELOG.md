@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A peer's member is addressed as `<peer>.<member>` and counts as delivered once the peer took the message;
   a peer that cannot be reached leaves it waiting, and a refusal is reported to the sender with its reason.
   The member's answer and each question it asks back come back as posts, followed by whichever process
-  delivers, across restarts. A peer's agent is named under the peer's own prefix, its posts are marked, and
+  delivers, across restarts; a question counts against the rate and size given to that peer. A message sent
+  while an earlier one waits for its answer is taken at once, not after it. A peer's agent is named under the peer's own prefix, its posts are marked, and
   the member they reach is told they come from another person's agent; revoking a link, its expiry, or
   unpublishing a member ends the exchanges it has open. Links are HTTPS, or plain HTTP only to this machine,
   a private network or Tailscale. `clawo peer list`, `show`, `publish`, `revoke`, `remove` and `log` manage
