@@ -325,6 +325,41 @@ export function acpPermits(mode: string | undefined, kind: string | undefined): 
   return false;
 }
 
+/**
+ * Whether an edit the agent asks about is one `acceptEdits` takes: in the session's directory or one of its added
+ * ones, as Claude Code's mode accepts edits only in its working directories. The agent names the files
+ * (`locations`); a call that names none is taken by its kind alone, which is all there is to go on.
+ */
+export function acpEditInside(
+  locations: ReadonlyArray<{ path: string }> | null | undefined,
+  cwd: string,
+  addDir: readonly string[] = [],
+): boolean {
+  if (!locations?.length) return true;
+  const under = (root: string, at: string): boolean => {
+    const rel = path.relative(root, at);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  };
+  const roots = [cwd, ...addDir].map((d) => path.resolve(cwd, d));
+  const realRoots = roots.map(realPath);
+  return locations.every((l) => {
+    const at = path.resolve(cwd, l.path);
+    // A directory may be named through a link (macOS's /var is /private/var): either spelling counts.
+    const real = realPath(at);
+    return roots.some((root) => under(root, at)) || realRoots.some((root) => under(root, real));
+  });
+}
+
+/** A path with its links resolved, as far as it exists: a file not written yet is its directory's real path. */
+function realPath(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    const parent = path.dirname(p);
+    return parent === p ? p : path.join(realPath(parent), path.basename(p));
+  }
+}
+
 export class PersistentAcpSession extends EventEmitter implements ISession {
   private readonly options: SessionConfig;
   private readonly agent: AcpAgentConfig;
@@ -1174,7 +1209,12 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   // ── Agent → client ─────────────────────────────────────────────────────
 
   private _answerPermission(params: acp.RequestPermissionRequest): acp.RequestPermissionResponse {
-    const allow = acpPermits(this.options.permissionMode, params.toolCall.kind ?? undefined);
+    const kind = params.toolCall.kind ?? undefined;
+    const allow =
+      acpPermits(this.options.permissionMode, kind) &&
+      (this.options.permissionMode !== 'acceptEdits' ||
+        !EDIT_KINDS.has(kind ?? '') ||
+        acpEditInside(params.toolCall.locations, this.options.cwd || process.cwd(), this.options.addDir));
     const kinds = allow ? ['allow_once', 'allow_always'] : ['reject_once', 'reject_always'];
     // A prompt this client cancelled has every permission request of its answered `cancelled`, as ACP requires.
     const cancelled = this.cancelAsked && this.promptPending && params.sessionId === this.acpSessionId;

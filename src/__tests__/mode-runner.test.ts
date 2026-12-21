@@ -753,10 +753,17 @@ describe("the session's limits", () => {
   });
 
   it("count a sandbox and tool lists only where the session's own engine holds it to them", () => {
-    // Claude Code has no OS sandbox: a workspace-write session of its runs unsandboxed.
+    // Antigravity has no OS sandbox: a workspace-write session of its runs unsandboxed.
+    expect(limitsOf('agy', { permissionMode: 'bypassPermissions', sandboxMode: 'workspace-write' })).toEqual({
+      engine: 'agy',
+      permissionMode: 'bypassPermissions',
+      givenSandbox: 'workspace-write',
+    });
+    // Claude Code runs a workspace-write session's commands in its own sandbox.
     expect(limitsOf('claude', { permissionMode: 'bypassPermissions', sandboxMode: 'workspace-write' })).toEqual({
       engine: 'claude',
       permissionMode: 'bypassPermissions',
+      sandboxMode: 'workspace-write',
       givenSandbox: 'workspace-write',
     });
     // Codex takes no tool lists: its session runs with those tools all the same.

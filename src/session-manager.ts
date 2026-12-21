@@ -334,8 +334,17 @@ function turnLimitError(event: Record<string, unknown>, maxTurns?: number): stri
  * usage limit: what it keeps, with a planner's read-only way left to the engine
  * it moves to, which makes it read-only in its own way, as when the session started.
  */
-function failoverStartConfig(config: SessionConfig, target: FallbackTarget): Partial<SessionConfig> {
+function failoverStartConfig(config: SessionConfig, target: FallbackTarget, from: EngineType): Partial<SessionConfig> {
   const next = failoverConfig(config, target);
+  // An agent started for another session's work (a swarm's worker, a delegate, a run's agent) was held to that
+  // session's limits on the engine it leaves; on the one it moves to it is held as far, said in that engine's
+  // words — an engine that cannot be held short of bypassing (OpenCode, a custom engine) only reads there.
+  if ((config.swarmOf || config.delegatedBy || config.ownerRunId) && turnWritesWorkspace(config)) {
+    const held = childLimits(sessionLimits(config, from), target.engine);
+    for (const k of ['permissionMode', 'sandboxMode', 'allowedTools', 'disallowedTools'] as const) delete next[k];
+    if (held.permissionMode !== 'bypassPermissions') delete next.dangerouslySkipPermissions;
+    Object.assign(next, held);
+  }
   if (
     config.executor &&
     (next.sandboxMode === 'read-only' || next.permissionMode === 'dontAsk' || next.permissionMode === 'plan')
@@ -5132,7 +5141,9 @@ export class SessionManager {
       ...sessionLimits(cfg, this._engineOf(coordinator)),
       ...(denied ? { disallowedTools: [...denied] } : {}),
     };
-    const held: ChildLimits = member.readOnly
+    // Under a coordinator that reads only, a worker with no worktree of its own reads too.
+    const reads = member.readOnly || (readsOnly(cfg) && member.workspace.kind === 'inherit');
+    const held: ChildLimits = reads
       ? { ...readOnlyOn(engine), ...(denied && lists ? { disallowedTools: [...denied] } : {}) }
       : readsOnly(cfg)
         ? childLimits(
@@ -5145,6 +5156,13 @@ export class SessionManager {
             engine,
           )
         : childLimits(limits, engine);
+    const fallbacks = (cfg.fallbackEngines ?? []).filter((t) => {
+      try {
+        return engineAllowed(delegateTarget(t), state.spec.engines);
+      } catch {
+        return false;
+      }
+    });
     const config: Partial<SessionConfig> & { name: string } = {
       name: member.session,
       engine,
@@ -5164,13 +5182,10 @@ export class SessionManager {
       cwd: where,
       // A writer under a coordinator that reads only gets no other directory to write in (an instruction
       // directory is one on Claude Code, which reads instructions only from a directory it may edit).
-      ...(member.readOnly || !readsOnly(cfg)
-        ? cfg.addDir?.length
-          ? { addDir: cfg.addDir }
-          : {}
-        : { instructionDirs: [] }),
+      ...(reads || !readsOnly(cfg) ? (cfg.addDir?.length ? { addDir: cfg.addDir } : {}) : { instructionDirs: [] }),
       ...held,
-      ...(cfg.fallbackEngines?.length ? { fallbackEngines: cfg.fallbackEngines } : {}),
+      // The coordinator's fallback engines the swarm allows: a worker moves at a usage limit only within it.
+      ...(fallbacks.length ? { fallbackEngines: fallbacks } : {}),
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
       ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),
       appendSystemPrompt: workerCharter(member.name, where, member.readOnly),
@@ -7614,7 +7629,7 @@ export class SessionManager {
         if (ctx.images && !IMAGE_ENGINES.has(target.engine)) {
           throw new Error(`the message has images, which ${target.engine} cannot take`);
         }
-        const config = failoverStartConfig(managed.config, target);
+        const config = failoverStartConfig(managed.config, target, fromEngine);
         // An orchestrated session's executor runs before its planner moves, so a
         // failed executor start fails this move and not the session.
         if (managed.config.executor) await this._executorSession(name, managed);

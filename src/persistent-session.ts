@@ -263,6 +263,21 @@ export const READ_ONLY_COORDINATOR_DENIED: readonly string[] = ['Bash', 'Edit', 
  */
 export const READ_ONLY_COORDINATOR_TOOLS: readonly string[] = ['Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch'];
 
+/**
+ * `sandboxMode: 'workspace-write'` on Claude Code: its own OS sandbox (Seatbelt on macOS, bubblewrap on Linux),
+ * set through `--settings`. Measured on 2.1.353, headless: a command runs unasked inside it, a write outside the
+ * working directories (its temporary directory aside) fails with `Operation not permitted` even for a command an
+ * allow rule names, and the network is refused. No command escapes it (`allowUnsandboxedCommands`), and a session
+ * whose sandbox cannot start is refused rather than run without it (`failIfUnavailable`). It holds commands; the
+ * file tools are held by the permission mode (`acceptEdits` edits only in the working directories).
+ */
+export const CLAUDE_WORKSPACE_SANDBOX = {
+  enabled: true,
+  failIfUnavailable: true,
+  autoAllowBashIfSandboxed: true,
+  allowUnsandboxedCommands: false,
+} as const;
+
 /** clawo's own MCP servers on a session: the messaging tools, and delegation tools that start read-only agents. */
 const CLAWO_SERVERS: ReadonlySet<string> = new Set([DELEGATE_SERVER, MEMBER_SERVER]);
 
@@ -595,6 +610,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     const injected: Record<string, unknown> = {};
     // Not on a read-only coordinator, which has no Workflow tool to run one.
     if (this.options.ultracode && !this._readOnlyCoordinator()) injected.ultracode = true;
+    if (this.options.sandboxMode === 'workspace-write') injected.sandbox = CLAUDE_WORKSPACE_SANDBOX;
     if (this.options.crossSessionInbound) injected.crossSessionInbound = this.options.crossSessionInbound;
     if (this.options.fastMode) injected.fastMode = true;
     if (this.options.outputStyle) injected.outputStyle = this.options.outputStyle;

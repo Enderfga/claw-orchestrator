@@ -436,6 +436,23 @@ describe('a session with fallbackEngines', () => {
     expect(on('s', 'codex').config.dangerouslySkipPermissions).toBeUndefined();
   });
 
+  // An agent started for another session's work was held to that session's limits on its first engine; on the
+  // engine it moves to it is held the same way, and OpenCode, which cannot be held short of bypassing, only reads.
+  it('holds an agent started for another session on the engine it moves to as it was held', async () => {
+    await start({
+      engine: 'codex',
+      model: undefined,
+      permissionMode: 'acceptEdits',
+      sandboxMode: 'workspace-write',
+      fallbackEngines: ['opencode'],
+      delegatedBy: 'p',
+      noSessionPersistence: true,
+    });
+    behaviour.codex = () => ({ throw: CODEX_LIMIT });
+    await mgr.sendMessage('s', 'q');
+    expect(on('s', 'opencode').config).toMatchObject({ permissionMode: 'plan', sandboxMode: 'read-only' });
+  });
+
   it('holds the workspace for a re-sent turn the engine moved to writes in', async () => {
     // A plan send on Claude Code writes nothing and holds nothing; codex takes `plan` as an instruction only.
     await start({ engine: 'claude', model: 'opus', fallbackEngines: ['codex'], noSessionPersistence: true });

@@ -164,6 +164,15 @@ describe('acp engine', () => {
     expect((await turn(edits, 'PERMISSION:execute')).text).toContain('permission=no');
     expect((await turn(edits, 'PERMISSION:fetch')).text).toContain('permission=no');
     expect((await turn(edits, 'PERMISSION:other')).text).toContain('permission=no');
+    // Accepting edits is accepting them in the session's directories: one the agent reports elsewhere is refused.
+    const cwd = (edits as unknown as { options: SessionConfig }).options.cwd!;
+    expect((await turn(edits, `PERMISSION@${path.join(cwd, 'a.ts')}`)).text).toContain('permission=yes');
+    expect((await turn(edits, `PERMISSION@${path.join(os.tmpdir(), 'elsewhere', 'a.ts')}`)).text).toContain(
+      'permission=no',
+    );
+    expect((await turn(edits, `PERMISSION@${path.join(cwd, '..', 'a.ts')}`)).text).toContain('permission=no');
+    const extra = await open({ permissionMode: 'acceptEdits', addDir: ['/srv/shared'] });
+    expect((await turn(extra, 'PERMISSION@/srv/shared/a.ts')).text).toContain('permission=yes');
     const asksNot = await open({ permissionMode: 'dontAsk' });
     expect((await turn(asksNot, 'PERMISSION:search')).text).toContain('permission=yes');
     expect((await turn(asksNot, 'PERMISSION')).text).toContain('permission=no');

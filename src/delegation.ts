@@ -195,13 +195,23 @@ export function agentCommandProblem(
  *  - `shell`: `clawo delegate` from its shell, with the session's endpoint and
  *    token its engine process has (`CLAWO_MEMBER_URL`, `CLAWO_MEMBER_TOKEN`) —
  *    where its agent runs commands and they reach the loopback: a session that
- *    writes, on an engine that runs here (not a remote A2A agent), outside
- *    Codex's sandbox, which cuts the network unless the session runs
- *    `danger-full-access`.
+ *    writes, on an engine that runs here (not a remote A2A agent), outside a
+ *    sandbox that cuts the network (`shellOffline`: Codex's unless the session
+ *    runs `danger-full-access`, Claude Code's `workspace-write`).
  *  - `blocks`: reply blocks clawo runs between turns (`delegate-blocks.ts`),
  *    for an agent that has no tools of clawo's: what it writes, clawo reads.
  */
 export type DelegationChannel = 'mcp' | 'shell' | 'blocks';
+
+/**
+ * Whether the commands of a session on `engine` with `config` run in a sandbox that cuts the network, so a
+ * `clawo` command from its shell cannot reach the loopback: Codex's unless it runs `danger-full-access`, and
+ * Claude Code's `workspace-write` sandbox (measured on 2.1.353: a request out is refused).
+ */
+export function shellOffline(engine: EngineType, config: Partial<SessionConfig>): boolean {
+  if (engine === 'codex' || engine === 'codex-app') return config.sandboxMode !== 'danger-full-access';
+  return engine === 'claude' && config.sandboxMode === 'workspace-write';
+}
 
 /** The channels a session on `engine` with `config` delegates by; `readOnly` as the session manager holds it. */
 export function delegationChannels(
@@ -214,8 +224,7 @@ export function delegationChannels(
     !mcpServersUnsupported(engine, { [DELEGATE_SERVER]: { command: 'node' } }) &&
     !((engine === 'cursor' || engine === 'opencode') && readOnly);
   if (mcp) out.push('mcp');
-  const codexSandbox = (engine === 'codex' || engine === 'codex-app') && config.sandboxMode !== 'danger-full-access';
-  if (!readOnly && engine !== 'a2a' && !codexSandbox) out.push('shell');
+  if (!readOnly && engine !== 'a2a' && !shellOffline(engine, config)) out.push('shell');
   if (!mcp) out.push('blocks');
   return out;
 }

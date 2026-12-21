@@ -112,10 +112,17 @@ const app = acp
     let answer = '';
     if (text.includes('PERMISSION')) {
       // PERMISSION asks to write a file (kind edit); PERMISSION:<kind> asks for a call of that kind.
+      // PERMISSION@<path> reports the file the call is for.
       const kind = /PERMISSION:(\w+)/.exec(text)?.[1] ?? 'edit';
+      const at = /PERMISSION@(\S+)/.exec(text)?.[1];
       const r = await ctx.client.request('session/request_permission', {
         sessionId: id,
-        toolCall: { toolCallId: 'perm-1', title: kind === 'edit' ? 'write file' : `a ${kind} call`, kind },
+        toolCall: {
+          toolCallId: 'perm-1',
+          title: kind === 'edit' ? 'write file' : `a ${kind} call`,
+          kind,
+          ...(at ? { locations: [{ path: at }] } : {}),
+        },
         options: [
           { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
           { optionId: 'no', name: 'Reject', kind: 'reject_once' },
@@ -144,7 +151,10 @@ const app = acp
     await emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `echo:${text}` } });
     await emit({
       sessionUpdate: 'agent_message_chunk',
-      content: { type: 'text', text: ` turn=${state.turns} session=${id}${answer}${staleEnds ? ` stale=${staleEnds}` : ''}` },
+      content: {
+        type: 'text',
+        text: ` turn=${state.turns} session=${id}${answer}${staleEnds ? ` stale=${staleEnds}` : ''}`,
+      },
     });
     if (process.env.FIXTURE_NO_USAGE !== '1') {
       await emit({
