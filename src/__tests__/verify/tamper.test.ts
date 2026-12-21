@@ -285,6 +285,41 @@ describe('canary test-runner tamper detection', () => {
     expect(check.detail).toContain('the runner can fail');
   });
 
+  it('notes the passing canary on a mustFailOnBase check, fresh and from the cached base result, and in the evidence', async () => {
+    repo = await initRepo({
+      'math.mjs': 'export const add = (a, b) => a - b;\n',
+      'test/add.test.mjs':
+        "import test from 'node:test'; import assert from 'node:assert/strict'; import { add } from '../math.mjs';\n" +
+        "test('add', () => assert.equal(add(2, 3), 5));\n",
+    });
+    const baseSha = (await captureBaseline(repo))!;
+    fs.writeFileSync(path.join(repo, 'math.mjs'), 'export const add = (a, b) => a + b;\n');
+    const contract = normalizeContract({
+      checks: [{ id: 'check-1', type: 'command', cmd: process.execPath, args: ['--test'], mustFailOnBase: true }],
+    })!;
+    const baselines = memoryBaselineStore();
+    const ctx = { cwd: repo, artifactDir: path.join(repo, '.art'), baseSha, baselines };
+    for (const round of ['fresh', 'cached']) {
+      const results = await runChecks(contract, ctx);
+      const check = results.find((r) => r.id === 'check-1')!;
+      expect(check.passed, round).toBe(true);
+      expect(check.detail, round).toContain('failed on base as expected');
+      expect(check.detail, round).toContain('canary run (node-test): a planted failing test failed');
+      const rendered = formatEvidence({
+        evidenceId: 'c-01',
+        runId: 'r1',
+        node: 'verify',
+        createdAt: '2026-12-21T00:00:00.000Z',
+        cwd: repo,
+        passed: true,
+        rounds: 0,
+        results,
+        changedFiles: [],
+      });
+      expect(rendered, round).toContain('the runner can fail');
+    }
+  });
+
   it('does not take a check that selects tests by name for a runner that cannot fail', async () => {
     repo = await initRepo({ 'ok.test.mjs': "import test from 'node:test'; test('foo works', () => {});\n" });
     const out = await runCanaryCheck(
