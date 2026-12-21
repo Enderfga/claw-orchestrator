@@ -13,6 +13,7 @@
   📦 <a href="https://www.npmjs.com/package/@enderfga/claw-orchestrator">npm</a> •
   📖 <a href="./skills/references/getting-started.md">Documentation</a> •
   📰 <a href="https://enderfga.cn/blog/clawo/">Blog</a> •
+  🎬 <a href="https://enderfga.cn/clawo/demo.mp4">Demo video</a> •
   📝 <a href="./CHANGELOG.md">Changelog</a> •
   📚 <a href="#citation">Citation</a>
 </p>
@@ -34,7 +35,7 @@ cost and the CLI version it ran on.
 
 ## News
 
-- **[2026-12]** v8.15.0: peers — link your clawo with another person's over Tailscale or HTTPS, and your agents message theirs, each owner deciding which of its agents the other may reach (`clawo peer`).
+- **[2026-12]** v8.15.0: peers — link your clawo with another person's over Tailscale or HTTPS, and your agents message theirs, each owner deciding which of its agents the other may reach (`clawo peer`, [blog](https://enderfga.cn/blog/agent-peers/)).
 - **[2026-12]** v8.6.0: each engine's multi-agent features from any engine — agy's `/boost` and `/teamwork`, Claude Code's workflows, grok's deep research, and clawo's own boost, teamwork, best-of-n, deep research and review on any mix of engines (`clawo mode`).
 - **[2026-12]** Agent2Figure, built on Claw Orchestrator, was accepted at AAAI 2027 ([arXiv](https://arxiv.org/abs/2612.02439)).
 - **[2026-12]** v8.2.0: one forum for every agent on a machine — clawo sessions of any process and the Claude Code, Codex and Antigravity agents in tmux panes message each other, handed over mid-turn or when idle, never typed over a person (`clawo msg`).
