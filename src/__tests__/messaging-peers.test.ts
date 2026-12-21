@@ -524,6 +524,31 @@ describe("a peer's token on the door", () => {
     expect(waits()[0].timer._idleTimeout).toBe(1_800_000);
   });
 
+  it('a peer cancelling its task can say only that questions of that task were not taken', async () => {
+    const { bob, token } = await bobWithAlice();
+    bob.engines.get('reviewer')!.gate = new Promise(() => undefined);
+    const other = bob.mgr.messaging.send({ from: 'reviewer', to: ['secret-lead'], text: 'unrelated' }).post;
+    const r = await rpc(
+      bob,
+      'SendMessage',
+      { ...toMember('reviewer', 'hi'), configuration: { returnImmediately: true } },
+      token,
+    );
+    const taskId = r.body.result.task.id;
+    const own = () => posts(bob).find((p) => p.from.startsWith('alice.') && p.data?.kind === 'message');
+    expect(await until(() => !!own())).toBe(true);
+    const c = await rpc(
+      bob,
+      'CancelTask',
+      { id: taskId, metadata: { [EXT]: { refused: { ids: [other.id, own()!.id], code: 'rate' } } } },
+      token,
+    );
+    expect(c.body.error).toBeUndefined();
+    const evs = forumRuntimeEvents(bob.mgr.messaging.forumId).filter((e) => e.type === 'expired');
+    expect(evs).toEqual([]);
+    expect(posts(bob).filter((p) => p.data?.kind === 'notice')).toEqual([]);
+  });
+
   it('refuses past the rate and the size, with a reason', async () => {
     const { bob, token } = await bobWithAlice(['reviewer'], { ratePerHour: 1, maxBytes: 50 });
     const big = await rpc(bob, 'SendMessage', toMember('reviewer', 'x'.repeat(51)), token);
@@ -1183,6 +1208,39 @@ describe('a peer member that talks to this clawo through its door too', () => {
     expect(textOf(noticesTo(alice, q.id)[0])).toBe(
       'bob.writer asked back past the 2 messages an hour this clawo takes from bob',
     );
+    // On bob's side the question alice did not take is not handed over, and its writer is told.
+    const mine = posts(bob).filter((p) => p.from === 'writer' && p.data?.kind === 'message');
+    expect(mine).toHaveLength(3);
+    expect(await until(() => noticesTo(bob, mine[2].id).length > 0)).toBe(true);
+    expect(noticesTo(bob, mine[2].id)[0].direct).toEqual(['writer']);
+    expect(textOf(noticesTo(bob, mine[2].id)[0])).toBe(
+      'Not delivered to alice.reviewer: the messages an hour alice (alice.reviewer) takes from this clawo were used up. The exchange it was asked in has ended.',
+    );
+    expect(events(bob, 'alice.reviewer', mine[2].id)).toContain('expired');
+    expect(noticesTo(bob, mine[0].id)).toEqual([]);
+  });
+
+  it("a plain message to an agent whose exchange is open goes as a new message: refused at once past the link's rate", async () => {
+    const { alice, bob } = await linked(2);
+    alice.engines.get('reviewer')!.reply = () => '';
+    // Bob's writer reads alice's note and answers nothing: alice's exchange stays open.
+    bob.engines.get('writer')!.reply = () => '';
+    alice.mgr.messaging.send({ from: 'reviewer', to: ['bob.writer'], text: 'a note, no answer needed' });
+    expect(await until(() => bob.engines.get('writer')!.turns.length > 0)).toBe(true);
+    const sent = [];
+    for (const t of ['Ping A', 'Ping B', 'Ping C']) {
+      sent.push(await bob.mgr.messaging.sendAndDeliver({ from: 'writer', to: ['alice.reviewer'], text: t }));
+    }
+    expect(sent.map((r) => r.delivered)).toEqual([['alice.reviewer'], ['alice.reviewer'], []]);
+    expect(sent[2].refused).toEqual([
+      { to: 'alice.reviewer', reason: "alice's limit of 2 messages an hour was reached" },
+    ]);
+    expect(events(bob, 'alice.reviewer', sent[2].post.id)).toEqual(['expired']);
+    // On alice's side they are messages from bob's writer, not questions in her exchange, and the exchange goes on.
+    const got = () => posts(alice).filter((p) => p.from === 'bob.writer' && p.data?.kind === 'message');
+    expect(await until(() => got().length === 2)).toBe(true);
+    expect(got().map((p) => textOf(p))).toEqual(['Ping A', 'Ping B']);
+    expect(posts(alice).filter((p) => p.data?.kind === 'notice')).toEqual([]);
   });
 });
 
