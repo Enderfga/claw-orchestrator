@@ -844,6 +844,12 @@ interface ManagedSession {
   modeCount?: number;
   /** Counts interrupts, so a delegate call that started a child before one does not hand it the task. */
   interrupts?: number;
+  /**
+   * Why the runtime interrupted the turn in flight (`interruptSession`: a person, the coordinator interrupted, the
+   * swarm it works in ended): recorded as the turn's error in place of what the engine printed as its process was
+   * ended. A plain stop sets none, as a stop usually follows the turn's own failure (a timeout), which stays its error.
+   */
+  halted?: string;
   /** The workspace the session's writing turns take turns in, once one has resolved it. */
   workspace?: string;
   /** Orchestrated sends, one at a time: each holds it for all its rounds. */
@@ -2868,6 +2874,7 @@ export class SessionManager {
         let inFlight = false;
         // Under a spend cap the turn is measured while it runs, and stopped once its tree passes the cap.
         budgetWatch = this._watchTurnBudget(name, managed, () => inFlight);
+        managed.halted = undefined;
         // Each of the send's turns, its first, one sent again after a move, a structured-output retry.
         // A cap passed since the last one sends no other: the move (an engine starting, the workspace
         // waited for) ran no turn the watch could stop.
@@ -2999,6 +3006,8 @@ export class SessionManager {
           }
           // Stopped at a spend cap: the partial reply stays in `output`, the cap is the error.
           if (budgetWatch?.tripped) turnError = budgetWatch.tripped.message;
+          // Ended by the runtime: the reason is its own, not the engine's last words as it was stopped.
+          else if (turnError && managed.halted) turnError = managed.halted;
           // The whole reply too: an engine that streams nothing has written its blocks here.
           if (relay) relay.take(result.text);
           // Surfaced here because this is the one place every caller funnels
@@ -3063,7 +3072,9 @@ export class SessionManager {
         }
       } catch (err) {
         // A turn stopped at a spend cap ends with that, whatever the engine made of the stop.
-        const thrown = budgetWatch?.tripped ?? err;
+        // So does one the runtime interrupted for another reason (a person, the coordinator, its swarm ending):
+        // what the engine printed as its process was ended is not why the turn failed.
+        const thrown = budgetWatch?.tripped ?? (managed.halted ? new Error(managed.halted, { cause: err }) : err);
         turnError = (thrown as Error).message;
         if (msgDispatched) this._messaging.turnEnded(name, { turn: turnId, error: turnError, inbox: msgInbox });
         swarm?.turnEnded(name, { text: '', error: turnError });
@@ -5175,8 +5186,8 @@ export class SessionManager {
       },
       startTurn: (name, timeoutMs) => this._startSwarmTurn(name, timeoutMs),
       deliverMidTurn: (name, text) => this.deliverMidTurn(name, text),
-      interrupt: async (name) => {
-        if (this.sessions.has(name)) await this.interruptSession(name);
+      interrupt: async (name, reason) => {
+        if (this.sessions.has(name)) await this.interruptSession(name, reason);
       },
       resumeIdOf: (name) => {
         const m = this.sessions.get(name);
@@ -6684,9 +6695,10 @@ export class SessionManager {
    * Stop the turn a session is running, whatever runs it (see `interruptRunning`). The session stays: its
    * conversation carries on with the next send.
    */
-  async interruptSession(name: string): Promise<{ interrupted: boolean }> {
+  async interruptSession(name: string, reason?: string): Promise<{ interrupted: boolean }> {
     const managed = this._getSession(name);
     managed.interrupts = (managed.interrupts ?? 0) + 1;
+    managed.halted = reason ?? `Session '${name}' was interrupted`;
     // A coordinator's swarm stops its members' turns and starts none until the user sends again.
     await this._swarms.get(name)?.interrupted();
     // A task a delegate is running for this session stops too: the agent that asked for it is stopped.

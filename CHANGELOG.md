@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coordinator's permission mode and sandbox as given, so an OpenCode worker wrote unsandboxed, a worker under a
   Codex coordinator ran with no sandbox, and a worktree worker under a read-only coordinator was not confined to its
   worktree.
+- A turn the runtime interrupted (`session_interrupt`, its coordinator interrupted, the swarm it works in ending at
+  its budget or otherwise) fails with the runtime's reason, on the send and on its ledger row: `the swarm ended (budget): Budget
+  exceeded …`, `Session 'w' was interrupted`. It failed with whatever its engine printed as the process was ended:
+  grok's warning that its read-only sandbox does not block the network, for one.
 
 ## [8.14.3] - 2026-12-21
 

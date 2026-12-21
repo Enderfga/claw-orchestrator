@@ -62,7 +62,8 @@ export interface SwarmHost {
    */
   startTurn(name: string, timeoutMs: number): Promise<void>;
   deliverMidTurn(name: string, text: string): Promise<boolean>;
-  interrupt(name: string): Promise<void>;
+  /** Stop the turn the session runs; `reason` is what its turn's error then says. */
+  interrupt(name: string, reason?: string): Promise<void>;
   /** The conversation id a session resumes from. */
   resumeIdOf(name: string): string | undefined;
   /** The engine and model a session runs on, and whether it reads only. */
@@ -815,17 +816,20 @@ export class SwarmRuntime {
       { ts: new Date().toISOString(), type: 'leave', who: m.name, expire: true, ...(upTo ? { upTo } : {}) },
     ]);
     this.save();
-    await this.retire(m, { kill: true });
+    await this.retire(m, { kill: true, reason: 'the coordinator removed this worker from the swarm' });
     const branch = m.workspace.branch ? `; its branch ${m.workspace.branch} is kept` : '';
     this.post('orchestrator', [COORDINATOR], `[killed] ${name}${branch}.`);
   }
 
   /** Stop a worker's session and put its worktree away, its branch kept. */
-  private async retire(m: SwarmMember, opts: { kill?: boolean; keepWorktree?: boolean } = {}): Promise<void> {
+  private async retire(
+    m: SwarmMember,
+    opts: { kill?: boolean; keepWorktree?: boolean; reason?: string } = {},
+  ): Promise<void> {
     const resume = this.host.resumeIdOf(m.session);
     if (resume) m.resumeId = resume;
     if (this.host.hasSession(m.session)) {
-      if (opts.kill) await this.host.interrupt(m.session).catch(() => undefined);
+      if (opts.kill) await this.host.interrupt(m.session, opts.reason).catch(() => undefined);
       await this.host
         .stopSession(m.session)
         .catch((err: Error) =>
@@ -960,7 +964,7 @@ export class SwarmRuntime {
     this.save();
     for (const m of Object.values(this.state.members)) {
       if (m.name !== COORDINATOR && this.inTurn.has(m.session))
-        await this.host.interrupt(m.session).catch(() => undefined);
+        await this.host.interrupt(m.session, 'the coordinator was interrupted').catch(() => undefined);
     }
   }
 
@@ -984,7 +988,8 @@ export class SwarmRuntime {
     this.state.endedAt = new Date().toISOString();
     this.save();
     const workers = Object.values(this.state.members).filter((m) => m.name !== COORDINATOR && m.state !== 'killed');
-    for (const m of workers) await this.retire(m, { kill: state !== 'done' });
+    const reason = `the swarm ended (${state}): ${text.split('\n')[0].slice(0, 200)}`;
+    for (const m of workers) await this.retire(m, { kill: state !== 'done', reason });
     const unlanded = Object.values(this.state.members)
       .filter((m) => m.workspace.kind === 'worktree' && m.workspace.branch && !m.landed.length)
       .map((m) => m.workspace.branch!);

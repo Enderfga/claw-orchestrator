@@ -99,3 +99,50 @@ describe('a swarm saved before the board kept its own record', () => {
     rt.detach(true);
   });
 });
+
+describe('a swarm that ends stops its workers with its reason', () => {
+  it("ended at its budget: the worker's turn is interrupted with the budget, not left to its engine's last words", async () => {
+    const id = 'sw-halt-1';
+    const board = swarmBoardId(id);
+    createForum(board, { looseNames: true, config: { push: 'none' } });
+    addStandaloneMember(board, 'coordinator');
+    const now = new Date().toISOString();
+    const member = (name: string, session: string) => ({
+      name,
+      session,
+      engine: 'grok',
+      workspace: { kind: 'inherit', cwd: os.tmpdir() },
+      readOnly: name !== 'coordinator',
+      state: 'working',
+      turns: 1,
+      errors: 0,
+      landed: [],
+      briefed: true,
+      addedAt: now,
+    });
+    saveSwarm({
+      id,
+      coordinator: 'lead2',
+      board,
+      cwd: os.tmpdir(),
+      spec: {},
+      state: 'running',
+      turns: 2,
+      retiredUsd: 0,
+      pairs: {},
+      createdAt: now,
+      members: { coordinator: member('coordinator', 'lead2'), reviewer: member('reviewer', 'lead2-reviewer') } as never,
+    });
+    const interrupts: Array<{ name: string; reason?: string }> = [];
+    const h = { ...host, interrupt: async (name: string, reason?: string) => void interrupts.push({ name, reason }) };
+    const rt = SwarmRuntime.attach(h as never, 'lead2', {}, os.tmpdir());
+    await rt.end('budget', 'Budget exceeded for session "lead2" (claude): spent $0.5411 of $0.5000 cap.');
+    expect(interrupts).toEqual([
+      {
+        name: 'lead2-reviewer',
+        reason: 'the swarm ended (budget): Budget exceeded for session "lead2" (claude): spent $0.5411 of $0.5000 cap.',
+      },
+    ]);
+    rt.detach(true);
+  });
+});
