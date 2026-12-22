@@ -742,7 +742,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     // Model alias resolution
     if (this.options.model) {
       const resolved = this.resolveModel(this.options.model);
-      if (resolved !== this.options.model) this.options.model = resolved;
+      if (resolved !== this.options.model && !this._aliasOfCli(this.options.model)) this.options.model = resolved;
     }
 
     // Resume / fork
@@ -2060,7 +2060,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     if (this._realModel || (!isClaudeModel(model) && !claudeGatewayMode())) return false;
     const r = await this._control('set_model', { model: this._cliModel(model) });
     this.options.model = model;
-    this.options.resolvedModel = model;
+    this.options.resolvedModel = this.resolveModel(model);
     const reported = r && typeof r === 'object' ? (r as Record<string, unknown>).model : undefined;
     if (typeof reported === 'string' && reported) this._engineModel = reported;
     this._engineContextWindow = null;
@@ -2545,7 +2545,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     const configured = this.options.model;
     const bare = configured?.replace(/\[1m\]$/i, '');
     const isAlias = !!bare && resolveAlias(bare) !== bare;
-    const model = (isAlias ? this._engineModel : undefined) || configured || this._engineModel;
+    // Before init has reported one, an alias reads as the registry's model for it.
+    const model = isAlias ? this._engineModel || resolveAlias(configured!) : configured || this._engineModel;
     const pricing = this._pricing(model);
     const nonCachedIn = Math.max(0, this.stats.tokensIn - this.stats.cachedTokens);
     return {
@@ -2561,6 +2562,16 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       },
       totalUsd: this.stats.costUsd,
     };
+  }
+
+  /**
+   * Whether a model is an alias of the CLI's own (`opus`, `sonnet`, `haiku`, `fable`) with no override of the
+   * caller's. It goes to the CLI as named: which model it is moves with the CLI and the account, and handing over the
+   * registry's id kept `opus` sessions on Opus 5.5 after the CLI had moved to 5.6.
+   */
+  private _aliasOfCli(model: string): boolean {
+    if (this.options.modelOverrides?.[model]) return false;
+    return !/^claude-|\//.test(model) && resolveAlias(model).startsWith('claude-');
   }
 
   resolveModel(alias: string): string {

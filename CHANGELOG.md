@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `opus`, `sonnet`, `haiku` and `fable` go to Claude Code as named, at a session's start and in a model switch, so they
+  run the model its CLI and account give them. They were sent as the id this package had for them, which kept `opus`
+  sessions on Opus 5.5 after the CLI had moved to 5.6. An alias with a `modelOverrides` entry is sent as that says.
 - A Codex turn that lost its connection, reconnected and finished is a success. Codex reports a retry
   (`Reconnecting... 1/5`) as an `error` event, and one such event failed the whole turn, and the run it was part of,
   with its answer already written. A turn whose retries run out still fails.

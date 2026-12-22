@@ -168,6 +168,22 @@ describe('PersistentClaudeSession', () => {
       expect(args).toContain('claude-sonnet-4-6');
     });
 
+    // What `opus` runs is the CLI's and the account's to say: the registry's id for it goes stale with each new model.
+    it.each([
+      ['opus', undefined, 'opus'],
+      ['sonnet', undefined, 'sonnet'],
+      ['opus', { opus: 'claude-opus-4-8' }, 'claude-opus-4-8'],
+      ['claude-opus-5-5', undefined, 'claude-opus-5-5'],
+    ])('hands %s with overrides %j to the CLI as %s', async (model, modelOverrides, sent) => {
+      session = new PersistentClaudeSession(makeConfig({ model, ...(modelOverrides ? { modelOverrides } : {}) }));
+      const { spawnEngine: spawn } = await import('../engine-spawn.js');
+      const startPromise = session.start();
+      emitInitEvent(mockProc);
+      await startPromise;
+      const args = vi.mocked(spawn).mock.calls.at(-1)![1] as string[];
+      expect(args[args.indexOf('--model') + 1]).toBe(sent);
+    });
+
     it('includes --resume flag when resumeSessionId is set', async () => {
       session = new PersistentClaudeSession(makeConfig({ resumeSessionId: 'resume_abc' }));
       const { spawnEngine: spawn } = await import('../engine-spawn.js');

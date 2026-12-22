@@ -7439,7 +7439,9 @@ export class SessionManager {
     }
 
     // In place, when the engine can: no restart, nothing reloaded.
-    if (managed.session.setModelLive && (await managed.session.setModelLive(resolvedModel))) {
+    // An alias of Claude Code's own goes to it as named, as at the start of a session.
+    const asNamed = (managed.config.engine ?? 'claude') === 'claude' && !managed.config.modelOverrides?.[model];
+    if (managed.session.setModelLive && (await managed.session.setModelLive(asNamed ? model : resolvedModel))) {
       managed.config.model = model;
       managed.config.resolvedModel = resolvedModel;
       if (!managed.skipPersistence) this._persistSession(name, managed);
