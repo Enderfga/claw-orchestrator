@@ -83,7 +83,9 @@ interface Turn {
 }
 
 /** The role a session name stands for: a node id, a map item, a fan-out agent or a verifier's judge. */
-function roleOf(name: string): { role: string; item?: number } {
+function roleOf(session: string): { role: string; item?: number } {
+  // Without the run id: one whose random part is all letters (`dabcde`) read as part of the node's name.
+  const name = session.replace(/^wf-[0-9a-z]+-[0-9a-f]{6}(?=-)/, '');
   const judge = /-(judge-\d+)$/.exec(name);
   if (judge && /-select-v\d+a\d+-judge-\d+$/.test(name)) return { role: `select.${judge[1]}` };
   const item = /-([a-z]+(?:-\d+)?)-v\d+a\d+-(\d+)$/.exec(name);

@@ -39,8 +39,8 @@ const { PersistentCursorSession, cursorFunctionPlanText, parseCursorPlanFile, cu
 const { CursorNativeGoalUnavailable } = await import('../cursor-goal-session.js');
 
 const UNIFIED = 'grok 2.0.13 (c886b8920efa, public 1.0.104) [unified]\n';
-/** A project outside the temp directory, which grok's read-only sandbox leaves writable: this repository. */
-const PROJECT = process.cwd();
+/** A project outside the temp directory, which grok's read-only sandbox leaves writable, wherever the checkout is. */
+const PROJECT = '/usr';
 
 type MockProc = EventEmitter & {
   stdout: Readable;
