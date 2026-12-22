@@ -316,7 +316,18 @@ const GROK_ONE_SHOT = new Set([
 /** An agent process run once for a prompt (`claude -p`, `agy --prompt=…`, `codex exec`, `grok -p` / `grok export`), not a conversation. */
 export function isOneShot(agent: TtyAgent, args: string): boolean {
   const words = args.split(/\s+/).filter(Boolean);
-  if (words.some((w) => PRINT_FLAGS.has(w) || w.startsWith('--prompt=') || w.startsWith('--print='))) return true;
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i]!;
+    if (
+      w === '--' ||
+      w === '--prompt-interactive' ||
+      w.startsWith('--prompt-interactive=') ||
+      (agent === 'agy' && w === '-i')
+    ) {
+      break;
+    }
+    if (PRINT_FLAGS.has(w) || w.startsWith('--prompt=') || w.startsWith('--print=')) return true;
+  }
   if (agent === 'codex' && CODEX_ONE_SHOT.has(words[1] ?? '')) return true;
   return agent === 'grok' && GROK_ONE_SHOT.has(words[1] ?? '');
 }

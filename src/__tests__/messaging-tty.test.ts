@@ -380,6 +380,8 @@ describe('processes and panes', () => {
     expect(isOneShot('claude', 'claude --resume 1234')).toBe(false);
     expect(isOneShot('codex', 'codex resume --last')).toBe(false);
     expect(isOneShot('agy', 'agy -i "start here"')).toBe(false);
+    expect(isOneShot('agy', 'agy --prompt-interactive "history mentions claude -p and --print"')).toBe(false);
+    expect(isOneShot('agy', 'agy -i "history mentions -p"')).toBe(false);
     // `exec` is a codex subcommand only as its first argument.
     expect(isOneShot('codex', 'codex "run exec now"')).toBe(false);
   });
