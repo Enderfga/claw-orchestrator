@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.15.1] - 2026-12-22
+
 ### Added
 
 - Claude Opus 5.6 and Sonnet 5.6, at the published prices ($4/$20 and $2/$10 per Mtok, cache reads at 5% of input).
