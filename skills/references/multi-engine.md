@@ -50,7 +50,7 @@ The `gemini` engine is legacy: still wired for existing callers, not documented 
 
 ### Claude Code (`engine: 'claude'`)
 
-Default engine. Long-running subprocess with streaming JSON I/O. Tested with Claude Code CLI **2.1.353**.
+Default engine. Long-running subprocess with streaming JSON I/O. Tested with Claude Code CLI **2.1.354**.
 
 On Windows, Claude Code and persistent custom engines start as attached child processes with piped JSON I/O.
 
@@ -1249,7 +1249,7 @@ await manager.startSession({
 
 ### OpenCode (`engine: 'opencode'`)
 
-Wraps the [OpenCode](https://github.com/anomalyco/opencode) CLI with `run --format json`. Each `send()` spawns a new `run` process; on OpenCode 2 it is a client of a server the session holds (see [OpenCode 2](#opencode-2)). Tested with `opencode` **1.19.6** and OpenCode 2 **2.6.4**; the session reads `opencode --version` once at start and drives either line.
+Wraps the [OpenCode](https://github.com/anomalyco/opencode) CLI with `run --format json`. Each `send()` spawns a new `run` process; on OpenCode 2 it is a client of a server the session holds (see [OpenCode 2](#opencode-2)). Tested with `opencode` **1.19.6** and OpenCode 2 **2.6.6**; the session reads `opencode --version` once at start and drives either line.
 
 - Conversation continuity: the session id from the event envelope is captured and passed back as `--session <id>` on later sends, so the model sees prior turns. `--continue` is deliberately not used: it means "the last session on this machine", which collides between concurrent sessions.
 - NDJSON event stream with envelope `{ type, timestamp, sessionID, ... }`
@@ -1758,9 +1758,9 @@ command name that is not one word, fails at session start.
 
 Cost is the reported tokens priced at the registry rate for the session's `model`,
 or at its `pricingOverrides` entry when it has one. An unregistered model, or no
-model, is priced at `pricing`, and at the `claude-sonnet-5-5` rate (its
+model, is priced at `pricing`, and at the `claude-sonnet-5-6` rate (its
 `pricingOverrides` entry included) when the engine sets none. A `pricingOverrides`
-entry for `claude-sonnet-5-5` does not replace `pricing` for a session with no model:
+entry for `claude-sonnet-5-6` does not replace `pricing` for a session with no model:
 it prices that model, not the CLI's own default.
 
 ### args field

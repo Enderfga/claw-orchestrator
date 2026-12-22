@@ -391,7 +391,7 @@ export class Fanout {
       const ok =
         !result.error &&
         (before && after ? (after.turns > before.turns ? after.turnsSucceeded > before.turnsSucceeded : true) : true);
-      const error = ok ? undefined : result.error || 'engine did not report the turn as succeeded';
+      const error = ok ? undefined : result.error || result.stopDetail || 'engine did not report the turn as succeeded';
       return {
         agent: spec.name,
         engine,

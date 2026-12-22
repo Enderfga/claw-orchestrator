@@ -293,7 +293,7 @@ no separate token or turn ceiling behind it.
   On OpenCode 1 and on turns run `--standalone` it records `opencode-default`, a display name
   that cannot itself be overridden. opencode reports a cost with each model call; a turn it
   reported none for (its usage estimated) prices at the model it ran on when the registry
-  knows it, and at the engine default `claude-sonnet-5-5` otherwise (`opencode-default`, or a
+  knows it, and at the engine default `claude-sonnet-5-6` otherwise (`opencode-default`, or a
   model such as `opencode/big-pickle`), so zeroing a Claude subscription zeroes those turns
   too. A `cursor` session bills the model Cursor reports; `auto` and models the registry
   does not know price as `composer-2.5`.

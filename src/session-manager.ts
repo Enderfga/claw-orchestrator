@@ -313,6 +313,26 @@ function interruptedReason(name: string): string {
   return `Session '${name}' was interrupted`;
 }
 
+/** How much of one engine log line the server's own log keeps. */
+const LOG_LINE_MAX = 2000;
+
+/**
+ * An engine's log line as the server's log takes it. Codex's carry each tool's whole output, a file or a web page at
+ * a time, which filled the log with little else; the `log` event itself still has all of it.
+ */
+function clipLog(args: unknown[]): unknown[] {
+  return args.map((a) =>
+    typeof a === 'string' && a.length > LOG_LINE_MAX
+      ? `${a.slice(0, LOG_LINE_MAX)}… (${a.length - LOG_LINE_MAX} more characters)`
+      : a,
+  );
+}
+
+/** What a turn running when its session is stopped fails with. */
+function stoppedReason(name: string): string {
+  return `Session '${name}' was stopped`;
+}
+
 /** The defaults-file fields that widen what a session may do or where it may write. */
 const REACH_FIELDS = ['permissionMode', 'sandboxMode', 'allowedTools', 'addDir', 'instructionDirs'] as const;
 
@@ -2333,7 +2353,7 @@ export class SessionManager {
     }
     if (account && session instanceof PersistentClaudeSession) session.setAccountEnv(account.env);
 
-    session.on(SESSION_EVENT.LOG, (...args: unknown[]) => this.logger.info(`[Session:${name}]`, ...args));
+    session.on(SESSION_EVENT.LOG, (...args: unknown[]) => this.logger.info(`[Session:${name}]`, ...clipLog(args)));
 
     // A plain session is on the standing forum from start to stop (a run's session is on its run's,
     // a swarm's worker on its swarm's board), and its engine processes know it: they act as it.
@@ -2867,6 +2887,7 @@ export class SessionManager {
       managed.ledgerMark = ledgerBefore;
       let startedAt = Date.now();
       let turnError: string | undefined;
+      let stopDetail: string | undefined;
       let localCommand = false;
       let budgetWatch: LiveBudgetWatch | undefined;
       const dims = {
@@ -3069,6 +3090,7 @@ export class SessionManager {
               `the ${managed.config.engine || 'claude'} process exited` +
               `${typeof code === 'number' ? ` with code ${code}` : ''} before the turn finished`;
           }
+          if (typeof evt?.stop_detail === 'string') stopDetail = evt.stop_detail;
           // Stopped at a spend cap: the partial reply stays in `output`, the cap is the error.
           if (budgetWatch?.tripped) turnError = budgetWatch.tripped.message;
           // Ended by the runtime: the reason is its own, not the engine's last words as it was stopped.
@@ -3111,6 +3133,7 @@ export class SessionManager {
             output: said || (value !== undefined ? JSON.stringify(value) : ''),
             sessionId: this._managedResumeId(managed),
             error: turnError,
+            ...(stopDetail && !turnError ? { stopDetail } : {}),
             events: [],
             usage,
             ...(permissionDenials.length ? { permissionDenials } : {}),
@@ -3139,7 +3162,10 @@ export class SessionManager {
         // A turn stopped at a spend cap ends with that, whatever the engine made of the stop.
         // So does one the runtime interrupted for another reason (a person, the coordinator, its swarm ending):
         // what the engine printed as its process was ended is not why the turn failed.
-        const thrown = budgetWatch?.tripped ?? (managed.halted ? new Error(managed.halted, { cause: err }) : err);
+        // A send that had already timed out when its session was stopped keeps its timeout.
+        const timedOut = managed.halted === stoppedReason(name) && /^Timeout waiting for /.test((err as Error).message);
+        const thrown =
+          budgetWatch?.tripped ?? (managed.halted && !timedOut ? new Error(managed.halted, { cause: err }) : err);
         turnError = (thrown as Error).message;
         if (msgDispatched) this._messaging.turnEnded(name, { turn: turnId, error: turnError, inbox: msgInbox });
         swarm?.turnEnded(name, { text: '', error: turnError });
@@ -3161,7 +3187,7 @@ export class SessionManager {
             managed,
             managed.ledgerMark ?? ledgerBefore,
             startedAt,
-            turnError,
+            turnError ?? stopDetail,
             options.parentRunId,
             // A turn stopped at a spend cap says so on its row, whatever error it ended with.
             budgetWatch?.tripped ? { ...rowDims, limited: 'budget' } : rowDims,
@@ -6711,6 +6737,8 @@ export class SessionManager {
         this.logger.warn(`[SessionManager] ${name}: its executor ${executor} did not stop cleanly: ${err.message}`),
       );
     }
+    // A turn still running ends with it: that is why it failed, not what the engine printed as its process ended.
+    managed.halted ??= stoppedReason(name);
     managed.session.stop();
     // Off the session forum. Its unread mail was for this conversation: a stop that ends it ends
     // the mail too, so a later session that takes the name does not receive it; a stop that keeps
@@ -7148,7 +7176,7 @@ export class SessionManager {
     const engine = this._engineOf(managed);
     this._checkBudgets(name, managed);
     const side = this._createSession(engine, { ...asideSessionConfig(managed.config, engine), name: `${name}-aside` });
-    side.on(SESSION_EVENT.LOG, (...args: unknown[]) => this.logger.info(`[Session:${name}-aside]`, ...args));
+    side.on(SESSION_EVENT.LOG, (...args: unknown[]) => this.logger.info(`[Session:${name}-aside]`, ...clipLog(args)));
     const startedAt = Date.now();
     let text = '';
     let error: string | undefined;

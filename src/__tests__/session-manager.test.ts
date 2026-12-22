@@ -770,16 +770,16 @@ describe('SessionManager', () => {
   // ─── Model Resolution ───────────────────────────────────────────────
 
   describe('model resolution (_resolveModel)', () => {
-    it('resolves known aliases (opus -> claude-opus-5-5)', async () => {
+    it('resolves known aliases (opus -> claude-opus-5-6)', async () => {
       await mgr.startSession({ name: 'alias-test', model: 'opus', cwd: '/tmp' });
       const list = mgr.listSessions();
-      expect(list[0].model).toBe('claude-opus-5-5');
+      expect(list[0].model).toBe('claude-opus-5-6');
     });
 
     it('resolves sonnet alias', async () => {
       await mgr.startSession({ name: 'sonnet-test', model: 'sonnet', cwd: '/tmp' });
       const list = mgr.listSessions();
-      expect(list[0].model).toBe('claude-sonnet-5-5');
+      expect(list[0].model).toBe('claude-sonnet-5-6');
     });
 
     it('resolves haiku alias', async () => {
@@ -809,7 +809,7 @@ describe('SessionManager', () => {
       await mgr.startSession({ name: 'model-set', model: 'opus', cwd: '/tmp' });
       mgr.setModel('model-set', 'sonnet');
       const list = mgr.listSessions();
-      expect(list[0].model).toBe('claude-sonnet-5-5');
+      expect(list[0].model).toBe('claude-sonnet-5-6');
     });
 
     // Engines do not share a model namespace: a Claude id handed to codex, agy,

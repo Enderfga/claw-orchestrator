@@ -87,7 +87,7 @@ describe('getModelPricing — the override table is consulted on every path', ()
 
   it('an unknown model still warns and still falls back to the default list price', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    expect(getModelPricing('totally-unknown-model')).toEqual(lookupModel('claude-sonnet-5-5')!.pricing);
+    expect(getModelPricing('totally-unknown-model')).toEqual(lookupModel('claude-sonnet-5-6')!.pricing);
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Unknown model "totally-unknown-model"'));
     warnSpy.mockRestore();
   });
@@ -95,13 +95,13 @@ describe('getModelPricing — the override table is consulted on every path', ()
 
 describe('overrideModelPricing — writes land on the same key reads use', () => {
   it('override on the canonical id is visible through the alias', () => {
-    overrideModelPricing({ 'claude-opus-5-5': SENTINEL });
+    overrideModelPricing({ 'claude-opus-5-6': SENTINEL });
     expect(getModelPricing('opus').input).toBe(777);
   });
 
   it('override on the alias is visible through the canonical id', () => {
     overrideModelPricing({ opus: SENTINEL });
-    expect(getModelPricing('claude-opus-5-5').input).toBe(777);
+    expect(getModelPricing('claude-opus-5-6').input).toBe(777);
   });
 
   it('a vendor-prefixed key merges onto the real list price instead of zeroing output', () => {
@@ -159,7 +159,7 @@ describe('SessionManager — an override applies however the session named its m
   }
 
   it("claude engine: canonical override + session started as 'opus' (unchanged behaviour)", async () => {
-    overrideModelPricing({ 'claude-opus-5-5': SENTINEL });
+    overrideModelPricing({ 'claude-opus-5-6': SENTINEL });
     await startClaude('c1', 'opus');
     expect(mgr.getCost('c1').pricing.inputPer1M).toBe(777);
   });
@@ -226,9 +226,9 @@ describe('PersistentCustomSession pricing — the guard as shipped, not a copy o
   });
 
   it('an override on the fallback model leaves the engine rate to a session that names no model', () => {
-    // The override prices claude-sonnet-5-5; a session with no model runs whatever the CLI
+    // The override prices claude-sonnet-5-6; a session with no model runs whatever the CLI
     // runs by default, which is what the engine's own rate is for.
-    overrideModelPricing({ 'claude-sonnet-5-5': { input: 0, output: 0, cached: 0 } });
+    overrideModelPricing({ 'claude-sonnet-5-6': { input: 0, output: 0, cached: 0 } });
     expect(rateOf(undefined)).toEqual({ inputPer1M: 12, outputPer1M: 60 });
     // An engine with no rate of its own falls back to that model, override included.
     const unpriced = new PersistentCustomSession({
@@ -290,7 +290,7 @@ describe('PersistentCustomSession pricing — the guard as shipped, not a copy o
     // the engine rate was unreachable. That case still matters, so it is the
     // next test, under a name that says what it checks.
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    overrideModelPricing({ 'claude-sonnet-5-5': { input: 0, output: 0, cached: 0 } });
+    overrideModelPricing({ 'claude-sonnet-5-6': { input: 0, output: 0, cached: 0 } });
     expect(rateOf('my-cli-native')).toEqual({ inputPer1M: 12, outputPer1M: 60 });
     warnSpy.mockRestore();
   });
@@ -307,7 +307,7 @@ describe('PersistentCustomSession pricing — the guard as shipped, not a copy o
   });
 
   it('a registered model keeps its registry rate, and an engine with no rate keeps the default', () => {
-    expect(rateOf('claude-opus-5-5')).toEqual({ inputPer1M: 4, outputPer1M: 20, cachedPer1M: 0.2 });
+    expect(rateOf('claude-opus-5-6')).toEqual({ inputPer1M: 4, outputPer1M: 20, cachedPer1M: 0.2 });
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const unpriced = new PersistentCustomSession({
       name: 'custom-unpriced',
@@ -323,8 +323,8 @@ describe('PersistentCustomSession pricing — the guard as shipped, not a copy o
 
   it('reports an override under any spelling of the same model', () => {
     overrideModelPricing({ opus: { input: 0, output: 0 } });
-    expect(hasPricingOverride('claude-opus-5-5')).toBe(true);
-    expect(hasPricingOverride('anthropic/claude-opus-5-5')).toBe(true);
+    expect(hasPricingOverride('claude-opus-5-6')).toBe(true);
+    expect(hasPricingOverride('anthropic/claude-opus-5-6')).toBe(true);
     // Reverse: the alias moved off Opus 5, so an `opus` override must not reach it.
     expect(hasPricingOverride('claude-opus-5')).toBe(false);
     expect(hasPricingOverride('claude-sonnet-5')).toBe(false);

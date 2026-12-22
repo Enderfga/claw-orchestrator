@@ -777,6 +777,9 @@ export class PersistentCodexSession extends BaseOneShotSession {
       const startedTools = new Set<string>();
       let lastUsage: CodexTurnCompleted['usage'] | undefined;
       let turnError: string | undefined;
+      // Codex reports a dropped stream it is retrying ("Reconnecting... 1/5") as the same top-level `error`
+      // as a fatal one. A retry that works is followed by `turn.completed`, a fatal error by `turn.failed`.
+      let streamError: string | undefined;
       let settled = false;
 
       const proc = spawnEngine(this.engineBin, args, {
@@ -895,6 +898,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
           case 'turn.completed': {
             const tc = event as CodexTurnCompleted;
             if (tc.usage) lastUsage = tc.usage;
+            streamError = undefined;
             break;
           }
           case 'turn.failed': {
@@ -905,7 +909,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
           }
           case 'error': {
             const er = event as CodexError;
-            if (er.message) turnError = er.message;
+            if (er.message) streamError = er.message;
             this.emit(SESSION_EVENT.LOG, `[codex-error] ${trimmed}`);
             break;
           }
@@ -982,6 +986,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
 
         // Drain any final partial line as an event attempt.
         if (stdoutBuf.trim()) handleEvent(stdoutBuf);
+        // Neither completed nor failed: the last thing it reported is why.
+        turnError ??= streamError;
 
         // One expression for the outcome: it feeds the counter here and the
         // `stop_reason` below. Classifying on the exit code alone reported

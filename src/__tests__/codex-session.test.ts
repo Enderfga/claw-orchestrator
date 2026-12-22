@@ -1015,6 +1015,40 @@ describe('PersistentCodexSession', () => {
       session.stop();
     });
 
+    // What codex 0.179.0 prints for a dropped stream, measured against a server that drops the first one (retried,
+    // then completed, exit 0) or every one (`turn.failed`, exit 1).
+    const dropped = { type: 'error', message: 'Reconnecting... 1/5 (stream disconnected before completion)' };
+
+    it('succeeds when a dropped stream was retried and the turn completed', async () => {
+      const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
+      await session.start();
+      const p = session.send('hi', { waitForComplete: true });
+      setTimeout(() => {
+        mockProc.stdout.push(JSON.stringify(dropped) + '\n');
+        runTurn(mockProc, 'thread-recovered');
+      }, 10);
+      await p;
+      expect(session.getStats().turnsSucceeded).toBe(1);
+      session.stop();
+    });
+
+    it.each([
+      ['turn.failed', [dropped, { type: 'turn.failed', error: { message: 'gave up' } }], 'gave up'],
+      ['no end at all', [dropped], 'Reconnecting... 1/5'],
+    ])('fails when the retry ended in %s', async (_name, events, message) => {
+      const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
+      await session.start();
+      const p = session.send('hi', { waitForComplete: true });
+      setTimeout(() => {
+        for (const e of events) mockProc.stdout.push(JSON.stringify(e) + '\n');
+        mockProc.stdout.push(null);
+        mockProc.emit('close', 0);
+      }, 10);
+      await expect(p).rejects.toThrow(message);
+      expect(session.getStats().turnsSucceeded).toBe(0);
+      session.stop();
+    });
+
     // Positive control: without this, the assertion above passes on a counter that
     // is simply never incremented.
     it('counts a clean turn', async () => {

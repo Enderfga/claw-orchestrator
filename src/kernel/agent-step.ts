@@ -175,7 +175,7 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
     return {
       ok,
       output: result.output ?? '',
-      error: result.error,
+      error: result.error ?? (ok ? undefined : result.stopDetail),
       sessionName,
       durationMs: Date.now() - startedAt,
       costUsd: after && before ? Math.max(0, after.costUsd - before.costUsd) : after?.costUsd,

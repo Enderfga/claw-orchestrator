@@ -19,7 +19,7 @@ Both modes share the same wire protocol; the difference is how a "new conversati
 | **Auth**                | `Authorization: Bearer <token>`. By default the server reuses the token in `~/.openclaw/server-token`, or generates one and writes it there (mode 0600). Set `OPENCLAW_SERVER_TOKEN=<value>` to choose the token, or `OPENCLAW_SERVER_TOKEN=disabled` to turn auth off. The token grants full control, so see [Security model](./getting-started.md#security-model) |
 | **Wire format**         | OpenAI Chat Completions, both streaming (SSE) and non-streaming                                                                                                                                                                                                                                                                                                     |
 | **Usage**               | `usage` (on the final chunk when streaming) counts this request's tokens — what the turn added to the session's running totals, which `GET /v1/sessions` reports                                                                                                                                                                                                    |
-| **Default model**       | `claude-sonnet-5-5` when the request has no `model`                                                                                                                                                                                                                                                                                                                 |
+| **Default model**       | `claude-sonnet-5-6` when the request has no `model`                                                                                                                                                                                                                                                                                                                 |
 
 The request fields the bridge reads are `model`, `messages`, `stream`, `user` and `tools`. `max_tokens` is
 validated (it must be a positive number) but does not limit the reply; `temperature` and other sampling fields are
@@ -446,7 +446,7 @@ Sample response:
     {
       "key": "sys-a3f81c9d0b27",
       "session_name": "openai-sys-a3f81c9d0b27",
-      "model": "claude-opus-5-5",
+      "model": "claude-opus-5-6",
       "cwd": "/home/me/.claw-orchestrator/compat/openai-sys-a3f81c9d0b27",
       "created": "2026-04-09T03:12:18.441Z",
       "turns": 68,
@@ -495,7 +495,7 @@ for M in opus sonnet; do
     -d "{\"model\":\"$M\",\"messages\":[{\"role\":\"system\",\"content\":\"SAME\"},{\"role\":\"user\",\"content\":\"hi\"}]}" > /dev/null
 done
 curl -s http://127.0.0.1:18796/v1/sessions -H "Authorization: Bearer $TOKEN" | jq '.data[] | {key, model}'
-# Expected: two new rows with distinct keys, one claude-opus-5-5 and one claude-sonnet-5-5.
+# Expected: two new rows with distinct keys, one claude-opus-5-6 and one claude-sonnet-5-6.
 ```
 
 **3. `X-Session-Reset: 1` resets cleanly.**

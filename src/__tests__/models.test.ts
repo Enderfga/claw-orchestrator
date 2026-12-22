@@ -36,7 +36,7 @@ describe('lookupModel', () => {
   it('finds model by alias', () => {
     const m = lookupModel('opus');
     expect(m).toBeDefined();
-    expect(m!.id).toBe('claude-opus-5-5');
+    expect(m!.id).toBe('claude-opus-5-6');
   });
 
   it('returns undefined for unknown model', () => {
@@ -46,11 +46,13 @@ describe('lookupModel', () => {
   it('finds all known models', () => {
     const ids = [
       'claude-fable-5',
+      'claude-opus-5-6',
       'claude-opus-5-5',
       'claude-opus-5',
       'claude-opus-4-8',
       'claude-opus-4-7',
       'claude-opus-4-6',
+      'claude-sonnet-5-6',
       'claude-sonnet-5-5',
       'claude-sonnet-5',
       'claude-sonnet-4-6',
@@ -90,8 +92,8 @@ describe('lookupModel', () => {
 
 describe('resolveAlias', () => {
   it('resolves known aliases', () => {
-    expect(resolveAlias('opus')).toBe('claude-opus-5-5');
-    expect(resolveAlias('sonnet')).toBe('claude-sonnet-5-5');
+    expect(resolveAlias('opus')).toBe('claude-opus-5-6');
+    expect(resolveAlias('sonnet')).toBe('claude-sonnet-5-6');
     expect(resolveAlias('haiku')).toBe('claude-haiku-5-5');
     expect(resolveAlias('gemini-pro')).toBe('gemini-3.1-pro-preview');
     expect(resolveAlias('gemini-flash')).toBe('gemini-3-flash-preview');
@@ -120,7 +122,7 @@ describe('resolveEngineAndModel', () => {
   });
 
   it('resolves aliases to canonical id', () => {
-    expect(resolveEngineAndModel('opus')).toEqual({ engine: 'claude', model: 'claude-opus-5-5' });
+    expect(resolveEngineAndModel('opus')).toEqual({ engine: 'claude', model: 'claude-opus-5-6' });
     expect(resolveEngineAndModel('gemini-flash')).toEqual({ engine: 'gemini', model: 'gemini-3-flash-preview' });
     expect(resolveEngineAndModel('agy-pro')).toEqual({ engine: 'agy', model: 'gemini-4-argon' });
   });
@@ -308,7 +310,7 @@ describe('getModelPricing', () => {
   it('falls back to default model for unknown', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const p = getModelPricing('unknown-model');
-    // Falls back to the current Sonnet, claude-sonnet-5-5
+    // Falls back to the current Sonnet, claude-sonnet-5-6
     expect(p.input).toBe(2);
     warnSpy.mockRestore();
   });
@@ -348,10 +350,10 @@ describe('claude-sonnet-5', () => {
   });
 });
 
-// Claude Code 2.1.284 made Sonnet 5.5 the model `--model sonnet` resolves to.
-describe('claude-sonnet-5-5', () => {
+// Claude Code 2.1.354 made Opus 5.6 and Sonnet 5.6 the models `opus` and `sonnet` resolve to.
+describe('the 5.6 models', () => {
   it('owns the `sonnet` alias so it tracks the CLI default', () => {
-    expect(resolveAlias('sonnet')).toBe('claude-sonnet-5-5');
+    expect(resolveAlias('sonnet')).toBe('claude-sonnet-5-6');
     expect(getContextWindow('sonnet')).toBe(1_000_000);
   });
 
@@ -359,6 +361,9 @@ describe('claude-sonnet-5-5', () => {
   // Sonnet 5.5 — the registry used to copy Sonnet 5's 0.1× and charge it double.
   it('is priced from the published table', () => {
     expect(lookupModel('claude-sonnet-5-5')!.pricing).toEqual({ input: 2, output: 10, cached: 0.1 });
+    expect(lookupModel('claude-sonnet-5-6')!.pricing).toEqual({ input: 2, output: 10, cached: 0.1 });
+    expect(lookupModel('claude-opus-5-6')!.pricing).toEqual({ input: 4, output: 20, cached: 0.2 });
+    expect(getContextWindow('claude-opus-5-6')).toBe(1_000_000);
   });
 });
 
@@ -495,8 +500,8 @@ describe('isGeminiModel / isClaudeModel', () => {
 describe('getAliases', () => {
   it('returns all aliases as Record', () => {
     const aliases = getAliases();
-    expect(aliases.opus).toBe('claude-opus-5-5');
-    expect(aliases.sonnet).toBe('claude-sonnet-5-5');
+    expect(aliases.opus).toBe('claude-opus-5-6');
+    expect(aliases.sonnet).toBe('claude-sonnet-5-6');
     expect(aliases['gemini-pro']).toBe('gemini-3.1-pro-preview');
   });
 });
@@ -510,7 +515,7 @@ describe('lookupModelStrict', () => {
 
   it('returns model for alias', () => {
     const m = lookupModelStrict('opus');
-    expect(m.id).toBe('claude-opus-5-5');
+    expect(m.id).toBe('claude-opus-5-6');
   });
 
   it('throws for unknown model', () => {

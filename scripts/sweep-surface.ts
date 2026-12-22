@@ -447,3 +447,13 @@ export function configChanges(before: string | null, after: string | null, volat
     .filter((k) => !volatile?.test(k) && JSON.stringify(ao[k]) !== JSON.stringify(bo[k]))
     .sort();
 }
+
+/**
+ * Whether the strings scanned out of a binary name a model. Claude Code's binary holds bytecode, whose strings run
+ * into each other (`claude-sonnet-5-6tier`), so an id counts when what follows it is not more version. Exact
+ * membership missed Sonnet 5.6, which no string there names alone.
+ */
+export function namesModel(strings: Iterable<string>, id: string): boolean {
+  for (const s of strings) if (s.startsWith(id) && !/^-?\d/.test(s.slice(id.length))) return true;
+  return false;
+}

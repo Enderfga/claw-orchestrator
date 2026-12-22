@@ -291,7 +291,7 @@ export interface CustomEngineConfig {
 
   /**
    * Pricing per 1M tokens for a model the registry cannot price: an unregistered
-   * one, or none. Without it such a model is priced at the claude-sonnet-5-5 rate.
+   * one, or none. Without it such a model is priced at the claude-sonnet-5-6 rate.
    */
   pricing?: { input: number; output: number; cached?: number };
 
@@ -1097,6 +1097,11 @@ export interface SendResult {
   output: string;
   sessionId?: string;
   error?: string;
+  /**
+   * Why the engine stopped a turn it did not finish (its step limit, a refusal), when it said. Not an `error`:
+   * the turn's partial reply is in `output`. The turn does not count in `turnsSucceeded`.
+   */
+  stopDetail?: string;
   events: StreamEvent[];
   /** A send run as a mode: the route it took, its members and their spend. */
   mode?: ModeResult;

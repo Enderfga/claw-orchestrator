@@ -28,6 +28,10 @@ class StoppableSession extends EventEmitter implements ISession {
   /** Commands go in as message text, as agy's do. */
   readonly commandStyle = 'text' as const;
   private end?: (err: Error) => void;
+  /** The result event the next turn ends with at once, in place of running until it is stopped. */
+  endsWith?: Record<string, unknown>;
+  /** What a turn fails with as its process is ended. */
+  dying = STDERR_WARNING;
   turns = 0;
   constructor(readonly config: SessionConfig) {
     super();
@@ -53,11 +57,14 @@ class StoppableSession extends EventEmitter implements ISession {
     if (!this.end) return false;
     const end = this.end;
     this.end = undefined;
-    end(new Error(STDERR_WARNING));
+    end(new Error(this.dying));
     return true;
   }
   send(): Promise<TurnResult> {
     this.turns++;
+    if (this.endsWith) {
+      return Promise.resolve({ text: 'half', event: { type: 'result', ...this.endsWith } } as TurnResult);
+    }
     return new Promise((_, reject) => {
       this.end = reject;
     });
@@ -217,6 +224,35 @@ describe('a turn the runtime stopped records the runtime’s reason', () => {
     await until(() => byName.get('w')!.isBusy);
     await mgr.interruptSession('w');
     expect((await failure(sent)).message).toBe("Session 'w' was interrupted");
+  });
+
+  it('a session stopped mid-turn says it was stopped, on the send and on the row', async () => {
+    await start('w');
+    const sent = failure(mgr.sendMessage('w', 'review the diff'));
+    await until(() => byName.get('w')!.isBusy);
+    await mgr.stopSession('w');
+    expect((await sent).message).toBe("Session 'w' was stopped");
+    expect(ledgerRows().find((x) => x.session === 'w')!.error).toBe("Session 'w' was stopped");
+  });
+
+  it('a send that had timed out as its session was stopped keeps its timeout', async () => {
+    await start('w');
+    const sent = failure(mgr.sendMessage('w', 'review the diff'));
+    await until(() => byName.get('w')!.isBusy);
+    byName.get('w')!.dying = 'Timeout waiting for Grok response';
+    await mgr.stopSession('w');
+    expect((await sent).message).toBe('Timeout waiting for Grok response');
+  });
+
+  // Not an `error`: the partial reply stands, and callers that drop a failed send's text would lose it.
+  it('a turn the engine cut short keeps its text, and says why on the result and the row', async () => {
+    await start('w');
+    byName.get('w')!.endsWith = { stop_reason: 'error', stop_detail: 'grok stopped the turn (max_turn_requests)' };
+    const r = await mgr.sendMessage('w', 'review the diff');
+    expect(r).toMatchObject({ output: 'half', stopDetail: 'grok stopped the turn (max_turn_requests)' });
+    expect(r.error).toBeUndefined();
+    const row = ledgerRows().find((x) => x.session === 'w')!;
+    expect(row).toMatchObject({ ok: false, error: 'grok stopped the turn (max_turn_requests)' });
   });
 
   it('the next turn starts clean: an engine error of its own is recorded as the engine said it', async () => {

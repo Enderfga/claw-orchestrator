@@ -46,7 +46,7 @@ const MODELS: ModelDef[] = [
   //
   // Cache reads are where the generations differ. A cache hit is 0.1x base
   // input on most Claude models, but 0.025x on Fable/Mythos 5.1 and 5.2 —
-  // $0.25 and $0.20 per Mtok — and 0.05x on Opus 5.5 and Sonnet 5.5. Deriving
+  // $0.25 and $0.20 per Mtok — and 0.05x on Opus and Sonnet 5.5 and 5.6. Deriving
   // it from the input rate would over-report the 0.025x ones by 4x. Cache
   // *writes* keep the usual 1.25x / 2x multipliers, which is why only the read
   // is stored here.
@@ -98,17 +98,24 @@ const MODELS: ModelDef[] = [
   // Every Opus has a 1M-token context window. Fast mode bills at 2× the standard
   // rate, but it's a human-interactive `/fast` toggle the CLI never enables in
   // our headless spawn path, so we model the standard rate only.
-  // The `opus` alias moved with the CLI's own: 2.1.280 made Opus 5.5 the default
-  // Opus, and `--model opus` resolves to `claude-opus-5-5` (verified against the
-  // binary, CLI 2.1.280). Leaving the alias on Opus 5 would have priced every
-  // alias session — the autoloop Planner, the ultraplan default — at the old,
-  // higher rate, which is the number `maxBudgetUsd` gates on.
+  // The `opus` alias moves with the CLI's own: 2.1.280 made Opus 5.5 the default
+  // Opus and 2.1.354 made it Opus 5.6, at the same price (`--model opus` ran
+  // `claude-opus-5-6`, measured on 2.1.354). An alias left behind prices every
+  // alias session — the autoloop Planner, the ultraplan default — as a model it
+  // does not run, which is the number `maxBudgetUsd` gates on.
+  {
+    id: 'claude-opus-5-6',
+    engine: 'claude',
+    provider: 'anthropic',
+    pricing: { input: 4, output: 20, cached: 0.2 },
+    aliases: ['opus'],
+    contextWindow: 1_000_000,
+  },
   {
     id: 'claude-opus-5-5',
     engine: 'claude',
     provider: 'anthropic',
     pricing: { input: 4, output: 20, cached: 0.2 },
-    aliases: ['opus'],
     contextWindow: 1_000_000,
   },
   {
@@ -139,16 +146,23 @@ const MODELS: ModelDef[] = [
     pricing: { input: 5, output: 25, cached: 0.5 },
     contextWindow: 1_000_000,
   },
-  // Sonnet 5.5 is the model `--model sonnet` resolves to since CLI 2.1.284
-  // (verified against the binary), so the `sonnet` alias moved to it, as `opus`
-  // did for Opus 5.5. $2/$10 per Mtok like Sonnet 5, 1M-token context, but a
-  // cache hit is 0.05× input ($0.10), not the usual 0.1×, as on Opus 5.5.
+  // Sonnet 5.6 is the model `--model sonnet` resolves to since CLI 2.1.354
+  // (measured), so the `sonnet` alias moved to it from Sonnet 5.5. Both are
+  // $2/$10 per Mtok like Sonnet 5, 1M-token context, but a cache hit is 0.05×
+  // input ($0.10), not the usual 0.1×, as on Opus 5.5 and 5.6.
+  {
+    id: 'claude-sonnet-5-6',
+    engine: 'claude',
+    provider: 'anthropic',
+    pricing: { input: 2, output: 10, cached: 0.1 },
+    aliases: ['sonnet'],
+    contextWindow: 1_000_000,
+  },
   {
     id: 'claude-sonnet-5-5',
     engine: 'claude',
     provider: 'anthropic',
     pricing: { input: 2, output: 10, cached: 0.1 },
-    aliases: ['sonnet'],
     contextWindow: 1_000_000,
   },
   {
@@ -735,6 +749,13 @@ const MODELS: ModelDef[] = [
     provider: 'cursor',
     pricing: { input: 0, output: 0, cached: 0 },
   },
+  // Amazon's Ergo, on the current price list, which gives no price for a cache write.
+  {
+    id: 'aws-bedrock-ergo-1-0',
+    engine: 'cursor',
+    provider: 'cursor',
+    pricing: { input: 1.1, output: 3.3, cached: 0.033 },
+  },
   // Google's Gemini 3 Flash, among its older models.
   {
     id: 'gemini-3-flash',
@@ -1015,7 +1036,7 @@ export function gatewayModelPricing(model: string): ModelPricing {
  * price, the context window of a Claude session with no model, and the model of
  * an OpenAI-compatible request or an ACP session that names none. The current Sonnet.
  */
-export const FALLBACK_MODEL = 'claude-sonnet-5-5';
+export const FALLBACK_MODEL = 'claude-sonnet-5-6';
 
 /** Get pricing for a model. Falls back to FALLBACK_MODEL's pricing for unknown models. */
 export function getModelPricing(model?: string, defaultModel = FALLBACK_MODEL): ModelPricing {

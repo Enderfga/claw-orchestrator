@@ -86,6 +86,7 @@ import {
   quotedIn,
   reviewListing,
   reviewNativeModes,
+  namesModel,
   scanCovers,
   unreviewedNames,
 } from './sweep-surface.js';
@@ -2067,7 +2068,7 @@ async function sweepRegistry(codexBin: string, claudeBin: string): Promise<Regis
       ? !!codexIds?.has(p.id)
       : p.id.startsWith('grok-')
         ? !!grokIds?.has(p.id)
-        : p.id.startsWith('claude-') && !p.retired && !!claudeIds?.has(p.id);
+        : p.id.startsWith('claude-') && !p.retired && namesModel(claudeIds ?? [], p.id);
   const unregistered = published
     .filter((p) => selectable(p) && !registered(p.id))
     .map((p) => p.id)

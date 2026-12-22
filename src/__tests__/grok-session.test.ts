@@ -743,9 +743,10 @@ describe('PersistentGrokSession — stop reasons', () => {
       await s.start();
       const p = s.send('hi', { waitForComplete: true });
       setTimeout(() => reply({ ...OK_RESULT, stopReason }), 5);
-      const r = (await p) as unknown as { text: string; event: { stop_reason: string } };
+      const r = (await p) as unknown as { text: string; event: { stop_reason: string; stop_detail?: string } };
       expect(r.text).toBe('PING');
       expect(r.event.stop_reason).toBe('error');
+      expect(r.event.stop_detail).toContain(stopReason ?? 'no stated reason');
       const st = s.getStats();
       expect(st.turns).toBe(1);
       expect(st.turnsSucceeded).toBe(0);

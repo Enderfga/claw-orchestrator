@@ -875,12 +875,11 @@ export class PersistentGrokSession extends BaseOneShotSession {
 
         const text = parsed?.text ?? '';
         const ok = !turnError && code === 0 && parsed?.stopReason === SUCCESS_STOP_REASON;
-        if (parsed && !turnError && parsed.stopReason !== SUCCESS_STOP_REASON) {
-          this.emit(
-            SESSION_EVENT.LOG,
-            `[grok] the turn stopped for ${parsed.stopReason ?? 'no stated reason'}, which is not a completed turn`,
-          );
-        }
+        const stopDetail =
+          parsed && !turnError && parsed.stopReason !== SUCCESS_STOP_REASON
+            ? `grok stopped the turn before it was done (${parsed.stopReason ?? 'no stated reason'})`
+            : undefined;
+        if (stopDetail) this.emit(SESSION_EVENT.LOG, `[grok] ${stopDetail}`);
 
         // Answered by grok itself, with no model call: a shell built-in (`/goal
         // status`, `/session-info`, an unknown name). Its `end` carries no usage
@@ -945,6 +944,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
           type: 'result',
           result: text,
           stop_reason: ok ? 'end_turn' : 'error',
+          ...(stopDetail ? { stop_detail: stopDetail } : {}),
           session_id: this.grokSessionId,
           ...generatedMediaFields(turn.media),
         };

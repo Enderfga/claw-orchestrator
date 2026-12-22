@@ -23,6 +23,7 @@ import {
   quotedIn,
   reviewListing,
   reviewNativeModes,
+  namesModel,
   scanCovers,
   staleDecisions,
   unreviewedNames,
@@ -87,6 +88,19 @@ describe('programRegion', () => {
   it('ends at the first subcommand, whose options are not the program’s', () => {
     expect(declaredOptions(programRegion(CLAUDE_PROGRAM)).has('--json')).toBe(false);
     expect(declaredOptions(CLAUDE_PROGRAM).has('--json')).toBe(true);
+  });
+});
+
+describe('namesModel', () => {
+  const strings = ['claude-sonnet-5-6tier', 'claude-opus-5-5', 'claude-haiku-4-5-20251001'];
+  it('finds an id its neighbour string runs into', () => {
+    expect(namesModel(strings, 'claude-sonnet-5-6')).toBe(true);
+    expect(namesModel(strings, 'claude-opus-5-5')).toBe(true);
+  });
+  it('does not take a longer version for a shorter one', () => {
+    expect(namesModel(strings, 'claude-sonnet-5')).toBe(false);
+    expect(namesModel(strings, 'claude-opus-5')).toBe(false);
+    expect(namesModel(strings, 'claude-opus-5-6')).toBe(false);
   });
 });
 

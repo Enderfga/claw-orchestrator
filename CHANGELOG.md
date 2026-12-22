@@ -7,8 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Claude Opus 5.6 and Sonnet 5.6, at the published prices ($4/$20 and $2/$10 per Mtok, cache reads at 5% of input).
+  The `opus` and `sonnet` aliases name them, as Claude Code's own do since 2.1.354, and the default of a request that
+  names no model is Sonnet 5.6. Amazon Ergo, in the unified Grok CLI's model list, has its price too.
+
 ### Fixed
 
+- A Codex turn that lost its connection, reconnected and finished is a success. Codex reports a retry
+  (`Reconnecting... 1/5`) as an `error` event, and one such event failed the whole turn, and the run it was part of,
+  with its answer already written. A turn whose retries run out still fails.
+- A turn that Grok cuts short (its step limit, a refusal) says why: `stopDetail` on the send's result, the reason on the
+  ledger row, and in a fan-out's or a workflow node's error, which read `engine did not report the turn as succeeded`.
+- A turn running when its session is stopped fails with `Session '<name>' was stopped`, not with whatever its engine
+  printed as its process ended, such as a sandbox warning.
+- The server's log keeps the first 2,000 characters of an engine's log line. Codex's lines carry each tool's whole
+  output, which made up nearly all of the log. The session's `log` event still has the full line.
 - `clawo swarm <word>` with no `run` before it, a single word such as `list`, is refused as an unknown swarm command.
   It started a swarm on that word, with a writing coordinator in the current directory; a one-word task still runs
   with `clawo swarm run <word>`.
