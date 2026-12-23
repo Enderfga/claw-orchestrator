@@ -370,6 +370,29 @@ function modeFlag(raw: string): unknown {
   }
 }
 
+/** Stops the session once, however often it is called. */
+function sessionStop(name: string): () => Promise<unknown> {
+  let stopping: Promise<unknown> | undefined;
+  return () => (stopping ??= api('/session/stop', 'POST', { name }));
+}
+
+/**
+ * On Ctrl-C or a kill, say `message` and do `then` before the CLI exits: the server goes on with a send
+ * whose caller is gone. Returns what takes the handlers off again.
+ */
+function onInterrupt(message: (signal: string) => string, then: () => Promise<unknown>): () => void {
+  const onSignal = (signal: NodeJS.Signals): void => {
+    console.error(message(signal));
+    void then().finally(() => process.exit(signal === 'SIGINT' ? 130 : 143));
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+  return () => {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+  };
+}
+
 addAgentFlags(
   addEngineFlags(
     program
@@ -461,16 +484,12 @@ addAgentFlags(
     skipPersistence: true,
   });
   if (!started.ok) return fail(started.error);
-  // Ctrl-C (or a kill) stops the session before the CLI exits, and with it what the mode started
-  // (a child session, a run): the server goes on with a send whose caller is gone otherwise.
-  let stopping: Promise<unknown> | undefined;
-  const stop = (): Promise<unknown> => (stopping ??= api('/session/stop', 'POST', { name }));
-  const onSignal = (signal: NodeJS.Signals): void => {
-    console.error(`[${verb}] ${signal}: stopping session ${name} and what the mode started`);
-    void stop().finally(() => process.exit(signal === 'SIGINT' ? 130 : 143));
-  };
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  const stop = sessionStop(name);
+  // With the session goes what the mode started (a child session, a run).
+  const release = onInterrupt(
+    (signal) => `[${verb}] ${signal}: stopping session ${name} and what the mode started`,
+    stop,
+  );
   try {
     const r = await api('/session/send', 'POST', { name, message: task, mode });
     if (opts.json) {
@@ -508,8 +527,7 @@ addAgentFlags(
     }
     if (r.ok === false || r.error) process.exitCode = 1;
   } finally {
-    process.removeListener('SIGINT', onSignal);
-    process.removeListener('SIGTERM', onSignal);
+    release();
     await stop();
   }
 });
@@ -670,6 +688,16 @@ delegateCmd
       skipPersistence: true,
     });
     if (started.ok === false) return fail(started.error);
+    // Said before the send: a SIGKILL cannot be caught, and the name is then the only way back to the session.
+    console.error(`[${name}] started`);
+    const stop = opts.name ? async () => undefined : sessionStop(name);
+    const release = onInterrupt(
+      (signal) =>
+        opts.name
+          ? `[${name}] ${signal}: session ${name} goes on with the task: clawo session-stop ${name} ends it`
+          : `[${name}] ${signal}: stopping session ${name}`,
+      stop,
+    );
     try {
       const r = await api('/session/send', 'POST', {
         name,
@@ -688,7 +716,8 @@ delegateCmd
       }
       if (r.ok === false || r.error) process.exitCode = 1;
     } finally {
-      if (!opts.name) await api('/session/stop', 'POST', { name });
+      release();
+      await stop();
     }
   });
 

@@ -735,6 +735,7 @@ mode. Run by a clawo session's agent from its shell, where its engine process ha
 (`CLAWO_MEMBER_URL`, `CLAWO_MEMBER_TOKEN`), it acts for that session as its delegation tools do: the agent is a child
 of the session, counted in its tree and under its caps ([sessions.md](./sessions.md#delegation)). Run anywhere else,
 it starts a session of its own on the server, sends the task and stops the session (one given `--name` is kept).
+stderr names the session as it starts. Ctrl-C or `SIGTERM` stops it too; one given `--name` goes on with its task.
 
 ```bash
 clawo delegate codex "Review src/auth.ts for injection bugs"           # a child on Codex
