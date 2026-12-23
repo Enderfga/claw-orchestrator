@@ -3,9 +3,10 @@
  * node can go many minutes without an event, and Node's fetch drops a response
  * body that stays silent for five; the CLI then read the run as still running
  * and exited 1 in the middle of it. Here the stub's stream closes at once, every
- * time, and the run finishes a few seconds later.
+ * time, and the run finishes a few seconds later. A read of the run's state that
+ * gets no answer does not end the wait either.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -20,6 +21,11 @@ let server: http.Server;
 let url = '';
 let startedAt = 0;
 let streams = 0;
+/** For the first two seconds of a run, its state is not answered: the connection drops. */
+let dropping = false;
+/** The server does not know the run. */
+let gone = false;
+let drops = 0;
 
 const run = (state: string) => ({
   runId: 'run-1',
@@ -44,6 +50,14 @@ beforeAll(async () => {
         return res.end(); // the stream ends with the run still going
       }
       if (req.url?.startsWith('/workflow/run-1/state')) {
+        if (dropping && Date.now() - startedAt < 2000) {
+          drops += 1;
+          return res.destroy();
+        }
+        if (gone) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ ok: false, error: 'no such run' }));
+        }
         res.setHeader('content-type', 'application/json');
         const done = Date.now() - startedAt > 4000;
         return res.end(JSON.stringify({ ok: true, run: run(done ? 'completed' : 'running') }));
@@ -58,20 +72,56 @@ beforeAll(async () => {
 
 afterAll(() => new Promise<void>((r) => server.close(() => r())));
 
+beforeEach(() => {
+  dropping = gone = false;
+  streams = drops = 0;
+});
+
+function fanout(...flags: string[]): Promise<{ code: number | null; stdout: string; stderr: string; ms: number }> {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const child = spawn(TSX, [CLI, 'fanout', 'x', '--codex', '--wait', ...flags], {
+      env: { ...process.env, CLAWO_API_URL: url, CLAWO_AUTH_TOKEN: 'test-token' },
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => (stdout += d));
+    child.stderr.on('data', (d) => (stderr += d));
+    child.on('close', (code) => resolve({ code, stdout, stderr, ms: Date.now() - t0 }));
+  });
+}
+
 describe('clawo … --wait', () => {
   it('keeps following a run whose event stream ends before it does, and exits with its verdict', async () => {
-    const result = await new Promise<{ code: number | null; stdout: string; ms: number }>((resolve) => {
-      const t0 = Date.now();
-      const child = spawn(TSX, [CLI, 'fanout', 'x', '--codex', '--wait'], {
-        env: { ...process.env, CLAWO_API_URL: url, CLAWO_AUTH_TOKEN: 'test-token' },
-      });
-      let stdout = '';
-      child.stdout.on('data', (d) => (stdout += d));
-      child.on('close', (code) => resolve({ code, stdout, ms: Date.now() - t0 }));
-    });
+    const result = await fanout();
     expect(result.code).toBe(0);
     expect(result.ms).toBeGreaterThan(4000);
     expect(streams).toBeGreaterThan(1);
     expect(result.stdout).toContain('completed');
+  }, 60_000);
+
+  it('waits on when a read of the state gets no answer, with --json and without', async () => {
+    dropping = true;
+    const json = await fanout('--json');
+    expect(drops).toBeGreaterThan(0);
+    expect(json.code).toBe(0);
+    expect(JSON.parse(json.stdout)).toMatchObject({ runId: 'run-1', state: 'completed' });
+    drops = 0;
+    const plain = await fanout();
+    expect(drops).toBeGreaterThan(0);
+    expect(plain.code).toBe(0);
+    expect(plain.stderr).not.toContain('Failed');
+    expect(plain.stdout).toContain('run-1  completed');
+  }, 60_000);
+
+  it('ends at once on a run the server does not know, with the run id and the reason', async () => {
+    gone = true;
+    const json = await fanout('--json');
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.stdout)).toEqual({ ok: false, runId: 'run-1', error: 'no such run' });
+    expect(json.stderr).toContain('Failed: no such run');
+    const plain = await fanout();
+    expect(plain.code).toBe(1);
+    expect(plain.stderr.match(/Failed: no such run/g)).toHaveLength(1);
   }, 60_000);
 });

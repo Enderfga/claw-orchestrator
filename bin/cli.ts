@@ -102,7 +102,12 @@ function request(
 /** Errors that mean nothing answers at the server's address. */
 const NO_SERVER = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'EADDRNOTAVAIL']);
 
-async function api(path: string, method = 'GET', body?: unknown): Promise<Record<string, unknown>> {
+/** One call to the server and what it answered. Throws when no JSON answer came. */
+async function call(
+  path: string,
+  method = 'GET',
+  body?: unknown,
+): Promise<{ status: number; body: Record<string, unknown> }> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   const token = getAuthToken();
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -112,13 +117,21 @@ async function api(path: string, method = 'GET', body?: unknown): Promise<Record
     resp = await request(`${base}${path}`, method, headers, body === undefined ? undefined : JSON.stringify(body));
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code && NO_SERVER.has(code)) return { ok: false, error: `Cannot connect to ${base} — is the plugin running?` };
-    return { ok: false, error: `The request to ${base}${path} failed: ${(err as Error).message}` };
+    if (code && NO_SERVER.has(code)) throw new Error(`Cannot connect to ${base} — is the plugin running?`);
+    throw new Error(`The request to ${base}${path} failed: ${(err as Error).message}`);
   }
   try {
-    return JSON.parse(resp.text) as Record<string, unknown>;
+    return { status: resp.status, body: JSON.parse(resp.text) as Record<string, unknown> };
   } catch {
-    return { ok: false, error: `${base}${path} answered HTTP ${resp.status} with no JSON` };
+    throw new Error(`${base}${path} answered HTTP ${resp.status} with no JSON`);
+  }
+}
+
+async function api(path: string, method = 'GET', body?: unknown): Promise<Record<string, unknown>> {
+  try {
+    return (await call(path, method, body)).body;
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
   }
 }
 
@@ -1640,13 +1653,27 @@ type RunSnapshot = {
 
 const RUN_DONE = new Set(['completed', 'failed', 'cancelled']);
 
-async function runState(runId: string): Promise<RunSnapshot | undefined> {
-  const r = await api(`/workflow/${encodeURIComponent(runId)}/state`);
-  if (!r.ok) {
-    fail(r);
-    return undefined;
+/** How long a run's state is asked for again when no usable answer comes: a dropped connection, a server restarting. */
+const RUN_STATE_RETRY_MS = 60_000;
+
+type RunRead = { run: RunSnapshot; error?: undefined } | { run?: undefined; error: string };
+
+/** A run's state, asked for again while the server cannot be reached or is busy. What it answers (no such run) is final. */
+async function runState(runId: string): Promise<RunRead> {
+  const until = Date.now() + RUN_STATE_RETRY_MS;
+  for (;;) {
+    let error: string;
+    try {
+      const { status, body } = await call(`/workflow/${encodeURIComponent(runId)}/state`);
+      if (body.ok && body.run) return { run: body.run as RunSnapshot };
+      error = String(body.error ?? 'the server sent no run');
+      if (status !== 429 && status < 500) return { error };
+    } catch (err) {
+      error = (err as Error).message;
+    }
+    if (Date.now() >= until) return { error };
+    await new Promise((res) => setTimeout(res, 1000));
   }
-  return r.run as RunSnapshot;
 }
 
 /** Print the verdict line and return the exit code: 0 only for a completed run. */
@@ -1667,8 +1694,13 @@ function printVerdict(runId: string, run: RunSnapshot): number {
  * triggered printed as one line, in node order rather than time order.
  */
 async function followRun(runId: string): Promise<number> {
-  const first = await runState(runId);
-  if (!first) return 1;
+  let latest = await runState(runId);
+  const lost = (error: string): number => {
+    fail(error);
+    return 1;
+  };
+  if (!latest.run) return lost(latest.error);
+  const first = latest.run;
   const kinds = new Map(Object.values(first.nodes).map((n) => [n.id, n.kind]));
   const last = new Map<string, string>();
   const line = (node: string, state: string): void => {
@@ -1703,8 +1735,8 @@ async function followRun(runId: string): Promise<number> {
         };
       });
       if (ended) break;
-      const s = await runState(runId);
-      if (!s || RUN_DONE.has(s.state)) break;
+      latest = await runState(runId);
+      if (!latest.run || RUN_DONE.has(latest.run.state)) break;
     }
     ctrl.abort();
   })();
@@ -1739,15 +1771,16 @@ async function followRun(runId: string): Promise<number> {
       // Aborted on purpose when the run ended, or the stream dropped.
     }
     if (ctrl.signal.aborted) break;
-    const now = await runState(runId);
-    if (!now || RUN_DONE.has(now.state)) break;
+    latest = await runState(runId);
+    if (!latest.run || RUN_DONE.has(latest.run.state)) break;
     await new Promise((res) => setTimeout(res, 2000));
   }
   ended = true;
   wake();
   await watch.catch(() => {});
-  const final = await runState(runId);
-  return final ? printVerdict(runId, final) : 1;
+  // The stream said the run ended; its record says how.
+  if (latest.run && !RUN_DONE.has(latest.run.state)) latest = await runState(runId);
+  return latest.run ? printVerdict(runId, latest.run) : lost(latest.error);
 }
 
 async function startWorkflow(
@@ -1769,22 +1802,22 @@ async function startWorkflow(
     return runId;
   }
   if (!opts.json) console.log(`${runId} started`);
-  process.exitCode = opts.json ? await waitQuietly(runId) : await followRun(runId);
-  if (opts.json) {
-    const s = await api(`/workflow/${encodeURIComponent(runId)}/state`);
-    console.log(JSON.stringify(s.run, null, 2));
+  if (!opts.json) {
+    process.exitCode = await followRun(runId);
+    return runId;
   }
+  const { run, error } = await waitQuietly(runId);
+  console.log(JSON.stringify(run ?? { ok: false, runId, error }, null, 2));
+  if (!run) fail(error);
+  else process.exitCode = run.state === 'completed' ? 0 : 1;
   return runId;
 }
 
 /** `--wait --json`: poll without printing, so stdout stays one JSON document. */
-async function waitQuietly(runId: string): Promise<number> {
+async function waitQuietly(runId: string): Promise<RunRead> {
   for (;;) {
-    const r = await api(`/workflow/${encodeURIComponent(runId)}/state`);
-    const run = r.run as { state?: string } | undefined;
-    if (!r.ok || !run) return 1;
-    if (run.state === 'completed') return 0;
-    if (run.state === 'failed' || run.state === 'cancelled') return 1;
+    const r = await runState(runId);
+    if (!r.run || RUN_DONE.has(r.run.state)) return r;
     await new Promise((res) => setTimeout(res, 2000));
   }
 }
@@ -1983,7 +2016,7 @@ addAgentFlags(
   });
   const runId = await startWorkflow(spec, cwd, buildContract(opts.check, opts.contract, undefined, opts), opts);
   if (!runId || !opts.wait || opts.json) return;
-  const s = await api(`/workflow/${encodeURIComponent(runId)}/state`);
+  const s = await runState(runId);
   type FanoutData = { results?: Array<{ agent: string; outputFile?: string }>; synthesisFile?: string };
   const node = (s.run as { nodes?: Record<string, { output?: string; data?: FanoutData }> } | undefined)?.nodes?.fanout;
   if (node?.output) console.log(`\n${node.output}`);
