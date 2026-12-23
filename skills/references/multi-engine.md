@@ -1764,6 +1764,22 @@ model, is priced at `pricing`, and at the `claude-sonnet-5-6` rate (its
 entry for `claude-sonnet-5-6` does not replace `pricing` for a session with no model:
 it prices that model, not the CLI's own default.
 
+Usage is read from the CLI's `usage` objects. `cache_read_input_tokens` and
+`cache_creation_input_tokens` are billed on top of `input_tokens`, as the Anthropic
+API means them, when the CLI names cache writes or reports more cached reads than
+input; when its `total_tokens` is input plus output, or neither holds, the input is
+taken to contain them.
+
+A one-shot turn fails when the CLI's last answer ended in an error (a `message_end`
+with `stopReason` `error` or `aborted`, a `result` with `is_error`), whatever the exit
+code. An `error` event alone is the turn's failure only when the turn gave no answer or
+the CLI exited non-zero.
+
+A persistent engine's `result` lines name no message, so after a send that timed out
+the next one waits for the late result before it writes its message; if that does not
+come within the send's timeout, the send fails with "the previous turn is still
+running" and nothing was sent.
+
 ### args field
 
 | Key                      | Example                        | Description                                |

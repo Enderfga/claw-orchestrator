@@ -1152,9 +1152,10 @@ console.log(`Context: ${status.stats.contextPercent}%`);
 
 `contextPercent` is how full the live context is right now — the current turn's
 prompt over the window the engine actually enforces — so it rises and falls with
-the conversation. A persistent `custom` engine is the exception: there it is the
-session's cumulative tokens over the engine config's `contextWindow` (200,000 when
-unset), so it only grows (and a one-shot `custom` engine reports 0).
+the conversation. A `custom` engine's is the prompt of the last request it reported
+over the config's `contextWindow` (200,000 when unset): 0 while the CLI reports no
+usage for a request or, on a persistent engine, a turn, and after a `/compact` until
+the next turn.
 `stats.tokensIn` is the different question of how many input tokens the session
 has been billed for in total, which only ever grows.
 
