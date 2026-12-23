@@ -24,6 +24,10 @@ async function run(args: string[], spawnFn: SpawnFn): Promise<RunResult> {
     child.on('close', (code: number | null) => {
       resolve({ ok: code === 0, stdout, stderr, code: code ?? -1 });
     });
+    // With no listener, a docker CLI that is not on PATH would end the server.
+    child.on('error', (err: Error) => {
+      resolve({ ok: false, stdout, stderr: `docker could not be started: ${err.message}`, code: -1 });
+    });
   });
 }
 
