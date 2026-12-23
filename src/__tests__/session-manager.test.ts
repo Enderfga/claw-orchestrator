@@ -1587,6 +1587,32 @@ describe('SessionManager', () => {
     });
   });
 
+  describe('an engine a start names', () => {
+    it('is refused when there is none by that name, with the two fields when it reads engine:model', async () => {
+      await expect(
+        mgr.startSession({ name: 'e', cwd: '/tmp', engine: 'agy:gemini-4-carbon-high' as never }),
+      ).rejects.toThrow(/unknown engine 'agy:gemini-4-carbon-high'.*-e agy -m gemini-4-carbon-high/);
+      await expect(mgr.startSession({ name: 'e', cwd: '/tmp', engine: 'gpt' as never })).rejects.toThrow(
+        /unknown engine 'gpt': engine must be one of claude/,
+      );
+      expect(mockSessions).toHaveLength(0);
+    });
+
+    it('is not taken from a registry entry that holds none, nor is that entry resumed', async () => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any).persistedSessions.set('old', {
+        name: 'old',
+        claudeSessionId: 'conv',
+        cwd: '/tmp',
+        engine: 'claude:opus',
+        lastActivity: Date.now(),
+      });
+      const info = await mgr.startSession({ name: 'old' });
+      expect(info.engine).toBe('claude');
+      expect(createdConfigs[0].resumeSessionId).toBeUndefined();
+    });
+  });
+
   // ─── Constructor Config ─────────────────────────────────────────────
 
   describe('constructor config', () => {

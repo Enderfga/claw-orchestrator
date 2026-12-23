@@ -348,6 +348,18 @@ class SessionStoppedError extends Error {
   override name = 'SessionStoppedError';
 }
 
+/** Throws for an `engine` a session cannot run on, naming the two fields when it reads as `engine:model`. */
+function refuseUnknownEngine(engine: string): void {
+  if (!engine || ENGINE_TYPES.includes(engine as EngineType)) return;
+  const [, on, model] = /^([^:]+):(.+)$/.exec(engine) ?? [];
+  throw new Error(
+    `unknown engine '${engine}': engine must be one of ${ENGINE_TYPES.join(', ')}` +
+      (ENGINE_TYPES.includes(on as EngineType)
+        ? `; to run ${on} on ${model}, give the model on its own: engine ${on}, model ${model} (-e ${on} -m ${model})`
+        : ''),
+  );
+}
+
 /** The defaults-file fields that widen what a session may do or where it may write. */
 const REACH_FIELDS = ['permissionMode', 'sandboxMode', 'allowedTools', 'addDir', 'instructionDirs'] as const;
 
@@ -1996,6 +2008,7 @@ export class SessionManager {
     ) {
       throw new Error('turnCommand must name an engine command, e.g. /boost');
     }
+    if (config.engine !== undefined) refuseUnknownEngine(config.engine);
 
     // Check pending first — a concurrent caller may have already started creation
     const pending = this._pendingSessions.get(name);
@@ -2075,7 +2088,9 @@ export class SessionManager {
     // Unified: only use resumeSessionId (claudeResumeId is an internal alias, not exposed)
     // The defaults file (src/clawo-config.ts) decides what a caller leaves out:
     // the engine, then that engine's other fields.
-    const engine: EngineType = config.engine || persisted?.engine || defaultEngine();
+    // A registry entry whose engine is none this version knows is read as naming none.
+    const persistedEngine = persisted?.engine && ENGINE_TYPES.includes(persisted.engine) ? persisted.engine : undefined;
+    const engine: EngineType = config.engine || persistedEngine || defaultEngine();
     const { fields: configured, generalModel } = sessionDefaults(engine);
     // A resume id belongs to the engine that issued it. A start under the same
     // name on another engine (an Autoloop role rebound to a new engine) begins a
@@ -9696,8 +9711,9 @@ export class SessionManager {
       case 'a2a':
         return new PersistentA2aSession(config);
       case 'claude':
-      default:
         return new PersistentClaudeSession(config, this.pluginConfig.claudeBin);
+      default:
+        throw new Error(`unknown engine '${String(engine)}'`);
     }
   }
 
