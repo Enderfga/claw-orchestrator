@@ -885,7 +885,9 @@ export class EmbeddedServer {
             : MAX_BODY_SIZE;
       let body = '';
       let aborted = false;
-      req.on('data', (chunk) => {
+      // A read can end inside a multi-byte character; the stream's decoder holds the rest back.
+      req.setEncoding('utf8');
+      req.on('data', (chunk: string) => {
         if (aborted) return;
         body += chunk;
         if (body.length > bodyLimit) {

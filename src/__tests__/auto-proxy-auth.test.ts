@@ -10,6 +10,7 @@ import * as http from 'node:http';
 import * as net from 'node:net';
 
 import { SessionManager } from '../session-manager.js';
+import { postCutInside } from './helpers/split-body.js';
 
 const silent = { info() {}, warn() {}, error() {}, debug() {} };
 const saved = { url: process.env.GATEWAY_URL, key: process.env.GATEWAY_KEY };
@@ -104,6 +105,18 @@ describe('auto-proxy caller authentication', () => {
     const put = await send(`${base.pathname}/v1/messages`, { method: 'PUT', body: messages });
     expect(put.status).toBe(405);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('forwards a character that arrives in two reads whole', async () => {
+    const base = (mgr as unknown as { _proxyBaseUrl(p: number): string })._proxyBaseUrl(port);
+    const body = JSON.stringify({
+      model: 'gw-model',
+      max_tokens: 1,
+      messages: [{ role: 'user', content: '请检查这个函数' }],
+    });
+    expect((await postCutInside(`${base}/real/gw-model/v1/messages`, body, '检')).status).toBe(200);
+    const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(String(init.body)).toContain('请检查这个函数');
   });
 
   it('refuses an oversized body without forwarding it', async () => {

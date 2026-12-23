@@ -9063,7 +9063,7 @@ export class SessionManager {
             return;
           }
         }
-        let body = '';
+        const chunks: Buffer[] = [];
         let size = 0;
         let aborted = false;
         req.on('data', (chunk: Buffer) => {
@@ -9075,7 +9075,7 @@ export class SessionManager {
             req.destroy();
             return;
           }
-          body += chunk.toString();
+          chunks.push(chunk);
         });
         req.on('end', () => {
           if (aborted) return;
@@ -9083,7 +9083,8 @@ export class SessionManager {
             method,
             url: rawUrl.slice(token.length + 1) || '/',
             headers: req.headers as Record<string, string>,
-            json: async () => JSON.parse(body),
+            // Decoded whole: a chunk can end inside a multi-byte character.
+            json: async () => JSON.parse(Buffer.concat(chunks).toString('utf8')),
           };
           const httpRes = {
             status: (code: number) => {
