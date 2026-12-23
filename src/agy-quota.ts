@@ -11,6 +11,7 @@
  */
 
 import type { ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 
 import { spawnEngine, killEngineTree } from './engine-spawn.js';
 import { registerQuotaReader } from './engine-quota.js';
@@ -95,6 +96,7 @@ export function runAgyInfoCommand(
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     opts.onSpawn?.(proc);
+    const decoder = new StringDecoder('utf8');
     let stdout = '';
     let stderr = '';
     let done = false;
@@ -105,7 +107,7 @@ export function runAgyInfoCommand(
       reject(new Error(`agy ${command} took longer than ${timeoutMs} ms`));
     }, timeoutMs);
     timer.unref?.();
-    proc.stdout?.on('data', (d: Buffer) => (stdout += d.toString()));
+    proc.stdout?.on('data', (d: Buffer) => (stdout += decoder.write(d)));
     proc.stderr?.on('data', (d: Buffer) => (stderr += d.toString()));
     proc.on('error', (err) => {
       if (done) return;
@@ -117,7 +119,7 @@ export function runAgyInfoCommand(
       if (done) return;
       done = true;
       clearTimeout(timer);
-      resolve({ answer: parseAgyInfoAnswer(stdout), code, stderr });
+      resolve({ answer: parseAgyInfoAnswer(stdout + decoder.end()), code, stderr });
     });
   });
 }

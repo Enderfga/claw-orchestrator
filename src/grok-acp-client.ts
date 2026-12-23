@@ -77,8 +77,8 @@ export function grokAcpCall(
       else if (reply.id === 2) finish(null, reply.result);
     };
     proc.stdin?.on('error', () => {});
-    proc.stdout?.on('data', (chunk: Buffer) => {
-      pending += chunk.toString('utf8');
+    proc.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      pending += chunk;
       let nl: number;
       while ((nl = pending.indexOf('\n')) >= 0) {
         const line = pending.slice(0, nl).trim();

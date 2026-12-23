@@ -9,6 +9,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   addWorkerWorktree,
+  branchDiff,
   commitWorktree,
   landBranch,
   removeWorktree,
@@ -141,5 +142,18 @@ describe('swarm git', () => {
     write(repo, 'b.txt', 'two\nmine\n');
     expect((await landBranch(repo, a.branch, 'main')).ok).toBe(true);
     expect(fs.readFileSync(path.join(repo, 'b.txt'), 'utf8')).toBe('two\nmine\n');
+  });
+});
+
+describe('branchDiff', () => {
+  it('keeps characters that git writes across two reads', async () => {
+    git(repo, 'checkout', '-qb', 'other');
+    write(repo, 'long.txt', '一二三四五六七八九十\n'.repeat(12_000));
+    git(repo, 'add', 'long.txt');
+    git(repo, 'commit', '-qm', 'long');
+    git(repo, 'checkout', '-q', 'main');
+    const diff = await branchDiff(repo, 'other', 10_000_000);
+    expect(diff).toContain('一二三四五六七八九十');
+    expect(diff).not.toContain('\uFFFD');
   });
 });
