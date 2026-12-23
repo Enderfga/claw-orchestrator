@@ -86,7 +86,7 @@ import type {
 import { FALLBACK_MODEL } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { AUX_TIMEOUT_MS, SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
-import { BaseOneShotSession } from './base-oneshot-session.js';
+import { BaseOneShotSession, type TokenCounts } from './base-oneshot-session.js';
 import {
   OPENCODE_BUILTIN_COMMANDS,
   OpencodeApiError,
@@ -333,17 +333,25 @@ function errorEventMessage(event: Record<string, unknown>): string | undefined {
 
 /**
  * What `opencode --version` says, once per binary per process. `undefined`
- * when it could not be read — a check that cannot run blocks nothing.
+ * when it could not be read twice in a row — a check that cannot run blocks
+ * nothing. That is not kept: it would run every later OpenCode 2 session as V1.
  */
 const versionCache = new Map<string, Promise<string | undefined>>();
 
 function opencodeVersion(bin: string): Promise<string | undefined> {
   let v = versionCache.get(bin);
   if (!v) {
-    v = execEngine(bin, ['--version'], { timeout: 15_000 }).then(
-      (r) => `${r.stdout}${r.stderr}`.trim() || undefined,
-      () => undefined,
-    );
+    const read = () =>
+      execEngine(bin, ['--version'], { timeout: 15_000 }).then(
+        (r) => `${r.stdout}${r.stderr}`.trim() || undefined,
+        () => undefined,
+      );
+    v = read()
+      .then((version) => version ?? read())
+      .then((version) => {
+        if (version === undefined) versionCache.delete(bin);
+        return version;
+      });
     versionCache.set(bin, v);
   }
   return v;
@@ -410,6 +418,14 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
    * registry charged a free default model at Sonnet rates.
    */
   private _reportedCostUsd?: number;
+
+  /** The usage `_reportedCostUsd` covers; the rest of the session's is priced from the registry. */
+  private readonly _reportedUsage: TokenCounts = {
+    tokensIn: 0,
+    tokensOut: 0,
+    cachedTokens: 0,
+    cacheCreationTokens: 0,
+  };
 
   /** Set by start() from `opencode --version`. An unreadable version runs as V1, as before. */
   private _v2 = false;
@@ -585,7 +601,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
       defaultModel: FALLBACK_MODEL,
       defaultModelDisplay: 'opencode-default',
       supportsCachedTokens: true,
-      // `tokens.total` is input + output + cache.read + cache.write, so
+      // `tokens.total` is input + output + reasoning + cache.read + cache.write, so
       // `tokens.input` holds only the uncached remainder. On a resumed turn
       // that remainder is tiny next to the cached part (58 vs 26240), which is
       // exactly where subtracting one from the other goes wrong.
@@ -1181,12 +1197,14 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
    * call's prompt is the conversation as it now stands.
    */
   private _addUsage(tokens: OpencodeTokens, cost: unknown, context: boolean): void {
-    const cacheRead = tokens.cache?.read || 0;
-    const cacheWrite = tokens.cache?.write || 0;
-    this._stats.tokensIn += tokens.input || 0;
-    this._stats.tokensOut += tokens.output || 0;
-    this._stats.cachedTokens += cacheRead;
-    this._stats.cacheCreationTokens += cacheWrite;
+    const add = (to: TokenCounts): void => {
+      to.tokensIn += tokens.input || 0;
+      // OpenCode reports reasoning tokens beside `output`, not in it.
+      to.tokensOut += (tokens.output || 0) + (tokens.reasoning || 0);
+      to.cachedTokens += tokens.cache?.read || 0;
+      to.cacheCreationTokens += tokens.cache?.write || 0;
+    };
+    add(this._stats);
     if (context) {
       // `tokens.input` is only the uncached remainder, so the context this
       // call actually filled is the whole input side.
@@ -1196,6 +1214,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
     }
     if (typeof cost === 'number' && Number.isFinite(cost)) {
       this._reportedCostUsd = (this._reportedCostUsd ?? 0) + cost;
+      add(this._reportedUsage);
     }
     this._updateCost();
   }
@@ -2058,8 +2077,16 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
   }
 
   protected override _updateCost(): void {
-    if (this._reportedCostUsd !== undefined) this._stats.costUsd = this._reportedCostUsd;
-    else super._updateCost();
+    const all = this._stats;
+    const reported = this._reportedUsage;
+    this._stats.costUsd =
+      (this._reportedCostUsd ?? 0) +
+      this._registryCost({
+        tokensIn: all.tokensIn - reported.tokensIn,
+        tokensOut: all.tokensOut - reported.tokensOut,
+        cachedTokens: all.cachedTokens - reported.cachedTokens,
+        cacheCreationTokens: all.cacheCreationTokens - reported.cacheCreationTokens,
+      });
   }
 
   /**

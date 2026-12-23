@@ -649,6 +649,40 @@ describe('PersistentOpencodeSession', () => {
       expect(session.getStats().costUsd).toBeCloseTo(0.02, 6);
     });
 
+    it('counts reasoning tokens as output, which opencode reports beside it', async () => {
+      const session = new PersistentOpencodeSession({ name: 'test', cwd: '/tmp', permissionMode: 'bypassPermissions' });
+      await session.start();
+      const sendPromise = session.send('hi', { waitForComplete: true });
+      setTimeout(() => {
+        feedLines(mockProc, [
+          envelope('step_finish', { part: { tokens: { input: 1016, output: 156, reasoning: 2831 }, cost: 0.01 } }),
+        ]);
+        closeProc(mockProc, 0);
+      }, 10);
+      await sendPromise;
+      expect(session.getStats()).toMatchObject({ tokensIn: 1016, tokensOut: 2987 });
+    });
+
+    it('adds a reported cost to what turns without one were priced at, in either order', async () => {
+      const session = new PersistentOpencodeSession({ name: 'test', cwd: '/tmp', permissionMode: 'bypassPermissions' });
+      await session.start();
+      const step = async (part: Record<string, unknown>) => {
+        const proc = createMockProcess();
+        mockSpawn.mockReturnValue(proc);
+        const sent = session.send('hi', { waitForComplete: true });
+        setTimeout(() => {
+          feedLines(proc, [envelope('step_finish', { part })]);
+          closeProc(proc, 0);
+        }, 5);
+        await sent;
+        return session.getStats().costUsd;
+      };
+      const priced = await step({ tokens: { input: 100_000, output: 1000 } });
+      expect(priced).toBeGreaterThan(0);
+      expect(await step({ tokens: { input: 1000, output: 100 }, cost: 0.01 })).toBeCloseTo(priced + 0.01, 4);
+      expect(await step({ tokens: { input: 100_000, output: 1000 } })).toBeCloseTo(2 * priced + 0.01, 4);
+    });
+
     it('still estimates when opencode reports no cost', async () => {
       const session = new PersistentOpencodeSession({ name: 'test', cwd: '/tmp', permissionMode: 'bypassPermissions' });
       await session.start();
@@ -869,6 +903,31 @@ describe('OpenCode 2', () => {
     const args = mockSpawn.mock.calls[0][1] as string[];
     expect(args).not.toContain('--standalone');
     expect(args[args.indexOf('--variant') + 1]).toBe('high');
+  });
+
+  it('asks for the version again after a check that failed', async () => {
+    const bin = 'opencode-flaky-version-test';
+    let failures = 1;
+    Object.defineProperty(versions, bin, {
+      get: () => (failures-- > 0 ? new Error('timed out') : '2.6.6'),
+      configurable: true,
+    });
+    const v2 = async () => {
+      const s = new PersistentOpencodeSession({ name: 't', cwd: '/tmp' }, bin);
+      await s.start();
+      return !!s.rewind;
+    };
+    expect(await v2()).toBe(true);
+    // Unreadable twice in a row: that session runs as V1, the next one asks again.
+    const other = `${bin}-2`;
+    failures = 2;
+    Object.defineProperty(versions, other, Object.getOwnPropertyDescriptor(versions, bin)!);
+    const s = new PersistentOpencodeSession({ name: 't', cwd: '/tmp' }, other);
+    await s.start();
+    expect(s.rewind).toBeUndefined();
+    const next = new PersistentOpencodeSession({ name: 't', cwd: '/tmp' }, other);
+    await next.start();
+    expect(next.rewind).toBeDefined();
   });
 
   it('runs a release on a private server, and still bills from step_finish', async () => {
