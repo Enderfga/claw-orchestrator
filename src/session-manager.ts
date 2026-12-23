@@ -5786,6 +5786,8 @@ export class SessionManager {
     // Other processes' `who` sees it busy from here on (a send that waits counts: the session is not free).
     this._messaging.syncBusy(name);
     const release = () => {
+      // Idle from here, not from when the work started: a turn can outlast the idle TTL.
+      managed.lastActivity = Date.now();
       resolveLink();
       // The tail of the chain: nothing waits behind this send, and nothing is in flight.
       if (managed.sendChain === tail) managed.sendChain = undefined;
@@ -11390,12 +11392,14 @@ export class SessionManager {
     const ttlMs = this.pluginConfig.sessionTtlMinutes * 60_000;
     const now = Date.now();
     let pidsChanged = false;
+    // Not idle while it, or a session working for it, is doing something, nor while its swarm has work in
+    // flight, coordinator and workers alike: its idle time counts from the end of that.
     for (const [name, managed] of this.sessions) {
+      if (this._busy(name, managed) || this._swarms.get(managed.config.swarmOf ?? name)?.active) {
+        managed.lastActivity = now;
+        continue;
+      }
       if (now - managed.lastActivity > ttlMs) {
-        // Not idle while it, or a session working for it, is doing something.
-        if (this._busy(name, managed)) continue;
-        // Nor while its swarm has work in flight, coordinator and workers alike.
-        if (this._swarms.get(managed.config.swarmOf ?? name)?.active) continue;
         const swarm = this._swarms.get(name);
         if (swarm) {
           this._swarms.delete(name);

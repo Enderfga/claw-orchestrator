@@ -1513,6 +1513,27 @@ describe('SessionManager', () => {
     });
   });
 
+  describe('TTL cleanup after a long turn', () => {
+    it('counts idle time from the end of a turn, not from its start', async () => {
+      const m = createManager({ sessionTtlMinutes: 1 });
+      await m.startSession({ name: 'long', cwd: '/tmp' });
+      let finish!: () => void;
+      lastMock().sendImplementation = () =>
+        new Promise((r) => (finish = () => r({ text: 'done', event: { type: 'result' } })));
+      const sent = m.sendMessage('long', 'go');
+      await vi.waitFor(() => expect(lastMock().sendCalls).toHaveLength(1));
+      // Past the TTL with no cleanup in between, then the turn ends.
+      vi.setSystemTime(Date.now() + 61 * 60_000);
+      finish();
+      await sent;
+      vi.advanceTimersByTime(60_000);
+      expect(m.hasSession('long')).toBe(true);
+      vi.advanceTimersByTime(2 * 60_000);
+      expect(m.hasSession('long')).toBe(false);
+      await m.shutdown();
+    });
+  });
+
   describe('a session whose engine process has exited', () => {
     const dead = async (extra: Partial<SessionConfig> = {}) => {
       await mgr.startSession({ name: 'x', cwd: '/tmp', ...extra });
