@@ -419,7 +419,13 @@ async function runGoalAgent(
         cwd,
         ...(a.model ? { model: a.model } : {}),
         ...(a.effort ? { effort: a.effort } : {}),
-        ...(held.sandboxMode ? { sandboxMode: held.sandboxMode } : {}),
+        // A goal node takes no permission mode, so a goal asked to read only keeps saying so by its
+        // sandbox, even where its engine then refuses to start.
+        ...(a.sandboxMode === 'read-only'
+          ? { sandboxMode: a.sandboxMode }
+          : held.sandboxMode
+            ? { sandboxMode: held.sandboxMode }
+            : {}),
         ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
         ...(a.tokenBudget ? { tokenBudget: a.tokenBudget } : {}),
         ...(a.capacityRetry ? { capacityRetry: a.capacityRetry } : {}),

@@ -136,7 +136,9 @@ const union = (a: string[] | undefined, b: string[] | undefined): string[] | und
 /**
  * What an agent that asks for `own`, on `engine`, runs with under `limits`: never
  * further than they let it, and `bypassPermissions` where it says nothing and the
- * limits allow it. Undefined limits leave it as it asked.
+ * limits allow it. Undefined limits leave it as it asked. An ACP agent takes no
+ * sandbox: one that is to read only is held by `plan`, as `readOnlyOn` holds it;
+ * one that asked for a read-only sandbox alone keeps it, and is refused.
  */
 export function heldPermissions(
   own: AgentPermissions,
@@ -145,7 +147,9 @@ export function heldPermissions(
 ): AgentPermissions & { permissionMode: string } {
   const out: AgentPermissions & { permissionMode: string } = {
     permissionMode: own.permissionMode ?? 'bypassPermissions',
-    ...(own.sandboxMode ? { sandboxMode: own.sandboxMode } : {}),
+    ...(own.sandboxMode && !(engine === 'acp' && own.permissionMode === 'plan' && own.sandboxMode === 'read-only')
+      ? { sandboxMode: own.sandboxMode }
+      : {}),
     ...(own.allowedTools?.length ? { allowedTools: own.allowedTools } : {}),
     ...(own.disallowedTools?.length ? { disallowedTools: own.disallowedTools } : {}),
   };
@@ -159,7 +163,8 @@ export function heldPermissions(
   });
   if (limitsReadOnly(limits) || (!limitsBypass(limits) && UNHELD_WRITER_ENGINES.has(engine ?? ''))) {
     out.permissionMode = 'plan';
-    out.sandboxMode = 'read-only';
+    if (engine === 'acp') delete out.sandboxMode;
+    else out.sandboxMode = 'read-only';
   } else if (!limitsBypass(limits) && ownReadOnly) {
     // It reads: a sandbox it names beside that reads too (an ACP agent takes none, and reads by `plan`).
     if (out.sandboxMode && out.sandboxMode !== 'read-only') {

@@ -276,6 +276,10 @@ A fan-out's synthesis pass always runs read-only — `permissionMode: "plan"` an
 sandbox) — whatever `synthesisPermissionMode` says: it reads the agents' answers
 and writes one of its own, in the directory the agents shared.
 
+Any other agent on `acp` that is to read only, because it sets both `permissionMode: "plan"` and
+`sandboxMode: "read-only"` or because the run is for a session that only reads, runs under `plan` alone as well. One
+that sets `sandboxMode: "read-only"` by itself is refused, and so is a goal on `acp` that sets it.
+
 A council agent's `persona` is its role; one with no `persona` uses its `prompt`
 instead. Fan-out agents may also set `persona` for role instructions. When no non-empty
 per-agent `prompt` exists, the executor sends the persona followed by a
