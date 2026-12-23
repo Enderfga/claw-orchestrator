@@ -161,6 +161,11 @@ export function hashToken(token: string): string {
   return `sha256:${crypto.createHash('sha256').update(token).digest('hex')}`;
 }
 
+/** What tells one outbound link of a peer from the next: its URL and token. */
+function linkKey(url: string, token: string): string {
+  return hashToken(`${url}\n${token}`);
+}
+
 function sameHash(a: string, b: string): boolean {
   const x = Buffer.from(a);
   const y = Buffer.from(b);
@@ -778,8 +783,9 @@ export interface PeerLinksOptions {
  * followed to their end.
  */
 export class PeerLinks {
-  private readonly clients = new Map<string, { client: A2aClient; at: number }>();
-  private readonly cards = new Map<string, { members: string[]; at: number; error?: string }>();
+  /** By peer; `link`: the URL and token it was made with (`linkKey`), and it serves only while they are the same. */
+  private readonly clients = new Map<string, { client: A2aClient; link: string; at: number }>();
+  private readonly cards = new Map<string, { members: string[]; link?: string; at: number; error?: string }>();
   private readonly following = new Map<string, Promise<void>>();
   private readonly streams = new Set<Stream>();
   private readonly tasks: OpenTasks;
@@ -835,26 +841,30 @@ export class PeerLinks {
     const link = this.store.get(peer)?.outbound;
     if (!link) throw new Error(`no outbound link to ${peer}`);
     checkTransport(link.url);
-    const known = this.clients.get(peer);
-    if (known && !fresh && Date.now() - known.at < CARD_TTL_MS) return known.client;
     const token = this.store.outboundToken(peer);
     if (!token) throw new Error(`the token for ${peer} cannot be read`);
+    const key = linkKey(link.url, token);
+    const known = this.clients.get(peer);
+    if (known?.link === key && !fresh && Date.now() - known.at < CARD_TTL_MS) return known.client;
     const client = await connectPeer(peer, link.url, token, this.opts.fetch);
-    this.clients.set(peer, { client, at: Date.now() });
+    this.clients.set(peer, { client, link: key, at: Date.now() });
     return client;
   }
 
   /** The members `peer` publishes to this clawo, from its extended card (cached for a minute; the last known kept when it cannot be read). */
   async members(peer: string): Promise<{ members: string[]; error?: string }> {
+    const url = this.store.get(peer)?.outbound?.url;
+    const token = this.store.outboundToken(peer);
+    const link = url && token ? linkKey(url, token) : undefined;
     const cached = this.cards.get(peer);
-    if (cached && Date.now() - cached.at < CARD_TTL_MS) return cached;
+    if (cached && cached.link === link && Date.now() - cached.at < CARD_TTL_MS) return cached;
     try {
       const client = await this.client(peer, true);
-      const v = { members: publishedMembers(client), at: Date.now() };
+      const v = { members: publishedMembers(client), link, at: Date.now() };
       this.cards.set(peer, v);
       return v;
     } catch (err) {
-      const v = { members: cached?.members ?? [], at: Date.now(), error: peerFailure(peer, '', err) };
+      const v = { members: cached?.members ?? [], link, at: Date.now(), error: peerFailure(peer, '', err) };
       this.cards.set(peer, v);
       return v;
     }

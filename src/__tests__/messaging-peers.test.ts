@@ -971,6 +971,24 @@ describe('a send to a peer reports what happened to it', () => {
   });
 });
 
+describe('a link replaced while it is in use', () => {
+  it('is used from the next send on, and what the peer publishes is read through it', async () => {
+    const { alice, bob } = await towardBob({}, { pollMs: 20, sendTimeoutMs: 5_000 });
+    const send = (text: string) => alice.mgr.messaging.sendAndDeliver({ from: 'writer', to: ['bob.reviewer'], text });
+    expect((await send('one')).delivered).toEqual(['bob.reviewer']);
+    const links = alice.mgr.messaging.peerLinks;
+    expect((await links.members('bob')).members).toEqual(['reviewer']);
+
+    const { token } = bob.store.invite('alice', { publish: ['reviewer', 'tester'] });
+    await startSession(bob, 'tester');
+    alice.store.add('bob', bob.url, { value: token });
+    const again = await send('two');
+    expect(again.refused).toBeUndefined();
+    expect(again.delivered).toEqual(['bob.reviewer']);
+    expect((await links.members('bob')).members.sort()).toEqual(['reviewer', 'tester']);
+  });
+});
+
 // ─── Questions, answers and who follows them ───────────────────────────────
 
 describe('an exchange with a peer, question by question', () => {
