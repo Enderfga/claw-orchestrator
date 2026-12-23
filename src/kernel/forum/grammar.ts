@@ -66,6 +66,11 @@ export interface AgentBlockOptions {
    * the start of a line only, for blocks that act (a swarm's add, land, done).
    */
   anywhere?: boolean;
+  /**
+   * Also a block opened and not closed, running to the end of the text: for a reply still
+   * being written, where what follows an opening tag is that block's.
+   */
+  unclosed?: boolean;
 }
 
 /**
@@ -73,7 +78,7 @@ export interface AgentBlockOptions {
  * fenced code block (``` or ~~~); it starts at the start of a line (after spaces
  * or tabs), or with `anywhere` at any point outside inline code; and it is closed
  * by its own closing tag or written self-closing (`<swarm-sync/>`). An unclosed
- * block is not one.
+ * block is not one, unless `unclosed` asks for it.
  */
 export function agentBlocks(text: string, tags: readonly string[], opts: AgentBlockOptions = {}): AgentBlock[] {
   if (!text || tags.length === 0) return [];
@@ -124,7 +129,11 @@ export function agentBlocks(text: string, tags: readonly string[], opts: AgentBl
         continue;
       }
       const close = new RegExp(`</${escapeRe(tag)}\\s*>`, 'i').exec(text.slice(afterOpen));
-      if (!close) continue;
+      if (!close) {
+        if (!opts.unclosed) continue;
+        out.push({ tag, attrs, body: text.slice(afterOpen).trim(), start: at, end: text.length });
+        return out;
+      }
       const end = afterOpen + close.index + close[0].length;
       out.push({ tag, attrs, body: text.slice(afterOpen, afterOpen + close.index).trim(), start: at, end });
       if (end > lineEnd) {

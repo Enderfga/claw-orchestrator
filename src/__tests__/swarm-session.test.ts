@@ -3,7 +3,7 @@
  * blocks, clawo hands each member the posts that name it and starts its turns, and the swarm ends,
  * stalls, waits, pauses, runs out of budget, or sleeps and goes on after a restart.
  */
-import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
@@ -164,6 +164,50 @@ async function until(cond: () => boolean, ms = 5_000): Promise<void> {
   }
 }
 
+/** Go past the wait before a failed turn's posts are handed again: the clock moves on, and the swarm looks again. */
+const past = (m: SessionManager = mgr, ms = 60_000) => {
+  const now = Date.now;
+  vi.spyOn(Date, 'now').mockImplementation(() => now.call(Date) + ms);
+  runtime(m).schedule();
+};
+const member = (name: string, m: SessionManager = mgr) => runtime(m).state.members[name];
+const boom: Reply = () => {
+  throw new Error('stream disconnected');
+};
+
+/** A turn that runs until its gate opens, and fails if its session was interrupted meanwhile. */
+const blocked =
+  (gates: Array<() => void>, then: string): Reply =>
+  async (_m, s) => {
+    const before = s.interrupts;
+    await new Promise<void>((r) => gates.push(r));
+    if (s.interrupts > before) throw new Error('the engine was stopped');
+    return then;
+  };
+
+/** The coordinator's directory as a repository with `lib.txt` in it. */
+function initRepo(): (...args: string[]) => string {
+  const g = (...args: string[]) =>
+    execFileSync('git', ['-C', tmpDir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' });
+  g('init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(tmpDir, 'lib.txt'), 'v1\n');
+  g('add', '-A');
+  g('commit', '-qm', 'base');
+  return g;
+}
+const AUTHOR = '<swarm-add name="w" workspace="worktree">\nChange lib.txt.\n</swarm-add>';
+const writes =
+  (file: string, text: string, say: string): Reply =>
+  (_m, s) => {
+    fs.writeFileSync(path.join(s.config.cwd!, file), text);
+    return say;
+  };
+const boardText = (m: SessionManager = mgr) =>
+  m
+    .swarmBoard('c')
+    .map((p) => `${p.from}: ${p.body}`)
+    .join('\n');
+
 const startCoordinator = (extra: Partial<SessionConfig> = {}, m = mgr) =>
   m.startSession({ name: 'c', cwd: tmpDir, engine: 'claude', swarm: true, ...extra });
 
@@ -179,6 +223,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await mgr.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
   fs.rmSync(path.join(FAKE_HOME, '.claw-orchestrator', 'swarms'), { recursive: true, force: true });
@@ -289,16 +334,156 @@ describe('a swarm', () => {
 
   it('marks a worker whose turns keep failing, and tells the coordinator', async () => {
     script.set('c', [ADD('w'), 'noted']);
-    const boom: Reply = () => {
-      throw new Error('engine fell over');
-    };
-    script.set('c-w', [boom, boom]);
+    script.set('c-w', [boom, boom, 'recovered']);
     await startCoordinator();
     await mgr.sendMessage('c', 'go');
-    await until(() => live('c-w').sends.length === 1 && runtime(mgr).state.members.w.errors === 1);
-    runtime(mgr).post('coordinator', ['w'], 'try again');
+    await until(() => member('w')?.errors === 1);
+    past();
     await until(() => live('c').sends.some((s) => s.includes("w's last 2 turns failed")));
-    expect(runtime(mgr).state.members.w.state).toBe('failing');
+    expect(member('w').state).toBe('failing');
+    // Its brief is not tried a third time on its own; a post from the coordinator tries again, brief included.
+    past();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(live('c-w').sends).toHaveLength(2);
+    runtime(mgr).post('coordinator', ['w'], 'try again');
+    past();
+    await until(() => live('c-w').sends.length === 3);
+    expect(live('c-w').sends[2]).toContain('You own w.');
+    expect(live('c-w').sends[2]).toContain('try again');
+  });
+
+  it('hands the posts of a turn that failed again, after a wait: a brief to its worker, a report to the coordinator', async () => {
+    script.set('c', [ADD('w'), boom, 'got the report']);
+    script.set('c-w', [boom, '[done] all of it']);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => member('w')?.errors === 1);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(live('c-w').sends).toHaveLength(1);
+    expect(swarmState()).toBe('running');
+    past();
+    await until(() => live('c-w').sends.length === 2);
+    expect(live('c-w').sends[1]).toContain('You own w.');
+    await until(() => member('coordinator').errors === 1);
+    past();
+    await until(() => live('c').sends.length === 3);
+    expect(live('c').sends[2]).toContain('[done] all of it');
+    await until(() => swarmState() === 'waiting');
+  });
+
+  it('leaves a worker its user interrupted alone, rather than start the turn again', async () => {
+    const gates: Array<() => void> = [];
+    script.set('c', [ADD('w'), 'noted']);
+    script.set('c-w', [blocked(gates, 'never')]);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => gates.length === 1);
+    await mgr.interruptSession('c-w');
+    gates[0]();
+    await until(() => swarmState() === 'waiting');
+    past();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(live('c-w').sends).toHaveLength(1);
+  });
+
+  it('unattended: a [stall] whose turn failed is told again, and the swarm ends', async () => {
+    script.set('c', [ADD('w'), 'thanks', boom, 'nothing more']);
+    script.set('c-w', ['[done] all of it']);
+    await startCoordinator({ swarm: { unattended: true } });
+    await mgr.sendMessage('c', 'go');
+    await until(() => member('coordinator').errors === 1);
+    past();
+    await until(() => swarmState() === 'stalled');
+    expect(live('c').sends).toHaveLength(4);
+    expect(live('c').sends[3]).toContain('[stall]');
+  });
+
+  it('unattended: a post held for a failing worker does not keep the swarm running, and its author is told', async () => {
+    // A reader: a second writer in the directory would hold w's turns back while it works.
+    script.set('c', [`${ADD('w')}\n<swarm-add name="v" workspace="inherit">\nCheck w.\n</swarm-add>`]);
+    script.set('c-w', [boom, boom]);
+    let go!: () => void;
+    const gate = new Promise<void>((r) => (go = r));
+    script.set('c-v', [
+      async () => {
+        await gate;
+        return '<swarm-post to="w">please fix x</swarm-post>';
+      },
+    ]);
+    await startCoordinator({ swarm: { unattended: true } });
+    await mgr.sendMessage('c', 'go');
+    await until(() => member('w')?.errors === 1);
+    past();
+    await until(() => member('w').state === 'failing' && live('c').sends.length >= 2);
+    go();
+    await until(() => live('c-v').sends.length === 2);
+    expect(live('c-v').sends[1]).toMatch(/w is failing/);
+    await until(() => live('c').sends.some((s) => s.includes('[stall]')));
+    await until(() => swarmState() === 'stalled');
+    expect(live('c-w').sends).toHaveLength(2);
+  });
+
+  it("holds a worker added with no engine to the swarm's engines", async () => {
+    script.set('c', [ADD('w'), 'noted']);
+    await startCoordinator({ swarm: { engines: ['codex'] } });
+    expect(live('c').config.appendSystemPrompt).toMatch(/engine= is required/);
+    await mgr.sendMessage('c', 'go');
+    await until(() => live('c').sends.length === 2);
+    expect(live('c').sends[1]).toContain("this swarm's workers run only on codex");
+    expect(byName.has('c-w')).toBe(false);
+    await mgr.stopSession('c');
+    // A model named by its alias is the coordinator's by its id.
+    script.set('c', [ADD('w'), 'noted']);
+    await startCoordinator({ model: 'opus', swarm: { engines: ['claude:claude-opus-5-6'] } });
+    expect(live('c').config.appendSystemPrompt).not.toMatch(/engine= is required/);
+    await mgr.sendMessage('c', 'go');
+    await until(() => byName.has('c-w'));
+  });
+
+  it("does not hand a worker added again on another engine the old engine's conversation", async () => {
+    script.set('c', [ADD('w')]);
+    script.set('c-w', ['[done] one']);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => live('c').sends.length === 2 && swarmState() === 'waiting');
+    const again = async (extra: string) => {
+      runtime(mgr).turnEnded('c', { text: `<swarm-kill name="w"/>\n${ADD('w', extra)}` });
+      await runtime(mgr).settled();
+    };
+    await again(' engine="codex"');
+    expect(live('c-w').engine).toBe('codex');
+    expect(live('c-w').config.resumeSessionId).toBeUndefined();
+    // Back on the engine it was on, it goes on with its conversation there.
+    await again('');
+    expect(live('c-w').engine).toBe('claude');
+    expect(live('c-w').config.resumeSessionId).toBe('conv-c-w');
+  });
+
+  it('stops a worker that finished starting after its swarm ended', async () => {
+    slowStarts.set('c-w', 300);
+    script.set('c', [ADD('w')]);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => byName.has('c-w'));
+    await mgr.stopSession('c');
+    await until(() => live('c-w').stopped);
+    expect(mgr.listSessions().map((s) => s.name)).toEqual([]);
+    expect(live('c-w').sends).toEqual([]);
+  });
+
+  it('keeps a worker still starting when its coordinator stops to be resumed, brief and all', async () => {
+    slowStarts.set('c-w', 300);
+    script.set('c', [ADD('w')]);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => byName.has('c-w'));
+    await mgr.stopSession('c', { keepPersisted: true });
+    expect(live('c-w').stopped).toBe(true);
+    slowStarts.clear();
+    script.set('c-w', ['[done] after the restart']);
+    await mgr.startSession({ name: 'c', cwd: tmpDir, engine: 'claude' });
+    await until(() => live('c-w').sends.length === 1);
+    expect(live('c-w').sends[0]).toContain('You own w.');
   });
 
   it('pauses on an interrupt of the coordinator, interrupting its workers, and goes on when the user sends', async () => {
@@ -333,15 +518,6 @@ describe('a swarm', () => {
 
   // An engine's turn ends with an error when it is interrupted. A pause is not a failure: the turn's posts are
   // handed again when the swarm goes on, and no member is counted as failing, however often it is paused.
-  const blocked =
-    (gates: Array<() => void>, then: string): Reply =>
-    async (_m, s) => {
-      const before = s.interrupts;
-      await new Promise<void>((r) => gates.push(r));
-      if (s.interrupts > before) throw new Error('the engine was stopped');
-      return then;
-    };
-
   it('hands a paused worker its brief again when the swarm goes on, and counts the pause as no failure', async () => {
     const gates: Array<() => void> = [];
     script.set('c', [ADD('w'), 'noted', 'noted']);
@@ -459,6 +635,87 @@ describe('a swarm', () => {
     expect(live('c').sends[2]).toContain('[landed] author');
     expect(live('c-author').config.cwd).not.toBe(tmpDir);
   }, 20_000);
+
+  it('lands no unresolved conflict, and keeps the worktree of a worker killed with one', async () => {
+    const g = initRepo();
+    script.set('c', [
+      AUTHOR,
+      () => {
+        fs.writeFileSync(path.join(tmpDir, 'lib.txt'), 'coordinator\n');
+        g('commit', '-qam', 'coordinator work');
+        return '<swarm-land name="w"/>';
+      },
+      'noted',
+      '<swarm-land name="w"/>',
+      '<swarm-kill name="w"/>',
+      'noted',
+      'noted',
+    ]);
+    script.set('c-w', [writes('lib.txt', 'worker\n', '[done] w'), 'Which side is right?', 'Still unsure.']);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => boardText().includes('[killed] w'), 20_000);
+    expect(boardText()).toContain('[conflict]');
+    expect(boardText()).toMatch(/\[not landed\] w: unresolved conflict in lib\.txt/);
+    expect(boardText()).not.toContain('[landed]');
+    expect(g('show', 'HEAD:lib.txt')).toBe('coordinator\n');
+    const { worktree, branch } = member('w').workspace;
+    expect(boardText()).toContain(`its worktree ${worktree} is kept`);
+    expect(fs.readFileSync(path.join(worktree, 'lib.txt'), 'utf8')).toContain('<<<<<<<');
+    expect(g('show', `${branch}:lib.txt`)).toBe('worker\n');
+  }, 30_000);
+
+  it('keeps the worktree of a worker whose work git could not commit, and names it at the end', async () => {
+    const g = initRepo();
+    script.set('c', [AUTHOR, '<swarm-done>all done</swarm-done>']);
+    script.set('c-w', [
+      (_m, s) => {
+        fs.writeFileSync(path.join(s.config.cwd!, 'new.txt'), 'work\n');
+        fs.writeFileSync(
+          path.join(
+            g('rev-parse', '--absolute-git-dir').trim(),
+            'worktrees',
+            path.basename(s.config.cwd!),
+            'index.lock',
+          ),
+          '',
+        );
+        return '[done] w';
+      },
+    ]);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => boardText().includes('[done] all done'), 20_000);
+    const { worktree } = member('w').workspace;
+    expect(fs.readFileSync(path.join(worktree, 'new.txt'), 'utf8')).toBe('work\n');
+    expect(boardText()).toContain(worktree);
+  }, 30_000);
+
+  it('names at the end a branch that got more work after it was landed, and none that is landed whole or empty', async () => {
+    initRepo();
+    const empty = AUTHOR.replace('"w"', '"idle"');
+    script.set('c', [
+      `${AUTHOR}\n${AUTHOR.replace('"w"', '"x"')}\n${empty}`,
+      'noted',
+      'noted',
+      'noted',
+      'noted',
+      'noted',
+      'noted',
+      'noted',
+    ]);
+    script.set('c-w', [writes('a.txt', 'a\n', '[done] a'), writes('b.txt', 'b\n', '[done] b')]);
+    script.set('c-x', [writes('x.txt', 'x\n', '[done] x')]);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => ['w', 'x', 'idle'].every((n) => member(n)?.turns === 1) && swarmState() === 'waiting', 20_000);
+    await runtime(mgr).land('w');
+    await runtime(mgr).land('x');
+    runtime(mgr).post('coordinator', ['w'], 'also b.txt');
+    await until(() => boardText().includes('[done] b') && swarmState() === 'waiting', 20_000);
+    await runtime(mgr).end('done', 'all landed');
+    expect(boardText()).toMatch(/Branches not landed: clawo\/swarm-[\w-]+\/w\.$/m);
+  }, 30_000);
 
   it("holds every worker to the coordinator's tool lists, and refuses a worker on an engine that cannot hold them", async () => {
     script.set('c', [

@@ -590,6 +590,7 @@ import {
   newFailoverState,
   nextTarget,
   normalizeFallbackEngines,
+  primaryTarget,
   normalizeFallbackTarget,
   readOnlyOn,
   pushRecord,
@@ -660,6 +661,8 @@ import {
 } from './delegation.js';
 import {
   coordinatorCharter,
+  memberEngineLabel,
+  ownEngineAllowed,
   normalizeSwarm,
   swarmsOf,
   workerCharter,
@@ -2229,7 +2232,9 @@ export class SessionManager {
               : undefined;
       if (clash) throw new Error(`swarm and ${clash} cannot be combined: the coordinator adds workers of its own`);
       fullConfig.swarm = swarm;
-      const charter = coordinatorCharter(swarm);
+      const model = fullConfig.resolvedModel || fullConfig.model;
+      const own = { ...primaryTarget(fullConfig), ...(model ? { model } : {}) };
+      const charter = coordinatorCharter(swarm, ownEngineAllowed(own, swarm.engines));
       if (!fullConfig.appendSystemPrompt?.includes(charter)) {
         fullConfig.appendSystemPrompt = [fullConfig.appendSystemPrompt, charter].filter(Boolean).join('\n\n');
       }
@@ -5270,7 +5275,10 @@ export class SessionManager {
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
       ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),
       appendSystemPrompt: workerCharter(member.name, where, member.readOnly),
-      ...(member.resumeId ? { resumeSessionId: member.resumeId } : {}),
+      // A conversation belongs to the engine that had it: on another, the worker begins a new one.
+      ...(member.resumeId && (member.resumeOn ?? memberEngineLabel(member)) === memberEngineLabel(member)
+        ? { resumeSessionId: member.resumeId }
+        : {}),
       // Not in the registry: the swarm's state keeps what it takes to start it again.
       skipPersistence: true,
       swarmOf: state.coordinator,
@@ -5314,7 +5322,14 @@ export class SessionManager {
         const m = this.sessions.get(name);
         if (!m) return undefined;
         const model = m.config.resolvedModel || m.config.model;
-        return { engine: this._engineOf(m), ...(model ? { model } : {}), readOnly: readsOnly(m.config), cwd: m.cwd };
+        const engine = this._engineOf(m);
+        return {
+          engine,
+          ...(model ? { model } : {}),
+          target: { ...primaryTarget(m.config), engine },
+          readOnly: readsOnly(m.config),
+          cwd: m.cwd,
+        };
       },
       freeSlots: () => this.freeSessionSlots(),
       usageLimit: (name, error) => {
@@ -5323,6 +5338,7 @@ export class SessionManager {
         const limit = classifyUsageLimit(this._engineOf(m), { text: error, session: m.session });
         return limit ? { ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}) } : undefined;
       },
+      isInterruptError: (name, error) => error === interruptedReason(name),
       isBudgetError: (error) => /^Budget exceeded for session /.test(error),
       withLandHold: (coordinator, member, fn) => this._withSwarmLandHold(coordinator, member, fn),
       retiredUsd: (coordinator) => this.sessions.get(coordinator)?.retiredWorkersUsd ?? 0,

@@ -23,7 +23,9 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { normalizeFallbackTarget, type FallbackTarget } from './failover.js';
+import { engineAllowed } from './delegation.js';
+import { fallbackLabel, normalizeFallbackTarget, type FallbackTarget } from './failover.js';
+import { resolveAlias } from './models.js';
 import type { EffortLevel } from './types.js';
 import {
   agentBlocks,
@@ -132,6 +134,28 @@ export function workerTarget(raw: string): FallbackTarget {
   }
 }
 
+/** The engine a conversation belongs to, with the preset or agent that keeps it: `codex`, `acp:kimi`. */
+export function engineLabel(t: FallbackTarget): string {
+  return fallbackLabel({ ...t, model: undefined });
+}
+
+/** The same, for the engine a worker is started on. */
+export function memberEngineLabel(m: SwarmMember): string {
+  return m.target ? engineLabel(workerTarget(m.target)) : m.engine;
+}
+
+/**
+ * Whether `swarm.engines` lets a worker run as the coordinator itself does. Models are compared by
+ * their ids: the coordinator's is resolved, and the list may name an alias.
+ */
+export function ownEngineAllowed(own: FallbackTarget, engines: string[] | undefined): boolean {
+  const byId = engines?.map((e) => {
+    const at = e.indexOf(':');
+    return at < 0 ? e : `${e.slice(0, at)}:${resolveAlias(e.slice(at + 1).trim())}`;
+  });
+  return engineAllowed(own.model ? { ...own, model: resolveAlias(own.model) } : own, byId);
+}
+
 // ─── Blocks ─────────────────────────────────────────────────────────────────
 
 export type SwarmBlockKind = 'post' | 'add' | 'kill' | 'land' | 'sync' | 'done';
@@ -176,6 +200,15 @@ export function withoutSwarmBlocks(text: string, blocks: SwarmBlock[] = swarmBlo
     text,
     blocks.map((b) => ({ tag: `swarm-${b.kind}`, ...b })),
   );
+}
+
+/**
+ * A reply still being written, up to its first action: a post after it may be for a worker the
+ * action adds, and one inside it, closed or not yet, is part of the action (a brief's example).
+ */
+export function aheadOfActions(text: string): string {
+  const first = agentBlocks(text, SWARM_TAGS, { unclosed: true }).find((b) => b.tag !== 'swarm-post');
+  return first ? text.slice(0, first.start) : text;
 }
 
 /** The recipients a post block names: `to="a, b"`, each a name, `all` or `coordinator`. */
@@ -271,8 +304,11 @@ export function renderSwarmRoster(members: SwarmRosterEntry[]): string {
 
 // ─── Charters ───────────────────────────────────────────────────────────────
 
-/** What the coordinator is told when the swarm starts (its first turn's system prompt). */
-export function coordinatorCharter(spec: SwarmSpec): string {
+/**
+ * What the coordinator is told when the swarm starts (its first turn's system prompt).
+ * `ownAllowed`: a worker may run on the coordinator's engine and model (`ownEngineAllowed`).
+ */
+export function coordinatorCharter(spec: SwarmSpec, ownAllowed = true): string {
   const engines = spec.engines?.length ? spec.engines.join(', ') : 'any engine clawo runs';
   const maxWorkers = spec.maxWorkers ?? DEFAULT_SWARM_WORKERS;
   return `You coordinate a swarm. The user talks to you; you add workers — other agents, each in a
@@ -286,7 +322,11 @@ What it owns, what it must not touch, what it needs to know, and what done looks
 </swarm-add>
   Adds a worker and gives it its brief, which is posted on the board as yours and is all it knows.
   engine: "codex", "codex:<model>", "claude:opus", "agy", "grok", "cursor", "opencode", "acp:<preset>";
-  left out, it runs on your engine and model. Use other engines when the user asks for them.
+  ${
+    ownAllowed
+      ? 'left out, it runs on your engine and model. Use other engines when the user asks for them.'
+      : `engine= is required: this swarm's workers run only on ${engines}, not on your engine and model.`
+  }
   workspace: "worktree" (its own git worktree and branch, from your HEAD: for anyone who edits),
   "inherit" (your directory; read-only unless read-only="false"), or a worker's name (that worker's
   worktree: for a verifier of its work). read-only="true" makes any worker read-only.
@@ -382,10 +422,14 @@ export interface SwarmMember {
   state: SwarmMemberState;
   /** The conversation it continues when started again. */
   resumeId?: string;
+  /** The engine that conversation is on (`engineLabel`): one started on another begins a new one. */
+  resumeOn?: string;
   turns: number;
   /** Failed turns in a row. */
   errors: number;
   lastError?: string;
+  /** The board's last post when it was marked failing: a post from the coordinator after it tries again. */
+  failedAt?: string;
   limitedUntil?: string;
   /** Commits of its branch merged into the coordinator's directory. */
   landed: string[];

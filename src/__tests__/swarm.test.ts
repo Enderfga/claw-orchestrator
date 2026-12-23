@@ -6,6 +6,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
+  aheadOfActions,
   blockRecipients,
   checkWorkerName,
   coordinatorCharter,
@@ -101,6 +102,21 @@ describe('blocks', () => {
       relay.take('<swarm-post to="a">half done</swarm-post>\nmore\n<swarm-post to="b">two</swarm-post>'),
     ).toHaveLength(1);
     expect(relay.has(first[0])).toBe(true);
+  });
+
+  it('takes a post shown inside an action still being written as part of it, not as a post', () => {
+    const reply =
+      '<swarm-post to="a">go</swarm-post>\n<swarm-add name="w">\nWhen finished, end with\n' +
+      '<swarm-post to="verifier">[done] please check</swarm-post>\n</swarm-add>\n<swarm-post to="w">hi</swarm-post>';
+    const relay = new SwarmPostRelay();
+    const relayed: string[] = [];
+    for (let i = 4; i < reply.length + 4; i += 4) {
+      relayed.push(...relay.take(aheadOfActions(reply.slice(0, i))).map((b) => b.body));
+    }
+    expect(relayed).toEqual(['go']);
+    // Shown in code, an action's tag holds nothing back.
+    const shown = '```\n<swarm-add name="w">\n```\n<swarm-post to="a">x</swarm-post>';
+    expect(aheadOfActions(shown)).toBe(shown);
   });
 
   it('fences the bracket of a swarm tag in handed text, padding included', () => {
