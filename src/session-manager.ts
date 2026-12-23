@@ -2444,7 +2444,22 @@ export class SessionManager {
   }
 
   async sendMessage(name: string, message: string, options: SendOptions = {}): Promise<SendResult> {
-    return this._sendOrOrchestrate(name, message, options);
+    const { signal } = options;
+    if (!signal) return this._sendOrOrchestrate(name, message, options);
+    // An interrupt hits whatever turn the session is running, so it goes out only once this send's
+    // own is; until then `_sendTurn` drops the send when it comes to it.
+    let dispatched = false;
+    const stop = (): void => {
+      if (dispatched) void this.interruptSession(name).catch(() => undefined);
+    };
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+      return await this._sendOrOrchestrate(name, message, options, () => {
+        dispatched = true;
+      });
+    } finally {
+      signal.removeEventListener('abort', stop);
+    }
   }
 
   /**
@@ -2694,6 +2709,7 @@ export class SessionManager {
     let background: BackgroundWaiter | undefined;
 
     try {
+      options.signal?.throwIfAborted();
       managed.lastActivity = Date.now();
       // A swarm's member: the posts for it go in front of its message. The user sending to a
       // coordinator lets a paused swarm go on, or, after one ended, starts the next.
@@ -2846,6 +2862,8 @@ export class SessionManager {
         turnWritesWorkspace(managed.config, { plan: options.plan }),
       );
       const waited = workspaceHold?.waitedMs ? { workspaceWaitMs: workspaceHold.waitedMs } : {};
+      // Called off while it waited for the workspace, or for a compaction.
+      options.signal?.throwIfAborted();
 
       // A plain session answers a message by writing a `<new-forum-post>` block: it goes back to
       // the sender, as the block is completed and from the whole reply.
@@ -6639,6 +6657,8 @@ export class SessionManager {
    * queued as a steer for the next agent.
    */
   async workflowApprove(runId: string, approved: boolean, comment?: string): Promise<{ answered: boolean }> {
+    // Tool arguments arrive unchecked: the string "false" is not an approval, nor a missing value a refusal.
+    if (typeof approved !== 'boolean') throw new Error('`approved` must be true or false');
     return { answered: await this.kernel.approveStored(runId, approved, comment) };
   }
 
@@ -6657,8 +6677,6 @@ export class SessionManager {
    *
    * This is the escape hatch for work that did not come through the kernel — a
    * plain `session_send` that edited a repo, or a run from an older version. The
-    // Tool arguments arrive unchecked: the string "false" is not an approval, nor a missing value a refusal.
-    if (typeof approved !== 'boolean') throw new Error('`approved` must be true or false');
    * contract comes from the caller and is normalized before anything executes.
    */
   async verifyRun(args: {
@@ -7283,6 +7301,8 @@ export class SessionManager {
     if (byMessage && (typeof target.messageId !== 'string' || !target.messageId.trim())) {
       throw new Error('messageId must not be empty');
     }
+    // Restoring overwrites files, and tool arguments arrive unchecked: the string "false" is not a yes.
+    if (target.files != null && typeof target.files !== 'boolean') throw new Error('`files` must be true or false');
     const session = managed.session;
     const codexApp = session as Partial<CodexAppSession>;
     const codexRollback = typeof codexApp.interrupt === 'function' && typeof codexApp.rollback === 'function';
@@ -7301,8 +7321,6 @@ export class SessionManager {
         if (session.rewind) outcome = await session.rewind(target);
         else {
           await codexApp.rollback!(turns as number);
-    // Restoring overwrites files, and tool arguments arrive unchecked: the string "false" is not a yes.
-    if (target.files != null && typeof target.files !== 'boolean') throw new Error('`files` must be true or false');
           outcome = { ok: true, turnsRemoved: turns, filesRestored: false };
         }
       } finally {
@@ -8940,6 +8958,8 @@ export class SessionManager {
     all?: boolean;
     dryRun?: boolean;
   }): Promise<{ stdout: string; stderr: string; dryRun: boolean }> {
+    // Tool arguments arrive unchecked: the string "false" must not purge every project.
+    if (opts.all != null && typeof opts.all !== 'boolean') throw new Error('`all` must be true or false');
     const dryRun = opts.dryRun !== false; // default true
     const args = ['project', 'purge'];
     if (opts.all) args.push('--all');
@@ -8958,8 +8978,6 @@ export class SessionManager {
    * Read OpenClaw gateway config from ~/.openclaw/openclaw.json.
    * Returns { url, key } or null if not configured.
    */
-    // Tool arguments arrive unchecked: the string "false" must not purge every project.
-    if (opts.all != null && typeof opts.all !== 'boolean') throw new Error('`all` must be true or false');
   private _readGatewayConfig(): { url: string; key: string } | null {
     try {
       const configPath = path.join(os.homedir(), '.openclaw', 'openclaw.json');

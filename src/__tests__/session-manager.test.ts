@@ -739,6 +739,32 @@ describe('SessionManager', () => {
       ]);
     });
 
+    it("a send's signal stops its own turn, and drops it while it waits for another's", async () => {
+      await mgr.startSession({ name: 'signal', cwd: '/tmp' });
+      const session = lastMock();
+      const ends: Array<(text: string) => void> = [];
+      session.sendImplementation = () =>
+        new Promise((resolve) => ends.push((text) => resolve({ text, event: { type: 'result' } })));
+      const interrupt = vi.spyOn(mgr, 'interruptSession').mockImplementation(async () => {
+        ends.at(-1)!('stopped');
+        return { interrupted: true };
+      });
+
+      const first = new AbortController();
+      const second = new AbortController();
+      const running = mgr.sendMessage('signal', 'one', { signal: first.signal });
+      const waiting = mgr.sendMessage('signal', 'two', { signal: second.signal });
+      await vi.waitFor(() => expect(session.sendCalls).toHaveLength(1));
+
+      second.abort();
+      expect(interrupt).not.toHaveBeenCalled();
+      first.abort();
+      expect(interrupt).toHaveBeenCalledTimes(1);
+      expect((await running).output).toBe('stopped');
+      await expect(waiting).rejects.toThrow(/abort/i);
+      expect(session.sendCalls).toHaveLength(1);
+    });
+
     it('serializes concurrent sendMessage calls on the same session', async () => {
       // Two concurrent sends on the same session must NOT interleave —
       // PersistentClaudeSession's _streamCallbacks and TURN_COMPLETE listener

@@ -21,7 +21,8 @@ Both modes share the same wire protocol; the difference is how a "new conversati
 | **Usage**               | `usage` (on the final chunk when streaming) counts this request's tokens — what the turn added to the session's running totals, which `GET /v1/sessions` reports                                                                                                                                                                                                    |
 | **Default model**       | `claude-sonnet-5-6` when the request has no `model`                                                                                                                                                                                                                                                                                                                 |
 
-The request fields the bridge reads are `model`, `messages`, `stream`, `user` and `tools`. `max_tokens` is
+The request fields the bridge reads are `model`, `messages`, `stream`, `user` and `tools`. A `developer` message is
+read as `system`. `max_tokens` is
 validated (it must be a positive number) but does not limit the reply; `temperature` and other sampling fields are
 ignored — the CLI runs with its own settings.
 
@@ -32,6 +33,11 @@ before it ends mid-line. When the request carries `tools`, the reply's text stre
 `<tool_calls>` block can start before it — and the rest is held until the turn finishes, so the tool calls can be
 parsed out of it, and then sent as `tool_calls` chunks (finish reason `tool_calls`) or, with no tool calls in it,
 as one content chunk. An engine that sends no deltas has its whole reply handled that way.
+
+A client that closes the connection before its answer is complete stops its turn, streamed or not; a request still
+waiting behind another turn of the session is dropped. The session stays, and the next request replays its earlier
+turns. A gateway that cuts idle connections cancels the turns it cuts: a non-streaming reply sends nothing until it is
+done, so set its timeout above the longest turn, or stream.
 
 ## Model routing
 
@@ -111,9 +117,9 @@ X-Session-Reset: 1
 
 (also accepted: `true`, case-insensitive, with whitespace)
 
-When the header is present, the existing session for this key is stopped and a fresh one is created. Use this from a client that wants "new chat" semantics under your own control — e.g. when your UI's "Clear History" button is pressed.
+When the header is present, the existing session for this key is stopped and a fresh one is created. With an explicit key (`X-Session-Id` or `user`) it is stopped at once, a running turn included. Under a hashed key, which other callers may share, it is stopped once the turn it is running has ended, and the new conversation runs in a session of its own (`openai-<key>-<8 hex>`, in the key's directory), so new conversations that overlap do not stop each other. Each of them counts toward `OPENCLAW_SERVE_MAX_SESSIONS` while it runs. Use this from a client that wants "new chat" semantics under your own control — e.g. when your UI's "Clear History" button is pressed.
 
-A turn treated as a new conversation (the reset header, or the webchat heuristic below) runs in a session that is stopped as soon as it has answered. The next request for the key starts another session and replays whatever earlier turns its `messages[]` carries (see [Conversation history](#conversation-history-on-the-way-in)). A client that forwards only its latest turn carries none, so the reset turn's exchange is not in that session.
+A turn treated as a new conversation (the reset header, or the webchat heuristic below) runs in a session that is stopped as soon as it has answered. Under a hashed key, tool results for a call it made go to a session of the same name, which lives until a reply that calls no tool. The next request for the key starts another session and replays whatever earlier turns its `messages[]` carries (see [Conversation history](#conversation-history-on-the-way-in)). A client that forwards only its latest turn carries none, so the reset turn's exchange is not in that session.
 
 ### Webchat mode — `OPENAI_COMPAT_NEW_CONVO_HEURISTIC=1`
 

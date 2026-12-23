@@ -1082,6 +1082,45 @@ export function routeToolResults(
   return { session: keyedSession, rerouted: false };
 }
 
+/** The requests using each session now, as promises that resolve when each is done with it. */
+const sessionUsers = new Map<string, Set<Promise<void>>>();
+/** The sessions on their way out: a request for one waits until it is gone, then starts another. */
+const endingSessions = new Map<string, Promise<void>>();
+/**
+ * The sessions made for one new conversation of a caller with no session name of its own, with the
+ * directory each runs in. Kept while its tool results may still come back.
+ */
+const singleUseSessions = new Map<string, string>();
+
+/** Mark a session in use until the returned function is called. */
+function useSession(sessionName: string): () => void {
+  let done!: () => void;
+  const use = new Promise<void>((resolve) => (done = resolve));
+  const users = sessionUsers.get(sessionName) ?? new Set();
+  sessionUsers.set(sessionName, users.add(use));
+  return () => {
+    done();
+    users.delete(use);
+    if (!users.size && sessionUsers.get(sessionName) === users) sessionUsers.delete(sessionName);
+  };
+}
+
+/** Stop a session and forget its conversation, once the requests using it now are done with it. */
+function endSession(manager: SessionManagerLike, sessionName: string): Promise<void> {
+  const already = endingSessions.get(sessionName);
+  if (already) return already;
+  const ending = (async () => {
+    await Promise.all(sessionUsers.get(sessionName) ?? []);
+    seededConversations.delete(sessionName);
+    forgetSessionRouting(sessionName);
+    // It may have been stopped already.
+    await manager.stopSession(sessionName).catch(() => {});
+    endingSessions.delete(sessionName);
+  })();
+  endingSessions.set(sessionName, ending);
+  return ending;
+}
+
 /** Test seam: the map is module state, and a suite that shares it across cases tests the wrong thing. */
 export function __resetSeededConversations(): void {
   seededConversations.clear();
@@ -1089,6 +1128,9 @@ export function __resetSeededConversations(): void {
   awaitingToolResults.clear();
   sessionToolFingerprints.clear();
   sessionCreatedFrom.clear();
+  sessionUsers.clear();
+  endingSessions.clear();
+  singleUseSessions.clear();
 }
 
 /** Test seam: the eviction bound is invisible from outside, and an unbounded map leaks in silence. */
@@ -1141,7 +1183,10 @@ export async function handleChatCompletion(
 
   // Safe cast: messages validated above, other fields are optional
   const request: OpenAIChatCompletionRequest = {
-    messages: body.messages as OpenAIChatMessage[],
+    // `developer` is what newer OpenAI models call `system`.
+    messages: (body.messages as Array<Omit<OpenAIChatMessage, 'role'> & { role: string }>).map((m) =>
+      m?.role === 'developer' ? { ...m, role: 'system' } : m,
+    ) as OpenAIChatMessage[],
     model: body.model as string | undefined,
     stream: body.stream as boolean | undefined,
     temperature: body.temperature as number | undefined,
@@ -1165,7 +1210,6 @@ export async function handleChatCompletion(
   const { engine, model: resolvedModel } = resolveEngineAndModel(modelStr);
   const sessionKey = resolveSessionKey(request, headers);
   let sessionName = sessionNameFromKey(sessionKey);
-  const isStreaming = request.stream === true;
   const keyInputs = sessionKeyInputs(request);
 
   // A tool round goes to the session that issued its calls, whatever the key says; results that
@@ -1192,6 +1236,66 @@ export async function handleChatCompletion(
     sessionName = route.session;
   }
 
+  // Closing the connection is the only way a client of this API has to stop a turn.
+  const gone = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) gone.abort();
+  });
+
+  const requestHeaders = headers as Record<string, string | string[] | undefined>;
+  let newConversation: boolean;
+  try {
+    newConversation = extractUserMessage(request.messages, requestHeaders).isNewConversation;
+  } catch (err) {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: (err as Error).message, type: 'invalid_request_error' } }));
+    return;
+  }
+
+  if (newConversation && !explicitKey) {
+    // Every caller with the same model, system prompt and tools shares the key's session. Its
+    // conversation ends here, but not under a turn another caller has running on it; and this
+    // one runs in a session of its own, which the next new conversation does not stop.
+    if (sessionUsers.has(sessionName)) void endSession(manager, sessionName);
+    else if (manager.listSessions().some((s) => s.name === sessionName)) await endSession(manager, sessionName);
+    const base = singleUseSessions.get(sessionName) ?? sessionName;
+    sessionName = `${base}-${randomUUID().slice(0, 8)}`;
+    boundedSet(singleUseSessions, sessionName, base, MAX_SEEDED_CONVERSATIONS);
+  }
+  while (endingSessions.has(sessionName)) await endingSessions.get(sessionName);
+  if (gone.signal.aborted) return;
+
+  const release = useSession(sessionName);
+  try {
+    await completeOnSession(manager, request, requestHeaders, res, {
+      sessionName,
+      engine,
+      model: resolvedModel,
+      keyInputs,
+      signal: gone.signal,
+    });
+  } finally {
+    release();
+  }
+}
+
+/** Answer the request on the session it was given, which is created when it does not exist. */
+async function completeOnSession(
+  manager: SessionManagerLike,
+  request: OpenAIChatCompletionRequest,
+  headers: Record<string, string | string[] | undefined>,
+  res: http.ServerResponse,
+  target: {
+    sessionName: string;
+    engine: EngineType;
+    model: string;
+    keyInputs: ReturnType<typeof sessionKeyInputs>;
+    /** Aborted when the client goes away before its answer. */
+    signal: AbortSignal;
+  },
+): Promise<void> {
+  const { sessionName, engine, model: resolvedModel, keyInputs, signal } = target;
+
   // Resolved before extracting, because the extraction needs to know whether the engine's
   // conversation already holds the earlier tool results. In the tool-loop branch
   // `isNewConversation` is always false, so there `needsCreate` reduces to `!sessionExists` and
@@ -1211,19 +1315,7 @@ export async function handleChatCompletion(
   // name being present. See seededConversations.
   const threadHoldsThisConversation = threadHoldsConversation(sessionName, request.messages);
 
-  let extracted: ExtractedMessage;
-  try {
-    extracted = extractUserMessage(
-      request.messages,
-      headers as Record<string, string | string[] | undefined>,
-      threadHasHistory,
-      threadHoldsThisConversation,
-    );
-  } catch (err) {
-    res.writeHead(400, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: { message: (err as Error).message, type: 'invalid_request_error' } }));
-    return;
-  }
+  const extracted = extractUserMessage(request.messages, headers, threadHasHistory, threadHoldsThisConversation);
 
   // If new conversation detected and session exists, stop old one first
   if (extracted.isNewConversation && sessionExists) {
@@ -1242,7 +1334,8 @@ export async function handleChatCompletion(
     // OpenAI-compat sessions are API proxies, not coding sessions.
     // Use a neutral empty dir so the CLI doesn't load CLAUDE.md,
     // git state, or project context from wherever `serve` was started.
-    const sessionCwd = compatSessionDir(sessionName);
+    const sharedDir = singleUseSessions.get(sessionName);
+    const sessionCwd = compatSessionDir(sharedDir ?? sessionName);
     const sessionConfig: Record<string, unknown> = {
       name: sessionName,
       cwd: sessionCwd,
@@ -1256,6 +1349,8 @@ export async function handleChatCompletion(
       skipPersistence: true,
       // A gateway's replies reach its end users: no limits note in the turns they answer.
       turnNote: false,
+      // Single-use sessions share a directory, and would answer one at a time under its lock.
+      ...(sharedDir ? { workspaceLock: 'off' } : {}),
     };
     // When the caller provides tool definitions, disable CLI built-in tools
     // (Bash, Read, Edit, etc.) so the model uses our text-defined tools
@@ -1410,15 +1505,21 @@ export async function handleChatCompletion(
   // Measured before the move: a first turn whose send threw, then the caller's short confirmation,
   // reached the engine as the confirmation alone. A returned `result.error` is the other side of the
   // line and DOES record — the CLI has the prompt even though the caller gets a 502.
-  const landed = isStreaming
-    ? await handleStreaming(manager, sessionName, resolvedModel, userMessage, completionId, res, hasTools)
-    : await handleNonStreaming(manager, sessionName, resolvedModel, userMessage, completionId, res, hasTools);
-  if (landed) rememberSeededConversation(sessionName, request.messages);
+  const respond = request.stream === true ? handleStreaming : handleNonStreaming;
+  const landed = await respond(manager, sessionName, resolvedModel, userMessage, completionId, res, hasTools, signal);
+  // A turn cut off by its client may be in the engine's conversation or not: the next request replays.
+  if (signal.aborted) seededConversations.delete(sessionName);
+  else if (landed) rememberSeededConversation(sessionName, request.messages);
 
-  // Clean up ephemeral sessions immediately after response.
-  // When X-Session-Reset is set, each request creates a fresh session that
-  // should not persist — leaving it alive leaks CLI subprocesses until TTL.
-  if (extracted.isNewConversation) {
+  // A session made for one new conversation is stopped as soon as it has answered: leaving it
+  // alive leaks CLI subprocesses until TTL.
+  if (singleUseSessions.has(sessionName)) {
+    // A tool loop continues in it, from its first tool results until a reply that calls no tool.
+    const awaitsResults = awaitingToolResults.has(sessionName);
+    if (extracted.isNewConversation && !awaitsResults) singleUseSessions.delete(sessionName);
+    if (extracted.isNewConversation || !awaitsResults) void endSession(manager, sessionName);
+  } else if (extracted.isNewConversation && sessionCreatedFrom.get(sessionName) === keyInputs) {
+    // Not one that a later reset of the same name has created since.
     seededConversations.delete(sessionName);
     manager.stopSession(sessionName).catch(() => {});
   }
@@ -1509,6 +1610,7 @@ async function handleNonStreaming(
   completionId: string,
   res: http.ServerResponse,
   hasTools: boolean,
+  signal: AbortSignal,
 ): Promise<boolean> {
   // Whether the send LANDED: the engine took the prompt. Not the same as the turn succeeding —
   // `sendMessage` returning is the signal, so a `result.error` (answered 502) counts, because the
@@ -1519,6 +1621,7 @@ async function handleNonStreaming(
     reportStatus('thinking', 'Processing request...');
     const result = await manager.sendMessage(sessionName, userMessage, {
       timeout: compatTurnTimeoutMs(),
+      signal,
       onEvent: (event: { type: string; tool?: { name?: string; input?: Record<string, unknown> } }) => {
         if (event.type === 'tool_use' && event.tool?.name) {
           const desc = getToolDescription(event.tool.name, event.tool.input);
@@ -1580,6 +1683,7 @@ async function handleStreaming(
   completionId: string,
   res: http.ServerResponse,
   hasTools: boolean,
+  signal: AbortSignal,
 ): Promise<boolean> {
   // Whether the send LANDED: the engine took the prompt. Not the same as the turn succeeding —
   // `sendMessage` returning is the signal, so a `result.error` (answered 502) counts, because the
@@ -1648,6 +1752,7 @@ async function handleStreaming(
     reportStatus('thinking', 'Processing request...');
     const result = await manager.sendMessage(sessionName, userMessage, {
       timeout: compatTurnTimeoutMs(),
+      signal,
       onChunk: (chunk: string) => {
         if (hasTools && holding) {
           bufferedText += chunk;
