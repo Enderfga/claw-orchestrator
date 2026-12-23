@@ -313,3 +313,21 @@ describe('clawo workflow approve', () => {
     expect(requests).toEqual([]);
   }, 30_000);
 });
+
+describe('the engine shorthands of solve and fanout', () => {
+  it('take --cursor, and solve --a2a too', async () => {
+    const fan = await run(['fanout', 'x', '--codex', '--cursor']);
+    expect(fan.code).toBe(0);
+    const spec = requests[0].body.spec as { nodes: Array<{ agents: Array<{ engine: string }> }> };
+    expect(spec.nodes[0].agents.map((a) => a.engine)).toEqual(['codex', 'cursor']);
+    for (const [flags, agent] of [
+      [['--cursor'], { engine: 'cursor' }],
+      [['--a2a', 'https://agent.example.com'], { engine: 'a2a', a2aAgent: 'https://agent.example.com' }],
+    ] as Array<[string[], Record<string, string>]>) {
+      requests = [];
+      expect((await run(['solve', 'x', ...flags])).code).toBe(0);
+      const solve = requests[0].body.spec as { nodes: Array<{ id: string }> };
+      expect(solve.nodes.find((n) => n.id === 'implement')).toMatchObject(agent);
+    }
+  }, 30_000);
+});

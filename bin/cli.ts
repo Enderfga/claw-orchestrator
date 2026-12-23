@@ -1804,7 +1804,9 @@ addAgentFlags(
     .option('--agy', 'Implement with Antigravity')
     .option('--grok', 'Implement with Grok')
     .option('--opencode', 'Implement with OpenCode')
+    .option('--cursor', 'Implement with Cursor')
     .option('--acp <preset>', 'Implement with an ACP agent preset')
+    .option('--a2a <agent>', 'Implement with a remote A2A agent, a preset id or its URL')
     .option(
       '--scouts <list>',
       'Comma-separated triage agents, engine[:model] each, +<mode> or +/<command> to run a turn as one (default: the implementer)',
@@ -1908,6 +1910,7 @@ addAgentFlags(
     .option('--agy', 'Add an Antigravity agent')
     .option('--grok', 'Add a Grok agent')
     .option('--opencode', 'Add an OpenCode agent')
+    .option('--cursor', 'Add a Cursor agent')
     .option('--acp <preset>', 'Add an ACP agent (repeatable)', collect, [])
     .option('--a2a <agent>', 'Add an A2A agent, a preset id or its URL (repeatable)', collect, [])
     .option('--max-budget <usd>', 'Spend cap for the whole run in USD; it fails when reached', budgetArg)

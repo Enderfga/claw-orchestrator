@@ -468,7 +468,7 @@ Start the built-in `solve` workflow — triage → implement → verify → repa
 green — and let the runtime decide whether it worked.
 
 ```bash
-clawo solve "<task>" [--claude | --codex | … | --acp <preset> | -e <engine[:model]>] [--check "<command>"]...
+clawo solve "<task>" [--claude | --codex | … | --acp <preset> | --a2a <preset|url> | -e <engine[:model]>] [--check "<command>"]...
             [--contract <file>] [-m <model>] [--effort <level>] [--permission-mode <mode>] [--sandbox <mode>]
             [--append-system-prompt <text>] [--scouts <list>] [--reviewers <list>] [--max-repairs N]
             [--human-gate] [--forum] [--cwd <dir>] [--wait] [--json]
