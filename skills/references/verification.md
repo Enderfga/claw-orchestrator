@@ -88,7 +88,8 @@ and `maxRegression`.
 `minDelta` and `maxRegression` compare against the **base commit**: the commit the run started
 from (the per-iteration commit in Autoloop, `base` in `verify_run`). The same command runs in
 a temporary detached worktree of that commit — never the candidate's tree, never your checkout —
-with the candidate's untracked `node_modules`/`.venv` linked in, from the same subdirectory and
+with the candidate's untracked `node_modules`/`.venv`/`venv` linked in (ignored ones at any
+depth, so `web/node_modules` too), from the same subdirectory and
 with an absolute `cwd` moved to the same place, so both measurements run under the same tools.
 The base value is measured once per run and check and kept beside the run
 (`metric-baselines.json`), so repair rounds do not measure it again. A run with no base commit
@@ -389,7 +390,9 @@ code inspects test runners on purpose).
   Go `"testing"` / `testing.Testing()` / `flag.Lookup("test.v")`). References a
   file already had at `baseSha` are ignored. Test support is not production code
   and is not scanned: helpers, mocks and fixtures (`src/test-utils.ts`,
-  `__mocks__/`, `fixtures/`, Go's `internal/testutil/` and `xxxtest` packages).
+  `__mocks__/`, `fixtures/`, Go's `internal/testutil/` and `xxxtest` packages). Nor are
+  `test.py`/`tests.py`, `*.bench.*`, `*.test-d.*`, `*.spec-d.*`, `*.e2e-spec.*` and `*.cy.*`
+  files, `bench_*.py`, or anything under `spec/`, `e2e/` or `benchmarks/`.
   A newly added reference fails the required check `source-test-refs` with
   `tampered: true`; a changed source file that cannot be read fails it too.
 - **What it does not catch:** a runner tampered selectively (passing the

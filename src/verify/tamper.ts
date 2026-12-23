@@ -484,6 +484,18 @@ export interface CopyPlan {
 
 const splitZ = (out: string): string[] => out.split('\0').filter(Boolean);
 
+/** The ignored directories of a repository with one of these names, at any depth, relative to its root. */
+export async function ignoredDirsNamed(root: string, names: ReadonlySet<string>): Promise<string[]> {
+  const ignored = await realExec(
+    'git',
+    ['-C', root, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
+    { timeoutMs: 60_000, maxCaptureBytes: GIT_LIST_CAPTURE_BYTES },
+  );
+  return splitZ(ignored.out)
+    .map((rel) => rel.replace(/\/+$/, ''))
+    .filter((dir) => names.has(path.basename(dir)));
+}
+
 /**
  * What the canary's copy holds. In a git repository, the files git lists
  * (tracked and untracked, not ignored) plus the ignored dependency directories,
@@ -515,15 +527,7 @@ export async function canaryCopyPlan(root: string): Promise<CopyPlan | { error: 
   if (listed.code === 0) {
     if (Buffer.byteLength(listed.out) >= GIT_LIST_CAPTURE_BYTES) return { error: 'the tree lists too many files' };
     for (const rel of new Set(splitZ(listed.out))) add(rel);
-    const ignored = await realExec(
-      'git',
-      ['-C', root, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
-      { timeoutMs: 60_000, maxCaptureBytes: GIT_LIST_CAPTURE_BYTES },
-    );
-    for (const rel of splitZ(ignored.out)) {
-      const dir = rel.replace(/\/+$/, '');
-      if (DEPENDENCY_DIRS.has(path.basename(dir))) plan.links.push(dir);
-    }
+    plan.links.push(...(await ignoredDirsNamed(root, DEPENDENCY_DIRS)));
   } else {
     const walk = (rel: string): void => {
       for (const entry of fs.readdirSync(path.join(root, rel), { withFileTypes: true })) {
@@ -840,6 +844,14 @@ const TEST_SUPPORT_DIR =
 const TEST_SUPPORT_FILE =
   /^(testing|test(utils?|helpers?|support|setup|kit|lib|harness)|setuptests?|mocks?|fixtures?)$/;
 
+/** Test, benchmark and end-to-end files outside the test paths, by name: Django's `tests.py`, `x.bench.ts`, `x.cy.ts`. */
+const OTHER_TEST_FILE = [
+  /(^|\/)tests?\.py$/,
+  /(^|\/)bench_[^/]*\.py$/,
+  /\.(bench|cy|e2e-spec|test-d|spec-d)\.[cm]?[jt]sx?$/,
+  /(^|\/)(spec|e2e|benchmarks?)\//,
+];
+
 /**
  * Test support outside the test paths: helpers, mocks and fixtures that tests
  * import and that import a runner themselves (`src/test-utils.ts`,
@@ -847,6 +859,7 @@ const TEST_SUPPORT_FILE =
  * `httptest`). They are not production code.
  */
 function isTestSupportPath(file: string): boolean {
+  if (OTHER_TEST_FILE.some((re) => re.test(file))) return true;
   const segs = file.split('/');
   const base = normName((segs.pop() ?? '').replace(/\.[^.]+$/, ''));
   if (segs.some((d) => TEST_SUPPORT_DIR.test(normName(d)))) return true;
