@@ -135,6 +135,13 @@ export function lastTotals(text: string): CodexTokenTotals | undefined {
   }
 }
 
+/** The lines of a rollout's `text` written before `atMs`, by the `timestamp` each starts with. */
+export function rolloutBefore(text: string, atMs: number): string {
+  const lines = text.split('\n');
+  const first = lines.findIndex((l) => Date.parse(/^\{"timestamp":"([^"]+)"/.exec(l)?.[1] ?? '') >= atMs);
+  return first < 0 ? text : lines.slice(0, first).join('\n');
+}
+
 /** The thread's total as its rollout last recorded it. */
 export function rolloutTotals(file: string): CodexTokenTotals | undefined {
   return lastTotals(readFileSlice(file, { tail: 256 * 1024 }).text);

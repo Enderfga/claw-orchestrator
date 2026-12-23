@@ -658,7 +658,11 @@ describe('OpenCode 2 held server', () => {
       const s = await oc();
       await expect(s.askAside!('q')).rejects.toThrow(/no turn yet/);
       await turn(s);
-      expect(await s.askAside!('which word?')).toEqual({ text: 'ASIDE' });
+      const spent: Array<{ costUsd: number }> = [];
+      const before = s.getStats().costUsd;
+      expect(await s.askAside!('which word?', { onSpend: (x) => spent.push(x) })).toEqual({ text: 'ASIDE' });
+      expect(spent).toHaveLength(1);
+      expect(spent[0].costUsd).toBeCloseTo(s.getStats().costUsd - before, 4);
       expect(srv.calls.find((c) => c.path.endsWith('/generate'))?.body).toEqual({ prompt: 'which word?' });
       expect(s.getStats().costUsd).toBe(0.01);
     });

@@ -70,6 +70,7 @@ import type { ChildProcess } from 'node:child_process';
 
 import type {
   AsideOutcome,
+  AsideSpend,
   CommandOutcome,
   CompactOutcome,
   ContextBreakdown,
@@ -489,7 +490,10 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
 
   // Capabilities that only OpenCode 2's server has; set by start() on a 2.x binary (`applyEngineVersion`).
   compactDetailed?: (summary?: string) => Promise<CompactOutcome>;
-  askAside?: (question: string, opts?: { timeout?: number }) => Promise<AsideOutcome>;
+  askAside?: (
+    question: string,
+    opts?: { timeout?: number; onSpend?: (spend: AsideSpend) => void },
+  ) => Promise<AsideOutcome>;
   rewind?: (target: RewindTarget) => Promise<RewindOutcome>;
   rewindTargets?: ReadonlyArray<'turns' | 'messageId' | 'files'>;
   listCommands?: () => Promise<EngineCommand[]>;
@@ -1909,7 +1913,10 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
    * `session.generate`: an answer from the conversation's context, which stays
    * as it was. No tools run. Its tokens and cost are the session's.
    */
-  private async _askAside(question: string, opts: { timeout?: number } = {}): Promise<AsideOutcome> {
+  private async _askAside(
+    question: string,
+    opts: { timeout?: number; onSpend?: (spend: AsideSpend) => void } = {},
+  ): Promise<AsideOutcome> {
     const id = this.opencodeSessionId;
     if (!id) throw new Error('a side question needs a conversation, and this session has had no turn yet');
     const lease = await this._lease();
@@ -1920,7 +1927,17 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
         { prompt: question },
         { timeoutMs: opts.timeout || AUX_TIMEOUT_MS },
       );
-      if (r?.data?.tokens) this._addUsage(r.data.tokens, r.data.cost, false);
+      const tokens = r?.data?.tokens;
+      if (tokens) {
+        const before = this._stats.costUsd;
+        this._addUsage(tokens, r?.data?.cost, false);
+        opts.onSpend?.({
+          tokensIn: tokens.input || 0,
+          tokensOut: tokens.output || 0,
+          cachedTokens: tokens.cache?.read || 0,
+          costUsd: Math.max(0, this._stats.costUsd - before),
+        });
+      }
       return { text: r?.data?.text ?? '' };
     } finally {
       lease.release();

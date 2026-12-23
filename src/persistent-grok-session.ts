@@ -70,6 +70,7 @@ export { grokRegistryCost };
 
 import type {
   AsideOutcome,
+  AsideSpend,
   CommandOutcome,
   CompactOutcome,
   EngineCommand,
@@ -1181,7 +1182,10 @@ export class PersistentGrokSession extends BaseOneShotSession {
    * grok's session store. Its spend counts in the session's stats; it is not a
    * turn.
    */
-  async askAside(question: string, opts: { timeout?: number } = {}): Promise<AsideOutcome> {
+  async askAside(
+    question: string,
+    opts: { timeout?: number; onSpend?: (spend: AsideSpend) => void } = {},
+  ): Promise<AsideOutcome> {
     if (!this.grokSessionId) {
       throw new Error('a side question needs a grok conversation to ask about; send the session a message first');
     }
@@ -1214,7 +1218,16 @@ export class PersistentGrokSession extends BaseOneShotSession {
       this._stats.cachedTokens += usage.cache_read_input_tokens ?? 0;
       this._stats.cacheCreationTokens += usage.cache_creation_input_tokens ?? 0;
     }
-    if (typeof run.end?.total_cost_usd === 'number') this._stats.costUsd += run.end.total_cost_usd;
+    const costUsd = typeof run.end?.total_cost_usd === 'number' ? run.end.total_cost_usd : 0;
+    this._stats.costUsd += costUsd;
+    if (usage || costUsd) {
+      opts.onSpend?.({
+        tokensIn: usage?.input_tokens ?? 0,
+        tokensOut: usage?.output_tokens ?? 0,
+        cachedTokens: usage?.cache_read_input_tokens ?? 0,
+        costUsd,
+      });
+    }
     if (run.error) throw new Error(run.error);
     if (!run.text.trim()) {
       throw new Error(

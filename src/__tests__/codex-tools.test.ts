@@ -150,6 +150,65 @@ describe('codex_resume', () => {
     expect(mockSpawn).not.toHaveBeenCalled();
   });
 
+  // `turn.completed` counts the whole thread; the rollout says what it held before this run.
+  it('records in the ledger what the resumed turn spent, and a run that failed', async () => {
+    const thread = '01a1fc82-7777-77b0-b944-3f5411a6e062';
+    const dir = join(codexHome, 'sessions', '2026', '11', '20');
+    mkdirSync(dir, { recursive: true });
+    const total = (at: string, input: number, cached: number, output: number) =>
+      JSON.stringify({
+        timestamp: at,
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output },
+          },
+        },
+      });
+    const rollout = join(dir, `rollout-2026-11-20T10-00-00-${thread}.jsonl`);
+    const before = [
+      JSON.stringify({ timestamp: '2026-11-20T10:00:00Z', type: 'turn_context', payload: { model: 'gpt-5.5' } }),
+      total('2026-11-20T10:00:05Z', 1000, 400, 50),
+    ];
+    const m = new SessionManager({}, nullLogger);
+    const p = m.codexResume({ last: true, message: 'go on', cwd: '/tmp' });
+    setTimeout(() => {
+      writeFileSync(rollout, [...before, total(new Date().toISOString(), 1600, 700, 80)].join('\n') + '\n');
+      finish(
+        proc,
+        [
+          { type: 'thread.started', thread_id: thread },
+          { type: 'turn.completed', usage: { input_tokens: 1600, cached_input_tokens: 700, output_tokens: 80 } },
+        ],
+        'done',
+      );
+    }, 10);
+    expect((await p).usage?.input_tokens).toBe(1600);
+    const rows = () => readRunLedger({ session: 'codex_resume' });
+    expect(rows().at(-1)).toMatchObject({
+      engine: 'codex',
+      model: 'gpt-5.5',
+      tokensIn: 600,
+      cachedTokens: 300,
+      tokensOut: 30,
+      ok: true,
+    });
+
+    proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+    const count = rows().length;
+    const failed = m.codexResume({ sessionId: thread, message: 'x' });
+    setTimeout(() => {
+      writeFileSync(rollout, [...before, total(new Date().toISOString(), 1100, 400, 50)].join('\n') + '\n');
+      proc.stderr.push('stream error\n');
+      finish(proc, [], undefined, 1);
+    }, 10);
+    await expect(failed).rejects.toThrow(/stream error/);
+    expect(rows()).toHaveLength(count + 1);
+    expect(rows().find((r) => !r.ok)).toMatchObject({ tokensIn: 100, tokensOut: 0, error: expect.any(String) });
+  });
+
   it('rejects with stderr when codex exits non-zero', async () => {
     const m = new SessionManager({}, nullLogger);
     const p = m.codexResume({ sessionId: 'missing', message: 'x' });

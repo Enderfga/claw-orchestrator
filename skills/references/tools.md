@@ -473,7 +473,8 @@ Returns `{ ok, text }`.
 Engines: Claude Code (`side_question`, possible while a turn runs), `codex-app` (`thread/sample`, the turn in
 flight included), `codex` (`thread/sample` on a short-lived app-server; refused while a turn runs), Grok (one
 round with every tool removed, on a fork of the conversation that stays in grok's session store) and OpenCode 2
-(its server's `generate`), each without tools; what it spends is in the session's totals.
+(its server's `generate`), each without tools; what it spends is in the
+session's totals, and in a run-ledger row of its own (`nodeKind: 'aside'`), on Claude Code in the next turn's row.
 
 On every other engine — Antigravity, Cursor, OpenCode 1, `acp`, `a2a`, custom engines — a throwaway session of the
 same engine and model, in the same directory, answers it: started read-only (`sandboxMode: 'read-only'`; an ACP
@@ -607,7 +608,7 @@ Resume a previously recorded Codex thread by UUID/name, or pick the most recent 
 
 > Note: `codex exec resume` does not accept `--sandbox` or `-C`, and a resumed thread does not keep the sandbox it was started with, so the thread runs in `workspace-write`, restated as a `-c` override. The `cwd` parameter only sets the spawn's working directory so `--last`'s session-picker scopes correctly. A `session_id` starting with `-` is refused.
 
-Returns `{ ok, text, threadId?, usage?, events }`. `text` is the turn's final message (codex's `--output-last-message`), not the commentary before it; `usage` is codex's thread-cumulative count.
+Returns `{ ok, text, threadId?, usage?, events }`. `text` is the turn's final message (codex's `--output-last-message`), not the commentary before it; `usage` is codex's thread-cumulative count. The run ledger has a row for the run, failed ones included, under session `codex_resume`, with what this turn alone spent.
 
 ### `codex_review`
 

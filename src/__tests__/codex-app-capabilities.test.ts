@@ -11,6 +11,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { toolStream } from './helpers/tool-stream.js';
+import type { AsideSpend } from '../types.js';
 
 // Rollouts are read from here: nothing of the user's.
 process.env.CODEX_HOME = '/nonexistent/clawo-test-codex-home';
@@ -617,7 +618,11 @@ describe('codex-app — capabilities and commands', () => {
     const turnId = lastTurnId();
     notify(proc, 'turn/completed', { threadId: 'T', turn: { id: turnId, status: 'completed' } });
     await sent;
-    const aside = await session.askAside('What was this about?');
+    const costBefore = session.getStats().costUsd;
+    const spent: AsideSpend[] = [];
+    const aside = await session.askAside('What was this about?', { onSpend: (s) => spent.push(s) });
+    expect(spent).toMatchObject([{ tokensIn: 1000 }]);
+    expect(spent[0].costUsd).toBeCloseTo(session.getStats().costUsd - costBefore, 4);
     expect(aside.text).toBe('About printing hi.');
     expect(proc.written.find((m) => m.method === 'thread/sample')?.params).toEqual({
       threadId: 'T',

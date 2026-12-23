@@ -61,6 +61,7 @@ import type {
   RewindTarget,
   RewindOutcome,
   AsideOutcome,
+  AsideSpend,
   ContextBreakdown,
   StreamCallbacks,
 } from './types.js';
@@ -2224,7 +2225,10 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
    * added to it, no tools. It samples after the thread's latest turn, the one
    * in flight included. Its usage is in the response only, so it is added here.
    */
-  async askAside(question: string, opts: { timeout?: number } = {}): Promise<AsideOutcome> {
+  async askAside(
+    question: string,
+    opts: { timeout?: number; onSpend?: (spend: AsideSpend) => void } = {},
+  ): Promise<AsideOutcome> {
     if (!this._isReady || !this.threadId) throw new Error('Session not ready. Call start() first.');
     const inFlight = this.currentTurnId;
     const expectedTurnId =
@@ -2258,10 +2262,18 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       }
       throw err;
     }
-    this._recordExtraUsage({
+    const usage = {
       input: resp?.inputTokens ?? 0,
       cached: resp?.cachedInputTokens ?? 0,
       output: resp?.outputTokens ?? 0,
+    };
+    const cost = codexCostParts(this._turnPricedModel(), usage);
+    this._recordExtraUsage(usage);
+    opts.onSpend?.({
+      tokensIn: usage.input,
+      tokensOut: usage.output,
+      cachedTokens: usage.cached,
+      costUsd: cost.input + cost.cached + cost.output,
     });
     if (typeof resp?.text !== 'string') {
       throw new Error(

@@ -612,6 +612,7 @@ import {
   type RewindTarget,
   type RewindOutcome,
   type AsideOutcome,
+  type AsideSpend,
   type ContextBreakdown,
   type CostBreakdown,
   type EngineQuota,
@@ -621,6 +622,16 @@ import {
   ENGINE_BINARY_NAMES,
   engineHasNativeConversation,
 } from './types.js';
+import {
+  codexCostParts,
+  codexTotalsSince,
+  findCodexRollout,
+  lastTotals,
+  lastTurnModel,
+  readFileSlice,
+  rolloutBefore,
+  type CodexTokenTotals,
+} from './codex-rollout.js';
 import { quotaEngines, readEngineQuota } from './engine-quota.js';
 import {
   AGY_ALIAS_CHAINS,
@@ -629,7 +640,6 @@ import {
   lookupModel,
   resolveEngineAndModel,
   claudeGatewayMode,
-  getModelPricing,
 } from './models.js';
 import { isAgyConversationId } from './agy-conversation.js';
 import { classifyUsageLimit, type UsageLimit } from './usage-limit.js';
@@ -7339,12 +7349,53 @@ export class SessionManager {
     if (managed.session.askAside) {
       // The engine's own side question is a turn of its: it runs only under the spend cap.
       this._checkBudgets(name, managed);
-      return managed.session.askAside(question, { timeout });
+      return this._askEngineAside(name, managed, question, timeout);
     }
     // clawo's own way needs a read-only session of the same engine, which not every agent can be asked for.
     const unavailable = managed.session.asideUnavailable;
     if (unavailable) throw new CapabilityUnsupportedError(unavailable);
     return this._askAsideOnThrowaway(name, managed, question, timeout);
+  }
+
+  /**
+   * A side question the engine answers itself, with a ledger row (`nodeKind: 'aside'`) for what it
+   * spent, answered or not. A turn may be running: the ledger's mark moves by the aside's spend only,
+   * so the turn's row counts the rest. An engine that reports the spend with a later turn's (Claude
+   * Code) gets no row: that turn's has it.
+   */
+  private async _askEngineAside(
+    name: string,
+    managed: ManagedSession,
+    question: string,
+    timeout: number,
+  ): Promise<AsideOutcome> {
+    const startedAt = Date.now();
+    const session = managed.session;
+    let spend: AsideSpend | undefined;
+    let error: string | undefined;
+    try {
+      return await session.askAside!(question, {
+        timeout,
+        onSpend: (s) => {
+          spend = s;
+          const mark = managed.ledgerMark;
+          if (mark && managed.session === session) {
+            managed.ledgerMark = {
+              ...mark,
+              tokensIn: mark.tokensIn + s.tokensIn,
+              tokensOut: mark.tokensOut + s.tokensOut,
+              cachedTokens: mark.cachedTokens + s.cachedTokens,
+              costUsd: mark.costUsd + s.costUsd,
+            };
+          }
+        },
+      });
+    } catch (err) {
+      error = (err as Error).message;
+      throw err;
+    } finally {
+      if (spend) this._recordAside(name, managed, session, spend, startedAt, error);
+    }
   }
 
   /**
@@ -7384,47 +7435,52 @@ export class SessionManager {
     } catch (err) {
       error = (err as Error).message;
     } finally {
-      this._recordSideTurn(name, managed, side, startedAt, error, 'aside');
+      this._recordAside(name, managed, side, undefined, startedAt, error);
       side.stop();
     }
     if (error) throw new Error(`the side question, on a read-only ${engine} session of its own, failed: ${error}`);
     return { text };
   }
 
-  /** The ledger row, and the session's spend, of a turn run on a session of its own (`_askAsideOnThrowaway`). */
-  private _recordSideTurn(
+  /**
+   * The ledger row of a side question, answered by `answeredBy`: the session's own engine, `spend` of
+   * its totals, or a session of its own (`_askAsideOnThrowaway`), whose spend is added to the session's.
+   */
+  private _recordAside(
     name: string,
     managed: ManagedSession,
-    side: ISession,
+    answeredBy: ISession,
+    spend: AsideSpend | undefined,
     startedAt: number,
     error: string | undefined,
-    nodeKind: string,
   ): void {
     try {
-      const st = side.getStats();
-      const cost = side.getCost();
-      const costUsd = Number.isFinite(cost.totalUsd) ? cost.totalUsd : 0;
-      managed.sideSpendUsd = (managed.sideSpendUsd ?? 0) + costUsd;
+      const st = answeredBy.getStats();
+      const cost = answeredBy.getCost();
+      const costUsd = spend ? spend.costUsd : Number.isFinite(cost.totalUsd) ? cost.totalUsd : 0;
+      if (!spend) managed.sideSpendUsd = (managed.sideSpendUsd ?? 0) + costUsd;
       // 'default' is getCost()'s placeholder for a model nobody named.
       const reported = cost.model && cost.model !== 'default' ? cost.model : undefined;
       const model = reported || managed.config.resolvedModel || managed.config.model;
       const engineVersion = knownEngineVersion(managed.versionCommand);
+      const used = spend ?? st;
       const row: RunLedgerRow = {
         ts: new Date().toISOString(),
         session: name,
         engine: this._engineOf(managed),
         cwd: managed.cwd,
         turn: (managed.ledgerTurns = (managed.ledgerTurns ?? 0) + 1),
-        tokensIn: st.tokensIn || 0,
-        tokensOut: st.tokensOut || 0,
-        cachedTokens: st.cachedTokens || 0,
+        tokensIn: used.tokensIn || 0,
+        tokensOut: used.tokensOut || 0,
+        cachedTokens: used.cachedTokens || 0,
         costUsd: Math.round(costUsd * 10000) / 10000,
         tokensEstimated: st.tokensEstimated === true,
         durationMs: Date.now() - startedAt,
-        toolCalls: st.toolCalls || 0,
-        toolErrors: st.toolErrors || 0,
-        ok: !error && (st.turnsSucceeded || 0) > 0,
-        nodeKind,
+        // An engine answers a side question of its own without tools.
+        toolCalls: spend ? 0 : st.toolCalls || 0,
+        toolErrors: spend ? 0 : st.toolErrors || 0,
+        ok: !error && (!!spend || (st.turnsSucceeded || 0) > 0),
+        nodeKind: 'aside',
         ...(model ? { model } : {}),
         ...(engineVersion ? { engineVersion } : {}),
         ...(error ? { error: error.slice(0, 500) } : {}),
@@ -7433,7 +7489,7 @@ export class SessionManager {
       appendRunRow(row, this.logger);
       if (isBudgetExceeded(this._spentUsd(managed), managed.config.maxBudgetUsd)) managed.budgetExhausted = true;
     } catch (err) {
-      this.logger.warn(`[SessionManager] ${name}: could not record a ${nodeKind} turn: ${(err as Error).message}`);
+      this.logger.warn(`[SessionManager] ${name}: could not record a side question: ${(err as Error).message}`);
     }
   }
 
@@ -8861,12 +8917,21 @@ export class SessionManager {
     else if (opts.sessionId) args.push(opts.sessionId);
     args.push('--skip-git-repo-check', '--json', '-c', 'sandbox_mode="workspace-write"', ...CODEX_EXEC_NO_APPROVALS);
     if (opts.model) args.push('--model', opts.model);
-    const run = await this._runCodexOnce(args, opts.message, {
-      cwd: opts.cwd ? path.resolve(opts.cwd) : undefined,
-      timeout: opts.timeout || TURN_TIMEOUT_MS,
-      maxBuffer: 32 * 1024 * 1024,
-    });
-    const parsed = this._parseCodexJsonl(run.stdout);
+    const cwd = opts.cwd ? path.resolve(opts.cwd) : undefined;
+    const startedAt = Date.now();
+    let run: { stdout: string; stderr: string; lastMessage?: string };
+    try {
+      run = await this._runCodexOnce(args, opts.message, {
+        cwd,
+        timeout: opts.timeout || TURN_TIMEOUT_MS,
+        maxBuffer: 32 * 1024 * 1024,
+      });
+    } catch (err) {
+      const stdout = (err as { stdout?: unknown }).stdout;
+      this._recordCodexResume(opts, cwd, startedAt, typeof stdout === 'string' ? stdout : '', boundedErrorReason(err));
+      throw err;
+    }
+    const parsed = this._recordCodexResume(opts, cwd, startedAt, run.stdout);
     return {
       ok: true,
       text: run.lastMessage ?? parsed.assistantText,
@@ -8874,6 +8939,73 @@ export class SessionManager {
       usage: parsed.usage,
       events: parsed.events,
     };
+  }
+
+  /**
+   * Write the run-ledger row for one `codex exec resume`, and return what it printed, read.
+   *
+   * Codex counts the whole thread in `turn.completed`, so what the thread's rollout had recorded
+   * before this run began is taken off; the rollout also has the spend of a run that ended without one.
+   */
+  private _recordCodexResume(
+    opts: { sessionId?: string; model?: string },
+    cwd: string | undefined,
+    startedAt: number,
+    stdout: string,
+    error?: string,
+  ): ReturnType<SessionManager['_parseCodexJsonl']> {
+    const parsed = this._parseCodexJsonl(stdout);
+    const threadId = parsed.threadId ?? opts.sessionId;
+    const file = threadId ? findCodexRollout(threadId) : undefined;
+    const text = file ? readFileSlice(file, {}).text : '';
+    const before = lastTotals(rolloutBefore(text, startedAt));
+    const u = parsed.usage;
+    const now = u
+      ? { input: u.input_tokens ?? 0, cached: u.cached_input_tokens ?? 0, output: u.output_tokens ?? 0 }
+      : (lastTotals(text) ?? { input: 0, cached: 0, output: 0 });
+    this._codexToolRow('codex_resume', cwd, startedAt, {
+      model: opts.model ?? lastTurnModel(text),
+      used: codexTotalsSince(now, before),
+      parsed,
+      error,
+    });
+    return parsed;
+  }
+
+  /** The run-ledger row of a one-shot codex tool, which belongs to no session: the tool's name stands for one. */
+  private _codexToolRow(
+    session: 'codex_resume' | 'codex_review',
+    cwd: string = process.cwd(),
+    startedAt: number,
+    run: {
+      model?: string;
+      used: CodexTokenTotals;
+      parsed: ReturnType<SessionManager['_parseCodexJsonl']>;
+      error?: string;
+    },
+  ): void {
+    const cost = codexCostParts(run.model, run.used);
+    const row: RunLedgerRow = {
+      ts: new Date().toISOString(),
+      session,
+      engine: 'codex',
+      cwd,
+      turn: 1,
+      tokensIn: run.used.input,
+      tokensOut: run.used.output,
+      cachedTokens: run.used.cached,
+      costUsd: Math.round((cost.input + cost.cached + cost.output) * 10000) / 10000,
+      tokensEstimated: false,
+      durationMs: Date.now() - startedAt,
+      toolCalls: run.parsed.toolCalls,
+      toolErrors: run.parsed.toolErrors,
+      ok: !run.error,
+    };
+    if (run.model) row.model = run.model;
+    if (run.error) row.error = run.error.slice(0, 500);
+    const repoLang = this._repoLang(cwd);
+    if (repoLang) row.repoLang = repoLang;
+    appendRunRow(row, this.logger);
   }
 
   /**
@@ -8970,38 +9102,16 @@ export class SessionManager {
       if (sub.usage) usage = sub.usage;
       billedModel ??= sub.model;
     }
-    const tokensIn = usage?.input_tokens ?? 0;
-    const cachedTokens = usage?.cached_input_tokens ?? 0;
-    // `output_tokens` already holds the reasoning tokens.
-    const tokensOut = usage?.output_tokens ?? 0;
-    const pricing = getModelPricing(billedModel, 'gpt-5.5');
-    // Codex counts its cached reads inside `input_tokens`.
-    const costUsd =
-      (Math.max(0, tokensIn - cachedTokens) * pricing.input +
-        cachedTokens * (pricing.cached ?? 0) +
-        tokensOut * pricing.output) /
-      1_000_000;
-    const row: RunLedgerRow = {
-      ts: new Date().toISOString(),
-      session: 'codex_review',
-      engine: 'codex',
-      cwd,
-      turn: 1,
-      tokensIn,
-      tokensOut,
-      cachedTokens,
-      costUsd: Math.round(costUsd * 10000) / 10000,
-      tokensEstimated: false,
-      durationMs: Date.now() - startedAt,
-      toolCalls: parsed.toolCalls,
-      toolErrors: parsed.toolErrors,
-      ok: !error,
-    };
-    if (billedModel) row.model = billedModel;
-    if (error) row.error = error.slice(0, 500);
-    const repoLang = this._repoLang(cwd);
-    if (repoLang) row.repoLang = repoLang;
-    appendRunRow(row, this.logger);
+    this._codexToolRow('codex_review', cwd, startedAt, {
+      model: billedModel,
+      used: {
+        input: usage?.input_tokens ?? 0,
+        cached: usage?.cached_input_tokens ?? 0,
+        output: usage?.output_tokens ?? 0,
+      },
+      parsed,
+      error,
+    });
     return { parsed, usage };
   }
 

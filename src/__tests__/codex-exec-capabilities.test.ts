@@ -356,7 +356,11 @@ describe('codex exec — the short-lived app-server', () => {
         return {};
       }),
     );
-    expect(await session.askAside('what happened?')).toEqual({ text: 'It printed hi.' });
+    const spent: unknown[] = [];
+    expect(await session.askAside('what happened?', { onSpend: (s) => spent.push(s) })).toEqual({
+      text: 'It printed hi.',
+    });
+    expect(spent).toEqual([{ tokensIn: 200, tokensOut: 4, cachedTokens: 0, costUsd: expect.any(Number) }]);
     expect(servers[0].written.find((m) => m.method === 'thread/sample')?.params).toEqual({
       threadId: THREAD,
       expectedTurnId: 'last-turn',

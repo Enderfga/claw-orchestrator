@@ -17,6 +17,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type {
   AsideOutcome,
+  AsideSpend,
   CommandOutcome,
   CompactOutcome,
   ContextBreakdown,
@@ -471,6 +472,41 @@ describe('asides and rewinds', () => {
     await start(() => new CapableSession(), 'r');
     await expect(mgr.rewindSession('r', {})).rejects.toThrow(/one of the two/);
     await expect(mgr.rewindSession('r', { turns: 0 })).rejects.toThrow(/at least 1/);
+  });
+
+  it("gives a side question the engine answers a row of what it spent, left out of the running turn's", async () => {
+    let endTurn!: () => void;
+    class Spending extends CapableSession {
+      hold = false;
+      async send(sent: string | unknown[], options?: SessionSendOptions): Promise<TurnResult> {
+        if (this.hold) await new Promise<void>((r) => (endTurn = r));
+        return super.send(sent, options);
+      }
+      async askAside(question: string, opts?: { onSpend?: (s: AsideSpend) => void }): Promise<AsideOutcome> {
+        this.costUsd += 0.5;
+        opts?.onSpend?.({ tokensIn: 0, tokensOut: 0, cachedTokens: 0, costUsd: 0.5 });
+        if (question === 'bad') throw new Error('no text answer');
+        return { text: 'yes' };
+      }
+    }
+    const s = await start(() => new Spending(), 'as');
+    s.hold = true;
+    const sent = mgr.sendMessage('as', 'work');
+    for (let i = 0; i < 100 && !endTurn; i++) await new Promise((r) => setImmediate(r));
+    await mgr.askAside('as', 'which file?');
+    endTurn();
+    expect((await sent).usage?.costUsd).toBeCloseTo(0.25);
+    await expect(mgr.askAside('as', 'bad')).rejects.toThrow('no text answer');
+    const rows = readRunLedger({ session: 'as' }).map((r) => [r.nodeKind, r.costUsd, r.ok, r.error]);
+    expect(rows).toHaveLength(3);
+    expect(rows).toEqual(
+      expect.arrayContaining([
+        ['aside', 0.5, true, undefined],
+        [undefined, 0.25, true, undefined],
+        ['aside', 0.5, false, 'no text answer'],
+      ]),
+    );
+    expect(mgr.getStatus('as').costUsd).toBeCloseTo(1.25);
   });
 });
 
