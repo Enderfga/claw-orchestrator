@@ -300,6 +300,33 @@ describe('a fan-out in worktrees and a verifier with candidates', () => {
     expect(fs.existsSync(path.join(repo, 'answer.txt'))).toBe(false);
   });
 
+  it('lands nothing once the run is cancelled, and stops the judges that were choosing', async () => {
+    const m = writingManager();
+    const write = m.sendMessage.bind(m);
+    let judging!: () => void;
+    const began = new Promise<void>((r) => (judging = r));
+    const stop = new Map<string, () => void>();
+    m.sendMessage = (async (name: string) => {
+      if (!name.includes('-judge-')) return write(name);
+      judging();
+      return new Promise((_resolve, reject) => stop.set(name, () => reject(new Error('session stopped'))));
+    }) as never;
+    m.stopSession = (async (name: string) => stop.get(name)?.()) as never;
+    const spec = pickSpec();
+    const pick = spec.nodes[1] as unknown as Record<string, unknown>;
+    pick.contract = { checks: [{ spec: { type: 'file', path: 'answer.txt' }, required: true }] };
+    pick.select = { judges: [{ engine: 'claude' }] };
+    const head = git(repo, 'rev-parse', 'HEAD');
+    const kernel = registerDefaultExecutors(new RunKernel({ manager: m as never, nodeTimeoutMs: 60_000 }));
+    const run = await kernel.start(spec);
+    await began;
+    kernel.cancel(run.runId);
+    expect((await kernel.wait(run.runId))!.state).toBe('cancelled');
+    expect(stop.size).toBe(1);
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(head);
+    expect(fs.existsSync(path.join(repo, 'answer.txt'))).toBe(false);
+  });
+
   it('is checked at start: candidates name a fan-out whose agents have worktrees', () => {
     const spec = pickSpec();
     expect(() => validateSpec({ ...spec, nodes: [spec.nodes[1]] })).toThrow(/candidates names no fanout node/);

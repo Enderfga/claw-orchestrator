@@ -943,7 +943,8 @@ is — reviews the work against the objective and answers in a structured form. 
 agrees; otherwise it goes back to work on its thread with their reasons. `true` picks one judge on an engine other than
 the goal's (Codex, then Claude Code, then agy); a list names the engines (`"codex"`, `"claude:opus"`, `"acp:<preset>"`);
 `{ engines, maxRounds?, timeoutMs? }` also sets how many times the judges may send the goal back before the node fails
-(default 3, at most 10) and how long one judge's turn may run (default 20 minutes). A judge that errors fails the node,
+(default 3, at most 10) and how long one judge's turn may run (default 20 minutes). Cancelling the run stops the
+judges. A judge that errors fails the node,
 and a resume judges again. What the judges said and spent is on the node's data (`judging`), their spend is the node's,
 and their turns are ledger rows under the run; under a run cap they share what is left evenly, and none runs once it is
 spent. In a run started for a session that denies tools, the judges run with those tools denied: `true` picks the first

@@ -9,7 +9,7 @@
  * thread with the judges' reasons; the rounds are bounded; a judge that cannot
  * answer fails the node; the judges run read-only and their spend is the node's.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -210,6 +210,51 @@ describe('goal judges', () => {
     expect(done.nodes.goal.state).toBe('failed');
     expect(done.nodes.goal.error).toBe('the judge on claude could not judge the goal: usage limit reached');
     expect((done.nodes.goal.data as GoalNodeData).status).toBe('complete');
+  });
+
+  it('on cancel, stops the judges, and the goal stays complete on its thread', async () => {
+    const m = manager([]);
+    const release = new Map<string, (e: Error) => void>();
+    m.sendMessage = (name: string) => new Promise((_resolve, reject) => release.set(name, reject));
+    m.stopSession = async (name: string) => {
+      m.stopped.push(name);
+      release.get(name)?.(new Error('session stopped'));
+    };
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal(['claude', 'agy']));
+    await vi.waitFor(() => expect(release.size).toBe(2));
+    kernel.cancel(run.runId);
+    const done = (await kernel.wait(run.runId))!;
+    expect(done.state).toBe('cancelled');
+    for (const j of m.judgeStarts) expect(m.stopped).toContain(j.name);
+    const session = [...m.goals.values()][0];
+    expect(session.sets).toHaveLength(1);
+    expect((done.nodes.goal.data as GoalNodeData).status).toBe('complete');
+  });
+
+  it('asks nothing of a judge that was still starting when the run was cancelled', async () => {
+    const m = manager([{ complete: true, reason: 'fine' }]);
+    const startSession = m.startSession.bind(m);
+    let starting!: () => void;
+    const began = new Promise<void>((r) => (starting = r));
+    let go!: () => void;
+    const gate = new Promise<void>((r) => (go = r));
+    m.startSession = async (config: Record<string, unknown>) => {
+      const started = await startSession(config);
+      if (String(config.name).includes('-judge')) {
+        starting();
+        await gate;
+      }
+      return started;
+    };
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal(['claude']));
+    await began;
+    kernel.cancel(run.runId);
+    go();
+    expect((await kernel.wait(run.runId))!.state).toBe('cancelled');
+    expect(m.judgePrompts).toEqual([]);
+    expect(m.stopped).toContain(m.judgeStarts[0].name);
   });
 
   it("gives the judges an even share of what is left of the run's budget: they run at once", async () => {

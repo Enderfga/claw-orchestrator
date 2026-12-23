@@ -70,8 +70,14 @@ import {
 } from '../../failover.js';
 import { classifyUsageLimit, isUsageLimitCode } from '../../usage-limit.js';
 import { fenceAgentText } from '../forum/grammar.js';
-import { judgeTarget, runJudge, targetLabel } from '../judges.js';
-import { heldPermissions, limitsReadOnly, toolLimitsProblem, type PermissionLimits } from '../limits.js';
+import { judgeTarget, runJudge, stopJudges, targetLabel } from '../judges.js';
+import {
+  heldPermissions,
+  limitsReadOnly,
+  toolLimitsProblem,
+  WORKSPACE_SANDBOX_ENGINES,
+  type PermissionLimits,
+} from '../limits.js';
 
 export type GoalStatus = 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete';
 
@@ -620,6 +626,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   // to work with its reason, within `maxRounds`; one that cannot answer fails the
   // node, whose goal stays complete on its thread, so a resume judges it again.
   let judgeCalls = 0;
+  const liveJudges = new Set<string>();
   const judgeGoal = async (): Promise<
     { accepted: true } | { accepted: false; feedback: string } | { error: string }
   > => {
@@ -645,6 +652,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
           prompt,
           schema: GOAL_JUDGE_SCHEMA as unknown as Record<string, unknown>,
           runId: ctx.runId,
+          signal: ctx.signal,
+          live: liveJudges,
           ...(judges.timeoutMs ? { timeoutMs: judges.timeoutMs } : {}),
           ...(share !== undefined ? { budgetUsd: share } : {}),
           // The tools the session the run is for denies, as every agent of the run is held to them.
@@ -696,11 +705,25 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     return fail(`the judges did not accept the goal after ${judges.maxRounds} rounds of work (${why})`);
   };
 
+  // A cancel or this attempt's timeout gives back the steers not handed over
+  // now: the kernel records what the node consumed as soon as it stops waiting.
+  // It also calls off a wait for the workspace the goal may be in, so the
+  // abandoned attempt does not take the workspace once its turn comes, and stops
+  // the judges at work.
+  ctx.setHandle({
+    abort: () => {
+      giveBack();
+      stopJudges(manager, liveJudges);
+      if (sessionName) void manager.interruptSession?.(sessionName).catch(() => undefined);
+    },
+  });
+
   // A goal that ended complete before its judges agreed is judged now; one they
   // send back goes back to work on its thread, as a repair does.
   let judgeFeedback: string | undefined;
   if (finished && !repairing && judges && data.status === 'complete' && !data.judging?.accepted) {
     const verdict = await judgeGoal();
+    if (ctx.signal.aborted) return fail('cancelled');
     if ('error' in verdict) return fail(verdict.error);
     if (!verdict.accepted) {
       const tooOften = rejectedTooOften();
@@ -888,16 +911,6 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     return undefined;
   };
 
-  // A cancel or this attempt's timeout gives back the steers not handed over
-  // now: the kernel records what the node consumed as soon as it stops waiting.
-  // It also calls off a wait for the workspace the goal may be in, so the
-  // abandoned attempt does not take the workspace once its turn comes.
-  ctx.setHandle({
-    abort: () => {
-      giveBack();
-      if (sessionName) void manager.interruptSession?.(sessionName).catch(() => undefined);
-    },
-  });
   // On a run with a forum the goal is on it while it works: a post pushed to it
   // waits with the steers and reaches the turn in flight within a tick. It is
   // recorded as delivered only once it is in the turn. A Codex objective holds
@@ -1241,6 +1254,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       // The agent says the goal is met: with judges, they decide.
       if (judges && data.status === 'complete' && !data.judging?.accepted) {
         const verdict = await judgeGoal();
+        // The goal stays complete on its thread: a resumed run judges it again.
+        if (ctx.signal.aborted) return fail('cancelled');
         if ('error' in verdict) return fail(verdict.error);
         if (!verdict.accepted) {
           const tooOften = rejectedTooOften();
