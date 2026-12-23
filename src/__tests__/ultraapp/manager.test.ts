@@ -301,11 +301,11 @@ describe('UltraappManager', () => {
     const startedSessions = (sm.startSession as ReturnType<typeof vi.fn>).mock.calls.map(
       (c: [{ name?: string }]) => c[0].name,
     );
-    expect(startedSessions).toContain(`narrator-${id}`);
+    expect(startedSessions).toContainEqual(expect.stringMatching(`^narrator-${id}-`));
     // Narrator stop is fire-and-forget on terminal events; allow a tick.
     await new Promise((r) => setTimeout(r, 50));
     const stoppedSessions = (sm.stopSession as ReturnType<typeof vi.fn>).mock.calls.map((c: [string]) => c[0]);
-    expect(stoppedSessions).toContain(`narrator-${id}`);
+    expect(stoppedSessions).toContainEqual(expect.stringMatching(`^narrator-${id}-`));
     const chat = await store.readChat(id);
     expect(chat.some((e) => e.kind === 'narrator')).toBe(true);
 
@@ -893,6 +893,55 @@ describe('UltraappManager', () => {
       expect(await mode(b)).toBe('cancelled');
     });
 
+    it('cancelled while running and started again, is shown as queued until its turn', async () => {
+      const a = await readyRun('app-a');
+      const b = await readyRun('app-b');
+      await mgr.startBuild(a);
+      await vi.waitFor(() => expect(finish).toHaveLength(1));
+      await mgr.startBuild(b);
+      await mgr.cancelBuild(a);
+      await mgr.startBuild(a);
+      finish.splice(0).forEach((f) => f());
+      await vi.waitFor(async () => expect(await mode(b)).toBe('building'));
+      expect(mgr.buildPosition(a)).toBe(1);
+      expect(await mode(a)).toBe('queued');
+    });
+
+    it('two runs of one name started together: the second is refused', async () => {
+      const a = await readyRun('same-app');
+      const b = await readyRun('same-app');
+      const r = await Promise.allSettled([mgr.startBuild(a), mgr.startBuild(b)]);
+      expect(r).toMatchObject([
+        { status: 'fulfilled' },
+        { status: 'rejected', reason: { message: expect.stringContaining(`already used by run ${a}`) } },
+      ]);
+    });
+
+    it('is over once its pipeline ends, however long the narrator writes', async () => {
+      const sm = fakeSessionManager(questionReply());
+      const reply = sm.sendMessage;
+      const narrating: Array<() => void> = [];
+      let slow = true;
+      sm.sendMessage = async (name: string, msg: string) => {
+        if (name.startsWith('narrator-') && slow) await new Promise<void>((r) => narrating.push(r));
+        return reply(name, msg);
+      };
+      replaceManager({ sessionManager: sm as never });
+      const id = await readyRun('app-a');
+      await mgr.startBuild(id);
+      await vi.waitFor(() => expect(finish).toHaveLength(1));
+      finish.splice(0).forEach((f) => f());
+      await vi.waitFor(() => expect(narrating).toHaveLength(1));
+      await vi.waitFor(() => expect(mgr.buildPosition(id)).toBe(-1));
+      expect(JSON.parse(fs.readFileSync(path.join(tmp, 'build-queue.json'), 'utf8')).current).toBeNull();
+      await mgr.startBuild(id);
+      await vi.waitFor(() => expect(finish).toHaveLength(1));
+      slow = false;
+      narrating.forEach((f) => f());
+      const names = sm.startSession.mock.calls.map((c) => c[0].name).filter((n) => n.startsWith('narrator-'));
+      expect(new Set(names).size).toBe(2);
+    });
+
     it('cancelled before its workflow run exists, never starts one', async () => {
       const sm = fakeSessionManager(questionReply());
       let narratorUp!: () => void;
@@ -909,7 +958,7 @@ describe('UltraappManager', () => {
       await mgr.cancelBuild(id);
       narratorUp();
       await vi.waitFor(async () => expect(await mode(id)).toBe('cancelled'));
-      await vi.waitFor(() => expect(sm.stopSession).toHaveBeenCalledWith(`narrator-${id}`));
+      await vi.waitFor(() => expect(sm.stopSession).toHaveBeenCalledWith(expect.stringMatching(`^narrator-${id}-`)));
       expect(events).toEqual(['build-cancelled']);
       expect(synth.mock.calls).toEqual([]);
     });
@@ -1311,8 +1360,6 @@ describe('UltraappManager', () => {
         rt.restore();
       }
     });
-  });
-});
 
     it('deleteRun says which process it could not remove', async () => {
       const rt = await stubRuntimes();
@@ -1337,3 +1384,5 @@ describe('UltraappManager', () => {
         rt.restore();
       }
     });
+  });
+});

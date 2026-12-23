@@ -204,16 +204,18 @@ export class UltraappManager {
   private readonly buildQueue: UltraappBuildQueue;
   private readonly narrators = new Map<string, Narrator>();
   private readonly kernel: RunKernel;
-  /** Per-run serialisation for the mode projection. See {@link projectMode}. */
+  /** Per-run serialisation of mode writes that depend on the queue or the kernel record. See {@link inModeOrder}. */
   private readonly projectChain = new Map<string, Promise<void>>();
-  // Tracks fire-and-forget background work (driveTurn chains, build-queue
-  // enqueue, narrator finalisation) so tests (and dispose flows) can drain
+  // Tracks fire-and-forget background work (driveTurn chains, chat entries of
+  // a build, narrator finalisation) so tests (and dispose flows) can drain
   // it before tearing down state. Without this, an in-flight appendChat can
   // race afterEach's tmp-dir cleanup and surface as an unhandled ENOENT
   // rejection that vitest treats as failure.
   private readonly inflightWork = new Set<Promise<unknown>>();
   /** Build requests still being checked and queued; a repeat of one joins it. */
   private readonly startingBuilds = new Map<string, Promise<void>>();
+  /** Settles once every build request so far is queued or refused. */
+  private lastStart: Promise<void> = Promise.resolve();
   private readonly builds = new Map<string, ActiveBuild>();
 
   constructor(private readonly opts: UltraappManagerOptions) {
@@ -350,8 +352,10 @@ export class UltraappManager {
   startBuild(runId: string): Promise<void> {
     let starting = this.startingBuilds.get(runId);
     if (!starting) {
-      starting = this.queueBuild(runId).finally(() => this.startingBuilds.delete(runId));
+      // One at a time over all runs: the app-name check has to see the builds queued before it.
+      starting = this.lastStart.then(() => this.queueBuild(runId)).finally(() => this.startingBuilds.delete(runId));
       this.startingBuilds.set(runId, starting);
+      this.lastStart = starting.catch(() => undefined);
     }
     return starting;
   }
@@ -379,14 +383,16 @@ export class UltraappManager {
     await this.assertSlugFree(runId, spec.meta.name, { orQueued: true });
     // Written before the build is queued, because the queue may dispatch it at
     // once and `building` must not be overwritten.
-    const { mode } = await this.opts.store.readState(runId);
-    await this.opts.store.setMode(runId, 'queued');
-    try {
-      await this.buildQueue.enqueue(runId);
-    } catch (err) {
-      await this.opts.store.setMode(runId, mode);
-      throw err;
-    }
+    await this.inModeOrder(runId, async () => {
+      const { mode } = await this.opts.store.readState(runId);
+      await this.opts.store.setMode(runId, 'queued');
+      try {
+        await this.buildQueue.enqueue(runId);
+      } catch (err) {
+        await this.opts.store.setMode(runId, mode);
+        throw err;
+      }
+    });
     const text = 'Build queued.';
     await this.opts.store.appendChat(runId, { role: 'system', kind: 'narrator', text });
     this.emit(run, { type: 'chat', entry: { role: 'system', kind: 'narrator', text } });
@@ -465,9 +471,9 @@ export class UltraappManager {
       return result;
     } finally {
       this.builds.delete(runId);
-      // Awaited: the run's next build starts a narrator under the same session name.
+      // Not awaited: its last updates take model turns, and the queue would count the build as running for as long.
       // A suspended build is not over, and its process is going away.
-      if (result !== 'suspended') await this.stopNarrator(runId);
+      if (result !== 'suspended') this.stopNarrator(runId);
     }
   }
 
@@ -478,7 +484,7 @@ export class UltraappManager {
     const spec = await this.opts.store.readSpec(runId);
     // Nothing is awaited from here to the kernel run's start.
     if (build.cancelled) {
-      if (!this.buildQueue.isWaiting(runId)) await this.opts.store.setMode(runId, 'cancelled');
+      await this.endMode(runId, 'cancelled');
       return;
     }
     emit({ type: 'build-start', runId });
@@ -541,19 +547,16 @@ export class UltraappManager {
     } catch (err) {
       const reason = (err as Error).message;
       emit({ type: 'build-failed', runId, phase: 'orchestrator', reason });
-      await this.opts.store.setMode(runId, 'failed', reason);
+      await this.endMode(runId, 'failed', reason);
     } finally {
       await off();
     }
   }
 
-  private async stopNarrator(runId: string): Promise<void> {
+  private stopNarrator(runId: string): void {
     const narrator = this.narrators.get(runId);
     this.narrators.delete(runId);
-    if (!narrator) return;
-    const stopping = narrator.stop();
-    this.trackBackground(stopping);
-    await stopping;
+    if (narrator) this.trackBackground(narrator.stop());
   }
 
   /** The checks a codebase must pass, whether the council built it or a patch changed it. */
@@ -637,7 +640,7 @@ export class UltraappManager {
   /**
    * Write UltraApp's mode as it is implied by the kernel record, right now.
    *
-   * Serialised per run, and that is the whole mechanism. These are fired from
+   * Serialised per run (`inModeOrder`), and that is the whole mechanism. These are fired from
    * async event handlers, so two of them can read the record at different
    * moments and still write in the opposite order — which showed up as a run
    * that had already failed reverting to `building`. Chaining read-compute-write
@@ -645,13 +648,28 @@ export class UltraappManager {
    * moves forward, so the last computed value is the current one.
    */
   private projectMode(runId: string): Promise<void> {
-    const previous = this.projectChain.get(runId) ?? Promise.resolve();
-    const next = previous.then(() => this.projectModeNow(runId)).catch(() => undefined);
-    this.projectChain.set(runId, next);
+    return this.inModeOrder(runId, () => this.projectModeNow(runId)).catch(() => undefined);
+  }
+
+  private inModeOrder(runId: string, write: () => Promise<void>): Promise<void> {
+    const next = (this.projectChain.get(runId) ?? Promise.resolve()).then(write);
+    this.projectChain.set(
+      runId,
+      next.catch(() => undefined),
+    );
     return next;
   }
 
+  /** The mode a build ends with, unless the run was cancelled and is waiting for its next build already. */
+  private endMode(runId: string, mode: RunMode, failure?: string): Promise<void> {
+    return this.inModeOrder(runId, async () => {
+      if (!this.buildQueue.isWaiting(runId)) await this.opts.store.setMode(runId, mode, failure);
+    });
+  }
+
   private async projectModeNow(runId: string): Promise<void> {
+    // The record is a cancelled build's, winding down; the run is queued for its next one.
+    if (this.buildQueue.isWaiting(runId)) return;
     const record = this.kernel.get(ultraappKernelRunId(runId));
     if (!record) return;
     const mode = ultraappModeOf(record);
@@ -671,7 +689,7 @@ export class UltraappManager {
     if (!record) {
       const reason = 'the build run disappeared';
       emit({ type: 'build-failed', runId, phase: 'orchestrator', reason });
-      await this.opts.store.setMode(runId, 'failed', reason);
+      await this.endMode(runId, 'failed', reason);
       return;
     }
     if (record.state !== 'completed' && record.state !== 'cancelled') {
@@ -1008,9 +1026,19 @@ export class UltraappManager {
     return r;
   }
 
-  /** Used by spec-delta to open the focused interview: an interview turn like any other. */
+  /**
+   * Used by spec-delta to open the focused interview: an interview turn like any other,
+   * except that without it there is no focused interview, so when it fails the run goes
+   * back to `done` and the feedback can be sent again.
+   */
   async injectSystemMessage(runId: string, text: string): Promise<void> {
-    this.fireDriveTurn(this.requireRun(runId), `[system] ${text}`);
+    const run = this.requireRun(runId);
+    this.fireDriveTurn(run, `[system] ${text}`, async () => {
+      if (!run.deltaPending) return;
+      run.deltaPending = false;
+      // A build the user started meanwhile keeps its mode.
+      if ((await this.opts.store.readState(runId)).mode === 'interview') await this.opts.store.setMode(runId, 'done');
+    });
   }
 
   /** Used by spec-delta to flip mode back to 'interview' for the focused
@@ -1116,8 +1144,8 @@ export class UltraappManager {
   }
 
   /**
-   * Drain all in-flight background work (driveTurn chains, build-queue
-   * enqueue, narrator finalisation). Tests should await this in their
+   * Drain all in-flight background work (driveTurn chains, chat entries of
+   * a build, narrator finalisation). Tests should await this in their
    * cleanup hook before removing the per-run tmp directory.
    */
   async waitForIdle(): Promise<void> {

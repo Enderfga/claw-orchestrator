@@ -179,7 +179,7 @@ describe('Narrator', () => {
     });
     await n.start();
     await n.stop();
-    expect(sm.stopSession).toHaveBeenCalledWith('narrator-r1');
+    expect(sm.stopSession).toHaveBeenCalledWith(expect.stringMatching(/^narrator-r1-/));
   });
 
   it('start() spawns a Haiku session with the system prompt', async () => {
@@ -192,7 +192,7 @@ describe('Narrator', () => {
     });
     await n.start();
     const cfg = sm.startSession.mock.calls[0][0];
-    expect(cfg.name).toBe('narrator-r1');
+    expect(cfg.name).toMatch(/^narrator-r1-/);
     expect(cfg.model).toMatch(/haiku/);
     expect(cfg.systemPrompt).toMatch(/narrator/i);
     await n.stop();

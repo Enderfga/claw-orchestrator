@@ -35,7 +35,7 @@ export interface NarratorOptions {
   eventCountThreshold?: number;
 }
 
-/** How long `stop` lets the last updates finish; the build queue waits on it. */
+/** How long `stop` lets the last updates finish. */
 const STOP_TIMEOUT_MS = 60_000;
 
 const URGENT_TYPES = new Set<BuildEvent['type']>(['build-complete', 'build-failed', 'build-cancelled']);
@@ -52,7 +52,8 @@ export class Narrator {
 
   async start(): Promise<void> {
     const r = await this.opts.sessionManager.startSession({
-      name: `narrator-${this.opts.runId}`,
+      // Its own name per build: the run's next one may start while this one writes its last updates.
+      name: `narrator-${this.opts.runId}-${Date.now()}`,
       engine: 'claude',
       model: 'haiku',
       systemPrompt: NARRATOR_SYSTEM_PROMPT,
@@ -110,9 +111,9 @@ export class Narrator {
     try {
       const userPrompt = composeNarratorBatch(batch, this.opts.language);
       const r = await this.opts.sessionManager.sendMessage(this.sessionName, userPrompt);
-      const text = (r.output ?? '').trim();
       // A failed engine turn resolves, with the engine's error text as its output.
       if (r.error) throw new Error(r.error);
+      const text = (r.output ?? '').trim();
       if (text) this.opts.onChat(text);
     } catch {
       for (const ev of batch) this.opts.onChat(rawDescribe(ev));

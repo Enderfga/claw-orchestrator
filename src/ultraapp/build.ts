@@ -252,9 +252,12 @@ export class UltraappBuildQueue {
       this.notOwner = parsed.owner!;
       return [];
     }
+    // Each run once: a cancelled build that was started again while it wound down is both current and pending.
     const ids = [
-      ...(parsed.current ? [parsed.current] : []),
-      ...(Array.isArray(parsed.pending) ? parsed.pending.filter((x) => typeof x === 'string') : []),
+      ...new Set([
+        ...(parsed.current ? [parsed.current] : []),
+        ...(Array.isArray(parsed.pending) ? parsed.pending.filter((x) => typeof x === 'string') : []),
+      ]),
       // A build this queue still has in flight from before it was superseded is not run again.
     ].filter((runId) => runId !== this.currentRunId);
     for (const runId of ids) this.pending.push({ runId });
@@ -280,7 +283,7 @@ export class UltraappBuildQueue {
     return this.withLock(() => this.writeStateLocked(), 'blocked' as PersistOutcome) ?? 'blocked';
   }
 
-  /** Caller must hold the lock. Steps aside — permanently — if the claim moved on. */
+  /** Caller must hold the lock. Steps aside if the claim moved on, until an `enqueue` finds that owner gone. */
   private writeStateLocked(): PersistOutcome {
     if (!this.statePath) return 'ephemeral';
     let parsed: PersistedQueue | undefined;

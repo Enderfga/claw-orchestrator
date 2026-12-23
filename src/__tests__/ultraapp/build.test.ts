@@ -168,6 +168,27 @@ describe('durable queue', () => {
     expect(seen).toEqual(['run-a', 'run-b']);
   });
 
+  it('restores a run once that was cancelled and queued again before the process died', async () => {
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        pending: ['run-b', 'run-a'],
+        current: 'run-a',
+        owner: { ownerId: 'gone', pid: 2 ** 30, renewedAt: new Date().toISOString() },
+      }),
+    );
+    const seen: string[] = [];
+    const q = new UltraappBuildQueue({
+      statePath,
+      worker: async (runId) => {
+        seen.push(runId);
+      },
+    });
+    await q.idle();
+    expect(seen).toEqual(['run-a', 'run-b']);
+    q.stop();
+  });
+
   it('keeps a build whose run was suspended by a shutdown as the one in flight, and starts nothing else', async () => {
     // The process is stopping: the build's run is left for the next process to
     // resume, so the queue must neither forget it nor start the next build here.
