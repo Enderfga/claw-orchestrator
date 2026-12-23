@@ -72,6 +72,7 @@ import {
   type ListedCommand,
   type ListingReview,
   type NativeModeReview,
+  type PublishedPrice,
   agyCommands,
   claudeBuiltinCommands,
   codexRpcMethods,
@@ -80,7 +81,10 @@ import {
   cursorEngineCommands,
   declaredOptions,
   grokEngineCommands,
+  helpScanProblem,
+  money,
   nativeModeRegressions,
+  openaiStandardPrices,
   opencodeListingEnv,
   programRegion,
   quotedIn,
@@ -88,6 +92,7 @@ import {
   reviewNativeModes,
   namesModel,
   scanCovers,
+  tablesUnder,
   unreviewedNames,
 } from './sweep-surface.js';
 
@@ -1507,6 +1512,8 @@ interface EngineReport {
   hiddenFlags: string[];
   /** The help text of each hidden flag still owed a decision. */
   hiddenHelp?: Record<string, string>;
+  /** Why --help could not be read for its flags or subcommands; the counts above then say nothing. */
+  helpScan?: string;
   /** Where the hidden options were read, or why they could not be. */
   optionScan?: { source: string; declared: number } | { error: string };
   /** The engine's own slash commands (codex: app-server methods) against `slashCommands` in sweep-reviewed.json. */
@@ -1629,6 +1636,7 @@ async function sweepEngine(e: Engine, pinned: string | null, live: boolean): Pro
       .map((c) => `command ${c}`),
   ].sort();
   const contradicted = contradictedDecisions(flagDecisions, wrapperFlags);
+  const helpScan = helpScanProblem(helpFlags, cliCommands, Object.keys(reviewed.commands ?? {}));
 
   let slashCommands: EngineReport['slashCommands'];
   let listing: CommandListing | undefined;
@@ -1688,6 +1696,7 @@ async function sweepEngine(e: Engine, pinned: string | null, live: boolean): Pro
     contradicted,
     hiddenFlags,
     ...(Object.keys(hiddenHelp).length ? { hiddenHelp } : {}),
+    ...(helpScan ? { helpScan } : {}),
     ...(optionScan ? { optionScan } : {}),
     ...(slashCommands ? { slashCommands } : {}),
     ...(nativeModes ? { nativeModes } : {}),
@@ -1770,15 +1779,6 @@ async function mcpSmoke(): Promise<Report['mcp']> {
 // A source that cannot be fetched is a regression, not a skip. An unverified
 // pass is exactly what let a spent Grok quota carry a pin for a week.
 
-interface PublishedPrice {
-  id: string;
-  input: number;
-  cached: number;
-  output: number;
-  /** Marked retired or deprecated on the vendor's page — still priced, no longer offered. */
-  retired?: boolean;
-}
-
 interface RegistryDrift {
   id: string;
   field: 'input' | 'cached' | 'output';
@@ -1791,6 +1791,8 @@ interface RegistryReport {
   drift: RegistryDrift[];
   /** Priced by the vendor and selectable by the engine binary, but unregistered. */
   unregistered: string[];
+  /** Registered models of the vendors read whose price no published row gave: retired, or a row this check missed. */
+  unmatched: string[];
   notes: string[];
 }
 
@@ -1806,69 +1808,10 @@ async function fetchText(url: string): Promise<string | null> {
   }
 }
 
-/** Header cells and body rows of the markdown table following `heading`. */
-function tableUnder(md: string, heading: string): { header: string[]; rows: string[][] } {
-  const lines = md.split('\n');
-  const start = lines.findIndex((l) => l.trim() === heading);
-  const header: string[] = [];
-  const rows: string[][] = [];
-  if (start < 0) return { header, rows };
-  for (let i = start + 1; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line.startsWith('|')) {
-      if (header.length) break;
-      continue;
-    }
-    const cells = line
-      .split('|')
-      .slice(1, -1)
-      .map((c) => c.trim());
-    if (!header.length) {
-      header.push(...cells);
-      continue;
-    }
-    if (cells.every((c) => /^-+$/.test(c))) continue;
-    rows.push(cells);
-  }
-  return { header, rows };
-}
-
-/** First dollar amount in a cell; null for a `-` placeholder. */
-function money(cell: string): number | null {
-  const m = cell.match(/\$([0-9]+(?:\.[0-9]+)?)/);
-  return m ? Number(m[1]) : null;
-}
-
 async function openaiPrices(): Promise<{ prices: PublishedPrice[]; note?: string }> {
   const md = await fetchText('https://developers.openai.com/api/docs/pricing.md');
   if (!md) return { prices: [], note: 'openai prices NOT verified — pricing table could not be fetched' };
-  // Standard tier, short-context columns, found by header name. OpenAI publishes
-  // four identically shaped tables per model (Standard, Batch, Flex, Fast);
-  // reading the wrong one is how o4-mini ended up in this repo at half price.
-  // It has also reordered the columns (output moved ahead of cached input),
-  // which a positional read turned into fourteen false drifts. The long-context
-  // columns are a separate tier the registry does not model, as `src/models.ts`
-  // states at its GPT-5.5 entry.
-  const { header, rows } = tableUnder(md, '### Standard pricing data');
-  const col = (re: RegExp) => header.findIndex((h) => re.test(h));
-  const iInput = col(/^(short context )?input$/i);
-  const iCached = col(/^(short context )?cached input$/i);
-  const iOutput = col(/^(short context )?output$/i);
-  if (iInput < 1 || iCached < 1 || iOutput < 1) {
-    return { prices: [], note: `openai Standard pricing columns not found — header is: ${header.join(' | ')}` };
-  }
-  const prices: PublishedPrice[] = [];
-  for (const cells of rows) {
-    const id = cells[0].replace(/\s*\(.*$/, '').trim();
-    const input = money(cells[iInput] ?? '');
-    const cached = money(cells[iCached] ?? '');
-    const output = money(cells[iOutput] ?? '');
-    if (!id || input === null || cached === null || output === null) continue;
-    prices.push({ id, input, cached, output });
-  }
-  return prices.length
-    ? { prices }
-    : { prices: [], note: 'openai Standard pricing table parsed empty — format changed?' };
+  return openaiStandardPrices(md);
 }
 
 async function xaiPrices(): Promise<{ prices: PublishedPrice[]; note?: string }> {
@@ -1876,7 +1819,7 @@ async function xaiPrices(): Promise<{ prices: PublishedPrice[]; note?: string }>
   if (!md) return { prices: [], note: 'xai prices NOT verified — pricing table could not be fetched' };
   // One row per prompt-length tier ("< 200k prompt tokens" / "≥ 200k"). The
   // registry carries the base tier, so the upper rows are skipped.
-  const { header, rows } = tableUnder(md, '### Text API Pricing');
+  const { header, rows } = tablesUnder(md, '### Text API Pricing')[0] ?? { header: [], rows: [] };
   const col = (re: RegExp) => header.findIndex((h) => re.test(h));
   const iInput = col(/^input\b/i);
   const iCached = col(/^cached input\b/i);
@@ -2006,11 +1949,14 @@ async function sweepRegistry(codexBin: string, claudeBin: string): Promise<Regis
   // check cannot quietly stop matching when the registry's internals move.
   // `lookupModel` also resolves aliases, so the id equality below matters: it
   // keeps an alias from being compared against the entry it points at.
-  const { lookupModel, getAliases, AGY_ALIAS_CHAINS } = (await import(path.join(ROOT, 'src', 'models.ts'))) as {
+  const { lookupModel, getAliases, getModelList, AGY_ALIAS_CHAINS } = (await import(
+    path.join(ROOT, 'src', 'models.ts')
+  )) as {
     lookupModel: (
       id: string,
     ) => { id: string; engine: string; pricing: { input: number; output: number; cached?: number } } | undefined;
     getAliases: () => Record<string, string>;
+    getModelList: () => { data: Array<{ id: string }> };
     AGY_ALIAS_CHAINS: Readonly<Record<string, readonly string[]>>;
   };
   const { AGY_XHIGH_MODELS } = (await import(path.join(ROOT, 'src', 'persistent-agy-session.ts'))) as {
@@ -2038,6 +1984,11 @@ async function sweepRegistry(codexBin: string, claudeBin: string): Promise<Regis
       if (mine[field] !== p[field]) drift.push({ id: p.id, field, ours: mine[field], published: p[field] });
     }
   }
+
+  const priced = new Set(published.map((p) => p.id));
+  const unmatched = getModelList()
+    .data.map((m) => m.id)
+    .filter((id) => /^(?:gpt-|o\d|claude-|grok-)/.test(id) && !priced.has(id));
 
   // Only flag an unregistered model the engine can really select. A vendor
   // prices plenty this project can never reach, and a list that cries wolf is
@@ -2131,7 +2082,7 @@ async function sweepRegistry(codexBin: string, claudeBin: string): Promise<Regis
     }
   }
 
-  return { checked, drift, unregistered, notes };
+  return { checked, drift, unregistered, unmatched, notes };
 }
 
 // ─── Main ───────────────────────────────────────────────────────────────────
@@ -2168,6 +2119,9 @@ async function main(): Promise<void> {
     // A flag or subcommand nobody has decided on is a decision still owed:
     // headless ones get wired, the rest get a reason in sweep-reviewed.json.
     // As a note it was read past for months.
+    // Not installed is `note`; a binary that is there and names no version is a check that did not run.
+    if (e.installed === null && !e.note) regressions.push(`${e.id}: installed version could not be read`);
+    if (e.helpScan) regressions.push(`${e.id}: --help scan NOT run — ${e.helpScan}`);
     if (e.unreferenced.length) regressions.push(`${e.id}: unreviewed flag(s): ${e.unreferenced.join(' ')}`);
     if (e.unreviewedCommands.length)
       regressions.push(`${e.id}: unreviewed subcommand(s): ${e.unreviewedCommands.join(' ')}`);
@@ -2253,6 +2207,10 @@ async function main(): Promise<void> {
     for (const e of engines) if (e.note) console.log(`  ${e.id}: ${e.note}`);
     for (const d of registry.drift)
       console.log(`  DRIFT ${d.id} ${d.field}: registry ${d.ours ?? 'not set'} vs published ${d.published}`);
+    if (registry.unmatched.length)
+      console.log(
+        `registered but on no published price table read (retired, or a row missed): ${registry.unmatched.join(' ')}`,
+      );
     if (registry.unregistered.length)
       console.log(
         `\nunregistered but selectable by an engine (priced at a fallback rate): ${registry.unregistered.join(' ')}`,

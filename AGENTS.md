@@ -185,7 +185,7 @@ made-up one, or finds too few of the `--help` options among the binary's strings
 a session-level option does not write the user's engine config: one Cursor turn with `--model`,
 on a scratch copy of `CURSOR_CONFIG_DIR`, compared afterwards. Exit 1 on a regression. A flag,
 subcommand or slash command with no decision is one; so is a hidden-option scan or command listing
-that could not run, a config write, and an unreachable price source — an unverified pass is how a
+that could not run, a `--help` or `--version` that could not be read, a config write, and an unreachable price source — an unverified pass is how a
 stale number keeps its cover. The pinned versions it compares against are read from the Tested
 Version column of the [Engine CLI Reference](#engine-cli-reference) table below, so keep that
 table's shape. Run it before touching any wrapper; its `not in --help` list (flags the wrapper

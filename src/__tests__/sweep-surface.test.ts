@@ -16,6 +16,7 @@ import {
   declaredOptions,
   decisionFor,
   grokEngineCommands,
+  helpScanProblem,
   isUnder,
   nativeModeRegressions,
   opencodeListingEnv,
@@ -25,7 +26,9 @@ import {
   reviewNativeModes,
   namesModel,
   scanCovers,
+  openaiStandardPrices,
   staleDecisions,
+  tablesUnder,
   unreviewedNames,
 } from '../../scripts/sweep-surface.js';
 
@@ -112,6 +115,55 @@ describe('scanCovers', () => {
   it('rejects an empty scan, and one aimed at the wrong program', () => {
     expect(scanCovers(new Set(), help)).toBe(false);
     expect(scanCovers(new Set(['--json', '--print']), help)).toBe(false);
+  });
+});
+
+describe('helpScanProblem', () => {
+  it('says when --help gave no flags, or no subcommands where some are reviewed', () => {
+    expect(helpScanProblem(new Set(['--model']), new Set(['exec']), ['exec'])).toBeUndefined();
+    expect(helpScanProblem(new Set(['--model']), new Set(), [])).toBeUndefined();
+    expect(helpScanProblem(new Set(['--help']), new Set(['exec']), ['exec'])).toMatch(/no flags/);
+    expect(helpScanProblem(new Set(['--model']), new Set(), ['exec'])).toMatch(/no subcommands/);
+  });
+});
+
+describe('published price tables', () => {
+  const PAGE = [
+    '### Standard pricing data',
+    '',
+    '| Model | Short context input | Short context output | Short context cached input |',
+    '| --- | --- | --- | --- |',
+    '| gpt-5.6 (current) | $4.00 | $24.00 | $0.40 |',
+    '',
+    'Other models:',
+    '',
+    '| Model | Input | Output | Cached input |',
+    '| --- | --- | --- | --- |',
+    '| gpt-5.4-mini | $0.75 | $4.50 | $0.075 |',
+    '| gpt-image | - | $4.50 | - |',
+    '',
+    '### Batch pricing data',
+    '',
+    '| Model | Input | Output | Cached input |',
+    '| --- | --- | --- | --- |',
+    '| gpt-5.6 | $2.00 | $12.00 | $0.20 |',
+  ].join('\n');
+
+  it('reads every table under the heading, each by its own columns, and none past it', () => {
+    expect(tablesUnder(PAGE, '### Standard pricing data')).toHaveLength(2);
+    expect(openaiStandardPrices(PAGE)).toEqual({
+      prices: [
+        { id: 'gpt-5.6', input: 4, cached: 0.4, output: 24 },
+        { id: 'gpt-5.4-mini', input: 0.75, cached: 0.075, output: 4.5 },
+      ],
+    });
+  });
+
+  it('says so when a table lacks the columns, and when there is no table', () => {
+    const odd = openaiStandardPrices(PAGE.replace('| Model | Input | Output | Cached input |', '| Model | Price |'));
+    expect(odd.prices.map((p) => p.id)).toEqual(['gpt-5.6']);
+    expect(odd.note).toMatch(/columns not found.*Model \| Price/);
+    expect(openaiStandardPrices('# moved').note).toMatch(/no table/);
   });
 });
 
