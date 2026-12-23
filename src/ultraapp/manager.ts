@@ -178,6 +178,13 @@ function liveVersion<T extends { deploy?: DeployInfo; deployedAt?: string }>(
   return live;
 }
 
+/** The user's answer as the interviewer reads it; undefined when there is neither freeform text nor a picked value. */
+export function answerText(answer: { value?: unknown; freeform?: unknown }): string | undefined {
+  const { value, freeform } = answer;
+  if (typeof freeform === 'string' && freeform.trim()) return freeform;
+  return typeof value === 'string' && value.trim() ? `I picked: ${value}` : undefined;
+}
+
 export class UltraappManager {
   private readonly runs = new Map<string, ActiveRun>();
   private readonly skillContent: string;
@@ -266,7 +273,8 @@ export class UltraappManager {
 
   async submitAnswer(runId: string, answer: { value: string; freeform?: string }): Promise<void> {
     const run = this.requireRun(runId);
-    const text = answer.freeform ? answer.freeform : `I picked: ${answer.value}`;
+    const text = answerText(answer);
+    if (text === undefined) throw new Error('answer requires value or freeform');
     await this.opts.store.appendChat(runId, { role: 'user', kind: 'answer', text });
     this.emit(run, { type: 'chat', entry: { role: 'user', kind: 'answer', text } });
     this.fireDriveTurn(run, text);

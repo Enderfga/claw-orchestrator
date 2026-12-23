@@ -185,7 +185,7 @@ are JSON (`Content-Type: application/json`) and capped at 5 MB.
 | `GET /ultraapp/list`                  | All runs (runId, title, mode, createdAt, updatedAt), newest first.                                                                     |
 | `POST /ultraapp/new`                  | No body. Returns `{ runId }`.                                                                                                          |
 | `GET /ultraapp/<id>`                  | Full snapshot: spec + chat + state.                                                                                                    |
-| `POST /ultraapp/<id>/answer`          | Body: `{ value, freeform? }`. Submit interview answer.                                                                                 |
+| `POST /ultraapp/<id>/answer`          | Body: `{ value, freeform? }`. Submit interview answer; 400 when both are blank.                                                        |
 | `POST /ultraapp/<id>/spec-edit`       | Body: `{ patch: [...] }` (RFC 6902 ops). Edit the spec mid-interview.                                                                  |
 | `POST /ultraapp/<id>/files`           | Add an example file: body `{ filename, dataB64 }` or `{ absolutePath }` (below).                                                       |
 | `GET /ultraapp/<id>/events`           | SSE stream of `ultraapp` events: questions, spec updates, chat, completeness, interview completion, build events, the app URL, errors. |
