@@ -1986,7 +1986,8 @@ export class PersistentAgySession extends BaseOneShotSession {
         text: r.text,
         ...(data !== undefined ? { data } : {}),
         startedTurn: !r.localCommand,
-        ...(failed ? { error: r.text || `/${cmd} failed` } : {}),
+        // A turn that failed with a partial reply has the failure in its event, not in its text.
+        ...(failed ? { error: String(r.event.result || r.text || `/${cmd} failed`) } : {}),
       };
     } catch (err) {
       return { name: cmd, ok: false, text: '', startedTurn: true, error: (err as Error).message };

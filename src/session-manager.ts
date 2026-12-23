@@ -7231,8 +7231,10 @@ export class SessionManager {
       const turn = 'text' in r ? r : undefined;
       const e = turn?.event as Record<string, unknown> | undefined;
       text = turn?.text.trim() ?? '';
-      if (e?.is_error || e?.stop_reason === 'process_exit') error = text || 'the turn failed';
-      else if (!text) error = 'the answer was empty';
+      if (e?.is_error || e?.stop_reason === 'process_exit') {
+        // The event names the failure where the text is a partial answer.
+        error = String(e.result || text || 'the turn failed');
+      } else if (!text) error = 'the answer was empty';
     } catch (err) {
       error = (err as Error).message;
     } finally {

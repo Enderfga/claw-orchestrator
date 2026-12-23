@@ -433,6 +433,16 @@ describe('asides and rewinds', () => {
     expect(mgr.getCost('p').totalUsd).toBeCloseTo(0.25);
   });
 
+  it('fails a side question that ended with a partial answer with why it failed', async () => {
+    class Partial extends PlainSession {
+      async send(): Promise<TurnResult> {
+        return { text: 'so far: one', event: { type: 'result', is_error: true, result: 'Timeout waiting for agy' } };
+      }
+    }
+    await start(() => new Partial(), 'p');
+    await expect(mgr.askAside('p', 'what file?')).rejects.toThrow(/failed: Timeout waiting for agy$/);
+  });
+
   it('refuses a side question a session cannot have a read-only session of its engine for, starting nothing', async () => {
     class NoAside extends PlainSession {
       readonly asideUnavailable = 'session_aside is not supported on this agent';

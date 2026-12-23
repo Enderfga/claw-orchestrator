@@ -675,6 +675,17 @@ describe('a turn that fails with something to return', () => {
     expect(r.event).toMatchObject({ is_error: true, result: 'Timeout waiting for Antigravity response' });
   });
 
+  it('gives a command that failed with a partial reply its failure as the error, beside the reply', async () => {
+    const s = await started();
+    script({ lines: [result('FINDINGS SO FAR: one', usage, { finished_reason: 'print_timeout' })] });
+    expect(await s.runCommand('teamwork', 'review it')).toMatchObject({
+      ok: false,
+      startedTurn: true,
+      text: 'FINDINGS SO FAR: one',
+      error: 'Timeout waiting for Antigravity response',
+    });
+  });
+
   it('lists the images of every part of a continued turn', async () => {
     const s = await started();
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-parts-'));
