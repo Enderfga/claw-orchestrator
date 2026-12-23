@@ -188,28 +188,21 @@ export class UnresolvedConflictError extends Error {
  * author whose sandbox keeps it from running git resolves a conflict by editing alone.
  */
 async function unresolvedFiles(worktree: string): Promise<string[]> {
-  const stages = new Map<string, Map<string, string>>();
-  for (const entry of await gitPaths(worktree, ['ls-files', '-u', '-z'])) {
-    const tab = entry.indexOf('\t');
-    const [, blob, stage] = entry.slice(0, tab).split(' ');
-    const file = entry.slice(tab + 1);
-    stages.set(file, (stages.get(file) ?? new Map<string, string>()).set(stage, blob));
-  }
+  // One entry for each side that has the file.
+  const files = new Set((await gitPaths(worktree, ['ls-files', '-u', '-z'])).map((e) => e.slice(e.indexOf('\t') + 1)));
   const out: string[] = [];
-  for (const [file, blobs] of stages) {
+  for (const file of files) {
     const at = path.join(worktree, file);
     // Gone, it was resolved by deleting it; a link or a submodule holds nothing to read.
     if (!fs.lstatSync(at, { throwIfNoEntry: false })?.isFile()) continue;
-    const text = fs.readFileSync(at, 'latin1');
-    if (/^(?:<{7}|>{7}) /m.test(text)) {
+    if (/^(?:<{7}|>{7}) /m.test(fs.readFileSync(at, 'latin1'))) {
       out.push(file);
       continue;
     }
-    // git writes no markers for a binary file, where it leaves this side's, nor for one a side deleted, where
-    // it leaves the other's: such a file is unresolved while it is what git left.
-    const [ours, theirs] = [blobs.get('2'), blobs.get('3')];
-    const left = ours && theirs ? (text.includes('\0') ? ours : undefined) : (ours ?? theirs);
-    if (left && (await git(worktree, ['hash-object', '--', file])) === left) out.push(file);
+    // git writes no markers in a binary file, one its attributes keep it from merging, or one a side deleted:
+    // such a file is unresolved while it is what git left, which AUTO_MERGE has for as long as the merge is pending.
+    const left = await runGit(worktree, ['rev-parse', '--verify', '--quiet', `AUTO_MERGE:${file}`]);
+    if (left.code === 0 && (await git(worktree, ['hash-object', '--', file])) === left.stdout.trim()) out.push(file);
   }
   return out;
 }

@@ -175,6 +175,34 @@ describe('swarm git', () => {
     expect(await commitWorktree(a.worktree, 'kept mine')).toMatch(/^[0-9a-f]{40}$/);
   });
 
+  it.each(['binary', '-merge'])('holds a text file git may not merge (%s) unresolved the same way', async (attr) => {
+    write(repo, '.gitattributes', `pkg.lock ${attr}\n`);
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-qm', 'attributes');
+    const a = await conflicted('pkg.lock');
+    await expect(commitWorktree(a.worktree, 'work')).rejects.toThrow(/unresolved conflict in pkg\.lock/);
+    write(a.worktree, 'pkg.lock', 'both\n');
+    expect(await commitWorktree(a.worktree, 'resolved')).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it("takes a marked file edited back to the worker's version as resolved", async () => {
+    const a = await conflicted();
+    write(a.worktree, 'a.txt', 'parser\n');
+    expect(await commitWorktree(a.worktree, 'kept mine')).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it('holds a file one side deleted unresolved until it is changed or deleted', async () => {
+    const a = await author('parser');
+    write(a.worktree, 'a.txt', 'parser\n');
+    await commitWorktree(a.worktree, 'parser work');
+    git(repo, 'rm', '-q', 'a.txt');
+    git(repo, 'commit', '-qm', 'coordinator work');
+    expect((await syncWorktree(a.worktree, repo)).conflicts).toEqual(['a.txt']);
+    await expect(commitWorktree(a.worktree, 'work')).rejects.toThrow(/unresolved conflict in a\.txt/);
+    fs.rmSync(path.join(a.worktree, 'a.txt'));
+    expect(await commitWorktree(a.worktree, 'resolved')).toMatch(/^[0-9a-f]{40}$/);
+  });
+
   it('says when git cannot take the work, rather than that there is none', async () => {
     const a = await author('parser');
     write(a.worktree, 'new.txt', 'work\n');
