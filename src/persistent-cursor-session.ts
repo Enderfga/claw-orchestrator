@@ -536,7 +536,8 @@ export class PersistentCursorSession extends BaseOneShotSession {
   override interruptRun(): boolean {
     const run = this._loop ?? this._runState;
     const proc = run?.proc ?? this.currentProc;
-    if (!proc || proc.exitCode != null || proc.signalCode != null) return false;
+    const starting = this._interruptStarting();
+    if (!proc || proc.exitCode != null || proc.signalCode != null) return starting;
     if (run) run.interrupted = true;
     const end = () => {
       killEngineTree(proc);
@@ -672,6 +673,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
       // stop() may have run while the model list was read.
       if (!this.isReady) throw new Error('Session not ready. Call start() first.');
     }
+    this._throwIfInterrupted();
     // Plan mode is a read-only turn whose answer is a plan; any other read-only
     // turn asks Cursor's Ask mode, which always answers in text.
     const plan = options.plan === true || this.options.permissionMode === 'plan';

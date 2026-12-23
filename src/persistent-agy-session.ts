@@ -1052,6 +1052,7 @@ export class PersistentAgySession extends BaseOneShotSession {
     const deadline = Date.now() + (options.timeout || TURN_TIMEOUT_MS);
     const picking = this._pickAliasModel(options);
     if (picking) await picking;
+    this._throwIfInterrupted();
     const parts: AgyTurnResult[] = [];
     const refused = new Set<string>();
     let next = message;

@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { interruptRunning } from '../session-manager.js';
 import { BaseOneShotSession } from '../base-oneshot-session.js';
+import { killEngineTree } from '../engine-spawn.js';
 import { PersistentAcpSession } from '../persistent-acp-session.js';
 import { BudgetExceededError, LiveBudgetWatch } from '../budget.js';
 import type { SessionConfig, TurnResult } from '../types.js';
@@ -72,6 +73,18 @@ describe('BaseOneShotSession.interruptRun', () => {
 
   it('no turn running: nothing to stop', () => {
     expect(new Probe().interruptRun()).toBe(false);
+  });
+
+  it('a turn waiting for the process of one that timed out: it starts none', async () => {
+    const p = new Probe();
+    await p.start();
+    const old = spawn('sleep', ['30'], { detached: process.platform !== 'win32' });
+    p.hold(old);
+    killEngineTree(old);
+    const sent = p.send('next', { waitForComplete: true });
+    expect(p.interruptRun()).toBe(true);
+    await expect(sent).rejects.toThrow(/interrupted before it started/);
+    await expect(p.send('after', { waitForComplete: true })).resolves.toBeDefined();
   });
 
   it('a turn running: its process ends', async () => {

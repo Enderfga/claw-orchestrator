@@ -423,6 +423,43 @@ describe('OpenCode 2 held server', () => {
       expect(srv.stopped).toBe(0);
     });
 
+    it('starts no turn that was interrupted while the server started, and runs the next one', async () => {
+      srv.startDelayMs = 30;
+      const s = await oc();
+      expect(s.interruptRun()).toBe(false);
+      const sent = s.send('first', { waitForComplete: true });
+      const failed = expect(sent).rejects.toThrow(/interrupted before it started/);
+      await vi.waitFor(() => expect(srv.started).toBe(1));
+      expect(s.interruptRun()).toBe(true);
+      await failed;
+      expect(mockSpawn).not.toHaveBeenCalled();
+      await turn(s);
+    });
+
+    it('starts no command that was interrupted while the server started', async () => {
+      srv.startDelayMs = 30;
+      const s = await oc();
+      const ran = expect(s.runCommand('pineapple')).rejects.toThrow(/interrupted before it started/);
+      await vi.waitFor(() => expect(srv.started).toBe(1));
+      expect(s.interruptRun()).toBe(true);
+      await ran;
+      expect(srv.calls.some((c) => c.path.endsWith('/command') && c.method === 'POST')).toBe(false);
+    });
+
+    it('leaves the parent alone until a fork has reported its own id', async () => {
+      const s = await oc({ resumeSessionId: 'ses_parent', forkSession: true });
+      const p = createMockProcess();
+      mockSpawn.mockReturnValueOnce(p);
+      const sent = s.send('first', { waitForComplete: true });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+      expect(await s.deliverMidTurn!('STEER')).toBe(false);
+      expect(s.interruptRun()).toBe(true);
+      expect(srv.calls.filter((c) => c.method === 'POST')).toEqual([]);
+      expect(srv.stopped).toBe(1);
+      finish(p, [], 1);
+      await expect(sent).rejects.toThrow();
+    });
+
     it('stops the whole server to interrupt a first turn whose conversation id is not known yet', async () => {
       const s = await oc();
       const p = createMockProcess();

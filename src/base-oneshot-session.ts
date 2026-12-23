@@ -74,6 +74,14 @@ export interface OneShotEngineConfig {
   appendsSystemPromptNatively?: boolean;
 }
 
+/** Token counts as `_stats` keeps them. */
+export interface TokenCounts {
+  tokensIn: number;
+  tokensOut: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+}
+
 // ─── BaseOneShotSession ────────────────────────────────────────────────────
 
 export abstract class BaseOneShotSession extends EventEmitter implements ISession {
@@ -99,9 +107,15 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
   }
 
   protected set currentProc(proc: ChildProcess | null) {
-    if (proc) this._engineProcs.track(proc);
+    if (proc) {
+      this._engineProcs.track(proc);
+      this._starting = false;
+    }
     this._currentProc = proc;
   }
+  /** A turn is on its way and has no process yet: an interrupt now is kept for it (`_throwIfInterrupted`). */
+  private _starting = false;
+  private _interruptAsked = false;
   private currentRequestId = 0;
   private _startTime: string | null = null;
   private _history: Array<{ time: string; type: string; event: unknown }> = [];
@@ -219,14 +233,17 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
     // The process of a turn that timed out may still be running; never start
     // a second one beside it.
     if (this._engineProcs.stopping) {
-      await this._engineProcs.settle(this.engineCfg.engineDisplayName);
+      await this._whileStarting(async () => {
+        await this._engineProcs.settle(this.engineCfg.engineDisplayName);
+        this._throwIfInterrupted();
+      });
       // stop() may have run while this send waited.
       if (!this._isReady) throw new Error('Session not ready. Call start() first.');
     }
 
     if (!options.waitForComplete) {
       const before = this._stats.tokensIn;
-      this._run(textMessage, options)
+      this._whileStarting(() => this._run(textMessage, options))
         .then(() => this._recordTurnInputTokens(before))
         .catch((err) => {
           // Fire-and-forget: nothing may be listening, and an unheard 'error' throws.
@@ -239,7 +256,7 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
     this._isBusy = true;
     const tokensInBefore = this._stats.tokensIn;
     try {
-      return await this._run(textMessage, options);
+      return await this._whileStarting(() => this._run(textMessage, options));
     } finally {
       this._recordTurnInputTokens(tokensInBefore);
       this._isBusy = false;
@@ -461,12 +478,39 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
 
   /**
    * Stop the turn now running: its process ends, the session stays ready, and the conversation id is kept
-   * (the next send resumes the same conversation). False when no turn is running.
+   * (the next send resumes the same conversation). A turn that has not started its process yet starts none.
+   * False when no turn is running.
    */
   interruptRun(): boolean {
-    if (!this.currentProc) return false;
+    const starting = this._interruptStarting();
+    if (!this.currentProc) return starting;
     this._cleanupProc();
     return true;
+  }
+
+  /** Run work that leads to a turn's process, from its first wait on. */
+  protected async _whileStarting<T>(work: () => Promise<T>): Promise<T> {
+    this._starting = true;
+    this._interruptAsked = false;
+    try {
+      return await work();
+    } finally {
+      this._starting = false;
+      this._interruptAsked = false;
+    }
+  }
+
+  /** Call off the turn that has no process yet; false when none is on its way. */
+  protected _interruptStarting(): boolean {
+    if (this._starting) this._interruptAsked = true;
+    return this._starting;
+  }
+
+  /** For a turn's last wait before its process starts: an interrupt that came meanwhile ends the turn here. */
+  protected _throwIfInterrupted(): void {
+    if (this._interruptAsked) {
+      throw new Error(`the ${this.engineCfg.engineDisplayName} turn was interrupted before it started`);
+    }
   }
 
   /** Override in subclasses that need extra cleanup (the output reader, stream destroy). */
@@ -546,26 +590,32 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
    * from `tokensIn`. See `inputIncludesCachedTokens` for why the subtraction is
    * conditional.
    */
-  private _fullRateInputTokens(): number {
+  private _fullRateInputTokens(usage: TokenCounts = this._stats): number {
     const base =
       this.engineCfg.inputIncludesCachedTokens === false
-        ? this._stats.tokensIn
-        : Math.max(0, this._stats.tokensIn - this._stats.cachedTokens);
-    return base + this._stats.cacheCreationTokens;
+        ? usage.tokensIn
+        : Math.max(0, usage.tokensIn - usage.cachedTokens);
+    return base + usage.cacheCreationTokens;
   }
 
   protected _updateCost(): void {
+    this._stats.costUsd = this._registryCost(this._stats);
+  }
+
+  /** `usage` priced from the registry, at the session's model. */
+  protected _registryCost(usage: TokenCounts): number {
     const pricing = this._getModelPricing();
     if (this.engineCfg.supportsCachedTokens) {
       const cachedPrice = pricing.cached ?? 0;
-      this._stats.costUsd =
-        (this._fullRateInputTokens() / 1_000_000) * pricing.input +
-        (this._stats.cachedTokens / 1_000_000) * cachedPrice +
-        (this._stats.tokensOut / 1_000_000) * pricing.output;
-    } else {
-      this._stats.costUsd =
-        ((this._stats.tokensIn + this._stats.cacheCreationTokens) / 1_000_000) * pricing.input +
-        (this._stats.tokensOut / 1_000_000) * pricing.output;
+      return (
+        (this._fullRateInputTokens(usage) / 1_000_000) * pricing.input +
+        (usage.cachedTokens / 1_000_000) * cachedPrice +
+        (usage.tokensOut / 1_000_000) * pricing.output
+      );
     }
+    return (
+      ((usage.tokensIn + usage.cacheCreationTokens) / 1_000_000) * pricing.input +
+      (usage.tokensOut / 1_000_000) * pricing.output
+    );
   }
 }

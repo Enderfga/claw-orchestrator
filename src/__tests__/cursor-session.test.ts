@@ -1082,6 +1082,27 @@ describe('PersistentCursorSession headless features', () => {
   });
 
   describe('interrupting a turn', () => {
+    it('starts no process for a turn interrupted while the model list is read, and runs the next one', async () => {
+      clearCursorModelIds();
+      let list!: () => void;
+      mockExec.mockImplementation(async (_bin: string, args: string[]) => {
+        if (args[0] === 'models') await new Promise<void>((r) => (list = r));
+        return { stdout: 'Available models\n\ngpt-5.4-high - GPT-5.4 High\n', stderr: '' };
+      });
+      const session = await started({ model: 'gpt-5.4', effort: 'high' });
+      expect(session.interruptRun()).toBe(false);
+      const sent = session.send('long job', { waitForComplete: true });
+      const failed = expect(sent).rejects.toThrow(/interrupted before it started/);
+      await vi.waitFor(() => expect(list).toBeDefined());
+      expect(session.interruptRun()).toBe(true);
+      list();
+      await failed;
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(session.interruptRun()).toBe(false);
+      await turn(session, 'next', [result({ inputTokens: 1, outputTokens: 1 })]);
+      expect(session.getStats().turnsSucceeded).toBe(1);
+    });
+
     it('reads the usage Cursor writes on its way out, and fails the turn', async () => {
       const session = await started({ model: 'gpt-5.4-mini' });
       const sent = session.send('long job', { waitForComplete: true });

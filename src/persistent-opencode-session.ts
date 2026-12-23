@@ -704,6 +704,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
           this._noteOnce('modelAfterOverride', "the turns after a send's own model keep running on that model");
         }
       }
+      this._throwIfInterrupted();
       return await this._runProcess(message, options, lease?.server);
     } finally {
       // A turn that failed or was stopped is recorded and billed as well: read what it ran on either way.
@@ -1342,10 +1343,11 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
    * Stop the server-side execution of a turn whose `run` client is going away:
    * `/interrupt` once the conversation id is known, else the whole server (the
    * execution is the server's alone, and a new one starts for the next use).
+   * Until a fork has reported its own id, the id held is its parent's.
    */
   private _stopServerTurn(proc?: ChildProcess): void {
     const server = this._server;
-    const id = this.opencodeSessionId;
+    const id = this._forkPending ? undefined : this.opencodeSessionId;
     if (server?.alive && id) {
       void server
         .call<{ interrupted?: boolean }>('POST', `/api/session/${id}/interrupt`)
@@ -1370,6 +1372,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
   override interruptRun(): boolean {
     const onServer = !!this._server?.alive && (this._turnOnServer || this._serverWork > 0);
     if (!onServer) return super.interruptRun();
+    this._interruptStarting();
     this._stopServerTurn(this._turnOnServer ? (this.currentProc ?? undefined) : undefined);
     return true;
   }
@@ -1377,12 +1380,13 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
   /**
    * Hand `text` to the turn in flight on the held server (`/prompt`, delivery
    * `steer`): the agent reads it before its next model call. False when no turn
-   * runs there, as on `--standalone`. OpenCode 1 has no server, so no `deliverMidTurn`.
+   * runs there, as on `--standalone`, or its conversation is a fork whose id is not
+   * known yet. OpenCode 1 has no server, so no `deliverMidTurn`.
    */
   private async _deliverMidTurn(text: string): Promise<boolean> {
     const server = this._server;
     const id = this.opencodeSessionId;
-    if (!server?.alive || !id || !(this._turnOnServer || this._serverWork > 0)) return false;
+    if (!server?.alive || !id || this._forkPending || !(this._turnOnServer || this._serverWork > 0)) return false;
     await server.call('POST', `/api/session/${id}/prompt`, { text, delivery: 'steer' });
     return true;
   }
@@ -1536,7 +1540,11 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
       const { server } = lease;
       const id = await this._ensureConversation(server);
       if (opts.model !== false) await this._syncConversation(server, id);
-      const result = await followSessionWork(server, id, () => start(server, id), {
+      const startWork = async (): Promise<void> => {
+        this._throwIfInterrupted();
+        await start(server, id);
+      };
+      const result = await followSessionWork(server, id, startWork, {
         timeoutMs: opts.timeout,
         pollMs: this.serverPollMs,
         allowPermissions: !!this.options.dangerouslySkipPermissions && this.options.sandboxMode !== 'read-only',
@@ -1632,7 +1640,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
       // clawo's operations are no agent turn (a compaction, a shell command, a listing).
       if (!shadowed) return this._runOperation(name, args, opts.timeout || AUX_TIMEOUT_MS);
     }
-    return this._runServerCommand(name, args, { timeout, callbacks: opts.callbacks });
+    return this._whileStarting(() => this._runServerCommand(name, args, { timeout, callbacks: opts.callbacks }));
   }
 
   /** `session.command` on the held server, followed until the session is idle again. */
