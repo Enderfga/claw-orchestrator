@@ -15,6 +15,7 @@ import {
   TurnGoalSession,
   classifyTurnError,
   parseGoalDeclaration,
+  turnGoalPrompt,
 } from '../turn-goal-session.js';
 import { RunKernel } from '../kernel/engine.js';
 import { registerDefaultExecutors } from '../kernel/nodes/index.js';
@@ -104,6 +105,11 @@ describe('TurnGoalSession', () => {
     await until(() => g.goal?.status !== 'active');
     expect(g.goal?.status).toBe('paused');
     expect(g.lastError?.message).toBe('Timeout waiting for Antigravity response');
+    // What the failed turn carried waits for the next one.
+    await g.steer('use port 8081');
+    await g.setGoal({ status: 'active' });
+    await until(() => g.goal?.status !== 'active');
+    expect(g.undelivered()).toEqual(['use port 8081']);
   });
 
   it('sends the objective with the protocol, continues the turns that declare nothing, and ends on GOAL COMPLETE', async () => {
@@ -179,7 +185,9 @@ describe('TurnGoalSession', () => {
   });
 
   it('turns a usage limit into usageLimited and a failed login into blocked; resuming continues the conversation', async () => {
-    const host = new FakeTurnHost([new Error('429: rate limit reached, try later'), 'GOAL COMPLETE']);
+    const host = new FakeTurnHost([new Error('429: rate limit reached, try later'), 'GOAL COMPLETE'], {
+      conversation: 'conv-1',
+    });
     const g = adapter(host);
     await g.setGoal({ objective: 'x' });
     await until(() => g.goal?.status === 'usageLimited');
@@ -219,6 +227,69 @@ describe('TurnGoalSession', () => {
     release();
     await until(() => g.goal?.status === 'complete');
     expect(host.prompts[1]).toBe(`Use the red palette.\n\n${TURN_GOAL_CONTINUE}`);
+  });
+
+  it('runs one more turn for a steer that waited while the turn declared the goal complete or blocked', async () => {
+    for (const ending of ['GOAL COMPLETE', 'GOAL BLOCKED: which port?']) {
+      let release!: () => void;
+      const hold = new Promise<void>((r) => (release = r));
+      const host = new FakeTurnHost([ending, 'GOAL COMPLETE'], { hold });
+      const g = adapter(host);
+      const seen: string[] = [];
+      g.on('goal:updated', (s) => seen.push((s as { status: string }).status));
+      await g.setGoal({ objective: 'x' });
+      await g.steer('Use port 8080.');
+      release();
+      await until(() => host.prompts.length === 2 && g.goal?.status === 'complete');
+      expect(host.prompts[1]).toBe(`Use port 8080.\n\n${TURN_GOAL_CONTINUE}`);
+      expect(seen.filter((s) => s !== 'active')).toEqual(['complete']);
+    }
+  });
+
+  it('gives the objective again when the first turn was refused before a conversation existed', async () => {
+    const host = new FakeTurnHost([new Error('429: rate limit reached, try later'), 'GOAL COMPLETE']);
+    const g = adapter(host);
+    await g.setGoal({ objective: 'port the parser' });
+    await until(() => g.goal?.status === 'usageLimited');
+    await g.steer('Use port 8080.');
+    await g.setGoal({ status: 'active' });
+    await until(() => g.goal?.status === 'complete');
+    expect(host.prompts[1]).toBe(`Use port 8080.\n\n${turnGoalPrompt('port the parser')}`);
+  });
+
+  it('keeps a steer whose turn failed for the next one, and says which steers no turn has read', async () => {
+    const host = new FakeTurnHost(['first', new Error('socket hang up'), 'GOAL COMPLETE'], { conversation: 'c' });
+    const g = adapter(host);
+    await g.setGoal({ objective: 'x' });
+    await g.steer('Use port 8080.');
+    expect(g.undelivered()).toEqual(['Use port 8080.']);
+    await until(() => host.prompts.length === 2);
+    expect(g.undelivered()).toEqual([]);
+    await until(() => g.goal?.status === 'paused');
+    expect(g.undelivered()).toEqual(['Use port 8080.']);
+    await g.setGoal({ status: 'active' });
+    await until(() => g.goal?.status === 'complete');
+    expect(host.prompts[2]).toBe(`Use port 8080.\n\n${TURN_GOAL_CONTINUE}`);
+    expect(g.undelivered()).toEqual([]);
+  });
+
+  it('keeps a steer delivered into a turn that then failed, after those the turn opened with', async () => {
+    const host = new FakeTurnHost(['first', new Error('socket hang up'), 'GOAL COMPLETE'], { conversation: 'c' });
+    const g = adapter(host);
+    await g.setGoal({ objective: 'x' });
+    await g.steer('A.');
+    await until(() => host.prompts.length === 2);
+    expect(g.carrying()).toEqual(['A.']);
+    Object.assign(host, { deliverMidTurn: async () => true });
+    await g.steer('B.');
+    expect(g.undelivered()).toEqual([]);
+    await until(() => g.goal?.status === 'paused');
+    expect(g.undelivered()).toEqual(['A.', 'B.']);
+    expect(g.carrying()).toEqual([]);
+    await g.setGoal({ status: 'active' });
+    await until(() => g.goal?.status === 'complete');
+    expect(host.prompts[2]).toBe(`A.\n\nB.\n\n${TURN_GOAL_CONTINUE}`);
+    expect(g.carrying()).toEqual([]);
   });
 
   it('gives up, blocked, on an agent that keeps stopping without declaring anything', async () => {

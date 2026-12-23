@@ -363,7 +363,16 @@ export interface FollowOptions {
    * run (a command that only changed state): the follow ends with no messages.
    */
   settleMs?: number;
+  /**
+   * Asked while the session is idle after work that did not fail: true keeps
+   * following it, for work that goes on by itself later (a goal waiting on a
+   * background shell). At most `MAX_IDLE_WAIT_MS` after the last idle message.
+   */
+  waiting?: () => Promise<boolean>;
 }
+
+/** Past the 30 minutes after which OpenCode's goal plugin pauses a goal that waits on background work. */
+export const MAX_IDLE_WAIT_MS = 35 * 60_000;
 
 export interface FollowResult {
   /** Every message the work wrote, oldest first. */
@@ -398,6 +407,7 @@ export async function followSessionWork(
   const settleMs = opts.settleMs ?? 2_000;
   let interruptedAt: number | undefined;
   let timedOut = false;
+  let idleAt: { id: string; since: number } | undefined;
   let messages: OpencodeMessage[] = [];
   const deliver = (all: boolean) => {
     for (const m of messages) {
@@ -419,7 +429,12 @@ export async function followSessionWork(
     const newest = messages.at(-1);
     if (newest?.type === 'idle') {
       deliver(true);
-      return { messages, idle: true, timedOut };
+      if (idleAt?.id !== newest.id) idleAt = { id: newest.id, since: Date.now() };
+      const mayWait =
+        interruptedAt === undefined &&
+        (newest.outcome ?? 'succeeded') === 'succeeded' &&
+        Date.now() - idleAt.since < MAX_IDLE_WAIT_MS;
+      if (!mayWait || !(await opts.waiting?.().catch(() => false))) return { messages, idle: true, timedOut };
     }
     if (messages.length === 0 && Date.now() - startedAt >= settleMs && !(await sessionRunning(server, sessionId))) {
       return { messages, idle: true, timedOut: false };

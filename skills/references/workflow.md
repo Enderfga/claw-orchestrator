@@ -721,7 +721,8 @@ what an unattended run needs around that loop.
   `lastError`, the agent's last reply (`lastMessage`, at most 4,000 characters)
   and the thread's spend (`costUsd`), updated as the goal moves (progress at most
   every 10 s, status changes at once). `workflow_status` and `clawo workflow show`
-  read it while the goal runs. The spend is added to the run's `costUsd`.
+  read it while the goal runs. The spend covers every session of the goal, reopened ones and repair rounds
+  included, and is added to the run's `costUsd`.
 - **Resume reattaches, it does not restart.** A resumed run hands the stored
   thread id to `thread/resume`; a goal that had not finished continues where it
   was. If the resume lands on a different thread the node fails rather than
@@ -735,9 +736,13 @@ what an unattended run needs around that loop.
   `usageLimitExceeded`, `rateLimitExceeded`, `internalServerError`,
   `responseTooManyFailedAttempts`, or a failed or dropped connection), is set back
   to `active` after a backoff that starts at `capacityRetry.backoffMs` and doubles
-  to at most 15 min. Every attempt counts before it is made, reopening a dead
+  to at most 15 min, or 30 min at a usage limit; a usage limit that says when it lifts is waited out until
+  then, as one attempt. Every attempt counts before it is made, reopening a dead
   app-server included; past `capacityRetry.max` the node fails. The count is part
   of the checkpoint, so it carries across process restarts and repair visits.
+- **An engine that is not installed fails the node.** When the engine's command cannot be spawned and the
+  goal has run no turn there, the goal moves to the next of its `fallbackEngines`, and fails at once when
+  none of them can be started either.
 - **A Claude Code goal under a rotation of accounts moves on instead of waiting.** With `claudeAccount`
   (`auto`, or an account in the accounts file's `rotation`), a turn the account refuses for its usage moves
   the session to the next available account, continuing the same conversation, and the goal resumes at once
@@ -752,7 +757,11 @@ what an unattended run needs around that loop.
   the defaults file names Claude Code only by the time it starts or resumes. A goal there starts on a new thread
   with the objective and, in front of it, what the engine before handed over: that it stopped on a usage
   limit and why, its last reply (at most about 3,000 characters), and to check the workspace before relying
-  on it. The failing checks of a red verdict in force go with it. It is the same node: `tokensUsed`,
+  on it. In front of that go the user's messages the goal has had: the steers (`steers` in the node's data)
+  and, on a run with a forum, the user's posts. The failing checks of a red verdict in force and the forum brief
+  go with it. A message that has no room whole in the 4,000 characters of an objective, the newest first, is
+  shown by its start with a note that it is cut, and steered whole: into the first turn where the engine takes
+  input during a turn, in front of the next one elsewhere. It is the same node: `tokensUsed`,
   `timeUsedSeconds` and `costUsd` run on across engines (`carried` holds what the engines left used), a
   `tokenBudget` covers them all, and the run's ledger row splits the spend by engine (`spentBefore`). The
   node's data shows the engine it is on (`fallback`, the index into the goal's own engine then its
@@ -761,13 +770,18 @@ resetsAt? }]`; `clawo workflow show` prints them. An engine left is set aside un
   reset time it gave, or an hour), so a later limit moves on to the next engine, wrapping around to the
   goal's own once it is no longer set aside; an engine that does not start or does not take the goal is set
   aside too. With every engine set aside the goal is back on the thread it had and waits out the limit as
-  above. A failover is not a resume attempt. A resumed run reattaches the thread of the engine it was on.
-  `disallowedTools` refuses a fallback engine that cannot hold it (only `claude` and `grok` can).
+  above. On an engine that is not installed it waits until another engine's limit lifts, as one attempt; on one
+  whose limit names no reset it is resumed after each backoff, and the last attempt waits for the reset
+  another engine gave. A failover is not a resume attempt. A resumed run reattaches the thread of the engine it was on.
+  `disallowedTools` refuses a fallback engine that cannot hold it (only `claude` and `grok` can). A goal
+  keeps its `sandboxMode` on the engine it moves to, and a Codex goal that names none keeps Codex's default,
+  `workspace-write`, on Claude Code, Grok and Cursor.
   Codex also marks a goal `blocked` when its turn fails on one of those capacity
   errors (a model at capacity ends the turn with `serverOverloaded`); that goal is
   resumed the same way, on the same thread. A goal `blocked` for any other reason
   ends the node. The error is read from the turn itself as well as from `error`
-  notifications, so `lastError` names the cause either way.
+  notifications, so `lastError` names the cause either way; `recovered` is set on it once the goal works on,
+  and an error Codex retries itself is not kept.
 - **Repair on the same thread.** Revisited after a red verifier — a red verdict
   other than the one in force when its current objective was set — the node clears
   the finished goal and sets a new objective on the same thread, carrying the
@@ -789,8 +803,14 @@ resetsAt? }]`; `clawo workflow show` prints them. An engine left is set aside un
   before the goal is set is put in front of the objective. On a run with a
   forum the steer also arrives as the user's post, pushed to the goal; it is
   handed over once, and a post pushed to the goal is recorded as delivered
-  only once it is in a turn. A steer the goal took and could not hand over
-  before it ended goes back to the run's queue, for the next node. On Codex
+  only once it is in a turn. On an engine whose goal loop is clawo's, or that
+  runs a process per turn, that is once the turn that carried it has ended
+  well: a steer or a post waits again when the turn fails, the process exits
+  or the goal moves to another engine. A goal
+  resumed on its thread is steered the posts it has not had, those from while
+  nothing ran included. A steer the goal took and could not hand over
+  before it ended goes back to the run's queue, for the next node, with any
+  that came after it. On Codex
   the forum brief in front of the objective is the short one (at most five
   posts a section, no listing of every title), to leave room in the
   4,000-character objective; a steer that the objective's cut leaves out is
@@ -806,7 +826,8 @@ resetsAt? }]`; `clawo workflow show` prints them. An engine left is set aside un
   user input) is answered with an error at once; the sandbox mode is the
   boundary.
 - **Ends.** `complete` succeeds. `budgetLimited` and `blocked` fail with the
-  reason. Cancel interrupts the running turn and pauses the goal, and so does a
+  reason (for a block without an error, the end of the agent's last message).
+  Cancel interrupts the running turn and pauses the goal, and so does a
   `timeoutMs` that runs out. Like `autoloop`, the node has no default timeout.
 
 ### On Claude Code
@@ -854,7 +875,8 @@ stream-json mode:
   re-reads the whole cached conversation, which would spend a budget on re-reading. `tokenBudget` counts from when the current
   objective was set, across pauses, and also in a session reopened after its process exits or by a
   resumed run: the node keeps where on the thread the objective was set and hands it back. Past it the turn is interrupted and the goal ends
-  `budgetLimited`. The loop runs with permissions bypassed, so a goal on Claude Code with
+  `budgetLimited`. The loop runs with permissions bypassed; `sandboxMode: 'workspace-write'` holds its
+  commands in Claude Code's own sandbox (no network, no writes outside the workspace). A goal on Claude Code with
   `sandboxMode: 'read-only'` fails at start, as does a read-only goal whose `fallbackEngines` (its own,
   or the defaults file's for its engine) name Claude Code; put the boundary in `launcher`, or run a
   read-only goal on another engine.
@@ -931,7 +953,7 @@ session has reported spending, so it stops a goal once the engine has reported t
 | Codex (`codex-app`) | the agent, in Codex's loop                                                                 | `turn/steer` into the running turn, else the next turn                                                      | Codex's own (`thread/goal/set`)                                                                                                                                            | `thread/resume`; the goal goes on where it was                                                                                                   |
 | agy                 | the agent: agy re-prompts it in one process until a reply carries `<!-- GOAL_COMPLETE -->` | cut the running process; the conversation goes on with the steer text, the goal still set                   | clawo's, checked against each step's usage as the run streams; a spent one cuts the process. The spend cap reads a process's spend when it ends                            | the goal is set again with a note to continue; a process that reaches its 3-hour cap is continued at once                                        |
 | Grok Build          | grok's skeptic verifiers; the verdict is grok's goal state, read after every process       | cannot reach a running process (`steered: false`); the text goes back to the run's queue when the goal ends | grok's own (`--budget`); the spend cap between processes, not between rounds                                                                                               | `/goal resume`; a reopened conversation takes its status from grok's goal state                                                                  |
-| Cursor              | the model, marking the goal complete (Cursor's `UpdateGoal` tool call)                     | wait for the running process, then open the next one ahead of the continuation                              | both when a process ends: Cursor reports usage once per process. A pause, a cancel or a new objective ends the process at once, and one ended mid-request reports no usage | a continuation on the same chat, where Cursor still holds the goal; a process that ends with the goal unfinished is continued, up to 30 in a row |
+| Cursor              | the model, marking the goal complete (Cursor's `UpdateGoal` tool call)                     | wait for the running process, then open the next one, also when that process completed the goal             | both when a process ends: Cursor reports usage once per process. A pause, a cancel or a new objective ends the process at once, and one ended mid-request reports no usage | a continuation on the same chat, where Cursor still holds the goal; a process that ends with the goal unfinished is continued, up to 30 in a row |
 | OpenCode 2          | OpenCode's judge model, after every round (at most 50)                                     | reach the round in flight through the held server, else wait in the conversation for the next round         | clawo's (OpenCode's goal has none), checked every few seconds; a spent one pauses the goal and interrupts the round. The spend cap moves as each message reports its usage | `/goal resume` while the server holds the goal; a new server holds none, so the goal is set again                                                |
 
 The `goal` template wraps this in `goal → verify → repair-gate`. The goal node
@@ -955,7 +977,8 @@ is — reviews the work against the objective and answers in a structured form. 
 agrees; otherwise it goes back to work on its thread with their reasons. `true` picks one judge on an engine other than
 the goal's (Codex, then Claude Code, then agy); a list names the engines (`"codex"`, `"claude:opus"`, `"acp:<preset>"`);
 `{ engines, maxRounds?, timeoutMs? }` also sets how many times the judges may send the goal back before the node fails
-(default 3, at most 10) and how long one judge's turn may run (default 20 minutes). A judge that errors fails the node,
+(default 3, at most 10) and how long one judge's turn may run (default 20 minutes). Cancelling the run stops the
+judges. A judge that errors fails the node,
 and a resume judges again. What the judges said and spent is on the node's data (`judging`), their spend is the node's,
 and their turns are ledger rows under the run; under a run cap they share what is left evenly, and none runs once it is
 spent. In a run started for a session that denies tools, the judges run with those tools denied: `true` picks the first

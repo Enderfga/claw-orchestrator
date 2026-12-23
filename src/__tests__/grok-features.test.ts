@@ -906,6 +906,16 @@ describe('GrokGoalSession', () => {
     expect(host.turns.at(-1)).toBe('/goal resume');
   });
 
+  it('sets the goal again when its first turn was refused before grok had a conversation', async () => {
+    const host = new FakeHost();
+    const goal = new GrokGoalSession(host);
+    await goal.setGoal({ objective: 'x', tokenBudget: 500 });
+    await host.fail('429: rate limit reached, try later');
+    expect(goal.goal?.status).toBe('usageLimited');
+    await goal.setGoal({ status: 'active', tokenBudget: 500 });
+    expect(host.turns).toEqual(['/goal x --budget 500', '/goal x --budget 500']);
+  });
+
   it("is paused, with grok's message, when grok paused it for another reason", async () => {
     const host = new FakeHost();
     const goal = new GrokGoalSession(host);

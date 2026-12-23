@@ -5,7 +5,7 @@
  * loop is the real `TurnGoalSession`; the engines are fake one-shot hosts that
  * answer from a script, grok's with its refusal as grok 1.0.92 words it.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -14,7 +14,8 @@ import { RunKernel, validateSpec } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
 import type { GoalNodeData } from '../../kernel/nodes/goal.js';
 import { goalWorkflow } from '../../kernel/templates/index.js';
-import { loadRun } from '../../kernel/store.js';
+import { loadRun, readEvents } from '../../kernel/store.js';
+import { forumPost, forumRuntimePost, forumSnapshot, forumSpoolDir } from '../../kernel/forum.js';
 import { TurnGoalSession } from '../../turn-goal-session.js';
 import { readRunOutcomes } from '../../run-ledger.js';
 import type { WorkflowSpec } from '../../kernel/types.js';
@@ -44,7 +45,7 @@ afterEach(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-type Reply = string | Error;
+type Reply = string | Error | (() => Promise<string | Error>);
 
 /** A one-shot engine session: each send is one turn, answered from its script; each turn costs $0.10. */
 class FakeHost extends EventEmitter {
@@ -53,6 +54,8 @@ class FakeHost extends EventEmitter {
   tokensOut = 0;
   costUsd = 0;
   conversation: string | undefined;
+  /** Set by a test for an engine that takes input during a turn. */
+  deliverMidTurn?: (text: string) => Promise<boolean>;
   constructor(
     readonly engine: string,
     private readonly script: Reply[],
@@ -62,7 +65,10 @@ class FakeHost extends EventEmitter {
   async send(message: string): Promise<{ text: string }> {
     this.prompts.push(message);
     await new Promise((r) => setTimeout(r, 1));
-    const next = this.script.shift() ?? 'still working';
+    const scripted = this.script.shift() ?? 'still working';
+    const next = typeof scripted === 'function' ? await scripted() : scripted;
+    // A command that could not be spawned spends nothing.
+    if (next instanceof Error && next.message.startsWith('spawn ')) throw next;
     this.tokensIn += 100;
     this.tokensOut += 10;
     this.costUsd += 0.1;
@@ -224,6 +230,125 @@ describe('a goal with fallbackEngines', () => {
     expect((done!.nodes.goal.data as GoalNodeData).failovers).toBeUndefined();
   });
 
+  it('keeps a Codex goal in the sandbox it ran in by default on the engine it moves to', async () => {
+    const limit = new Error("You've hit your usage limit.");
+    for (const [over, sandboxMode] of [
+      [{}, 'workspace-write'],
+      [{ sandboxMode: 'danger-full-access' }, undefined],
+    ] as const) {
+      const m = fakeManager({ 'codex-app': [[limit]], claude: [['GOAL COMPLETE']] });
+      const kernel = kernelWith(m);
+      const goalSession = m.goalSession;
+      m.goalSession = (name: string, open?: Record<string, unknown>) => {
+        // A codex-app thread has its id from the start.
+        const host = m.hosts.get(name)!;
+        host.conversation ??= `${host.engine}-conv`;
+        return goalSession(name, open);
+      };
+      const done = await kernel.wait(
+        (await kernel.start(oneGoal({ engine: 'codex', fallbackEngines: ['claude'], ...over }))).runId,
+      );
+      expect(done!.nodes.goal.state).toBe('succeeded');
+      expect(m.starts.map((s) => [s.engine, s.sandboxMode])).toEqual([
+        ['codex-app', 'sandboxMode' in over ? over.sandboxMode : undefined],
+        ['claude', sandboxMode],
+      ]);
+    }
+  });
+
+  it('fails at once on an engine that is not installed, after trying the fallback engines', async () => {
+    // As `spawnEngine` reports it.
+    const missing = (bin: string) =>
+      new Error(
+        `spawn ${bin} ENOENT: ${bin} was not found on the PATH of the clawo process. Install it, or add its directory to that PATH`,
+      );
+    const slow = { capacityRetry: { max: 20, backoffMs: 60_000 } };
+    const alone = fakeManager({ grok: [[missing('grok')]] });
+    let kernel = kernelWith(alone);
+    let done = await kernel.wait((await kernel.start(oneGoal(slow))).runId);
+    expect(done!.nodes.goal.error).toMatch(
+      /grok could not be started: spawn grok ENOENT: grok was not found.*Install it/,
+    );
+    expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(0);
+
+    const moves = fakeManager({ grok: [[missing('grok')]], agy: [['GOAL COMPLETE']] });
+    kernel = kernelWith(moves);
+    done = await kernel.wait((await kernel.start(oneGoal({ ...slow, fallbackEngines: ['agy'] }))).runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    // grok did nothing, so nothing is said of a usage limit or of its work.
+    expect(moves.order()[1].prompts[0]).not.toContain('another coding agent');
+
+    const none = fakeManager({ grok: [[missing('grok')]], agy: [[missing('agy')]] });
+    kernel = kernelWith(none);
+    done = await kernel.wait((await kernel.start(oneGoal({ ...slow, fallbackEngines: ['agy'] }))).runId);
+    expect(done!.nodes.goal.error).toMatch(/could not be started: spawn agy ENOENT/);
+  });
+
+  it('says so when it is the working directory that is missing, and retries an engine that has run a turn', async () => {
+    const gone = path.join(tmp, 'gone');
+    const m = fakeManager({ grok: [[new Error('spawn grok ENOENT')]] });
+    let kernel = kernelWith(m);
+    let done = await kernel.wait((await kernel.start(oneGoal({ cwd: gone }))).runId);
+    expect(done!.nodes.goal.error).toContain(`the working directory ${gone} does not exist`);
+
+    // An engine CLI its own updater is replacing is missing for a moment.
+    const updating = fakeManager({ grok: [['started', new Error('spawn grok ENOENT'), 'GOAL COMPLETE']] });
+    kernel = kernelWith(updating);
+    done = await kernel.wait((await kernel.start(oneGoal({ capacityRetry: { max: 3, backoffMs: 5 } }))).runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(1);
+  });
+
+  it('retries a turn whose error output only quotes a program that could not be started', async () => {
+    const stderr = 'Grok exited with code 1: MCP server docs failed: spawn npx ENOENT\nerror: connection reset';
+    const m = fakeManager({ grok: [[new Error(stderr), new Error('spawn npx ENOENT\nreset'), 'GOAL COMPLETE']] });
+    const kernel = kernelWith(m);
+    const done = await kernel.wait((await kernel.start(oneGoal({ capacityRetry: { max: 3, backoffMs: 5 } }))).runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(2);
+  });
+
+  it('waits for the reset the first engine gave when the one it moved to cannot run, or gives none', async () => {
+    const always = (message: string) => Array.from({ length: 30 }, () => new Error(message));
+    for (const [agy, max, resumes] of [
+      ['spawn agy ENOENT', 20, 1],
+      // It may be back any time, so it is asked again until the last attempt, which waits for grok.
+      ['You have exhausted your quota on this model.', 3, 3],
+    ] as const) {
+      const real = Date.now;
+      let skew = 0;
+      // Every pause is taken at once: the clock jumps to the end of each announced wait.
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + skew);
+      try {
+        const resets = real() + 360 * 60_000;
+        const grok = async () =>
+          Date.now() < resets
+            ? new Error('You have hit your usage limit. Try again in 360 minutes')
+            : 'Done.\nGOAL COMPLETE';
+        const m = fakeManager({ grok: [[grok], [grok]], agy: [always(agy), always(agy)] });
+        const logger = {
+          info: (msg: string) => void (skew += Number(/resuming in (\d+)ms/.exec(msg)?.[1] ?? 0)),
+          warn: () => {},
+          error: () => {},
+          debug: () => {},
+        };
+        const kernel = registerDefaultExecutors(
+          new RunKernel({ manager: m as never, nodeTimeoutMs: 1e9, logger: logger as never }),
+        );
+        const run = await kernel.start(
+          oneGoal({ fallbackEngines: ['agy'], capacityRetry: { max, backoffMs: 60_000 } }),
+        );
+        const done = await kernel.wait(run.runId);
+        expect(done!.nodes.goal.error).toBeUndefined();
+        expect(m.starts.map((s) => s.engine)).toEqual(['grok', 'agy', 'grok']);
+        expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(resumes);
+        expect(skew).toBeLessThan(6.2 * 3_600_000);
+      } finally {
+        clock.mockRestore();
+      }
+    }
+  });
+
   it('is set from the goal template, and only to goal engines that hold what the goal asks', () => {
     const spec = goalWorkflow({ task: 'x', cwd: tmp, engine: 'grok', fallbackEngines: ['codex', 'acp:kimi-code'] });
     expect(spec.nodes[0]).toMatchObject({ kind: 'goal', fallbackEngines: ['codex', 'acp:kimi-code'] });
@@ -246,6 +371,202 @@ describe('a goal with fallbackEngines', () => {
         ],
       }),
     ).toThrow(/agent 'a' runs a goal, and fallbackEngines/);
+  });
+});
+
+describe('what a goal was told, when its engine or its process goes', () => {
+  const retry = { capacityRetry: { max: 3, backoffMs: 5 } };
+  const until = async (cond: () => boolean) => {
+    for (let i = 0; i < 1000 && !cond(); i++) await new Promise((r) => setTimeout(r, 5));
+    expect(cond()).toBe(true);
+  };
+  /** A turn that ends when the test says how. */
+  const heldTurn = () => {
+    let end!: (r: string | Error) => void;
+    const ended = new Promise<string | Error>((r) => (end = r));
+    return { turn: () => ended, end };
+  };
+  const consumed = (runId: string) =>
+    readEvents(runId).flatMap((e) => (e.type === 'steer_consumed' ? [[e.node, e.count]] : []));
+  const RULE = 'do not touch the public API';
+
+  it('gives the next engine the steers the one before took, read or still waiting for its next turn', async () => {
+    const first = heldTurn();
+    const third = heldTurn();
+    const m = fakeManager({ grok: [[first.turn, 'Kept the API.', third.turn]] });
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal({ fallbackEngines: ['agy'], ...retry }));
+    const taken = async (text: string) => {
+      kernel.steer(run.runId, text);
+      const adapter = m.goalSession(String(m.starts[0].name)) as unknown as TurnGoalSession;
+      await until(() => adapter.undelivered().includes(text));
+    };
+    await until(() => m.order()[0]?.prompts.length === 1);
+    await taken(RULE);
+    first.end('Wrote src/a.ts.');
+    await until(() => m.order()[0].prompts.length === 3);
+    await taken('log every round');
+    third.end(new Error(GROK_LIMIT));
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    const [grok, agy] = m.order();
+    expect(grok.prompts[1]).toContain(RULE);
+    expect(agy.prompts[0]).toContain(RULE);
+    expect(agy.prompts[0]).toContain('log every round');
+    expect(agy.prompts[0]).toContain('another coding agent, grok');
+    expect(consumed(run.runId)).toEqual([['goal', 2]]);
+  });
+
+  it('gives a reopened session the steer that waited when the engine exited', async () => {
+    const first = heldTurn();
+    const m = fakeManager({ grok: [['Wrote src/a.ts.', first.turn], ['GOAL COMPLETE']] });
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal(retry));
+    await until(() => m.order()[0]?.prompts.length === 2);
+    kernel.steer(run.runId, RULE);
+    const adapter = m.goalSession(String(m.starts[0].name)) as unknown as TurnGoalSession;
+    await until(() => adapter.undelivered().length === 1);
+    m.order()[0].emit('close', 1);
+    first.end(new Error('grok exited with code 1'));
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    expect(m.starts[1].resumeSessionId).toBe('grok-conv');
+    expect(m.order()[1].prompts[0]).toContain(RULE);
+    expect(consumed(run.runId)).toEqual([['goal', 1]]);
+  });
+
+  it('puts the goal on its forum again on the next engine, with what the user posted', async () => {
+    const first = heldTurn();
+    const m = fakeManager({ grok: [[first.turn]] });
+    const kernel = kernelWith(m);
+    const run = await kernel.start({ ...oneGoal({ fallbackEngines: ['agy'], ...retry }), forum: true });
+    await until(() => m.order()[0]?.prompts.length === 1);
+    await forumRuntimePost(run.runId, { from: 'user', title: 'INFO: the schema', body: 'never touch the schema' });
+    first.end(new Error(GROK_LIMIT));
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    const agy = m.order()[1].prompts[0];
+    expect(agy).toContain('You are "goal", one agent of a team that shares a forum');
+    expect(agy).toContain('--title "TAG: one-line summary"');
+    expect(agy.split('never touch the schema')).toHaveLength(2);
+    expect(agy.indexOf('never touch the schema')).toBeLessThan(agy.indexOf('You are "goal"'));
+    expect(agy).toContain('make the tests pass');
+  });
+
+  it('steers into a resumed goal the posts it had not had, and records them only then', async () => {
+    const m = fakeManager({ grok: [['Wrote src/a.ts.', new Error(GROK_LIMIT)]] });
+    const kernel = kernelWith(m);
+    const slow = { capacityRetry: { max: 3, backoffMs: 60_000 } };
+    const run = await kernel.start({ ...oneGoal(slow), forum: true });
+    await until(() => (loadRun(run.runId)?.nodes.goal.data as GoalNodeData | undefined)?.status === 'usageLimited');
+    await forumRuntimePost(run.runId, { from: 'user', title: 'INFO: the database', body: 'use postgres' });
+    forumPost(forumSpoolDir(run.runId), 'tester', { title: 'ASK @goal which port?' });
+    await kernel.shutdown();
+    // More than one hand-over holds, posted while nothing ran.
+    for (let i = 1; i <= 22; i++) await forumRuntimePost(run.runId, { from: 'user', title: `INFO: rule ${i}.` });
+
+    // A turn for each hand-over: a steer that waits is answered before the goal ends.
+    const m2 = fakeManager({ grok: [['GOAL COMPLETE', 'GOAL COMPLETE', 'GOAL COMPLETE']] });
+    const kernel2 = kernelWith(m2);
+    const vias = () =>
+      forumSnapshot(run.runId).events.flatMap((e) => (e.type === 'delivered' && e.who === 'goal' ? [e.via] : []));
+    expect(vias()).toEqual([]);
+    await kernel2.resume(run.runId);
+    const done = await kernel2.wait(run.runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    const said = m2.order()[0].prompts.join('\n');
+    for (const text of ['use postgres', 'ASK @goal which port?', 'INFO: rule 1.', 'INFO: rule 22.']) {
+      expect(said).toContain(text);
+    }
+    expect(vias()).toHaveLength(24);
+    expect(vias()).not.toContain('brief');
+  }, 20_000);
+
+  it('keeps the posts a refused turn carried for the goal a later process resumes', async () => {
+    const first = heldTurn();
+    const m = fakeManager({ grok: [[first.turn, new Error(GROK_LIMIT)]] });
+    const kernel = kernelWith(m);
+    const run = await kernel.start({ ...oneGoal({ capacityRetry: { max: 3, backoffMs: 60_000 } }), forum: true });
+    await until(() => m.order()[0]?.prompts.length === 1);
+    await forumRuntimePost(run.runId, { from: 'user', title: 'INFO: the database', body: 'use postgres' });
+    forumPost(forumSpoolDir(run.runId), 'tester', { title: 'ASK @goal which port?' });
+    const adapter = m.goalSession(String(m.starts[0].name)) as unknown as TurnGoalSession;
+    await until(() => adapter.undelivered().length === 2);
+    first.end('Wrote src/a.ts.');
+    await until(() => (loadRun(run.runId)?.nodes.goal.data as GoalNodeData | undefined)?.status === 'usageLimited');
+    expect(m.order()[0].prompts[1]).toContain('use postgres');
+    const vias = () =>
+      forumSnapshot(run.runId).events.flatMap((e) => (e.type === 'delivered' && e.who === 'goal' ? [e.via] : []));
+    expect(vias()).toEqual([]);
+    await kernel.shutdown();
+
+    const m2 = fakeManager({ grok: [['GOAL COMPLETE', 'GOAL COMPLETE']] });
+    const kernel2 = kernelWith(m2);
+    await kernel2.resume(run.runId);
+    expect((await kernel2.wait(run.runId))!.nodes.goal.state).toBe('succeeded');
+    const said = m2.order()[0].prompts.join('\n');
+    expect(said).toContain('use postgres');
+    expect(said).toContain('which port?');
+    expect(vias()).toHaveLength(2);
+  });
+
+  it('puts a long message of the user in front of the next engine, and says when one is cut', async () => {
+    const first = heldTurn();
+    const last = heldTurn();
+    const m = fakeManager({
+      grok: [[first.turn, 'Read them.', new Error(GROK_LIMIT)]],
+      agy: [[new Error('You have exhausted your quota on this model.')]],
+      cursor: [[last.turn, 'GOAL COMPLETE']],
+    });
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal({ fallbackEngines: ['agy', 'cursor'], ...retry }));
+    await until(() => m.order()[0]?.prompts.length === 1);
+    const long = `NEVER touch the schema. ${'x'.repeat(1_600)} END-LONG`;
+    const longer = `Write the notes. ${'y'.repeat(3_000)} END-LONGER`;
+    kernel.steer(run.runId, longer);
+    kernel.steer(run.runId, long);
+    const adapter = m.goalSession(String(m.starts[0].name)) as unknown as TurnGoalSession;
+    await until(() => adapter.undelivered().length === 2);
+    first.end('Wrote src/a.ts.');
+    await until(() => m.starts.length === 3);
+    const moved = m.goalSession(String(m.starts[2].name)) as unknown as TurnGoalSession;
+    await until(() => moved.undelivered().length > 0);
+    last.end('GOAL COMPLETE');
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    const [, agy, cursor] = m.order();
+    for (const host of [agy, cursor]) {
+      expect(host.prompts[0]).toContain('END-LONG');
+      expect(host.prompts[0]).toContain('Write the notes.');
+      expect(host.prompts[0]).toMatch(/y\n\[cut to fit; the whole message follows/);
+      expect(host.prompts[0]).toContain('make the tests pass');
+    }
+    // The cut one follows whole, once, on the engine that finishes the goal.
+    expect(cursor.prompts.join('\n').split('END-LONGER')).toHaveLength(2);
+    expect(cursor.prompts.join('\n').split('END-LONG\n')).toHaveLength(2);
+  });
+
+  it('gives back every steer from the first one a failed turn left unread', async () => {
+    const first = heldTurn();
+    const second = heldTurn();
+    const m = fakeManager({ opencode: [[first.turn, second.turn]] });
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal({ engine: 'opencode', capacityRetry: { max: 0, backoffMs: 5 } }));
+    await until(() => m.order()[0]?.prompts.length === 1);
+    kernel.steer(run.runId, 'STEER-X');
+    const adapter = m.goalSession(String(m.starts[0].name)) as unknown as TurnGoalSession;
+    await until(() => adapter.undelivered().length === 1);
+    first.end('Wrote src/a.ts.');
+    const host = m.order()[0];
+    await until(() => host.prompts.length === 2);
+    const midTurn: string[] = [];
+    host.deliverMidTurn = async (text) => (midTurn.push(text), true);
+    kernel.steer(run.runId, 'STEER-Y');
+    await until(() => midTurn.length === 1);
+    second.end(new Error(GROK_LIMIT));
+    await kernel.wait(run.runId);
+    // Counted by the run as the first of the log's steers, so none counts while X is unread.
+    expect(consumed(run.runId)).toEqual([]);
   });
 });
 

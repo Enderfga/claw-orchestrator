@@ -1412,7 +1412,8 @@ program
         // A goal runs for hours; its checkpoint is the only progress there is.
         const g = node.kind === 'goal' ? (node.data as Record<string, unknown> | undefined) : undefined;
         if (g) {
-          const err = g.lastError as { code?: string; message?: string } | undefined;
+          const last = g.lastError as { code?: string; message?: string; recovered?: boolean } | undefined;
+          const err = last?.recovered ? undefined : last;
           const moves = (g.failovers as Array<{ from: string; to: string; at: string }> | undefined) ?? [];
           console.log(
             `    goal ${String(g.status)}  ${String(g.tokensUsed)} tokens  ${String(g.timeUsedSeconds)}s  ` +
@@ -1614,7 +1615,10 @@ type RunSnapshot = {
   error?: string;
   outcomeReason?: string;
   costUsd?: number;
-  nodes: Record<string, { id: string; kind: string; state: string; startedAt?: string; endedAt?: string }>;
+  nodes: Record<
+    string,
+    { id: string; kind: string; state: string; startedAt?: string; endedAt?: string; data?: unknown }
+  >;
 };
 
 const RUN_DONE = new Set(['completed', 'failed', 'cancelled']);
@@ -1655,6 +1659,17 @@ async function followRun(runId: string): Promise<number> {
     last.set(node, state);
     console.log(`  ${node.padEnd(18)} ${(kinds.get(node) ?? '').padEnd(11)} ${state}`);
   };
+  // Why a goal is not getting on (a usage limit it waits out, say): it has no transition of its own.
+  const errors = new Map<string, string>();
+  const goalErrors = (run: RunSnapshot): void => {
+    for (const n of Object.values(run.nodes)) {
+      if (n.kind !== 'goal' || n.state !== 'running') continue;
+      const e = (n.data as { lastError?: { message?: string; recovered?: boolean } } | undefined)?.lastError;
+      const message = e?.recovered ? '' : (e?.message ?? '');
+      if (message && errors.get(n.id) !== message) line(n.id, `running; last error: ${message}`);
+      errors.set(n.id, message);
+    }
+  };
   // What already happened before the stream was open, oldest first.
   const stamp = (n: RunSnapshot['nodes'][string]): string => n.endedAt ?? n.startedAt ?? '';
   for (const n of Object.values(first.nodes)
@@ -1684,6 +1699,7 @@ async function followRun(runId: string): Promise<number> {
       if (ended) break;
       const s = await runState(runId);
       if (!s || RUN_DONE.has(s.state)) break;
+      goalErrors(s);
     }
     ctrl.abort();
   })();
@@ -2118,7 +2134,7 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
   )
   .option('-m, --model <model>', "Model (default: the engine's own)")
   .option('--effort <level>', 'Reasoning effort')
-  .option('--sandbox <mode>', 'Sandbox: read-only | workspace-write | danger-full-access (Claude Code has none)')
+  .option('--sandbox <mode>', 'Sandbox: read-only | workspace-write | danger-full-access (Claude Code: not read-only)')
   .option(
     '--claude-account <name>',
     'Claude Code: the account to run under, or auto for the rotation; at a usage limit the goal moves to the next account',

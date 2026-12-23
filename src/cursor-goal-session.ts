@@ -14,7 +14,9 @@
  *    short to read its spend: `tokenBudget` and the run's spend cap are checked
  *    when a process ends, and the spend the node reads moves then.
  *  - A steer cannot reach a running process. It waits for the process to end
- *    and opens the next one, in front of the continuation.
+ *    and opens the next one, in front of the continuation. When the process
+ *    completed the goal meanwhile, the next one sets the goal again with it, and
+ *    how that one ends is the goal's ending.
  *  - After the model marks the goal done, a process a background shell holds
  *    open is ended after `CURSOR_GOAL_COMPLETE_GRACE_MS` (it is idle by then,
  *    so its result is still written).
@@ -96,6 +98,8 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
   /** Bumped by every new objective and every clear: a process of an older goal reports to nobody. */
   private _epoch = 0;
   private _pending: string[] = [];
+  /** The steers the running process opened with, back in `_pending` when it fails. */
+  private _carried: string[] = [];
   private _undeclared = 0;
   /** Why the running process was ended by us, when it was. */
   private _ending: 'complete' | 'pause' | 'interrupt' | null = null;
@@ -137,6 +141,7 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
   private readonly _onClose = (...args: unknown[]) => {
     this._closed = true;
     this._endProcess();
+    this._takeBack();
     if (this._goal) this.emit('goal:updated', this._snapshot());
     this.emit(SESSION_EVENT.CLOSE, ...args);
   };
@@ -225,7 +230,8 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
       if (p.budgetFrom !== undefined) this._budgetFrom = p.budgetFrom;
       this._setStatus('active');
       this._undeclared = 0;
-      if (!this._running) this._launch(this._continuation());
+      // Refused before its first process, there is no chat that holds the goal.
+      if (!this._running) this._launch(this.codexThreadId === undefined ? this._setAgain() : this._continuation());
     }
     return this._snapshot();
   }
@@ -252,6 +258,7 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
     this._epoch += 1;
     this._goal = null;
     this._pending = [];
+    this._carried = [];
     this._next = null;
     if (this._running) this._end('interrupt');
   }
@@ -261,6 +268,15 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
     if (!this._goal) return { steered: false };
     this._pending.push(text);
     return { steered: true };
+  }
+
+  undelivered(): readonly string[] {
+    return this._pending;
+  }
+
+  carrying(): readonly string[] {
+    // As in `_ended`: one ended by clawo, or that marked the goal done, has read them.
+    return this._ending !== null || this._completeSeen ? [] : this._carried;
   }
 
   async interrupt(): Promise<{ interrupted: boolean }> {
@@ -312,8 +328,18 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
   }
 
   private _continuation(): string {
-    const steers = this._pending.splice(0);
-    return steers.length ? `${steers.join('\n\n')}\n\n${CURSOR_GOAL_CONTINUE}` : CURSOR_GOAL_CONTINUE;
+    this._carried = this._pending.splice(0);
+    return [...this._carried, CURSOR_GOAL_CONTINUE].join('\n\n');
+  }
+
+  /** The goal set again, with the steers that wait. */
+  private _setAgain(): string {
+    this._carried = this._pending.splice(0);
+    return [`/goal ${(this._goal as GoalSnapshot).objective}`, ...this._carried].join('\n\n');
+  }
+
+  private _takeBack(): void {
+    this._pending.unshift(...this._carried.splice(0));
   }
 
   private _budgetSpent(): boolean {
@@ -340,7 +366,7 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
 
   /** Run one goal process and act on how it ended. */
   private _launch(text: string): void {
-    if (this._closed || this._running) return;
+    if (this._closed || this._running) return this._takeBack();
     const epoch = this._epoch;
     this._running = true;
     this._ending = null;
@@ -358,6 +384,9 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
     const completeSeen = this._completeSeen;
     this._ending = null;
     this._endProcess();
+    // One ended by clawo, or after it marked the goal done, had read what it opened with.
+    if (err !== undefined && ending === null && !completeSeen) this._takeBack();
+    else this._carried = [];
     if (epoch !== this._epoch || !this._goal) {
       // A process of an earlier goal: a new objective set meanwhile starts now.
       const next = this._next;
@@ -374,7 +403,13 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
       this._setStatus('blocked');
       return;
     }
-    if (completeSeen) return this._setStatus('complete');
+    if (completeSeen) {
+      if (!this._pending.length || this._goal.status !== 'active' || this._budgetSpent()) {
+        return this._setStatus('complete');
+      }
+      this.emit('goal:updated', this._snapshot());
+      return this._launch(this._setAgain());
+    }
     if (this._goal.status !== 'active') {
       // Paused or ended by the agent while the process ran: it stays so.
       this.emit('goal:updated', this._snapshot());

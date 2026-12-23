@@ -103,6 +103,10 @@ export async function runJudge(args: {
   budgetUsd?: number;
   /** Tools it may not use (the session the run is for denies them); its engine must take a tool list. */
   disallowedTools?: string[];
+  /** The node's signal: a judge of a cancelled run is not asked. */
+  signal?: { aborted: boolean };
+  /** Holds the judge's session name while it is open, for the node's abort to stop (`stopJudges`). */
+  live?: Set<string>;
 }): Promise<JudgeAnswer> {
   const { manager, sessionName, target } = args;
   const answer: JudgeAnswer = {
@@ -126,6 +130,12 @@ export async function runJudge(args: {
       judgeSessionConfig(sessionName, args.cwd, target, schema.text, args.runId, args.budgetUsd, args.disallowedTools),
     );
     started = true;
+    args.live?.add(sessionName);
+    // Cancelled while it was starting, when there was no session to stop yet.
+    if (args.signal?.aborted) {
+      answer.error = 'cancelled';
+      return answer;
+    }
     const before = sessionCostUsd(manager, sessionName);
     const startedAt = Date.now();
     const result = await manager
@@ -163,6 +173,12 @@ export async function runJudge(args: {
     answer.error = (err as Error).message;
     return answer;
   } finally {
+    args.live?.delete(sessionName);
     if (started) await manager.stopSession(sessionName).catch(() => undefined);
   }
+}
+
+/** Stop the judges at work, which ends their turns: a node's abort. */
+export function stopJudges(manager: SessionManagerLike, live: ReadonlySet<string>): void {
+  for (const name of live) void manager.stopSession(name).catch(() => undefined);
 }

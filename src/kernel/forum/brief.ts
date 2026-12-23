@@ -90,14 +90,33 @@ export interface ForumBriefOptions {
   carried?: ReadonlySet<string>;
   /**
    * The user's posts the brief carries: `all` (default) those to the member or
-   * to the whole run, `named` only those whose `to` names the member.
+   * to the whole run, `named` only those whose `to` names the member, `none`
+   * for a caller that hands them over itself (`forumUserPosts`).
    */
-  userPosts?: 'all' | 'named';
+  userPosts?: 'all' | 'named' | 'none';
   /**
    * Told the ids of the user's posts the brief carries in full, for a caller
    * that keeps its own record of what it hands over, and hands over the rest.
    */
   onUserPosts?: (ids: string[]) => void;
+}
+
+/** The user's posts to `self` or to the whole run (`named`: only those that name it), oldest first. */
+function postsFromUser(runId: string, self: string, posts: ForumPost[], team: string[], named: boolean): ForumPost[] {
+  return posts.filter(
+    (p) =>
+      visibleTo(p, self) &&
+      forumAuthority(runId, p) === 'user' &&
+      (p.to.includes(self) || (!named && toWholeRun(p, team))),
+  );
+}
+
+/** The last of the user's posts for `self`, whole, as a brief carries them; nothing is recorded. */
+export function forumUserPosts(runId: string, self: string, teammates: string[]): Array<{ id: string; text: string }> {
+  const posts = postsFromUser(runId, self, viewOf(runId).posts, teamNames(runId) ?? teammates, false);
+  return posts
+    .slice(-BRIEF_USER_POSTS)
+    .map((p) => ({ id: p.id, text: forumEnvelope(p, runId, self, 'user', { command: false }) }));
 }
 
 /**
@@ -151,10 +170,11 @@ export function forumBrief(
   const visible = view.posts.filter((p) => visibleTo(p, self));
   const team = teamNames(runId) ?? teammates;
   const named = opts.userPosts === 'named';
-  const allFromUser = visible.filter(
-    (p) => forumAuthority(runId, p) === 'user' && (p.to.includes(self) || (!named && toWholeRun(p, team))),
-  );
-  const fromUser = allFromUser.slice(-(opts.compact ? COMPACT_USER_POSTS : BRIEF_USER_POSTS));
+  const allFromUser = postsFromUser(runId, self, visible, team, named);
+  // Handed over by the caller (`forumUserPosts`), so shown nowhere here.
+  const elsewhere = new Set(opts.userPosts === 'none' ? allFromUser.slice(-BRIEF_USER_POSTS).map((p) => p.id) : []);
+  const fromUser =
+    opts.userPosts === 'none' ? [] : allFromUser.slice(-(opts.compact ? COMPACT_USER_POSTS : BRIEF_USER_POSTS));
   const userIds = new Set(fromUser.map((p) => p.id));
   const room = bodyRoom(
     fromUser,
@@ -167,7 +187,7 @@ export function forumBrief(
   const cut = new Set(fromUser.filter((p) => p.body.length > room.get(p.id)!).map((p) => p.id));
   opts.onUserPosts?.([...userIds].filter((pid) => !cut.has(pid)));
   const wholeAt = `${path.join(forumStoreDir(runId), POSTS)} (one JSON object a line)`;
-  const older = allFromUser.length - fromUser.length;
+  const older = allFromUser.length - fromUser.length - elsewhere.size;
   const missing = older > 0 || [...cut].some((pid) => !opts.carried?.has(pid));
   const omitted: string[] = [];
   if (missing && !opts.onUserPosts) {
@@ -196,6 +216,7 @@ export function forumBrief(
   const forYou = visible.filter(
     (p) =>
       !userIds.has(p.id) &&
+      !elsewhere.has(p.id) &&
       (p.to.includes(self) || toAll(p)) &&
       (!seen.has(p.id) || (!opts.kept && ordered(p))) &&
       (canRead || ordered(p)),
@@ -332,7 +353,7 @@ export function forumBrief(
   }
   // On record, so the metrics count a post that reached an agent in its brief
   // as delivered, to it or to a later node in place of the agent it named.
-  shown = shown.filter((pid) => !cut.has(pid));
+  shown = shown.filter((pid) => !cut.has(pid) && !elsewhere.has(pid));
   if (shown.length && spool) {
     const ts = new Date().toISOString();
     const records = [...new Set(shown)].map(
@@ -368,12 +389,19 @@ export function forumTurnInbox(
 /**
  * What `forumTurnInbox` hands `as`, and the ids of the posts in it, with nothing
  * recorded: for a caller that records the turn delivery (`forumMarkDelivered`
- * with `'turn'`) only once the turn carrying the text was sent.
+ * with `'turn'`) only once the turn carrying the text was sent. `except`: posts
+ * the caller holds and has not recorded yet.
  */
 export function forumTurnInboxParts(
   id: string,
   as: string,
-  opts: { readOnly?: boolean; max?: number; push?: ForumPushMode; canRead?: boolean } = {},
+  opts: {
+    readOnly?: boolean;
+    max?: number;
+    push?: ForumPushMode;
+    canRead?: boolean;
+    except?: ReadonlySet<string>;
+  } = {},
 ): { text: string; ids: string[] } {
   let dir: string;
   try {
@@ -397,6 +425,7 @@ export function forumTurnInboxParts(
   const had = hadBy(id, as, posts, events, { briefed: true });
   const team = config?.team?.map((m) => m.name);
   const pending = posts.filter((p) => {
+    if (opts.except?.has(p.id)) return false;
     const authority = forumAuthority(id, p);
     return !had(p, authority !== 'agent') && routeDecision(p, as, member, authority, team) === 'push';
   });

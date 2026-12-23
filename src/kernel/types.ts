@@ -433,7 +433,10 @@ export interface GoalNode extends NodeBase {
   cwd?: string;
   model?: string;
   effort?: string;
-  /** Codex's own sandbox; Claude Code has no equivalent and ignores it. */
+  /**
+   * The engine's own sandbox, `workspace-write` on Codex when omitted. A Codex goal keeps it on the engine of
+   * `fallbackEngines` it moves to. Claude Code takes `workspace-write`; `read-only` is refused there.
+   */
   sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
   /**
    * Claude Code only: the account to run under, or `auto` for the rotation in

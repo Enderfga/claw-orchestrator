@@ -37,7 +37,7 @@ import {
   type Candidate,
   type Selection,
 } from '../candidates.js';
-import { judgeTarget, runJudge } from '../judges.js';
+import { judgeTarget, runJudge, stopJudges } from '../judges.js';
 import { deniedToolsProblem, heldPermissions, limitsReadOnly } from '../limits.js';
 import { addWorkerWorktree, branchDiff, landBranch, removeWorktree, repoState } from '../../swarm-git.js';
 import type { FanoutAgentResult } from '../../fanout.js';
@@ -341,6 +341,8 @@ async function pickAndLand(
   const visit = ctx.record.nodes[spec.id]?.visits ?? 1;
   const prefix = `${ctx.runId}-${spec.id}-v${visit}a${ctx.attempt}`;
   const manager = ctx.manager;
+  const liveJudges = new Set<string>();
+  if (manager) ctx.setHandle({ abort: () => stopJudges(manager, liveJudges) });
   // The judges run at once, so each gets an even share of what is left of the run's budget; with
   // nothing left none runs (a cap of 0 caps nothing), and the order the fan-out lists decides.
   const judges = spec.select?.judges ?? [];
@@ -404,6 +406,8 @@ async function pickAndLand(
             prompt,
             schema,
             runId: ctx.runId,
+            signal: ctx.signal,
+            live: liveJudges,
             ...(judgeBudget !== undefined ? { budgetUsd: judgeBudget } : {}),
             ...(limits?.disallowedTools?.length ? { disallowedTools: limits.disallowedTools } : {}),
           })

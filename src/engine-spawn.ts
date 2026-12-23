@@ -359,6 +359,18 @@ function explainSpawnFailure(child: ChildProcess, command: string, cwd: string |
   return child;
 }
 
+const SPAWN_FAILURE_RE =
+  /^spawn .+ (?:ENOENT|EACCES)(?:: (?:the working directory .+ does not exist|there is no such file as .+|.+ was not found on the PATH of the clawo process\. .+))?$/;
+
+/**
+ * Whether an error says that an engine's command could not be spawned at all: Node's message, with or without
+ * what `explainSpawnFailure` adds, and nothing else. An engine's error output quotes the same of a tool or an
+ * MCP server of its own.
+ */
+export function isSpawnFailure(message: string): boolean {
+  return SPAWN_FAILURE_RE.test(message);
+}
+
 /**
  * Streaming spawn for engine CLIs. Same signature and return type as
  * `node:child_process` spawn, so call sites change by one import line.

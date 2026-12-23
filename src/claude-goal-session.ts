@@ -47,7 +47,7 @@
 import { EventEmitter } from 'node:events';
 import { SESSION_EVENT } from './constants.js';
 import type { GoalSession, GoalSnapshot, GoalStatus } from './kernel/nodes/goal.js';
-import { usageLimitKind } from './usage-limit.js';
+import { classifyUsageLimit, usageLimitKind } from './usage-limit.js';
 
 /** What the adapter needs from a `claude` session. `PersistentClaudeSession` provides it. */
 export interface ClaudeGoalHost {
@@ -56,6 +56,8 @@ export interface ClaudeGoalHost {
   /** Write a message into the turn in flight without touching its accounting; see `PersistentClaudeSession`. */
   injectMessage?(text: string): boolean;
   interruptTurn(): boolean;
+  /** What the last turn reported about the account's usage: the text of a limit does not always say when it lifts. */
+  readonly accountUsage?: { limited?: boolean; resetsAt?: number };
   getStats(): { tokensIn: number; tokensOut: number; cachedTokens: number; cacheCreationTokens?: number };
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
@@ -73,7 +75,7 @@ export interface ClaudeGoalOpen {
   timeUsedSeconds?: number;
 }
 
-type GoalError = { message: string; code: string | null; willRetry: boolean; at: string };
+type GoalError = { message: string; code: string | null; willRetry: boolean; at: string; resetsAt?: string };
 
 /** Sent to pick a goal back up: the Stop hook keeps it going from there. */
 export const CLAUDE_GOAL_CONTINUE = 'Continue working toward the active goal. Pick up from where the work stands now.';
@@ -367,8 +369,14 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
     return this.host.interruptTurn();
   }
 
-  private _fail(message: string, code: string | null): void {
-    this._lastError = { message, code, willRetry: false, at: new Date().toISOString() };
+  private _fail(message: string, code: string | null, resetsAt?: string): void {
+    this._lastError = {
+      message,
+      code,
+      willRetry: false,
+      at: new Date().toISOString(),
+      ...(resetsAt ? { resetsAt } : {}),
+    };
     this.emit('codex:error', this._lastError);
   }
 
@@ -409,17 +417,23 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
       // The CLI drops the goal with a failed turn; resuming re-arms it.
       this._armed = false;
       const code = classifyClaudeError(text, event.api_error_status);
-      this._fail(text || String(event.subtype ?? 'the turn failed'), code);
+      // A throttled request also carries the window's reset time; only a spent account waits for it.
+      const limit = this.host.accountUsage?.limited
+        ? classifyUsageLimit('claude', { text, event, session: this.host })
+        : undefined;
+      this._fail(text || String(event.subtype ?? 'the turn failed'), code, limit?.resetsAt);
       this._setStatus(code === 'usageLimitExceeded' ? 'usageLimited' : code === 'unauthorized' ? 'blocked' : 'paused');
       return;
     }
     const armed = this._armed;
     const probe = await this._probe();
-    this._enforceBudget();
     if (this._goal?.status !== 'active') return;
     // Met: the goal was set when the turn started, the turn ended cleanly, and the CLI cleared it.
-    if (armed && probe && !probe.active) this._setStatus('complete');
-    else if (probe?.active && this._hookOverride) {
+    // A budget the last stretch went past does not undo that.
+    if (armed && probe && !probe.active) return this._setStatus('complete');
+    this._enforceBudget();
+    if (this._goal.status !== 'active') return;
+    if (probe?.active && this._hookOverride) {
       this._fail(this._hookOverride, null);
       this._setStatus('blocked');
     } else this._setStatus('paused');

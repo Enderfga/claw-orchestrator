@@ -18,7 +18,7 @@ import type { ChildProcess } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execEngine, isWindowsBatchTarget, spawnEngine } from '../engine-spawn.js';
+import { execEngine, isSpawnFailure, isWindowsBatchTarget, spawnEngine } from '../engine-spawn.js';
 
 const isWin = process.platform === 'win32';
 
@@ -236,6 +236,19 @@ describe('an engine that cannot be started', () => {
     expect(said).toContain('CODEX_BIN');
     expect(await failure('some-agent', empty)).not.toMatch(/_BIN/);
     await expect(execEngine('grok', [], empty)).rejects.toThrow(/spawn grok ENOENT.*GROK_BIN/);
+  });
+
+  it('is told from an error that only quotes such a failure', async () => {
+    const said = [
+      await failure('codex', empty),
+      await failure('some-agent', empty),
+      await failure('/clawo-no-such-dir/codex'),
+      await failure(process.execPath, { cwd: '/clawo-no-such-dir' }),
+      'spawn /opt/agy EACCES',
+    ];
+    expect(said.filter((m) => !isSpawnFailure(m))).toEqual([]);
+    expect(isSpawnFailure('spawn npx ENOENT\nreset')).toBe(false);
+    expect(isSpawnFailure(`exited with code 1: ${said[0]}`)).toBe(false);
   });
 
   it('names a launcher that is missing, not the engine it runs', async () => {

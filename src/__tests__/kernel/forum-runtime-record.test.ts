@@ -197,6 +197,20 @@ describe('a brief for a member that cannot look posts up', () => {
     expect(brief({ kept: true })).not.toContain('BODY');
   });
 
+  it("leaves the user's posts to a caller that hands them over itself, and shows the orchestrator's", async () => {
+    const id = makeRun();
+    const { post } = await forum.forumRuntimePost(id, { from: 'user', title: 'ASK @coder: rules', body: long('A') });
+    await forum.forumRuntimePost(id, { from: 'orchestrator', title: 'INFO @coder: port', body: 'use port 8081' });
+    const opts = { readOnly: true, compact: true, bounded: true, userPosts: 'none' as const };
+    const brief = forum.forumBrief(id, 'coder', ['coder'], {}, opts);
+    expect(brief).not.toContain('must hold');
+    expect(brief).toContain('use port 8081');
+    expect(forum.forumUserPosts(id, 'coder', ['coder'])).toEqual([
+      { id: post.id, text: expect.stringContaining('END-A') },
+    ]);
+    expect(forum.forumRuntimeEvents(id)).not.toContainEqual(expect.objectContaining({ id: post.id, via: 'brief' }));
+  });
+
   it('names the file in a short brief, unless its caller hands over the rest', async () => {
     const id = makeRun();
     await forum.forumRuntimePost(id, { from: 'user', title: 'INFO: rules', body: long('A') });
