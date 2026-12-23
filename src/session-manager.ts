@@ -8292,6 +8292,8 @@ export class SessionManager {
       );
     }
     this._refuseRestart(name, managed, 'updating tools');
+    const executors = [...this.sessions].filter(([, m]) => m.config.executorOf === name);
+    for (const [child, m] of executors) this._refuseRestart(child, m, `updating the tools of '${name}'`);
 
     // An agy session with no harvested conversation yet has no history to
     // preserve — restart it fresh instead of rejecting the update.
@@ -8325,6 +8327,13 @@ export class SessionManager {
       );
       // The same change on the engines a usage limit moved the session from, for when it comes back.
       for (const config of managed.failover?.configs.values() ?? []) Object.assign(config, change(config));
+      // An executor takes the session's denied tools as it starts: the next task starts it again, on its conversation.
+      const denied = (config: SessionConfig): string => JSON.stringify(config.disallowedTools ?? []);
+      if (denied(managed.config) !== denied(oldConfig)) {
+        for (const [child, m] of executors) {
+          if (this.sessions.get(child) === m) await this.stopSession(child, { keepPersisted: true });
+        }
+      }
       return info;
     } catch (err) {
       this.logger.error(`updateTools failed for '${name}':`, err);

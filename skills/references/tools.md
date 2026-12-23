@@ -308,7 +308,9 @@ without the conversation before it, so it has nothing to compact either (`ok: tr
 
 Update tool permissions at runtime. Restarts the engine with `--resume`, under the same session: its
 spend, turns, conversation record and fallback state stay. Refused while a turn is in flight or waiting, an
-orchestrated send is running, or background work a turn launched has not reported back.
+orchestrated send is running, or background work a turn launched has not reported back. An orchestrated
+session's executors are held to its denied tools too: when a change alters them, each running executor is stopped,
+and the next task starts it again on its conversation under the new list (the change is refused while one is at work).
 
 | Parameter         | Type     | Description                                                                        |
 | ----------------- | -------- | ---------------------------------------------------------------------------------- |

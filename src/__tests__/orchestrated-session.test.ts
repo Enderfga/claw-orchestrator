@@ -297,6 +297,24 @@ describe('an orchestrated session', () => {
     expect(live('o-executor').config.disallowedTools).toEqual(['WebFetch']);
   });
 
+  it('starts its executor again under the tools denied since, with the next task', async () => {
+    await start({ engine: 'claude', executor: 'claude' });
+    const first = live('o-executor');
+    const update = (tools: { allowedTools?: string[]; disallowedTools?: string[] }) => {
+      // The conversation its engine goes on with.
+      Object.assign(live('o'), { sessionId: 'planner' });
+      return mgr.updateTools('o', { ...tools, merge: true });
+    };
+    await update({ allowedTools: ['Read'] });
+    expect(first.stopped).toBe(false);
+    await update({ disallowedTools: ['WebFetch'] });
+    live('o').replies.push('<executor-task>\nadd it\n</executor-task>', 'Done.');
+    expect((await mgr.sendMessage('o', 'add a flag')).output).toBe('Done.');
+    expect(live('o-executor')).not.toBe(first);
+    expect(live('o-executor').config.disallowedTools).toEqual(['WebFetch']);
+    expect(live('o-executor').sends).toHaveLength(1);
+  });
+
   it('refuses an executor engine that cannot be held to the tools the session denies', async () => {
     const denied = { engine: 'claude' as const, disallowedTools: ['WebFetch'] };
     await expect(start({ ...denied, executor: 'codex' })).rejects.toThrow(
