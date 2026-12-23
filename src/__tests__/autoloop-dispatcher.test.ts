@@ -607,6 +607,68 @@ describe('ClaudeAgentDispatcher — frozen reviewer memory', () => {
   });
 });
 
+describe('ClaudeAgentDispatcher — a Planner turn that fails', () => {
+  const iterDone = () => Msg.iterDone(0, { iter: 0, verdict: 'advance', metric: null });
+
+  it('is sent once more, then surfaced as a phase_error', async () => {
+    vi.useFakeTimers();
+    const { dispatcher, calls } = makeDispatcher();
+    const errors: string[] = [];
+    dispatcher.on('planner_error', (e: Error) => errors.push(e.message));
+    // Claude Code gives the error as the reply's text too.
+    calls.sendMessage.mockResolvedValue({ output: 'API Error: 529', error: 'API Error: 529' });
+    const delivered = dispatcher.deliver(iterDone());
+    await vi.advanceTimersByTimeAsync(1_000);
+    const replies = await delivered;
+    expect(calls.sendMessage).toHaveBeenCalledTimes(2);
+    expect(calls.stopSession).not.toHaveBeenCalled();
+    expect(replies).toMatchObject([
+      { type: 'phase_error', payload: { agent: 'planner', phase: 'send', error: 'API Error: 529' } },
+    ]);
+    expect(errors).toEqual(['API Error: 529']);
+  });
+
+  it('is a phase_error too when its session cannot be started', async () => {
+    const { dispatcher } = makeDispatcher({}, { startThrowsFor: 'planner' });
+    expect(await dispatcher.deliver(iterDone())).toMatchObject([
+      { type: 'phase_error', payload: { agent: 'planner', error: 'planner failed to start' } },
+    ]);
+    await expect(dispatcher.deliver(Msg.chat(0, { text: 'hi' }))).rejects.toThrow('planner failed to start');
+  });
+
+  it('carries on when the second send works', async () => {
+    vi.useFakeTimers();
+    const { dispatcher, calls } = makeDispatcher();
+    calls.sendMessage.mockRejectedValueOnce(new Error('subprocess died'));
+    calls.sendMessage.mockResolvedValue({ output: 'noted', error: undefined });
+    const delivered = dispatcher.deliver(iterDone());
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await delivered).toEqual([]);
+    expect(calls.sendMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it('is not sent again for a chat, whose caller hears of it', async () => {
+    const { dispatcher, calls } = makeDispatcher();
+    calls.sendMessage.mockResolvedValue({ output: '', error: 'usage limit reached' });
+    const replies = await dispatcher.deliver(Msg.chat(0, { text: 'hi' }));
+    expect(calls.sendMessage).toHaveBeenCalledTimes(1);
+    expect(replies).toMatchObject([
+      { type: 'phase_error', payload: { agent: 'planner', error: 'usage limit reached' } },
+    ]);
+  });
+
+  it('still counts when it gave its reply before the error', async () => {
+    const { dispatcher, calls } = makeDispatcher();
+    calls.sendMessage.mockResolvedValue({
+      output: '```autoloop\n{"tool": "pause_loop", "args": {"reason": "wait"}}\n```',
+      error: 'background work was stopped',
+    });
+    const replies = await dispatcher.deliver(iterDone());
+    expect(calls.sendMessage).toHaveBeenCalledTimes(1);
+    expect(replies.map((r) => r.type)).toEqual(['pause']);
+  });
+});
+
 describe('ClaudeAgentDispatcher — phase_error surfacing', () => {
   it('returns a phase_error instead of an empty directive_ack when Coder returns no output', async () => {
     const { dispatcher } = makeDispatcher({}, { sendOutput: '   ' });

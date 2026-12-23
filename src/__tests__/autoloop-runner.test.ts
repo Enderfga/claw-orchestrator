@@ -36,6 +36,9 @@ function makeRunner(
   return { runner, pushes };
 }
 
+const directive = (iter: number) =>
+  Msg.directive(iter, { goal: 'g', constraints: [], success_criteria: [], max_attempts: 1 });
+
 describe('autoloop messages', () => {
   it('Msg constructors build well-formed envelopes', () => {
     const e = Msg.chat(0, { text: 'hello' });
@@ -426,6 +429,191 @@ describe('AutoloopRunner', () => {
     expect(stallPush).toBeDefined();
     runner.stop();
     vi.useRealTimers();
+  });
+
+  it('pushes a stall once while a long Coder turn runs, and the turn after it still goes on', async () => {
+    vi.useFakeTimers();
+    const delivered: string[] = [];
+    const { runner, pushes } = makeRunner(
+      {
+        async deliver(env) {
+          delivered.push(env.type);
+          if (env.type !== 'directive') return [];
+          await new Promise((r) => setTimeout(r, 10_000));
+          return [Msg.iterArtifacts(env.iter, { diff: '', eval_output: {}, files_changed: [] })];
+        },
+      },
+      [],
+      { stallMs: 1000, stallCheckIntervalMs: 100, maxDispatchDepth: 8 },
+    );
+    await runner.start();
+    runner.markSubagentsSpawned();
+    const turn = runner.send(directive(0));
+    await vi.advanceTimersByTimeAsync(5_000);
+    // Heard during the turn, not after it.
+    expect(pushes.filter((p) => p.summary.includes('on_stall_30min'))).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await turn;
+    expect(delivered).toEqual(['directive', 'review_request']);
+    runner.stop();
+  });
+
+  it('pushes the user when it pauses the run: an expired lease, and a send timeout', async () => {
+    vi.useFakeTimers();
+    const idle = makeRunner({ deliver: async () => [] }, [], { activityLeaseMs: 60_000, stallMs: 60_000 });
+    await idle.runner.start();
+    idle.runner.markSubagentsSpawned();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(idle.runner.state.status_reason).toBe('activity_lease_expired');
+    expect(idle.pushes).toEqual([{ level: 'warn', summary: 'paused at iter 0: no activity for 1 min' }]);
+    idle.runner.stop();
+
+    const details: Array<string | undefined> = [];
+    const { runner } = makeRunner(
+      {
+        deliver: async (env) => [
+          Msg.sendTimeout(env.iter, {
+            status: 'awaiting_resume',
+            dispatch_id: 'dispatch_1',
+            agent: 'coder',
+            message_id: env.msg_id,
+            message_type: env.type,
+            iter: env.iter,
+            timeout_ms: 600_000,
+            error: 'Timeout waiting for response',
+          }),
+        ],
+      },
+      [],
+      {
+        notifyUser: async (level, summary, detail) => {
+          details.push(level, summary, detail);
+        },
+      },
+    );
+    await runner.start();
+    await runner.send(directive(0));
+    expect(runner.state.status).toBe('paused');
+    expect(details.slice(0, 2)).toEqual(['decision', 'paused at iter 0: the coder turn hit the 10 min send timeout']);
+    expect(details[2]).toContain('dispatch_1');
+    expect(details[2]).toContain('above 600000');
+    runner.stop();
+  });
+
+  it('hands a failed Coder turn to the Planner, so the circuit trips with nobody there', async () => {
+    const delivered: AnyAutoloopMessage[] = [];
+    const { runner, pushes } = makeRunner({
+      async deliver(env) {
+        delivered.push(env);
+        if (env.type === 'directive') {
+          return [Msg.phaseError(env.iter, { agent: 'coder', phase: 'git_commit', error: 'hook rejected' })];
+        }
+        return env.type === 'directive_ack' ? [directive(env.iter)] : [];
+      },
+    });
+    await runner.start();
+    await runner.send(directive(0));
+    expect(delivered.map((e) => e.type)).toEqual([
+      'directive',
+      'directive_ack',
+      'directive',
+      'directive_ack',
+      'directive',
+    ]);
+    const ack = delivered[1];
+    expect(ack.type === 'directive_ack' && ack.payload).toMatchObject({
+      understood: false,
+      clarification: expect.stringMatching(/^coder\/git_commit failed: hook rejected[\s\S]*still uncommitted/),
+    });
+    expect(runner.state.status_reason).toBe('phase_error_circuit');
+    expect(pushes.some((p) => p.summary.includes('phase-error circuit'))).toBe(true);
+  });
+
+  it('asks for the review again when the Reviewer failed, not for new work', async () => {
+    const delivered: string[] = [];
+    let reviews = 0;
+    const { runner } = makeRunner({
+      async deliver(env) {
+        delivered.push(env.type);
+        if (env.type !== 'review_request') return [];
+        return ++reviews === 1
+          ? [Msg.phaseError(env.iter, { agent: 'reviewer', phase: 'send', error: 'died' })]
+          : [Msg.reviewVerdict(env.iter, { decision: 'advance', metric: 1, audit_notes: 'ok' })];
+      },
+    });
+    await runner.start();
+    await runner.send(Msg.iterArtifacts(0, { diff: '', eval_output: {}, files_changed: [] }));
+    expect(delivered).toEqual(['review_request', 'review_request', 'iter_done']);
+    expect(runner.state.consecutive_phase_errors).toBe(0);
+    runner.stop();
+  });
+
+  describe('a failed Planner turn', () => {
+    const plannerError = (iter: number) =>
+      Msg.phaseError(iter, { agent: 'planner', phase: 'send', error: 'API Error: 529' });
+    const iterDone = () => Msg.iterDone(0, { iter: 0, verdict: 'advance', metric: 1 });
+
+    it('is given its message again after a delay, as a new dispatch', async () => {
+      vi.useFakeTimers();
+      const got: AnyAutoloopMessage[] = [];
+      const { runner } = makeRunner({
+        async deliver(env) {
+          got.push(env);
+          return got.length === 1 ? [plannerError(env.iter)] : [];
+        },
+      });
+      await runner.start();
+      await runner.send(iterDone());
+      expect(got).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(got.map((e) => e.type)).toEqual(['iter_done', 'iter_done']);
+      expect(got[1].payload).toEqual(got[0].payload);
+      // The dispatcher answers a message id it has seen with the first result.
+      expect(got[1].msg_id).not.toBe(got[0].msg_id);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(got).toHaveLength(2);
+      runner.stop();
+    });
+
+    it('trips the circuit when it keeps failing', async () => {
+      vi.useFakeTimers();
+      const { runner } = makeRunner({ deliver: async (env) => [plannerError(env.iter)] });
+      await runner.start();
+      await runner.send(iterDone());
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(runner.state.status_reason).toBe('phase_error_circuit');
+    });
+
+    it('is not repeated once the Planner has sent a directive', async () => {
+      vi.useFakeTimers();
+      const got: string[] = [];
+      const { runner } = makeRunner({
+        async deliver(env) {
+          got.push(env.type);
+          if (env.type === 'iter_done') return [plannerError(env.iter)];
+          return env.type === 'chat' ? [directive(1)] : [];
+        },
+      });
+      await runner.start();
+      await runner.send(iterDone());
+      await runner.chat('go on');
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(got).toEqual(['iter_done', 'chat', 'directive']);
+      runner.stop();
+    });
+
+    it('is the error of the chat it was for, and leaves no unconfirmed notice', async () => {
+      const { runner, pushes } = makeRunner({ deliver: async (env) => [plannerError(env.iter)] }, [], {
+        persistCheckpoint: () => true,
+      });
+      await runner.start();
+      await expect(runner.sendChat(runner.acceptChat('hello'))).rejects.toThrow('API Error: 529');
+      expect(runner.state.unconfirmed_chat).toBeUndefined();
+      expect(runner.checkpointInput().inFlightChat).toBeNull();
+      expect(runner.state.consecutive_phase_errors).toBe(0);
+      expect(pushes).toEqual([]);
+      runner.stop();
+    });
   });
 
   describe('activity lease and absolute hard deadline', () => {

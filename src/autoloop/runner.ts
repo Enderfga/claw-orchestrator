@@ -15,6 +15,7 @@ import {
   type AnyAutoloopMessage,
   AutoloopRoutingError,
   Msg,
+  type PhaseErrorPayload,
   type SendTimeoutPayload,
   validateMessage,
 } from './messages.js';
@@ -107,6 +108,11 @@ function chatEnvelope(entry: PendingChatEntry): AnyAutoloopMessage {
 const DEFAULT_PHASE_ERROR_CIRCUIT = 3;
 const DEFAULT_STALL_MS = 30 * 60_000;
 const DEFAULT_STALL_CHECK_MS = 30_000;
+/** How long a message whose Planner turn failed waits to be sent again: this, then the longer one. */
+const PLANNER_RETRY_MS = 60_000;
+const PLANNER_RETRY_MAX_MS = 300_000;
+
+const minutes = (ms: number): number => Math.max(1, Math.round(ms / 60_000));
 
 /**
  * The single allow-list for activity-lease renewal. These values describe
@@ -168,6 +174,11 @@ export class AutoloopRunner extends EventEmitter {
   /** Recent push events for dedup (5 min window). */
   private recentPushes: Array<{ key: string; ts: number }> = [];
   private stallTimer: ReturnType<typeof setInterval> | null = null;
+  /** The `last_activity_at` a stall was pushed for: one push per idle period. */
+  private stallPushedFor: number | null = null;
+  /** The message whose Planner turn failed last, until its phase_error is handled. */
+  private failedPlannerMessage: AnyAutoloopMessage | null = null;
+  private plannerRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private activityLeaseTimer: ReturnType<typeof setTimeout> | null = null;
   private hardDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
   private lifecycleTimersStarted = false;
@@ -249,6 +260,7 @@ export class AutoloopRunner extends EventEmitter {
       clearTimeout(this.hardDeadlineTimer);
       this.hardDeadlineTimer = null;
     }
+    this.clearPlannerRetry();
   }
 
   /**
@@ -354,6 +366,12 @@ export class AutoloopRunner extends EventEmitter {
     };
     this.emit('state', this.state);
     this.emit('timeout', event);
+    this.pushNow(
+      this.policyPush('on_stall_30min', this.state.iter, {
+        summary: `paused at iter ${this.state.iter}: no activity for ${minutes(this.timeouts.activityLeaseMs)} min`,
+        detail: `The activity lease of run ${this.state.run_id} expired. autoloop_resume with its run_id continues it.`,
+      }),
+    );
   }
 
   private async expireHardDeadline(): Promise<void> {
@@ -401,8 +419,13 @@ export class AutoloopRunner extends EventEmitter {
         if (this.state.status !== 'running') return;
         const idleFor = Date.now() - this.state.last_activity_at;
         if (idleFor < stallMs) return;
-        // Reuse the policy-push pipeline so dedup applies.
-        void this.firePolicyPush('on_stall_30min', this.state.iter).catch((err) => {
+        // Pushed now, not queued: a turn in flight holds the queue, and it may be what is stalled.
+        if (this.stallPushedFor !== this.state.last_activity_at) {
+          this.stallPushedFor = this.state.last_activity_at;
+          this.pushNow(this.policyPush('on_stall_30min', this.state.iter));
+        }
+        // Messages an earlier drain left behind when it failed go out again.
+        void this.drain().catch((err) => {
           this.emit('error', err);
         });
       } catch (err) {
@@ -455,6 +478,22 @@ export class AutoloopRunner extends EventEmitter {
   private noteChat(env: AnyAutoloopMessage, status: AutoloopChatStatus): void {
     const waiter = this.chatWaiters.get(env.msg_id);
     if (waiter) waiter.status = status;
+  }
+
+  /**
+   * A chat whose Planner turn came back with an error: its caller gets that
+   * error. With no caller waiting (chat delivered in the background) it is a run
+   * error. It is no phase error: a person is there to see it.
+   */
+  private failChat(env: AnyAutoloopMessage, error: string): void {
+    const err = new Error(`the Planner's turn failed: ${error}`);
+    const waiter = this.chatWaiters.get(env.msg_id);
+    if (!waiter) {
+      this.emit('error', err);
+      return;
+    }
+    this.chatWaiters.delete(env.msg_id);
+    waiter.reject(err);
   }
 
   /** Answer every waiting chat whose message has been handled. */
@@ -755,6 +794,8 @@ export class AutoloopRunner extends EventEmitter {
         throw new Error(CHAT_PERSIST_ERROR);
       }
     }
+    // The Planner has moved on: what it failed to take is not sent again.
+    if (env.type === 'directive') this.clearPlannerRetry();
     let replies: AnyAutoloopMessage[];
     try {
       replies = await this.config.dispatcher.deliver(env);
@@ -762,6 +803,16 @@ export class AutoloopRunner extends EventEmitter {
       // A throw does not prove the send never happened; never resend it.
       if (tracked) this.convertUnconfirmedChat();
       throw err;
+    }
+    const plannerError = replies.find((r) => r.type === 'phase_error' && r.from === 'planner');
+    let chatError: string | undefined;
+    if (plannerError?.type === 'phase_error') {
+      if (env.type === 'chat') {
+        chatError = plannerError.payload.error;
+        replies = replies.filter((r) => r !== plannerError);
+      } else {
+        this.failedPlannerMessage = env;
+      }
     }
     if (tracked) {
       if (this.terminationStarted) {
@@ -785,10 +836,13 @@ export class AutoloopRunner extends EventEmitter {
           // A refused clear leaves the marker; it later becomes a conservative notice.
           this.commitInput({ ...this.committedInput, inFlightChat: null });
         }
-        this.noteChat(env, 'completed');
+        if (chatError === undefined) this.noteChat(env, 'completed');
+        else this.failChat(env, chatError);
       }
-    } else {
+    } else if (chatError === undefined) {
       this.noteChat(env, 'completed');
+    } else {
+      this.failChat(env, chatError);
     }
     for (const r of replies) {
       validateMessage(r);
@@ -805,12 +859,7 @@ export class AutoloopRunner extends EventEmitter {
     switch (env.type) {
       case 'iter_artifacts': {
         // Coder produced work for iter N; ask Reviewer to audit.
-        const req = Msg.reviewRequest(env.iter, {
-          iter: env.iter,
-          ledger_path: this.config.ledger_dir,
-          prior_metrics: this.state.metric_history.slice(-10),
-        });
-        this.queue.push(req);
+        this.queue.push(this.reviewRequest(env.iter));
         return;
       }
       case 'review_verdict': {
@@ -849,13 +898,13 @@ export class AutoloopRunner extends EventEmitter {
         this.emit('state', this.state);
         this.emit('iter_done', { iter: env.iter, verdict: v.decision, metric: v.metric });
         // Trigger policy-based push hooks.
-        if (this.regressionStreak >= 2) await this.firePolicyPush('on_metric_regression_2', env.iter);
-        if (this.rejectStreak >= 2) await this.firePolicyPush('on_reviewer_reject_2', env.iter);
+        if (this.regressionStreak >= 2) this.queuePolicyPush('on_metric_regression_2', env.iter);
+        if (this.rejectStreak >= 2) this.queuePolicyPush('on_reviewer_reject_2', env.iter);
         // The one success signal in the policy set. It stayed silent for its
         // whole existence because nothing could tell when the goal was met — a
         // Reviewer verdict is a reading of the Coder's report, not a measurement.
         // An acceptance contract is a measurement, so this fires on it.
-        if (v.accepted) await this.firePolicyPush('on_target_hit', env.iter);
+        if (v.accepted) this.queuePolicyPush('on_target_hit', env.iter);
         return;
       }
       case 'phase_error': {
@@ -873,7 +922,7 @@ export class AutoloopRunner extends EventEmitter {
         }
         this.emit('state', this.state);
         this.emit('phase_error', p);
-        await this.firePolicyPush('on_phase_error', env.iter);
+        this.queuePolicyPush('on_phase_error', env.iter);
         const circuit = this.config.phaseErrorCircuit ?? DEFAULT_PHASE_ERROR_CIRCUIT;
         if (this.state.consecutive_phase_errors >= circuit) {
           const detail = this.state.recent_phase_errors
@@ -892,6 +941,8 @@ export class AutoloopRunner extends EventEmitter {
               reason: 'phase_error_circuit',
             }),
           );
+        } else if (!this.terminationStarted) {
+          this.recoverFromPhaseError(env.iter, p);
         }
         return;
       }
@@ -919,6 +970,62 @@ export class AutoloopRunner extends EventEmitter {
     }
   }
 
+  /**
+   * Give the loop its next turn after a phase error; without one nobody would
+   * act before the lease expires. The circuit bounds the repeats: only a
+   * verdict resets its count.
+   */
+  private recoverFromPhaseError(iter: number, p: PhaseErrorPayload): void {
+    if (p.agent === 'coder') {
+      const left = p.phase === 'git_commit' ? ' Its changes are still uncommitted in the workspace.' : '';
+      this.queue.push(
+        Msg.directiveAck(iter, {
+          understood: false,
+          clarification:
+            `coder/${p.phase} failed: ${p.error}\n` +
+            `No review was requested and the iteration was not advanced.${left} ` +
+            'You may send_directive for the same iteration to go on, ask the user, or stop.',
+        }),
+      );
+      return;
+    }
+    if (p.agent === 'reviewer') {
+      // The iteration is committed: it needs its review, not a new directive.
+      this.queue.push(this.reviewRequest(iter));
+      return;
+    }
+    const failed = this.failedPlannerMessage;
+    this.failedPlannerMessage = null;
+    if (!failed) return;
+    this.clearPlannerRetry();
+    const delay = Math.min(
+      PLANNER_RETRY_MAX_MS,
+      PLANNER_RETRY_MS * 5 ** Math.max(0, this.state.consecutive_phase_errors - 1),
+    );
+    this.plannerRetryTimer = setTimeout(() => {
+      this.plannerRetryTimer = null;
+      if (this.terminationStarted) return;
+      // Under an id of its own: the dispatcher answers one it has seen with the first result.
+      if (failed.type === 'iter_done') this.queue.push(Msg.iterDone(failed.iter, failed.payload));
+      else if (failed.type === 'directive_ack') this.queue.push(Msg.directiveAck(failed.iter, failed.payload));
+      void this.drain().catch((err) => this.emit('error', err));
+    }, delay);
+    this.plannerRetryTimer.unref?.();
+  }
+
+  private clearPlannerRetry(): void {
+    if (this.plannerRetryTimer) clearTimeout(this.plannerRetryTimer);
+    this.plannerRetryTimer = null;
+  }
+
+  private reviewRequest(iter: number): AnyAutoloopMessage {
+    return Msg.reviewRequest(iter, {
+      iter,
+      ledger_path: this.config.ledger_dir,
+      prior_metrics: this.state.metric_history.slice(-10),
+    });
+  }
+
   private applySendTimeout(pending: SendTimeoutPayload): void {
     if (this.resolvedTimedOutDispatches.has(pending.dispatch_id)) return;
     // The dispatcher coalesces duplicate delivery, but the runner also
@@ -937,6 +1044,14 @@ export class AutoloopRunner extends EventEmitter {
     this.state.pending_dispatch = { ...pending };
     this.emit('state', this.state);
     this.emit('send_timeout', this.state.pending_dispatch);
+    this.pushNow(
+      this.policyPush('on_decision_needed', pending.iter, {
+        summary: `paused at iter ${pending.iter}: the ${pending.agent} turn hit the ${minutes(pending.timeout_ms)} min send timeout`,
+        detail:
+          `autoloop_resume of run ${this.state.run_id} needs pending_dispatch_id ${pending.dispatch_id} ` +
+          `and a send_timeout_ms above ${pending.timeout_ms}.`,
+      }),
+    );
   }
 
   /** Identities of the parked messages, in delivery order. Never their text. */
@@ -1088,26 +1203,31 @@ export class AutoloopRunner extends EventEmitter {
     await this.config.notifyUser(p.level, p.summary, p.detail, p.channel);
   }
 
-  private async firePolicyPush(rule: keyof typeof DEFAULT_PUSH_POLICY, iter: number): Promise<void> {
-    const policy = this.config.push_policy ?? DEFAULT_PUSH_POLICY;
-    const r = policy[rule];
-    if (!r || r.silent) return;
-    const summary = `[${rule}] iter ${iter}`;
-    // We synthesise a push_user envelope as if Planner had asked for it, so
-    // dedup + push_log book-keeping go through the same path.
-    this.queue.push(
-      Msg.pushUser(iter, {
-        level: r.level ?? 'info',
-        summary,
-        channel: r.channel ?? 'auto',
-      }),
-    );
-    // When firePolicyPush is called from outside a running drain (e.g. the
-    // stall-detector interval), the queued message would otherwise sit until
-    // the next send(). Kick the drain — the re-entrancy guard makes this safe
-    // when we ARE inside a drain.
-    if (!this.draining) {
-      await this.drain();
-    }
+  /**
+   * The push a policy rule asks for, undefined when it is silent. A push_user
+   * envelope as if the Planner had asked for it, so dedup and push_log
+   * book-keeping go through the same path.
+   */
+  private policyPush(
+    rule: keyof typeof DEFAULT_PUSH_POLICY,
+    iter: number,
+    text: { summary: string; detail?: string } = { summary: `[${rule}] iter ${iter}` },
+  ): AnyAutoloopMessage | undefined {
+    const r = (this.config.push_policy ?? DEFAULT_PUSH_POLICY)[rule];
+    if (!r || r.silent) return undefined;
+    return Msg.pushUser(iter, { level: r.level ?? 'info', ...text, channel: r.channel ?? 'auto' });
+  }
+
+  /** Queue a policy push behind the messages already there. For callers inside a drain. */
+  private queuePolicyPush(rule: keyof typeof DEFAULT_PUSH_POLICY, iter: number): void {
+    const env = this.policyPush(rule, iter);
+    if (env) this.queue.push(env);
+  }
+
+  /** Push to the user at once, whatever turn is in flight. Neither queued nor activity, so it renews no lease. */
+  private pushNow(env: AnyAutoloopMessage | undefined): void {
+    if (!env) return;
+    this.emit('message', env);
+    void this.handlePushUser(env).catch((err) => this.emit('error', err));
   }
 }

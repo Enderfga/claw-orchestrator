@@ -454,13 +454,15 @@ for the `CustomEngineConfig` shape.
 | on_stall_30min         | warn / wechat                                         |
 | on_decision_needed     | decision / both                                       |
 
-The runtime fires five of these itself: `on_stall_30min` (30 minutes without
-activity), `on_metric_regression_2` (two `rollback` verdicts in a row),
+The runtime fires six of these itself: `on_stall_30min` (30 minutes without
+activity, once per idle period and during a long turn too; also when the
+activity lease expires and pauses the run), `on_decision_needed` when a send
+timeout pauses the run (the push names the dispatch and the timeout a resume
+has to exceed), `on_metric_regression_2` (two `rollback` verdicts in a row),
 `on_reviewer_reject_2` (two `hold` or `rollback` verdicts in a row),
 `on_phase_error`, and `on_target_hit` (only when an acceptance contract passes,
-see [Acceptance contracts](#acceptance-contracts)). `on_start`,
-`on_iter_done_ok` and `on_decision_needed` are policy entries for the Planner's
-own `notify_user` calls.
+see [Acceptance contracts](#acceptance-contracts)). `on_start` and
+`on_iter_done_ok` are policy entries for the Planner's own `notify_user` calls.
 
 A 5-minute dedup on (level, summary) prevents duplicate pushes from the same
 event. Channels: `auto` and `both` walk WeChat → WhatsApp → email and stop at
@@ -505,7 +507,9 @@ compact, through the app-server's own thread compaction.
 Subprocess deaths (Claude session lost), failed `git commit` in an iter, and
 other phase-bound failures surface as `phase_error` messages instead of
 silently masquerading as a "clarification request". An empty or whitespace-only
-Coder reply is also a phase error. A non-empty Coder reply without a valid
+Coder reply is also a phase error. So is a Planner turn on an `iter_done` or a
+`directive_ack` that fails with no reply, after one more try; a chat whose
+Planner turn fails is not: `autoloop_chat` returns the error. A non-empty Coder reply without a valid
 `iter_complete` returns `directive_ack` (`understood: false`) without review or
 iteration advance. Structured `request_clarification` keeps a short
 `clarification` question. Any other incomplete turn puts fixed status/decision
@@ -527,7 +531,12 @@ path does the same: a reply without a valid `review_complete` is still a
 `phase_error`s and:
 
 1. Fires `on_phase_error` on each one (defaults to error / both channels).
-2. After `phaseErrorCircuit` consecutive errors (default **3**) emits a
+2. Below the threshold, gives the loop its next turn: a Coder error goes to the
+   Planner as a `directive_ack` (`understood: false`) naming the failure, a
+   Reviewer error has the same iteration reviewed again, and a message whose
+   Planner turn failed is sent to the Planner again after 1 minute, then 5,
+   unless the Planner has sent a directive meanwhile.
+3. After `phaseErrorCircuit` consecutive errors (default **3**) emits a
    `decision`-level push and an automatic `terminate { reason:
 'phase_error_circuit' }`.
 

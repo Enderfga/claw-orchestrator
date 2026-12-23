@@ -1390,7 +1390,12 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
       throw new Error(`[autoloop] planner does not accept message type=${env.type}`);
     }
 
-    await this.ensurePlanner();
+    try {
+      await this.ensurePlanner();
+    } catch (err) {
+      if (env.type === 'chat') throw err;
+      return this.plannerFailed(env, (err as Error).message);
+    }
 
     // Compose the prompt fed into the Planner session. For S2 we only handle
     // user chat; iter_done / directive_ack are wired in S4.
@@ -1414,21 +1419,44 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
     const message = this.withForum('planner', promptText);
     if (env.type === 'chat') this.config.forum?.mirrorChat(env);
     const pendingTimeout = this.pendingSendTimeout(env, 'planner', dispatchId);
-    const result = await this.sendAttempt(
-      this.plannerName,
-      this.withRoleInstructions('planner', this.plannerSelection, this.plannerSystemPrompt, message),
-      pendingTimeout,
-    );
-    this.forumTurnSent('planner');
+    const send = () =>
+      this.sendAttempt(
+        this.plannerName,
+        this.withRoleInstructions('planner', this.plannerSelection, this.plannerSystemPrompt, message),
+        pendingTimeout,
+      );
+    // Failed with no reply: an engine may give the error as the reply's text too.
+    const failed = (r: SendMessageResult): boolean =>
+      !!r.error && ['', r.error.trim()].includes((r.output ?? '').trim());
+    let result: SendMessageResult;
+    if (env.type === 'chat') {
+      result = await send();
+    } else {
+      // Nobody waits for this turn, so a failure is tried again here and then
+      // surfaced. The Planner's conversation is kept: only the send is repeated.
+      const attempt = () =>
+        this.ensurePlanner()
+          .then(send)
+          .catch((err: unknown) => ({ output: '', error: (err as Error).message }));
+      result = await attempt();
+      if (failed(result) && !result.recoverable_timeout && !this.closed) {
+        this.logger.warn?.(`[autoloop] planner send failed, trying again: ${result.error}`);
+        await new Promise((r) => setTimeout(r, 500 + Math.floor(Math.random() * 250)));
+        if (!this.closed) result = await attempt();
+      }
+    }
 
     if (result.recoverable_timeout) {
+      this.forumTurnSent('planner');
       return [Msg.sendTimeout(env.iter, result.recoverable_timeout)];
     }
 
+    if (result.error && failed(result)) return this.plannerFailed(env, result.error);
     if (result.error) {
       this.logger.error?.(`[autoloop] planner send error: ${result.error}`);
       this.emit('planner_error', new Error(result.error));
     }
+    this.forumTurnSent('planner');
 
     const replyText = (result.output ?? '').trim();
 
@@ -1575,6 +1603,17 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
     // Auto-compact after each Planner turn if context is filling up.
     await this.maybeCompact('planner', this.plannerName);
     return handlerResult.emitted_messages;
+  }
+
+  /** The Planner took no turn for `env`: on record, and for the runner to act on. */
+  private plannerFailed(env: AnyAutoloopMessage, error: string): AnyAutoloopMessage[] {
+    this.logger.error?.(`[autoloop] planner send error: ${error}`);
+    this.emit('planner_error', new Error(error));
+    // A turn cut by the run's own stop is no failure to act on.
+    if (this.closed) return [];
+    const payload = { agent: 'planner' as const, phase: 'send', error };
+    this.appendDecisionLog({ kind: 'phase_error', actor: 'dispatcher', payload });
+    return [Msg.phaseError(env.iter, payload)];
   }
 
   // ─── Coder ──────────────────────────────────────────────────────────────
