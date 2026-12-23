@@ -92,6 +92,14 @@ describe('blocks', () => {
     expect(swarmBlocks(text)).toEqual([]);
   });
 
+  it('is still a block after a line that starts with inline code in triple backticks', () => {
+    const text = ['```npm test``` passes.', '<swarm-done>all green</swarm-done>'].join('\n');
+    expect(swarmBlocks(text).map((b) => b.body)).toEqual(['all green']);
+    // A tilde fence may name anything, and a tag inside the inline code is still text.
+    expect(swarmBlocks('~~~a `b`\n<swarm-done>x</swarm-done>\n~~~')).toEqual([]);
+    expect(swarmBlocks('```<swarm-done>x</swarm-done>```')).toEqual([]);
+  });
+
   it('relays each complete post once as a reply streams in', () => {
     const relay = new SwarmPostRelay();
     expect(relay.take('<swarm-post to="a">hal')).toEqual([]);

@@ -1101,7 +1101,7 @@ open or close a forum envelope.
 deliveries recorded under an agent's name, are only as honest as the agents. Two things follow. The metrics of
 agents' posts and reads describe what agents wrote, not what they were made to do. And nothing the runtime decides
 or counts rests on them: what it handed to whom comes from its own record, kept with the forum's durable copy and
-never copied from the spool, and a post the runtime wrote that is removed or rewritten in the spool is read from the durable
+never copied from the spool, the forum's score comes from the run's spec, and a post the runtime wrote that is removed or rewritten in the spool is read from the durable
 copy as it was written. What an agent can still affect is how other agents' posts reach a teammate — a forged
 read can keep an agent's post from being pushed — never a post from the user or the orchestrator.
 
@@ -1113,8 +1113,14 @@ and `read <id>` — with the Node binary, CLI path, forum directory and its own 
 engine that can run a shell command uses it and no `clawo` on the `PATH` is needed. A title starts with
 one tag: `WIN`, `FAIL`, `ASK`, `FIX`, `DONE`, `INFO` (other leading capitals, such as a room code in
 `R1 FAIL: …`, are passed over; a post with none counts as `OTHER`). `@name` addresses a member; a post
-id in the text or `--re` refers to a post. The brief starts with the user's posts in full, then the
-posts that name the member and that it has not seen, the open ASKs and the FAILs so far. Each mode
+id in the text or `--re` refers to a post. The brief starts with the user's last ten posts — whole for a member
+that cannot run the command, up to 64,000 characters between them; cut at 1,500 each for one that can read the
+rest or for a goal, whose brief shares the objective's 4,000 characters (on Codex the last three, at 500) — then
+the posts that name the member and that it has not seen, with those the tool caller posted to everyone as
+`orchestrator`, the open ASKs and the FAILs so far. When
+posts are left out it says so. A node's new session (a retry, another visit) is also listed what the tool caller
+posted to it or to everyone as `orchestrator`, and a retry whatever the failed attempts of the visit were handed;
+a member that only posts is handed the orchestrator's posts, not its teammates'. Each mode
 writes its own norms into the brief: a coding agent posts a clear WIN or FAIL with what it measured; a
 council seat leaves its round report and vote to its reply and posts reviews as
 `WIN: approve @seat …` / `FAIL @seat: request changes …`; a reviewer posts each finding as
@@ -1182,7 +1188,9 @@ fail with `The forum is busy`.
 **Score.** With `score.file` (relative to the directory the posting agent works in — its node's `cwd`)
 or `score.command` (an argv run there, 30 s bound by default), each agent post carries the agent's
 current score, parsed as JSON when it is JSON; `score.pick` keeps only the named fields
-(`"ok"`, `"summary.passed"`). A post keeps at most 2,000 characters of score; `read` shows one line of
+(`"ok"`, `"summary.passed"`). The source is read from the run's record, never from the spool, and the command
+gets the environment the contract's checks get: a minimal one when an agent of the run (in an autoloop, the
+Coder) is sandboxed, plus the contract's `passEnv`. A post keeps at most 2,000 characters of score; `read` shows one line of
 at most 300, `list` and a push show 60.
 
 ### Reading it from outside

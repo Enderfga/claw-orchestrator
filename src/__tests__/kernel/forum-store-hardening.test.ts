@@ -120,6 +120,37 @@ describe('a hand-written post id', () => {
   });
 });
 
+describe('the next post id', () => {
+  const line = (id: string, title: string) =>
+    JSON.stringify({ id, from: 'a', title, body: '', tags: [], to: [], re: [] }) + '\n';
+
+  it('is past a higher one on an earlier line, and one written with escapes', () => {
+    const id = 'hard-next-1';
+    makeRun(id);
+    const spool = forum.ensureForumSpool(id, {});
+    const posts = path.join(spool, 'posts.jsonl');
+    fs.appendFileSync(posts, line('p00040', 'high') + line('p00002', 'low'));
+    expect(forum.forumPost(spool, 'a', { title: 'one' }).id).toBe('p00041');
+    fs.appendFileSync(posts, line('p00060', 'escaped').replace('"p00060"', '"\\u0070000\\u00360"'));
+    expect(forum.forumPost(spool, 'a', { title: 'two' }).id).toBe('p00061');
+  });
+
+  it('is past the posts the spool lost, the runtime’s and an agent’s', async () => {
+    const id = 'hard-next-2';
+    makeRun(id);
+    const spool = forum.ensureForumSpool(id, {});
+    const posts = path.join(spool, 'posts.jsonl');
+    const cut = () => fs.writeFileSync(posts, fs.readFileSync(posts, 'utf8').split('\n').slice(0, 1).join('\n') + '\n');
+    await forum.forumRuntimePost(id, { from: 'user', title: 'INFO: one' });
+    await forum.forumRuntimePost(id, { from: 'user', title: 'INFO: two' });
+    cut();
+    expect(forum.forumPost(spool, 'a', { title: 'three' }).id).toBe('p00003');
+    forum.syncForumStore(id);
+    cut();
+    expect(forum.forumPost(spool, 'a', { title: 'four' }).id).toBe('p00004');
+  });
+});
+
 describe('retiring a spool', () => {
   it('loses no post written while it runs: the writer either lands in the store or finds no forum', () => {
     const id = 'hard-ret-1';
@@ -212,6 +243,29 @@ describe('a forum used often', () => {
     fs.rmSync(forum.forumSpoolDir(id), { recursive: true, force: true });
     await forum.forumRuntimePost(id, { from: 'orchestrator', title: 'INFO: third' });
     expect(forum.forumSnapshot(id).posts.map((p) => p.title)).toEqual(['INFO: first', 'INFO: second', 'INFO: third']);
+  });
+
+  it('has neither a post nor a read after it parse the posts that were there', async () => {
+    const id = 'hard-cost-3';
+    makeRun(id);
+    for (let i = 0; i < 60; i++) await forum.forumRuntimePost(id, { from: 'user', title: `INFO: ${i}` });
+    forum.forumSnapshot(id);
+    const parse = vi.spyOn(JSON, 'parse');
+    await forum.forumRuntimePost(id, { from: 'user', title: 'INFO: last' });
+    expect(forum.forumSnapshot(id).posts.at(-1)!.title).toBe('INFO: last');
+    expect(parse.mock.calls.length).toBeLessThan(30);
+  });
+
+  it('shows an earlier line rewritten as the file grew', () => {
+    const id = 'hard-cost-4';
+    makeRun(id);
+    const spool = forum.ensureForumSpool(id, {});
+    forum.forumPost(spool, 'a', { title: 'INFO: old' });
+    expect(forum.forumSnapshot(id).posts.map((p) => p.title)).toEqual(['INFO: old']);
+    const posts = path.join(spool, 'posts.jsonl');
+    fs.writeFileSync(posts, fs.readFileSync(posts, 'utf8').replace('INFO: old', 'INFO: new'));
+    forum.forumPost(spool, 'a', { title: 'INFO: next' });
+    expect(forum.forumSnapshot(id).posts.map((p) => p.title)).toEqual(['INFO: new', 'INFO: next']);
   });
 
   it('a session forum’s store goes once its process is gone and it has not changed for a week', async () => {

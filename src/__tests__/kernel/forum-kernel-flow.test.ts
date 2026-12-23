@@ -18,7 +18,17 @@ import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
 import type { GoalSnapshot, GoalStatus } from '../../kernel/nodes/goal.js';
 import { acquireLease, commit, loadRun, readEvents, releaseLease } from '../../kernel/store.js';
 import type { WorkflowSpec } from '../../kernel/types.js';
-import { forumAuthority, forumPost, forumSnapshot, forumSpoolDir, openAsksOf } from '../../kernel/forum.js';
+import {
+  ensureForumSpool,
+  forumAuthority,
+  forumBrief,
+  forumMarkDelivered,
+  forumPost,
+  forumRuntimePost,
+  forumSnapshot,
+  forumSpoolDir,
+  openAsksOf,
+} from '../../kernel/forum.js';
 
 let tmp: string;
 const saved = { wf: process.env.CLAWO_WF_DIR, spool: process.env.CLAWO_FORUM_SPOOL_ROOT };
@@ -550,5 +560,82 @@ describe('an agent node’s result', () => {
       forum: { openAsks: [{ id: 'p00001', from: 'a', to: ['user'], title: 'ASK @user which region?' }] },
     });
     expect(m.starts[0]).toMatchObject({ ownerRunId: run.runId });
+  });
+});
+
+describe('a post pushed into a turn that then fails', () => {
+  const run = async (node: Record<string, unknown>, failures = 1) => {
+    let runId = '';
+    const prompts: string[] = [];
+    const m = fakeManager(async (_name, prompt) => {
+      prompts.push(prompt);
+      if (prompts.length > failures) return 'done';
+      if (prompts.length > 1) throw new Error('the engine died again');
+      const spool = forumSpoolDir(runId);
+      forumPost(spool, 'peer', { title: 'ASK @impl: use the new schema', body: 'PEER-BODY' });
+      await forumRuntimePost(runId, { from: 'orchestrator', title: 'INFO @impl: port changed', body: 'ORCH-BODY' });
+      await forumRuntimePost(runId, { from: 'orchestrator', title: 'INFO: freeze lifted', body: 'ALL-BODY' });
+      await until(() => Object.values(m.midTurn).flat().length === 3);
+      throw new Error('the engine died');
+    });
+    const kernel = kernelWith(m);
+    const started = await kernel.start({
+      name: 'retry',
+      cwd: tmp,
+      forum: true,
+      nodes: [
+        { id: 'impl', kind: 'agent', prompt: 'x', retry: { max: failures, backoffMs: 20 }, ...node },
+        { id: 'peer', kind: 'agent', prompt: 'y' },
+      ],
+    } as WorkflowSpec);
+    runId = started.runId;
+    await kernel.wait(runId);
+    return prompts[failures];
+  };
+
+  it('is in the brief of the retry, by title for one that can read it', async () => {
+    const brief = await run({});
+    const unread = /that you have not read:\n((?: {2}.*\n)+)/.exec(brief)![1];
+    expect(unread).toContain('port changed');
+    expect(unread).toContain('use the new schema');
+    expect(unread).toContain('freeze lifted');
+  });
+
+  it('is in the brief of the retry whole for a read-only one', async () => {
+    const brief = await run({ sandboxMode: 'read-only' });
+    expect(brief).toContain('ORCH-BODY');
+    expect(brief).toContain('PEER-BODY');
+    expect(brief).toContain('ALL-BODY');
+  });
+
+  it('is still there for the retry after the next', async () => {
+    const brief = await run({ sandboxMode: 'read-only' }, 2);
+    expect(brief).toContain('ORCH-BODY');
+    expect(brief).toContain('PEER-BODY');
+    expect(brief).toContain('ALL-BODY');
+  });
+});
+
+describe('a looped node’s next visit', () => {
+  it('is told again what the orchestrator posted to it, not what a teammate did, unless its conversation is kept', async () => {
+    const m = fakeManager();
+    const kernel = kernelWith(m);
+    const { runId } = await kernel.start({
+      name: 'loop',
+      cwd: tmp,
+      forum: true,
+      nodes: ['impl', 'peer'].map((id) => ({ id, kind: 'agent', prompt: 'x' })),
+    } as WorkflowSpec);
+    await kernel.wait(runId);
+    const spool = ensureForumSpool(runId, {});
+    const ask = forumPost(spool, 'peer', { title: 'ASK @impl: which port?' });
+    const { post } = await forumRuntimePost(runId, { from: 'orchestrator', title: 'INFO @impl: port changed' });
+    forumMarkDelivered(runId, 'impl', [ask.id, post.id], 'push');
+    const unread = (opts: object) =>
+      /that you have not read:\n((?: {2}.*\n?)+)/.exec(forumBrief(runId, 'impl', ['impl', 'peer'], {}, opts))?.[1] ??
+      '';
+    expect(unread({})).toContain('port changed');
+    expect(unread({})).not.toContain('which port?');
+    expect(unread({ kept: true })).toBe('');
   });
 });

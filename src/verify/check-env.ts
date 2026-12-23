@@ -146,8 +146,9 @@ function sandboxed(a: AgentLike): boolean {
 
 /**
  * The agents of a spec that worked in a sandbox, named for the evidence: agent
- * and goal nodes, and the agents of fan-out and council nodes. A goal on `codex`
- * runs on `codex-app`; both are sandboxed by default.
+ * and goal nodes, the agents of fan-out and council nodes, and an autoloop's
+ * Coder, which writes what is checked. A goal on `codex` runs on `codex-app`;
+ * both are sandboxed by default.
  */
 export function sandboxedAgents(spec: { nodes: readonly unknown[] }): string[] {
   const out: string[] = [];
@@ -158,6 +159,7 @@ export function sandboxedAgents(spec: { nodes: readonly unknown[] }): string[] {
       agents?: AgentLike[];
       agent?: AgentLike;
       coordinator?: AgentLike;
+      config?: { coderEngine?: string };
     };
     if ((node.kind === 'agent' || node.kind === 'goal') && sandboxed(node)) out.push(String(node.id));
     if ((node.kind === 'fanout' || node.kind === 'council') && Array.isArray(node.agents)) {
@@ -165,6 +167,7 @@ export function sandboxedAgents(spec: { nodes: readonly unknown[] }): string[] {
         if (sandboxed(a)) out.push(`${node.id}/${(a as { name?: string }).name ?? i}`);
       });
     }
+    if (node.kind === 'autoloop' && sandboxed({ engine: node.config?.coderEngine })) out.push(`${node.id}/coder`);
     // A map node's items all run as its agent; a swarm's workers as its coordinator is held.
     if (node.kind === 'map' && node.agent && sandboxed(node.agent)) out.push(`${node.id}/agent`);
     if (node.kind === 'swarm' && node.coordinator && sandboxed(node.coordinator)) out.push(`${node.id}/coordinator`);

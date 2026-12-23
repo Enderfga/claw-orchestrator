@@ -97,6 +97,15 @@ describe('agy channel', () => {
   });
 });
 
+describe('agy that takes long', () => {
+  it('is not handed the message again: it may have it', async () => {
+    const exe = path.join(ROOT, 'agentapi-slow');
+    fs.writeFileSync(exe, '#!/bin/sh\nexec sleep 5\n', { mode: 0o755 });
+    const channel = { pid: 1, address: 'a', token: 't', exe, conversation: 'C-1' };
+    expect(await deliverToAgy(channel, 'x', 150)).toBe('sent');
+  });
+});
+
 describe('Codex thread of a pane', () => {
   it("lists the threads its hooks found the pane's TUI on, last seen first, then the one it was resumed on", () => {
     const dir = path.join(forumLocation(FORUM).store, 'codex-threads');
@@ -134,6 +143,20 @@ describe('Codex thread through its daemon', () => {
       threadId: 'T-1',
       input: [{ type: 'text', text: 'hello codex', text_elements: [] }],
     });
+  });
+
+  it('counts a message the daemon was handed as sent, however late it answers, and a refused one as not', async () => {
+    d = await fakeCodexDaemon([{ id: 'T-1', turns: [{ id: 'u1', status: 'inProgress' }] }]);
+    d.delays = { 'thread/read': 120, 'turn/steer': 400 };
+    expect(await deliverToCodexThread(d.path, ['T-1'], 'late', false, 200)).toBe('sent');
+    expect(methods().filter((m) => m === 'turn/steer')).toHaveLength(1);
+    // Not handed over: the daemon took too long to say what the thread is doing.
+    d.delays = { 'thread/read': 400 };
+    expect(await deliverToCodexThread(d.path, ['T-1'], 'never', false, 200)).toBe('failed');
+    expect(methods().filter((m) => m === 'turn/steer')).toHaveLength(1);
+    d.delays = {};
+    d.failing.add('turn/steer');
+    expect(await deliverToCodexThread(d.path, ['T-1'], 'refused', false, 200)).toBe('failed');
   });
 
   it('steers the turn it is in, woken or not', async () => {

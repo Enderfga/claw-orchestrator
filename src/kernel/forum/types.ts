@@ -191,7 +191,7 @@ export const KNOWN_TAGS = new Set<string>(FORUM_TAGS);
 export const PUSH_BODY_CHARS = 1_500;
 export const DEFAULT_DIGEST_MS = 60_000;
 export const SYNC_EVERY_MS = 1_000;
-/** Posts shown in full at the top of a forum command, and in a read-only brief. */
+/** Posts shown in full at the top of a forum command, and in the brief of a member without the command. */
 export const INBOX_FULL_POSTS = 5;
 const NAME_RE = /^[A-Za-z0-9][\w.-]{0,63}$/;
 

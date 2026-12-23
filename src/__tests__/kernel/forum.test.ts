@@ -34,10 +34,12 @@ import {
   parseRefs,
   parseTags,
   unreadFor,
+  type ForumScoreSource,
 } from '../../kernel/forum.js';
 import { BlockRelay } from '../../kernel/forum/grammar.js';
 import { RunKernel } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
+import { atomicWriteJson, runDir } from '../../kernel/store.js';
 import type { WorkflowSpec } from '../../kernel/types.js';
 
 let tmp: string;
@@ -61,6 +63,21 @@ afterEach(() => {
 });
 
 const RUN = 'wf-forum-test';
+
+/** A run on record whose spec gives its forum this score; its spool, ready. */
+function scoredForum(score: ForumScoreSource, runId = RUN): string {
+  const spec = {
+    name: 'scored',
+    cwd: tmp,
+    forum: { score },
+    nodes: ['parts', 'direction', 'a', 'b'].map((id) => ({ id, kind: 'agent', prompt: 'x' })),
+  };
+  const dir = runDir(runId);
+  fs.mkdirSync(dir, { recursive: true });
+  atomicWriteJson(path.join(dir, 'spec.json'), spec);
+  atomicWriteJson(path.join(dir, 'run.json'), { runId, workflow: spec.name, spec, state: 'running', nodes: {} });
+  return ensureForumSpool(runId, { score });
+}
 
 describe('reading a post', () => {
   it('takes tags from the start of the title, addressees from @names, and references from post ids', () => {
@@ -106,7 +123,7 @@ describe('the CLI side', () => {
   });
 
   it('attaches the score the run configured, from a file in the agent’s directory', () => {
-    const dir = ensureForumSpool(RUN, { score: { file: 'tools/check-last.json' } });
+    const dir = scoredForum({ file: 'tools/check-last.json' });
     const cwd = path.join(tmp, 'work');
     fs.mkdirSync(path.join(cwd, 'tools'), { recursive: true });
     fs.writeFileSync(path.join(cwd, 'tools', 'check-last.json'), JSON.stringify({ passed: 7, failed: 2 }));
@@ -346,7 +363,7 @@ describe('a forum in a workflow', () => {
 
 describe('after the first full run', () => {
   it('finds the score in the directory the agent works in, not wherever its shell happens to be', async () => {
-    const dir = ensureForumSpool(RUN, { score: { file: 'tools/check-last.json' } });
+    const dir = scoredForum({ file: 'tools/check-last.json' });
     const work = path.join(tmp, 'game');
     fs.mkdirSync(path.join(work, 'tools'), { recursive: true });
     fs.writeFileSync(path.join(work, 'tools', 'check-last.json'), JSON.stringify({ ok: true }));
@@ -363,13 +380,13 @@ describe('after the first full run', () => {
     const work = path.join(tmp, 'w');
     fs.mkdirSync(work);
     fs.writeFileSync(path.join(work, 'check.json'), JSON.stringify(big, null, 2));
-    const picked = ensureForumSpool(RUN, { score: { file: 'check.json', pick: ['ok', 'failures', 'missing'] } });
+    const picked = scoredForum({ file: 'check.json', pick: ['ok', 'failures', 'missing'] });
     expect(forumPost(picked, 'a', { title: 'FAIL: x', cwd: work }).score).toEqual({
       ok: false,
       failures: ['R1 warden'],
     });
 
-    const whole = ensureForumSpool('wf-forum-whole', { score: { file: 'check.json' } });
+    const whole = scoredForum({ file: 'check.json' }, 'wf-forum-whole');
     const post = forumPost(whole, 'a', { title: 'FAIL: warden cannot be killed', body: 'steps', cwd: work });
     const stored = typeof post.score === 'string' ? post.score : JSON.stringify(post.score);
     expect(stored.length).toBeLessThanOrEqual(2_000);
@@ -592,6 +609,16 @@ describe('a member that cannot run the forum command', () => {
     ]);
   });
 
+  it('keeps all of a title too long for one in the body', () => {
+    const line = `INFO ${'the cache is keyed by host '.repeat(10)}END`;
+    const [untitled] = postsInReply(`<new-forum-post>${line}\n\nmore</new-forum-post>`);
+    expect(untitled.title).toHaveLength(120);
+    expect(untitled.body).toBe(`${line}\n\nmore`);
+    const [titled] = postsInReply(`<new-forum-post title="${line}">more</new-forum-post>`);
+    expect(titled.title).toHaveLength(120);
+    expect(titled.body).toBe(`${line}\n\nmore`);
+  });
+
   it('has each block posted once, as soon as it is complete in the streaming reply', () => {
     ensureForumSpool(RUN, {});
     const relay = new ForumReplyRelay(RUN, 'reviewer');
@@ -696,7 +723,7 @@ describe('a member that cannot run the forum command', () => {
     expect(brief).toMatch(/This session is read-only, so the forum command is not available to you/);
     expect(brief).not.toMatch(/forum --dir/);
     expect(brief).toMatch(/The forum now:[\s\S]*p00001 {2}build → @reviewer .*ASK @reviewer does the fix hold\?/);
-    expect(brief).toMatch(/In full, the posts that name you:[\s\S]*see sum\.js/);
+    expect(brief).toMatch(/In full, the posts that name you or everyone:[\s\S]*see sum\.js/);
 
     expect(postedMidTurn).toBe(true);
     const posts = fs

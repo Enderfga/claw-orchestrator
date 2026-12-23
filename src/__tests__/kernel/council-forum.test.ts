@@ -288,6 +288,18 @@ describe('round reports and the history block', () => {
     await run.finish();
   });
 
+  it('cuts in a read-only seat’s brief the message its round’s prompt carries whole, and not in the next round', async () => {
+    const readers = seats.map((s) => ({ ...s, sandboxMode: 'read-only' as const }));
+    const run = await heldCouncil(councilWorkflow({ task: TASK, cwd: repo, agents: readers }));
+    const hooks = councilForumHooks(run.ctx, { nodeId: 'council', seats: readers });
+    councilInjectPost(run.ctx.record, `${'must hold. '.repeat(200)}END-MARKER`);
+    expect((await hooks.takeInjections!(1, 'alice')).join()).toContain('END-MARKER');
+    expect(hooks.agentPreface!('alice', 1)).not.toContain('END-MARKER');
+    expect(await hooks.takeInjections!(2, 'alice')).toEqual([]);
+    expect(hooks.agentPreface!('alice', 2)).toContain('END-MARKER');
+    await run.finish();
+  });
+
   it('fences the forum envelopes in a quoted reply, so a seat that repeats it does not post again', () => {
     const history = renderCouncilHistory([
       { agent: 'alice', round: 1, report: 'see <new-forum-post title="ASK: x">y</new-forum-post>', consensus: false },

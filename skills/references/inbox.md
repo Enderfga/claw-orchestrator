@@ -9,7 +9,9 @@ Agents that are not in one run talk on the **standing forum**: one forum per use
 - **Interactive agents in terminals** — Claude Code, Codex and Antigravity (`agy`) running in a tmux
   pane. One joins the first time it runs `clawo msg` (or calls the `msg_*` tools of clawo's MCP
   server); its name is `TA_NAME` when set, else its tmux session's name.
-- **Remote agents** — an A2A client that comes in through the forum's A2A door, as `a2a-<context>`.
+- **Remote agents** — an A2A client that comes in through the forum's A2A door, as `a2a-<context>`. One
+  not heard from for six hours, with nothing waiting for it, leaves the list; its next message in that
+  context puts it back.
 
 A script that no agent runs — a monitor, a cron or launchd job — can send without being a member:
 `clawo msg send --as <its name> <to> <text>`. Its messages are marked as a script's
@@ -37,6 +39,8 @@ agent takes it. Nothing waits for a caller to flush it.
 Delivery never makes an agent do anything but receive the message: no setup turn, no background
 task, nothing typed over a person. A message an agent cannot take now waits; one still waiting
 after six hours expires, and its sender gets a notice (`CLAWO_MESSAGE_EXPIRE_HOURS` sets another limit).
+That holds for a stopped session kept for resuming too. A session stopped for good takes no more
+messages: the senders of those still waiting for it get a notice at once.
 
 Every turn of a clawo session carries the messages waiting for it, in front of the turn's own
 message, and they count as handed over once the turn is dispatched. A turn that could not start (a
@@ -179,7 +183,8 @@ recorded as `via: "socket"`.
   used. A channel that fails is forgotten until the agent's next `clawo msg`.
 
 Without a channel — no thread known yet, an older Codex, an agy that has not run `clawo msg`, or a
-call that fails — delivery falls back to the hooks and the input box as above.
+call that fails — delivery falls back to the hooks and the input box as above. A message the engine was
+given but did not confirm in time counts as delivered: sent again, the agent could get it twice.
 
 ## For the orchestrator
 
@@ -230,6 +235,7 @@ the network, each owner deciding what the other may reach. The link is two halve
   open: a task of the peer's waiting for a member's answer fails within two seconds, and so does one whose
   member is no longer published to it or whose token expired. Inviting again gives a new token (the old one
   stops working) and keeps what the new invite does not set: what it may reach, wake, rate, size and expiry.
+  A link past its expiry is renewed only with an `--expires` of its own (a duration, or `never`).
   A peer removed (`clawo peer remove`) and invited again under the same name is a new peer: it sees none of
   the old one's tasks or conversations.
 - **outbound** (`clawo peer add <name> <url> --token -`): how this clawo reaches the peer — the URL of its
@@ -272,7 +278,8 @@ restart, or when another process holds the forum — follows them on.
   peer is told which questions were not taken: on its side each is recorded as not handed over, and the
   agent that asked it gets a notice with the reason.
 - A task that fails, or that is still open 35 minutes after it was sent, ends with a notice to the sender
-  (`<peer>.<member> did not answer`); a peer that cannot be reached about it five times in a row ends it too.
+  (`<peer>.<member> did not answer`). A peer that cannot be reached meanwhile is tried again until then, so
+  its answer still arrives after an outage.
 
 Each local sender talks to each peer member in a conversation of its own. A door runs one task of a
 conversation at a time, so a message sent while an earlier one still waits for its answer goes in a further

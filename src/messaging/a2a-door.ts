@@ -53,7 +53,9 @@ const PREFIX = 'a2a-';
 const DEFAULT_WAIT_MS = 1_800_000;
 /** How often a peer's open waits look at its link again: one closed since ends them. */
 const LINK_CHECK_MS = 2_000;
-/** Contexts whose delivery endpoint the door keeps; past it the longest idle are let go, and registered again on their next message. */
+/** How often a door with contexts looks for idle ones to let go. */
+const IDLE_CHECK_MS = 60_000;
+/** Contexts whose delivery endpoint the door keeps at most. One let go is registered again on its next message. */
 const MAX_LIVE_CONTEXTS = 200;
 
 /** The JSON-RPC path of a forum's door. */
@@ -74,6 +76,14 @@ function linkOf(peer: DoorPeer): InboundLink | undefined {
   const rec = peer.store.get(peer.name);
   if (!rec?.inbound || (rec.id ?? '') !== (peer.id ?? '')) return undefined;
   return linkState(rec.inbound) === 'active' ? rec.inbound : undefined;
+}
+
+/**
+ * The member a door's client names: the one on record under exactly that name, before a session of
+ * this process that goes by another there (`<name>~<pid>`) because the name was taken.
+ */
+function doorMember(messaging: Messaging, name: string): string | undefined {
+  return readMembers(messaging.forumId)[name] ? name : messaging.resolve(name);
 }
 
 function memberSkill(m: MemberView): AgentSkill {
@@ -167,7 +177,7 @@ export class ForumDoorCatalog implements A2aCatalog {
         error: `name the member this context talks to: message metadata {"${CLAWO_SESSION_EXTENSION}": {"skill": "<member>"}}; ${here}`,
       };
     }
-    const member = this.messaging.resolve(skillId) ?? skillId;
+    const member = doorMember(this.messaging, skillId) ?? skillId;
     if (this.peer) {
       // Unpublished and missing answer alike, and list nobody: a peer learns nothing about who is not published.
       return {
@@ -325,6 +335,8 @@ export class ForumA2aManager implements A2aManager {
   private readonly contexts = new Map<string, DoorContext>();
   /** Endpoints by remote member name. */
   private readonly endpoints = new Map<string, DoorEndpoint>();
+  /** Lets idle contexts go while no new one starts; runs only while there are contexts. */
+  private idleTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly messaging: Messaging,
@@ -389,12 +401,20 @@ export class ForumA2aManager implements A2aManager {
     }
     ep.contexts.set(session, ctx);
     this.letIdleGo(ctx);
+    if (!this.idleTimer) {
+      this.idleTimer = setInterval(() => this.letIdleGo(), Math.min(this.messaging.expireMs, IDLE_CHECK_MS));
+      this.idleTimer.unref();
+    }
     return { name: session };
   }
 
   /** Let a context go from its endpoint; the endpoint goes when it holds none. */
   private drop(ctx: DoorContext): void {
     this.contexts.delete(ctx.session);
+    if (this.contexts.size === 0) {
+      clearInterval(this.idleTimer);
+      this.idleTimer = undefined;
+    }
     const ep = this.endpoints.get(ctx.name);
     if (!ep) return;
     ep.contexts.delete(ctx.session);
@@ -403,7 +423,11 @@ export class ForumA2aManager implements A2aManager {
       this.messaging.delivery.remove(ctx.name);
       try {
         updateMembers(this.forumId, (members) => {
-          if (members[ctx.name]?.host?.instance === this.messaging.instance) delete members[ctx.name].host;
+          const m = members[ctx.name];
+          if (m?.host?.instance !== this.messaging.instance) return;
+          delete m.host;
+          // When it was last here, for letting its record go too (`Messaging.tidyUnreached`).
+          m.lastSeen = new Date(Math.max(ctx.used, Date.parse(m.lastSeen) || 0)).toISOString();
         });
       } catch {
         // Its record says a live process holds it until this one ends.
@@ -412,12 +436,12 @@ export class ForumA2aManager implements A2aManager {
     }
   }
 
-  /** Past MAX_LIVE_CONTEXTS, let the longest idle contexts go (never `keep`, the one starting now). */
-  private letIdleGo(keep: DoorContext): void {
-    if (this.contexts.size <= MAX_LIVE_CONTEXTS) return;
+  /** Let the contexts go that were not used for as long as a message waits, and past MAX_LIVE_CONTEXTS the longest idle (never `keep`, the one starting now). */
+  private letIdleGo(keep?: DoorContext): void {
+    const old = Date.now() - this.messaging.expireMs;
     const idle = [...this.contexts.values()].filter((c) => !c.wait && c !== keep).sort((a, b) => a.used - b.used);
     for (const c of idle) {
-      if (this.contexts.size <= MAX_LIVE_CONTEXTS) break;
+      if (this.contexts.size <= MAX_LIVE_CONTEXTS && c.used >= old) break;
       this.drop(c);
     }
   }
@@ -449,10 +473,10 @@ export class ForumA2aManager implements A2aManager {
     if (options.images?.length)
       return { output: '', error: 'a message to a forum member is text; images are not taken' };
     if (ctx.wait) return { output: '', error: `${name} already waits for an answer from ${ctx.member}` };
-    const to = this.messaging.resolve(ctx.member);
+    const to = doorMember(this.messaging, ctx.member);
     // A member unpublished since the context started is answered as one that is not here.
     const link = this.peer ? linkOf(this.peer) : undefined;
-    if (!to || (this.peer && (!link || !this.peer.store.mayReach(link, ctx.member)))) {
+    if (!to || (this.peer && (!link || !this.peer.store.mayReach(link, to)))) {
       return { output: '', error: `no member "${ctx.member}" to talk to` };
     }
     ctx.used = Date.now();
@@ -606,10 +630,10 @@ export class ForumA2aManager implements A2aManager {
     const ctx = this.contexts.get(name);
     const wait = ctx?.wait;
     if (!ctx || !wait || wait.done || !wait.postId) return false;
-    const to = this.messaging.resolve(ctx.member);
+    const to = doorMember(this.messaging, ctx.member);
     if (!to) return false;
     const link = this.peer ? linkOf(this.peer) : undefined;
-    if (this.peer && (!link || !this.peer.store.mayReach(link, ctx.member))) return false;
+    if (this.peer && (!link || !this.peer.store.mayReach(link, to))) return false;
     const post = this.messaging.send({
       from: ctx.name,
       to: [to],

@@ -15,7 +15,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pidAlive, readMembers, upsertMember } from '../kernel/forum/members.js';
-import { pendingFor, recordDelivered, tryClaimSync } from '../kernel/forum/ledger.js';
+import { holdClaim, pendingFor, recordDelivered, tryClaimSync } from '../kernel/forum/ledger.js';
 import { forumLocation } from '../kernel/forum/store.js';
 import { isReservedForumName } from '../kernel/forum/types.js';
 import { paneMember, ttyIdentity } from './adapters/tty.js';
@@ -377,29 +377,45 @@ async function ttyClaimer(engine: HookEngine, event: HookEvent, payload: string)
   if (thread) await noteCodexDaemonHook(forumId, thread, event, me).catch(() => undefined);
   if (!me || me.record.tty.agent !== engine) return undefined;
   const members = readMembers(forumId);
-  // The member of this pane, whatever name it joined under.
+  const { pane, agentPid } = me.record.tty;
+  // This agent, whatever name it joined under; else one that is gone and had its name (or the names `ttyCaller`
+  // gives where that one is taken): the same agent, restarted. Another agent that was in the pane is not it.
+  const names = [me.name, `${me.name}~${paneKey(pane)}`, `${me.name.replace(/\./g, '-')}~${paneKey(pane)}`];
   const member =
-    Object.values(members).find((m) => m.kind === 'tty' && m.tty?.pane === me.record.tty.pane)?.name ??
-    (members[me.name] ? me.name : undefined);
+    Object.values(members).find((m) => m.kind === 'tty' && m.tty?.pane === pane && m.tty.agentPid === agentPid)?.name ??
+    names.find((n) => members[n]?.kind === 'tty' && !pidAlive(members[n].tty?.agentPid));
   if (!member) return undefined;
   return {
     async claim() {
-      const r = tryClaimSync(forumId, member, () => {
+      const release = holdClaim(forumId, member);
+      if (!release) return undefined;
+      let text: string | undefined;
+      try {
         const { pending } = pendingFor(forumId, member, { expireMs: 6 * 3600_000 });
         if (!pending.length) {
           clearPending(forumId, paneKey(me.record.tty.pane));
           return undefined;
         }
-        return { text: renderMessages(forumId, pending, 'cli'), ids: pending.map((p) => p.id) };
-      });
-      if (!r.ok || !r.value) return undefined;
-      const { text, ids } = r.value;
-      // Handed over as the hook prints it: recorded once the text is out.
-      process.once('beforeExit', () => {
-        recordDelivered(forumId, member, ids, 'hook');
-        clearPending(forumId, paneKey(me.record.tty.pane));
-      });
-      return text;
+        text = renderMessages(forumId, pending, 'cli');
+        // Handed over as the hook prints it: recorded once the text is out, and claimed until then, so no
+        // deliverer finds the messages still pending in between.
+        process.once('beforeExit', () => {
+          try {
+            recordDelivered(
+              forumId,
+              member,
+              pending.map((p) => p.id),
+              'hook',
+            );
+            clearPending(forumId, paneKey(me.record.tty.pane));
+          } finally {
+            release();
+          }
+        });
+        return text;
+      } finally {
+        if (text === undefined) release();
+      }
     },
   };
 }

@@ -34,7 +34,7 @@ const { SessionManager } = await import('../session-manager.js');
 const { EmbeddedServer } = await import('../embedded-server.js');
 const { Messaging } = await import('../messaging/index.js');
 const { forumSnapshot } = await import('../kernel/forum.js');
-const { readMembers } = await import('../kernel/forum/members.js');
+const { readMembers, upsertMember } = await import('../kernel/forum/members.js');
 const { forumRuntimeEvents } = await import('../kernel/forum/store.js');
 const { CLAWO_SESSION_EXTENSION: EXT } = await import('../a2a/protocol.js');
 const { WakePolicy } = await import('../messaging/policy.js');
@@ -445,6 +445,34 @@ describe("a peer's token on the door", () => {
     const none = await rpc(bob, 'SendMessage', toMember(undefined, 'hi'), token);
     expect(none.text).not.toContain('secret-lead');
     expect(posts(bob)).toEqual([]);
+  });
+
+  it('a published name another process holds is not this process’s own session of that name', async () => {
+    const s = await side('owner');
+    const forumId = s.mgr.messaging.forumId;
+    ensureStandingForum(forumId);
+    // Another process (this test's parent, alive) holds the published 'pub'.
+    upsertMember(forumId, { name: 'pub', kind: 'session', host: { pid: process.ppid }, session: { session: 'pub' } });
+    const { token } = s.store.invite('henry', { publish: ['pub'] });
+    await boot(s);
+    const send = (text: string, contextId: string) =>
+      rpc(
+        s,
+        'SendMessage',
+        { ...toMember('pub', text, { from: 'z' }, { contextId }), configuration: { returnImmediately: true } },
+        token,
+      );
+    const first = await send('one', 'c1');
+    expect(await until(() => posts(s).length === 1)).toBe(true);
+    await rpc(s, 'CancelTask', { id: first.body.result.task.id }, token);
+
+    await startSession(s, 'pub');
+    expect(s.mgr.messaging.memberName('pub')).toBe(`pub~${process.pid}`);
+    await send('two', 'c1');
+    const fresh = await send('three', 'c2');
+    expect(fresh.body.error).toBeUndefined();
+    expect(await until(() => posts(s).length === 3)).toBe(true);
+    expect(posts(s).map((p) => p.direct)).toEqual([['pub'], ['pub'], ['pub']]);
   });
 
   it('a door made for an earlier record of the peer reaches nobody', async () => {
@@ -868,6 +896,29 @@ describe("a peer's answers, however they come", () => {
     expect(asked).toBeGreaterThan(1);
   });
 
+  it('an outage longer than a few tries does not lose the answer', async () => {
+    let asked = 0;
+    const { alice } = await towardBob(
+      {
+        SendStreamingMessage: (_p, id) => sse(id, [{ task: { id: 't3', status: { state: 'TASK_STATE_WORKING' } } }]),
+        SubscribeToTask: (_p, id) => rpcError(id, -32004, 'no subscribing here'),
+        GetTask: (_p, id) => {
+          if (++asked <= 12) throw new TypeError('fetch failed');
+          return json(id, {
+            id: 't3',
+            status: { state: 'TASK_STATE_COMPLETED' },
+            artifacts: [{ parts: [{ text: 'after the outage' }] }],
+          });
+        },
+      },
+      { pollMs: 20, sendTimeoutMs: 10_000 },
+    );
+    const sent = alice.mgr.messaging.send({ from: 'writer', to: ['bob.reviewer'], text: 'hi' }).post;
+    expect(await until(() => fromBob(alice, 'reply').length > 0)).toBe(true);
+    expect(textOf(fromBob(alice, 'reply')[0])).toBe('after the outage');
+    expect(noticesTo(alice, sent.id)).toEqual([]);
+  });
+
   it('a peer that does not stream is sent the message and asked for its task', async () => {
     const methods: string[] = [];
     const bob = await side('bob');
@@ -940,6 +991,24 @@ describe('a send to a peer reports what happened to it', () => {
     const ok = await call('msg/send', { to: 'bob.reviewer', text: 'please look' });
     expect(ok.delivered).toEqual(['bob.reviewer']);
     expect(ok.refused).toBeUndefined();
+  });
+});
+
+describe('a link replaced while it is in use', () => {
+  it('is used from the next send on, and what the peer publishes is read through it', async () => {
+    const { alice, bob } = await towardBob({}, { pollMs: 20, sendTimeoutMs: 5_000 });
+    const send = (text: string) => alice.mgr.messaging.sendAndDeliver({ from: 'writer', to: ['bob.reviewer'], text });
+    expect((await send('one')).delivered).toEqual(['bob.reviewer']);
+    const links = alice.mgr.messaging.peerLinks;
+    expect((await links.members('bob')).members).toEqual(['reviewer']);
+
+    const { token } = bob.store.invite('alice', { publish: ['reviewer', 'tester'] });
+    await startSession(bob, 'tester');
+    alice.store.add('bob', bob.url, { value: token });
+    const again = await send('two');
+    expect(again.refused).toBeUndefined();
+    expect(again.delivered).toEqual(['bob.reviewer']);
+    expect((await links.members('bob')).members.sort()).toEqual(['reviewer', 'tester']);
   });
 });
 
@@ -1379,6 +1448,18 @@ describe('inviting again, and a store that cannot be read', () => {
     });
     expect(store.invite('henry', { expiresInMs: null }).link.expiresAt).toBeNull();
     expect(() => store.invite('henry', { ratePerHour: Number('abc') })).toThrow(/whole number/);
+  });
+
+  it('a link past its expiry is renewed only with a new one: no token that is dead already', async () => {
+    const store = new PeerStore(path.join(ROOT, 'store-late', 'peers.json'));
+    store.invite('henry', { publish: ['reviewer'], expiresInMs: 1 });
+    await settle(5);
+    const before = store.get('henry')!.inbound!;
+    expect(() => store.invite('henry')).toThrow(`expired on ${before.expiresAt}`);
+    expect(store.get('henry')!.inbound).toEqual(before);
+    const { token, link } = store.invite('henry', { expiresInMs: 60_000 });
+    expect(link.publish).toEqual(['reviewer']);
+    expect(store.authenticate(`Bearer ${token}`)?.peer.name).toBe('henry');
   });
 
   it('a peers.json that cannot be read is refused for writing, not overwritten', () => {

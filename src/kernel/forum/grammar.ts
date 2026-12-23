@@ -94,7 +94,8 @@ export function agentBlocks(text: string, tags: readonly string[], opts: AgentBl
       i = lineEnd + 1;
       continue;
     }
-    if (fenceMark) {
+    // A backtick fence's opening line holds no other backtick: "```npm test``` passes." is inline code.
+    if (fenceMark && (fenceMark[1][0] === '~' || !trimmed.slice(fenceMark[1].length).includes('`'))) {
       fence = fenceMark[1];
       i = lineEnd + 1;
       continue;

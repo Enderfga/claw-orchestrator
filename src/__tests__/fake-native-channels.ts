@@ -24,6 +24,8 @@ export interface FakeDaemon {
   loaded: string[];
   /** A method answered with a JSON-RPC error. */
   failing: Set<string>;
+  /** How long a method's answer takes, in ms. */
+  delays: Record<string, number>;
   close(): Promise<void>;
 }
 
@@ -48,6 +50,7 @@ export async function fakeCodexDaemon(threads: FakeThread[], loaded = threads.ma
     threads: Object.fromEntries(threads.map((t) => [t.id, t])),
     loaded,
     failing: new Set(),
+    delays: {},
     close: () =>
       new Promise((resolve) => {
         server.close(() => {
@@ -107,7 +110,9 @@ export async function fakeCodexDaemon(threads: FakeThread[], loaded = threads.ma
         const reply = d.failing.has(msg.method)
           ? { jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: `${msg.method} refused` } }
           : { jsonrpc: '2.0', id: msg.id, result: answer(msg.method, msg.params ?? {}) };
-        sock.write(frame(JSON.stringify(reply)));
+        const wait = d.delays[msg.method];
+        if (wait) setTimeout(() => sock.destroyed || sock.write(frame(JSON.stringify(reply))), wait);
+        else sock.write(frame(JSON.stringify(reply)));
       }
     });
   });
