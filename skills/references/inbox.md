@@ -179,7 +179,8 @@ recorded as `via: "socket"`.
   used. A channel that fails is forgotten until the agent's next `clawo msg`.
 
 Without a channel — no thread known yet, an older Codex, an agy that has not run `clawo msg`, or a
-call that fails — delivery falls back to the hooks and the input box as above.
+call that fails — delivery falls back to the hooks and the input box as above. A message the engine was
+given but did not confirm in time counts as delivered: sent again, the agent could get it twice.
 
 ## For the orchestrator
 
