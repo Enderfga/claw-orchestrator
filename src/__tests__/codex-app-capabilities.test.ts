@@ -802,6 +802,27 @@ describe('codex-app — capabilities and commands', () => {
     await expect(session.rewind({ turns: 1, files: true })).rejects.toThrow(/omit files/);
   });
 
+  it('asks a side question, and shows a diff, after a rewind without the turn that was dropped', async () => {
+    const proc = createMockProc(
+      responder((msg) => {
+        if (msg.method === 'thread/turns/list')
+          return { data: [{ id: 'kept', status: 'completed' }], nextCursor: null };
+        return msg.method === 'thread/sample' ? { text: 'yes' } : undefined;
+      }),
+    );
+    const session = await start(proc);
+    const sent = session.send('hi', { waitForComplete: true });
+    await tick();
+    const dropped = lastTurnId();
+    notify(proc, 'turn/diff/updated', { threadId: 'T', turnId: dropped, diff: '+x' });
+    notify(proc, 'turn/completed', { threadId: 'T', turn: { id: dropped, status: 'completed' } });
+    await sent;
+    await session.rewind({ turns: 1 });
+    await session.askAside('still there?');
+    expect(proc.written.find((m) => m.method === 'thread/sample')?.params).toMatchObject({ expectedTurnId: 'kept' });
+    expect((await session.runCommand('diff')).text).toBe('the last turn changed no files');
+  });
+
   it('refuses a goal on an ephemeral thread before asking the server', async () => {
     const proc = createMockProc(responder());
     const session = await start(proc, { noSessionPersistence: true });

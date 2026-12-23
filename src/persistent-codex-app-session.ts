@@ -71,8 +71,10 @@ import {
   DEFAULT_HISTORY_LIMIT,
   TURN_TIMEOUT_MS,
   AUX_TIMEOUT_MS,
+  SESSION_READY_TIMEOUT_MS,
 } from './constants.js';
 import { sanitizeSecrets } from './sanitize.js';
+import { StderrTail } from './stderr-tail.js';
 import { CODEX_NATIVE_MODES, codexReasoningEffort } from './persistent-codex-session.js';
 import type { NativeModes } from './modes.js';
 import { codexConfigObject, codexFeatureArgs } from './codex-config.js';
@@ -96,9 +98,11 @@ import {
 import {
   codexCostParts,
   codexSessionsRoot,
+  codexTotalsSince,
   findCodexRollout,
   reviewRolloutUsage,
   rolloutTotals,
+  rolloutTotalsBefore,
 } from './codex-rollout.js';
 
 // ─── Hand-translated protocol types (subset we use) ────────────────────────
@@ -187,6 +191,16 @@ interface ItemCompletedNotification {
     model?: string | null;
   };
 }
+
+function usageTotals(u: TokenUsageBreakdown): UsageTotals {
+  // `outputTokens` already holds the reasoning tokens.
+  return { input: u.inputTokens ?? 0, cached: u.cachedInputTokens ?? 0, output: u.outputTokens ?? 0 };
+}
+
+/** How long `turn/interrupt` and `turn/steer` may go unanswered. */
+const TURN_CONTROL_TIMEOUT_MS = 30_000;
+/** How long an exited app-server's output may take to be read to its end. */
+const STDERR_DRAIN_MS = 500;
 
 /** The app-server's `SandboxPolicy`, as `thread/start` reports it and `turn/start` takes it. */
 interface SandboxPolicy {
@@ -420,6 +434,8 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
    * report is counted from here.
    */
   private _priorUsage = new Map<string, UsageTotals>();
+  /** When this session took a recorded thread up (ms); undefined on a thread of its own. */
+  private _takenUpAt?: number;
   /** Usage no `thread/tokenUsage/updated` reports: side questions, reviewers. */
   private _extraUsage: UsageTotals = { ...ZERO_USAGE };
   /** Spend so far, priced as it was reported: a per-send model is billed at that model. */
@@ -550,6 +566,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     const mcp = codexMcp(this.options.mcpServers, this.options.sandboxMode === 'read-only', this._mcpSecrets);
     const mcpArgs = mcp.args;
     const args = ['app-server', '--listen', 'stdio://', '--enable', 'goals', ...featureArgs, ...mcpArgs];
+    const spawnedAt = Date.now();
     const child = spawnEngine(this.codexBin, args, {
       launcher: this.options.launcher,
       cwd: this.options.cwd,
@@ -564,7 +581,9 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       (err) => this.emit(SESSION_EVENT.LOG, `[codex-app] stdout: ${err.message}`),
     );
 
+    const stderrTail = new StderrTail();
     this.proc.stderr?.on('data', (data: Buffer) => {
+      stderrTail.add(data);
       this.emit(SESSION_EVENT.LOG, `[codex-app-stderr] ${sanitizeSecrets(data.toString())}`);
     });
 
@@ -578,7 +597,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       if (this.proc === child) this._mcpSecrets.dispose();
       this._isReady = false;
       for (const pending of this.pendingRequests.values()) {
-        pending.reject(new Error(`codex app-server ${reason} before responding`));
+        pending.reject(new Error(`codex app-server ${reason} before responding${stderrTail.suffix()}`));
       }
       this.pendingRequests.clear();
       // The sub-agents end with the server.
@@ -586,10 +605,21 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
         this._subAgentTurns.clear();
         this.emit(SESSION_EVENT.BACKGROUND_DONE);
       }
-      this._rejectWaiters(new Error(`codex app-server ${reason} mid-turn`));
+      this._rejectWaiters(new Error(`codex app-server ${reason} mid-turn${stderrTail.suffix()}`));
       this.emit(SESSION_EVENT.CLOSE, code ?? 0);
     };
-    this.proc.on('exit', (code) => end(code, `exited (code=${code})`));
+    this.proc.on('exit', (code) => {
+      if (this.proc === child) this._mcpSecrets.dispose();
+      this._isReady = false;
+      // The reason it printed may still be in the pipe; `close` follows once that is read, unless
+      // a process it left behind holds the pipe open.
+      const ended = (): void => {
+        clearTimeout(timer);
+        end(code, `exited (code=${code})`);
+      };
+      const timer = setTimeout(ended, STDERR_DRAIN_MS);
+      child.once('close', ended);
+    });
     // Every 'error' needs a listener: an unheard one throws out of the event
     // loop, and inside OpenClaw that loop is the gateway's. A spawn that fails
     // (codex not on PATH) raises one here, and writing to a process that has
@@ -601,7 +631,9 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     this.proc.stdin?.on('error', (err) => this.emit(SESSION_EVENT.LOG, `[codex-app] stdin: ${err.message}`));
 
     // 1. initialize
-    await this._request('initialize', codexInitializeParams());
+    // A launcher may queue the process for as long as it likes; stop() ends such a start.
+    const initializeMs = this.options.launcher?.length ? 0 : SESSION_READY_TIMEOUT_MS;
+    await this._request('initialize', codexInitializeParams(), initializeMs);
 
     // 2. thread/start — captures threadId both from the response and the
     //    `thread/started` notification (which arrives before the response per
@@ -663,14 +695,16 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
         ? { threadId: resumeId, ...threadParams, ...ephemeral, excludeTurns: true }
         : { threadId: resumeId, ...threadParams, excludeTurns: true };
       try {
-        threadResp = (await this._request(method, params)) as ThreadResponse;
+        threadResp = (await this._request(method, params, AUX_TIMEOUT_MS)) as ThreadResponse;
       } catch (err) {
+        // Slow is not gone: a fresh thread would silently replace a long conversation still loading.
+        if ((err as { timedOut?: boolean }).timedOut) throw err;
         this.emit(SESSION_EVENT.LOG, `[codex-app] ${method} failed (${(err as Error).message}); starting fresh`);
-        threadResp = (await this._request('thread/start', startParams)) as ThreadResponse;
+        threadResp = (await this._request('thread/start', startParams, AUX_TIMEOUT_MS)) as ThreadResponse;
         started = true;
       }
     } else {
-      threadResp = (await this._request('thread/start', startParams)) as ThreadResponse;
+      threadResp = (await this._request('thread/start', startParams, AUX_TIMEOUT_MS)) as ThreadResponse;
       started = true;
     }
     if (!this.threadId && threadResp?.thread?.id) {
@@ -682,6 +716,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     // A resumed thread, or a fork, reports its cumulative usage, the turns before this
     // session included: the thread's total as its rollout last recorded it is the baseline.
     if (!started && resumeId) {
+      this._takenUpAt = spawnedAt;
       try {
         const file = findCodexRollout(resumeId);
         const prior = file ? rolloutTotals(file) : undefined;
@@ -690,7 +725,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
           this._priorUsage.set(this.threadId, prior);
         }
       } catch {
-        // Best effort: an unreadable rollout leaves the first report counted whole.
+        // Best effort: the first report then says what came before it (`_baseline`).
       }
     }
     if (typeof threadResp.model === 'string' && threadResp.model) this._reportedModel = threadResp.model;
@@ -705,7 +740,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     // The TUI's /rename. Best effort: a name is a label, not worth a failed start.
     const title = this.options.sessionName?.trim();
     if (title) {
-      await this._request('thread/name/set', { threadId: this.threadId, name: title }).catch((err: Error) =>
+      await this._request('thread/name/set', { threadId: this.threadId, name: title }, 30_000).catch((err: Error) =>
         this.emit(SESSION_EVENT.LOG, `[codex-app] thread/name/set failed: ${err.message}`),
       );
     }
@@ -867,7 +902,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   }
 
   private async _fireAndForgetTurn(input: unknown[], options: SessionSendOptions): Promise<void> {
-    const id = await this._startTurn(this._turnStartParams(input, options));
+    const id = await this._startTurn(this._turnStartParams(input, options), options.timeout || TURN_TIMEOUT_MS);
     this._awaitTurn(id, 'detached', 0).catch(() => undefined);
   }
 
@@ -971,15 +1006,31 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   /**
    * Start a turn (`turn/start` or `review/start`) and return its id, or
    * undefined when the response names none (then the next root turn of the
-   * thread is taken as this one).
+   * thread is taken as this one). A turn whose start is answered after
+   * `timeoutMs`, its caller already told it failed, is interrupted.
    */
-  private async _startTurn(params: Record<string, unknown>, method = 'turn/start'): Promise<string | undefined> {
+  private async _startTurn(
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    method = 'turn/start',
+  ): Promise<string | undefined> {
     this._turnRequestsInFlight++;
     let id: string | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const resp = (await this._request(method, params)) as { turn?: { id?: unknown } } | undefined;
-      id = typeof resp?.turn?.id === 'string' ? resp.turn.id : undefined;
+      const answered = this._request(method, params).then((resp) => {
+        const turnId = (resp as { turn?: { id?: unknown } } | undefined)?.turn?.id;
+        return typeof turnId === 'string' ? turnId : undefined;
+      });
+      const late = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          answered.then((turnId) => turnId && this._interruptTurn(turnId)).catch(() => undefined);
+          reject(new Error(`Timeout waiting for Codex app-server to answer ${method}`));
+        }, timeoutMs);
+      });
+      id = await Promise.race([answered, late]);
     } finally {
+      clearTimeout(timer);
       this._turnRequestsInFlight--;
     }
     // The turn this client now waits for; its own notifications follow the response.
@@ -1085,8 +1136,9 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     const timeout = options.timeout || TURN_TIMEOUT_MS;
     const unforward = this._forwardStream(options.callbacks);
     try {
-      const id = await this._startTurn(this._turnStartParams(input, options));
-      const turn = await this._awaitTurn(id, 'send', timeout);
+      const deadline = Date.now() + timeout;
+      const id = await this._startTurn(this._turnStartParams(input, options), timeout);
+      const turn = await this._awaitTurn(id, 'send', Math.max(1, deadline - Date.now()));
       // A failed turn is surfaced as a rejection (mirrors the exec wrapper), not
       // an empty-text resolve, so callers see the failure — and why, when the
       // server said (a usage limit, a model at capacity), as `codex exec` does.
@@ -1426,7 +1478,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       case 'thread/tokenUsage/updated': {
         const p = params as ThreadTokenUsageUpdatedNotification;
         const thread = typeof p.threadId === 'string' && p.threadId ? p.threadId : (this.threadId ?? '');
-        if (p.tokenUsage?.total) this._recordThreadUsage(thread, p.tokenUsage.total);
+        if (p.tokenUsage?.total) this._recordThreadUsage(thread, p.tokenUsage.total, p.tokenUsage.last);
         if (!this._ours(p.threadId)) break;
         // `last` is this turn's own prompt, which for a thread-resuming engine
         // is the live context occupancy; `total` only ever grows and would pin
@@ -1584,13 +1636,9 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
    * priced now, at the model it ran on: a sub-agent's own, a per-send model, a
    * rerouted one, else the session's.
    */
-  private _recordThreadUsage(threadId: string, total: TokenUsageBreakdown): void {
-    const now: UsageTotals = {
-      input: total.inputTokens ?? 0,
-      cached: total.cachedInputTokens ?? 0,
-      // `outputTokens` already holds the reasoning tokens.
-      output: total.outputTokens ?? 0,
-    };
+  private _recordThreadUsage(threadId: string, total: TokenUsageBreakdown, last?: TokenUsageBreakdown): void {
+    const now = usageTotals(total);
+    if (this._takenUpAt !== undefined && !this._threadUsage.has(threadId)) this._baseline(threadId, now, last);
     const prev = this._threadUsage.get(threadId) ?? ZERO_USAGE;
     this._threadUsage.set(threadId, now);
     const model = this._ours(threadId)
@@ -1601,6 +1649,23 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       cached: Math.max(0, now.cached - prev.cached),
       output: Math.max(0, now.output - prev.output),
     });
+  }
+
+  /**
+   * What `threadId` had used before this session took its thread up, on its first report: a
+   * sub-agent of the earlier turns at work again, or the main thread when no rollout of it was
+   * readable at the start (codex compresses older ones). The main thread's is else what the
+   * report counts beyond its last request.
+   */
+  private _baseline(threadId: string, now: UsageTotals, last: TokenUsageBreakdown | undefined): void {
+    const file = findCodexRollout(threadId);
+    const prior =
+      (file ? rolloutTotalsBefore(file, this._takenUpAt!) : undefined) ??
+      (this._ours(threadId) && last ? codexTotalsSince(now, usageTotals(last)) : undefined);
+    if (!prior) return;
+    this._threadUsage.set(threadId, prior);
+    this._priorUsage.set(threadId, prior);
+    if (!this._ours(threadId)) this._subAgentUsageBase.set(threadId, prior);
   }
 
   /** Add usage no notification reports (a side question, a reviewer) to the session's. */
@@ -1808,8 +1873,24 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   async interrupt(): Promise<{ interrupted: boolean }> {
     if (!this.threadId) throw new Error('No thread id');
     if (!this.currentTurnId) return { interrupted: false };
-    await this._request('turn/interrupt', { threadId: this.threadId, turnId: this.currentTurnId });
+    await this._interruptTurn(this.currentTurnId);
     return { interrupted: true };
+  }
+
+  private _interruptTurn(turnId: string): Promise<unknown> {
+    return this._request('turn/interrupt', { threadId: this.threadId, turnId }, TURN_CONTROL_TIMEOUT_MS);
+  }
+
+  private _steerTurn(text: string): Promise<unknown> {
+    return this._request(
+      'turn/steer',
+      {
+        threadId: this.threadId,
+        expectedTurnId: this.currentTurnId,
+        input: [{ type: 'text', text, text_elements: [] }],
+      },
+      TURN_CONTROL_TIMEOUT_MS,
+    );
   }
 
   /**
@@ -1821,11 +1902,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   async steer(text: string): Promise<{ steered: boolean; turnId?: string; text?: string }> {
     if (!this.threadId) throw new Error('No thread id');
     if (this.currentTurnId) {
-      const resp = (await this._request('turn/steer', {
-        threadId: this.threadId,
-        expectedTurnId: this.currentTurnId,
-        input: [{ type: 'text', text, text_elements: [] }],
-      })) as { turnId?: string };
+      const resp = (await this._steerTurn(text)) as { turnId?: string };
       return { steered: true, turnId: resp?.turnId };
     }
     const r = (await this.send(text, { waitForComplete: true })) as TurnResult;
@@ -1836,11 +1913,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   async deliverMidTurn(text: string): Promise<boolean> {
     if (!this.threadId || !this.currentTurnId) return false;
     try {
-      await this._request('turn/steer', {
-        threadId: this.threadId,
-        expectedTurnId: this.currentTurnId,
-        input: [{ type: 'text', text, text_elements: [] }],
-      });
+      await this._steerTurn(text);
       return true;
     } catch {
       return false;
@@ -1874,6 +1947,9 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     await revertCodexTurns(this._rpc(), this.threadId, numTurns);
     // The reverted thread goes on in a rollout file of its own.
     this._rolloutFile = undefined;
+    // The last turn is one that was dropped: a side question looks the thread's own last turn up.
+    this._lastFinishedTurnId = undefined;
+    this._lastDiff = '';
   }
 
   /** List available models (`model/list`); returns the `data` array. */
@@ -2161,8 +2237,12 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     this._isBusy = true;
     this._reviewSince = since;
     try {
-      const id = await this._startTurn({ threadId: this.threadId, target: codexReviewTarget(args) }, 'review/start');
-      const turn = await this._awaitTurn(id, 'review', timeout);
+      const id = await this._startTurn(
+        { threadId: this.threadId, target: codexReviewTarget(args) },
+        timeout,
+        'review/start',
+      );
+      const turn = await this._awaitTurn(id, 'review', Math.max(1, since + timeout - Date.now()));
       await this._addReviewerUsage(since);
       const ok = turn.status === 'completed';
       return {
