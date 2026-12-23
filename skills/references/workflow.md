@@ -79,8 +79,10 @@ there (`cancelled: false` here).
 Steers survive a restart. They are logged when they arrive and recorded as
 consumed when the node that took them finishes, so on resume every steer no
 finished node consumed is queued again — including one a node was holding when
-it died, which goes to that node's retry. A steer an attempt took and then failed
-goes to the next attempt too, which starts new sessions. A `goal` node delivers steers into
+it died, which goes to that node's retry. When an attempt fails after it took a
+steer, the next attempt is given the steer again: it starts a new session that
+has not seen it. An `agent` node with a `sessionName` goes on in the same
+session, so its agent may see the steer twice. A `goal` node delivers steers into
 the running turn as they arrive, so one delivered before a crash is delivered
 again after the resume; one it took and never handed over (the goal ended with
 no turn running) goes back to the queue when the node ends, for the next node,

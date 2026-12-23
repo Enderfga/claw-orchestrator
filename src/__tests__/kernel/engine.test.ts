@@ -1255,6 +1255,39 @@ describe('a steer taken by an attempt that failed', () => {
     await kernel.wait(run.runId);
     expect(got).toEqual({ 1: [], 2: ['use postgres'] });
   });
+
+  it('is not given back by that attempt once the retry has it', async () => {
+    let gaveBack: () => void;
+    const back = new Promise<void>((r) => (gaveBack = r));
+    const { kernel } = makeKernel({
+      agent: async (n, ctx) => {
+        if (n.id === 'b') return { ok: true, output: ctx.takeSteer().join() };
+        while (!ctx.takeSteer().length) await new Promise((r) => setTimeout(r, 5));
+        if (ctx.attempt === 2) {
+          await back;
+          return { ok: true };
+        }
+        while (ctx.record.nodes.a.attempts !== 2) await new Promise((r) => setTimeout(r, 5));
+        await new Promise((r) => setTimeout(r, 20));
+        ctx.untakeSteer(['use postgres']);
+        gaveBack();
+        return { ok: false, error: 'late' };
+      },
+    });
+    const run = await kernel.start({
+      name: 'steered',
+      nodes: [
+        { id: 'a', kind: 'agent', prompt: 'a', timeoutMs: 400, retry: { max: 1, backoffMs: 1 } },
+        { id: 'b', kind: 'agent', prompt: 'b' },
+      ],
+    });
+    kernel.steer(run.runId, 'use postgres');
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.a.state).toBe('succeeded');
+    expect(done!.nodes.b.output).toBe('');
+    const consumed = readEvents(run.runId).filter((e) => e.type === 'steer_consumed');
+    expect(consumed).toMatchObject([{ node: 'a', count: 1 }]);
+  });
 });
 
 describe('what failed attempts spent', () => {
@@ -1313,6 +1346,33 @@ describe('what failed attempts spent', () => {
     spec.nodes.push({ id: 'r', kind: 'router', routes: [] });
     const done = await kernel.wait((await kernel.start(spec)).runId);
     expect([done!.state, done!.costUsd]).toEqual(['completed', 2]);
+  });
+
+  it('includes what a goal attempt spent past the checkpoint its retry started from, and leaves the retry its data', async () => {
+    let ended: () => void;
+    const late = new Promise<void>((r) => (ended = r));
+    const { kernel } = makeKernel({
+      goal: async (_n, ctx) => {
+        if (ctx.attempt === 1) {
+          ctx.publish({ costUsd: 1, judging: { costUsd: 0.5 }, reportedCostUsd: 0 });
+          while (ctx.record.nodes.a.attempts !== 2) await new Promise((r) => setTimeout(r, 5));
+          await new Promise((r) => setTimeout(r, 20));
+          ctx.publish({ costUsd: 3, judging: { costUsd: 0.5 }, reportedCostUsd: 3.5 });
+          setTimeout(ended, 20);
+          return { ok: false, error: 'late', costUsd: 3.5 };
+        }
+        // It goes on from the checkpoint, and reports what that holds with its own.
+        expect(ctx.record.nodes.a.data).toMatchObject({ costUsd: 1, reportedCostUsd: 0 });
+        ctx.publish({ costUsd: 2, judging: { costUsd: 0.5 }, reportedCostUsd: 0 });
+        await late;
+        return { ok: true, costUsd: 2.5 };
+      },
+    });
+    const spec = retried({ kind: 'goal', objective: 'x', timeoutMs: 400, retry: { max: 1, backoffMs: 1 } });
+    const done = await kernel.wait((await kernel.start(spec)).runId);
+    // 3 and 0.5 by the first attempt, 1 by the second.
+    expect([done!.state, done!.costUsd]).toEqual(['completed', 4.5]);
+    expect(done!.nodes.a.data).toMatchObject({ costUsd: 2, reportedCostUsd: 0 });
   });
 });
 

@@ -1271,6 +1271,12 @@ export function prepareSpec(spec: WorkflowSpec): WorkflowSpec {
   };
 }
 
+/** What a goal node's checkpoint says it spent, its judges included, that the run's cost does not have yet. */
+function unreportedGoalSpend(data: unknown): number {
+  const d = data as { costUsd?: number; reportedCostUsd?: number; judging?: { costUsd?: number } } | undefined;
+  return (d?.costUsd ?? 0) + (d?.judging?.costUsd ?? 0) - (d?.reportedCostUsd ?? 0);
+}
+
 export class RunKernel extends EventEmitter {
   private readonly manager?: SessionManagerLike;
   private readonly logger: Logger;
@@ -1768,15 +1774,15 @@ export class RunKernel extends EventEmitter {
     }
     txn.apply((draft) => {
       draft.suspended = undefined;
-      // A goal node reports its spend to the run when it returns, the part of its checkpoint's `costUsd` not yet
-      // in `reportedCostUsd`. One that will never return reports it here, or the run's cost leaves it out.
+      // A goal node reports its spend to the run when it returns. One that will never return reports it here, or
+      // the run's cost leaves it out.
       for (const node of Object.values(draft.nodes)) {
         if (draft.spec.nodes.find((n) => n.id === node.id)?.kind !== 'goal') continue;
-        const data = node.data as { costUsd?: number; reportedCostUsd?: number } | undefined;
-        const unreported = (data?.costUsd ?? 0) - (data?.reportedCostUsd ?? 0);
-        if (!data || !(unreported > 0)) continue;
+        const unreported = unreportedGoalSpend(node.data);
+        if (!(unreported > 0)) continue;
+        const data = node.data as { reportedCostUsd?: number };
         draft.costUsd = (draft.costUsd ?? 0) + unreported;
-        node.data = { ...data, reportedCostUsd: data.costUsd };
+        node.data = { ...data, reportedCostUsd: (data.reportedCostUsd ?? 0) + unreported };
       }
     });
     // Writes the terminal state, saves an isolated run's worktree, records the outcome and hands the claim back.
@@ -2587,6 +2593,8 @@ export class RunKernel extends EventEmitter {
         const node = txn.record.nodes[spec.id];
         return node?.attempts !== attempt || node.visits !== visit;
       };
+      // The checkpointed spend a goal's next attempt starts from, and reports itself.
+      let inCheckpoint = spec.kind === 'goal' ? unreportedGoalSpend(txn.record.nodes[spec.id]?.data) : 0;
       // What this attempt published to stop it, for its own timeout.
       let attemptHandle: unknown;
       const ctx: NodeContext = {
@@ -2657,14 +2665,17 @@ export class RunKernel extends EventEmitter {
           attemptHandle = h;
           handle.handles.set(spec.id, h);
         },
-        publish: (data) =>
+        publish: (data) => {
           // An attempt the kernel gave up on must not write over the one after it.
-          !wentOn() &&
-          txn.apply((draft) => {
+          if (wentOn()) return false;
+          const ok = txn.apply((draft) => {
             const node = draft.nodes[spec.id];
             if (node) node.data = data;
             draft.updatedAt = new Date().toISOString();
-          }),
+          });
+          if (ok && spec.kind === 'goal') inCheckpoint = unreportedGoalSpend(data);
+          return ok;
+        },
         secrets: handle.secrets,
         tag: handle.tag,
         setChild: (childRunId) => {
@@ -2688,8 +2699,7 @@ export class RunKernel extends EventEmitter {
           return !!abort;
         },
         (costUsd) => {
-          // A goal's later attempt goes on on the same thread and reports the thread's whole spend.
-          if (!(spec.kind === 'goal' && wentOn())) this._addCost(txn, costUsd);
+          this._addCost(txn, wentOn() ? costUsd - inCheckpoint : costUsd);
         },
       );
       if (last.ok || handle.signal.aborted) return last;
@@ -2700,8 +2710,9 @@ export class RunKernel extends EventEmitter {
         this._addCost(txn, last.costUsd ?? 0);
         last = { ...last, costUsd: undefined };
         if (budgetSpent()) return last;
-        // A retry starts new sessions, which know nothing of the steers this attempt was given. A
-        // goal and an autoloop go on in the same ones, and give back what they did not deliver.
+        // A retry's new sessions know nothing of the steers this attempt was given; an agent with a
+        // `sessionName` goes on in its session and may see them twice. A goal and an autoloop go on
+        // where they were, and give back what they did not deliver.
         if (spec.kind !== 'goal' && spec.kind !== 'autoloop') {
           requeued = true;
           handle.steer.unshift(...(handle.steerTakenEntries ?? []));
