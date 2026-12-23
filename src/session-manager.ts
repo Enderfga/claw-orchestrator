@@ -3937,26 +3937,8 @@ export class SessionManager {
         );
       }
     }
-    const cfg = managed.config;
-    const engine = this._engineOf(managed);
-    const readOnly = readsOnly(cfg);
-    const sandboxMode =
-      cfg.sandboxMode ?? (engine === 'codex' || engine === 'codex-app' ? 'workspace-write' : undefined);
-    const left = this._modeHost.session(parent).budgetLeftUsd;
     // What the agent writes is held to the session as a workflow it writes is.
-    const held: AgentSpecParent = {
-      cwd: managed.cwd,
-      readOnly,
-      ...(cfg.permissionMode ? { permissionMode: cfg.permissionMode } : {}),
-      ...(sandboxMode ? { sandboxMode } : {}),
-      ...(spec.engines ? { engines: spec.engines } : {}),
-      ...(Array.isArray(spec.modes) ? { modes: spec.modes } : {}),
-      ...(left !== undefined ? { maxBudgetUsd: left } : {}),
-      runsCommands:
-        !readOnly &&
-        !sandboxMode &&
-        (cfg.permissionMode === 'bypassPermissions' || cfg.dangerouslySkipPermissions === true),
-    };
+    const held = this._agentSpecParent(parent, managed);
     const opts: ModeOptions = { ...parsed };
     delete opts.contract;
     delete opts.contractBy;
@@ -6558,22 +6540,25 @@ export class SessionManager {
     const cfg = managed.config;
     const engine = this._engineOf(managed);
     const readOnly = readsOnly(cfg);
+    const limits = sessionLimits(cfg, engine);
     const sandboxMode =
       cfg.sandboxMode ?? (engine === 'codex' || engine === 'codex-app' ? ('workspace-write' as const) : undefined);
     const left = this._budgetLeftUsd(name, managed);
     return {
       cwd: managed.cwd,
       readOnly,
-      ...(cfg.permissionMode ? { permissionMode: cfg.permissionMode } : {}),
+      ...(limits.permissionMode ? { permissionMode: limits.permissionMode } : {}),
       ...(sandboxMode ? { sandboxMode } : {}),
       ...(typeof cfg.delegation === 'object' && cfg.delegation.engines ? { engines: cfg.delegation.engines } : {}),
       ...(typeof cfg.delegation === 'object' && Array.isArray(cfg.delegation.modes)
         ? { modes: cfg.delegation.modes }
         : {}),
       ...(left !== undefined ? { maxBudgetUsd: left } : {}),
+      // A launcher is a sandbox of the caller's own.
       runsCommands:
         !readOnly &&
-        cfg.permissionMode === 'bypassPermissions' &&
+        !cfg.launcher?.length &&
+        limits.permissionMode === 'bypassPermissions' &&
         (sandboxMode === undefined || sandboxMode === 'danger-full-access'),
     };
   }
