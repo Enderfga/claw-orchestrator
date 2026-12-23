@@ -17,7 +17,7 @@
 import { asideSessionConfig } from '../capability-fallbacks.js';
 import { normalizeFallbackTarget, type FallbackTarget } from '../failover.js';
 import type { AgentBinding, EngineType, SessionConfig } from '../types.js';
-import type { SessionManagerLike } from './agent-step.js';
+import { failedSendCostUsd, sessionCostUsd, type SessionManagerLike } from './agent-step.js';
 import { loadNodeSchema, settleStructured } from './structured.js';
 import { TOOL_LIST_ENGINES, toolLimitsProblem } from './limits.js';
 
@@ -126,12 +126,23 @@ export async function runJudge(args: {
       judgeSessionConfig(sessionName, args.cwd, target, schema.text, args.runId, args.budgetUsd, args.disallowedTools),
     );
     started = true;
-    const before = costOf(manager, sessionName);
-    const result = await manager.sendMessage(sessionName, args.prompt, {
-      timeout: args.timeoutMs ?? JUDGE_TURN_TIMEOUT_MS,
-      parentRunId: args.runId,
-    });
-    const after = costOf(manager, sessionName);
+    const before = sessionCostUsd(manager, sessionName);
+    const startedAt = Date.now();
+    const result = await manager
+      .sendMessage(sessionName, args.prompt, {
+        timeout: args.timeoutMs ?? JUDGE_TURN_TIMEOUT_MS,
+        parentRunId: args.runId,
+      })
+      .catch((err: unknown) => {
+        answer.costUsd = failedSendCostUsd(manager, {
+          session: sessionName,
+          parentRunId: args.runId,
+          startedAt,
+          costBefore: before,
+        });
+        throw err;
+      });
+    const after = sessionCostUsd(manager, sessionName);
     answer.costUsd =
       after !== undefined && before !== undefined ? Math.max(0, after - before) : (result.usage?.costUsd ?? 0);
     try {
@@ -153,13 +164,5 @@ export async function runJudge(args: {
     return answer;
   } finally {
     if (started) await manager.stopSession(sessionName).catch(() => undefined);
-  }
-}
-
-function costOf(manager: SessionManagerLike, name: string): number | undefined {
-  try {
-    return manager.getStatus?.(name).stats.costUsd;
-  } catch {
-    return undefined;
   }
 }

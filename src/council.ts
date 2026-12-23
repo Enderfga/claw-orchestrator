@@ -66,6 +66,7 @@ import { mapBounded } from './concurrency.js';
 import { fenceForumText } from './kernel/forum.js';
 import { memberSendOptions, memberTurnTimeoutMs } from './member-run.js';
 import { heldPermissions, toolLimitsProblem } from './kernel/limits.js';
+import { failedSendCostUsd, sessionCostUsd } from './kernel/agent-step.js';
 
 // Forward-declare SessionManager to avoid circular imports at the type level.
 // The actual instance is injected via constructor.
@@ -75,6 +76,8 @@ interface SessionManagerLike {
   stopSession(name: string): Promise<void>;
   /** Optional so lightweight fakes stay valid; without it every agent starts at once. */
   freeSessionSlots?(): number;
+  /** What a failed send spent is read from here. */
+  getStatus?(name: string): { stats: { costUsd: number } };
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -685,13 +688,30 @@ export class Council extends EventEmitter {
    * from a rebuilt session. This is what lets them run after a restart, which
    * the in-memory registry made impossible.
    */
-  /** Add one send's cost to the council's total. */
-  private _charge(result: SendResult): void {
-    if (this._session && result.usage) this._session.costUsd = (this._session.costUsd ?? 0) + result.usage.costUsd;
-  }
-
   adoptSession(session: CouncilSession): void {
     this._session = session;
+  }
+
+  /** Send to a seat's session, its cost added to the council's total, that of a send that fails included. */
+  private async _send(name: string, message: string, options: Partial<SendOptions>): Promise<SendResult> {
+    const costBefore = sessionCostUsd(this.manager, name);
+    const startedAt = Date.now();
+    let costUsd: number | undefined;
+    try {
+      const result = await this.manager.sendMessage(name, message, options);
+      costUsd = result.usage?.costUsd;
+      return result;
+    } catch (err) {
+      costUsd = failedSendCostUsd(this.manager, {
+        session: name,
+        parentRunId: options.parentRunId,
+        startedAt,
+        costBefore,
+      });
+      throw err;
+    } finally {
+      if (this._session && costUsd) this._session.costUsd = (this._session.costUsd ?? 0) + costUsd;
+    }
   }
 
   getSession(): CouncilSession | undefined {
@@ -846,7 +866,7 @@ export class Council extends EventEmitter {
         // Send the prompt and wait for completion: as the seat's mode, or through its command, when it
         // has one, for at least that run's own time.
         let streamed = '';
-        const result = await this.manager.sendMessage(sessionName, message, {
+        const result = await this._send(sessionName, message, {
           timeout: memberTurnTimeoutMs({ ...agent, engine }, this.agentTimeoutMs),
           parentRunId: sessionId,
           ...memberSendOptions(agent),
@@ -856,7 +876,6 @@ export class Council extends EventEmitter {
             relay(streamed);
           },
         });
-        this._charge(result);
         if (result.output) relay(result.output);
 
         content = result.output;
@@ -876,12 +895,11 @@ export class Council extends EventEmitter {
         for (let i = 0; i < FOLLOWUP_MAX_RETRIES; i++) {
           if (this._stopped()) break;
           try {
-            const followup = await this.manager.sendMessage(
+            const followup = await this._send(
               sessionName,
               'Stop all tool calls. Output your complete report now, including your consensus vote [CONSENSUS: YES] or [CONSENSUS: NO].',
               { timeout: FOLLOWUP_TIMEOUT_MS, parentRunId: sessionId },
             );
-            this._charge(followup);
             if (followup.output) relay(followup.output);
             if (followup.output.trim().length > 0) {
               content = followup.output;

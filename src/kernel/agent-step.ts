@@ -17,6 +17,7 @@
 
 import type { Logger } from '../logger.js';
 import { memberSendOptions } from '../member-run.js';
+import { readRunLedger } from '../run-ledger.js';
 import type { ModeSpec } from '../modes.js';
 import type { SendOptions, SendResult, SessionConfig, SessionInfo, SessionStats } from '../types.js';
 import type { GoalSession } from './nodes/goal.js';
@@ -111,16 +112,49 @@ export interface AgentStepResult {
  * before/after pair that turns out to be the same reference silently compares a
  * value against itself and always reports success.
  */
-function statsOf(
-  manager: SessionManagerLike,
-  name: string,
-): { turns: number; turnsSucceeded: number; costUsd: number } | undefined {
+function statsOf(manager: SessionManagerLike, name: string): { turns: number; turnsSucceeded: number } | undefined {
   if (!manager.getStatus) return undefined;
   try {
     const s = manager.getStatus(name).stats;
-    return { turns: s.turns, turnsSucceeded: s.turnsSucceeded, costUsd: s.costUsd };
+    return { turns: s.turns, turnsSucceeded: s.turnsSucceeded };
   } catch {
     return undefined;
+  }
+}
+
+/** What a session has spent so far; undefined when it is gone or its manager reports no stats. */
+export function sessionCostUsd(
+  manager: { getStatus?(name: string): { stats: { costUsd: number } } },
+  name: string,
+): number | undefined {
+  try {
+    const cost = manager.getStatus?.(name).stats.costUsd;
+    return typeof cost === 'number' && Number.isFinite(cost) ? cost : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What a send that threw had spent: a failed send returns no usage. From the
+ * session's own counter, or, when the session was stopped under the send (a
+ * cancel, a timeout), from the turn's ledger row, written before the send throws.
+ */
+export function failedSendCostUsd(
+  manager: { getStatus?(name: string): { stats: { costUsd: number } } },
+  send: { session: string; parentRunId?: string; startedAt: number; costBefore: number | undefined },
+): number {
+  const after = sessionCostUsd(manager, send.session);
+  if (after !== undefined) return Math.max(0, after - (send.costBefore ?? 0));
+  try {
+    return readRunLedger({
+      session: send.session,
+      parent: send.parentRunId,
+      since: send.startedAt,
+      limit: Number.MAX_SAFE_INTEGER,
+    }).reduce((sum, row) => sum + (row.costUsd || 0), 0);
+  } catch {
+    return 0;
   }
 }
 
@@ -129,6 +163,7 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
   const { manager, sessionName, prompt } = args;
   const startedAt = Date.now();
   let started = false;
+  let sent: { costBefore: number | undefined } | undefined;
 
   try {
     if (!args.reuseSession) {
@@ -147,6 +182,7 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
     if (args.signal?.aborted) throw new Error('cancelled');
 
     const before = statsOf(manager, sessionName);
+    sent = { costBefore: sessionCostUsd(manager, sessionName) };
     const result = await manager.sendMessage(sessionName, prompt, {
       timeout: args.timeoutMs,
       ...(args.deadlineAt !== undefined ? { deadlineAt: args.deadlineAt } : {}),
@@ -155,6 +191,12 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
       ...memberSendOptions(args),
     });
     const after = statsOf(manager, sessionName);
+    // A mode's agents spend in a run or a child session of their own, which only the send's usage counts.
+    const costAfter = sessionCostUsd(manager, sessionName);
+    const spent = [
+      ...(costAfter === undefined ? [] : [Math.max(0, costAfter - (sent.costBefore ?? 0))]),
+      ...(result.usage ? [result.usage.costUsd] : []),
+    ];
 
     let ok: boolean;
     let okSource: AgentStepResult['okSource'];
@@ -178,7 +220,7 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
       error: result.error ?? (ok ? undefined : result.stopDetail),
       sessionName,
       durationMs: Date.now() - startedAt,
-      costUsd: after && before ? Math.max(0, after.costUsd - before.costUsd) : after?.costUsd,
+      ...(spent.length ? { costUsd: Math.max(...spent) } : {}),
       ...(result.structuredOutput !== undefined ? { structuredOutput: result.structuredOutput } : {}),
       ...(result.structuredOutputError ? { structuredOutputError: result.structuredOutputError } : {}),
       okSource,
@@ -190,6 +232,16 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
       error: (err as Error).message,
       sessionName,
       durationMs: Date.now() - startedAt,
+      ...(sent
+        ? {
+            costUsd: failedSendCostUsd(manager, {
+              session: sessionName,
+              parentRunId: args.parentRunId,
+              startedAt,
+              costBefore: sent.costBefore,
+            }),
+          }
+        : {}),
       okSource: 'error',
     };
   } finally {
