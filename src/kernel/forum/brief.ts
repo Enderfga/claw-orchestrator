@@ -76,9 +76,10 @@ export interface ForumBriefOptions {
   compact?: boolean;
   /**
    * The user's posts the brief carries: `all` (default) those to the member or
-   * to the whole run, `named` only those whose `to` names the member.
+   * to the whole run, `named` only those whose `to` names the member, `none`
+   * for a caller that hands them over itself (`forumUserPosts`).
    */
-  userPosts?: 'all' | 'named';
+  userPosts?: 'all' | 'named' | 'none';
   /**
    * Told the ids of the user's posts the brief carries in full, for a caller
    * that keeps its own record of what it hands over.
@@ -87,8 +88,24 @@ export interface ForumBriefOptions {
 }
 
 /** A user's post, as a brief carries it. */
-function userPost(p: ForumPost, runId: string, self: string, bodyChars: number): string {
-  return forumEnvelope(p, runId, self, 'user', { bodyChars, command: false });
+function userPost(p: ForumPost, runId: string, self: string, bodyChars?: number): string {
+  return forumEnvelope(p, runId, self, 'user', { ...(bodyChars ? { bodyChars } : {}), command: false });
+}
+
+/** The user's posts to `self` or to the whole run (`named`: only those that name it), oldest first. */
+function postsFromUser(runId: string, self: string, posts: ForumPost[], team: string[], named: boolean): ForumPost[] {
+  return posts.filter(
+    (p) =>
+      visibleTo(p, self) &&
+      forumAuthority(runId, p) === 'user' &&
+      (p.to.includes(self) || (!named && toWholeRun(p, team))),
+  );
+}
+
+/** The last of the user's posts for `self`, whole, as a brief carries them; nothing is recorded. */
+export function forumUserPosts(runId: string, self: string, teammates: string[]): Array<{ id: string; text: string }> {
+  const posts = postsFromUser(runId, self, viewOf(runId).posts, teamNames(runId) ?? teammates, false);
+  return posts.slice(-BRIEF_USER_POSTS).map((p) => ({ id: p.id, text: userPost(p, runId, self) }));
 }
 
 /**
@@ -120,10 +137,12 @@ export function forumBrief(
   const view = viewOf(runId);
   const visible = view.posts.filter((p) => visibleTo(p, self));
   const team = teamNames(runId) ?? teammates;
-  const named = opts.userPosts === 'named';
-  const fromUser = visible
-    .filter((p) => forumAuthority(runId, p) === 'user' && (p.to.includes(self) || (!named && toWholeRun(p, team))))
-    .slice(-(opts.compact ? COMPACT_USER_POSTS : BRIEF_USER_POSTS));
+  const fromUser =
+    opts.userPosts === 'none'
+      ? []
+      : postsFromUser(runId, self, visible, team, opts.userPosts === 'named').slice(
+          -(opts.compact ? COMPACT_USER_POSTS : BRIEF_USER_POSTS),
+        );
   const userIds = new Set(fromUser.map((p) => p.id));
   const bodyChars = opts.compact ? COMPACT_USER_BODY_CHARS : BRIEF_USER_BODY_CHARS;
   // A post whose body the brief cuts is not handed over by it: it is neither

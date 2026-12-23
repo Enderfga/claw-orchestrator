@@ -55,6 +55,8 @@ import {
   forumHub,
   forumMarkDelivered,
   forumTeamOf,
+  forumTurnInboxParts,
+  forumUserPosts,
   memberNameFor,
   resolveForum,
   unreadFor,
@@ -127,6 +129,11 @@ export interface GoalSession {
   getGoal(): Promise<GoalSnapshot | null>;
   clearGoal(): Promise<void>;
   steer(text: string): Promise<{ steered: boolean }>;
+  /**
+   * The steers it took that no turn has read: held for the next turn, or carried
+   * by one that failed. Absent where a steer taken is a steer in a turn.
+   */
+  undelivered?(): readonly string[];
   interrupt(): Promise<{ interrupted: boolean }>;
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
@@ -190,6 +197,11 @@ export interface GoalNodeData {
   budgetFrom?: number;
   /** A goal with `judge`: what its judges said and spent. */
   judging?: GoalJudging;
+  /**
+   * The steers handed to the goal, oldest first, the latest `KEPT_STEERS_CHARS`
+   * characters of them: told again to an engine it moves to, whose thread has none of them.
+   */
+  steers?: SteerEntry[];
 }
 
 /** What a goal's judges have said (`GoalNode.judge`). */
@@ -287,6 +299,7 @@ const DEFAULT_RETRY = { max: 20, backoffMs: 60_000 };
 /** Codex refuses a goal objective longer than this many characters. */
 export const GOAL_OBJECTIVE_MAX_CHARS = 4_000;
 const chars = (s: string) => [...s].length;
+const sameSteer = (a: SteerEntry, b: SteerEntry) => (a.postId ? a.postId === b.postId : a.text === b.text);
 
 /**
  * The objective a revisit sets on Codex: what the agent must hear first (steers,
@@ -314,6 +327,14 @@ export function composeObjectiveKept(preface: string[], objective: string): { ob
   const start = [...head].slice(0, room - chars(cut)).join('');
   return { objective: `${start}${cut}${sep}${objective}`, kept: start.length };
 }
+/** How much of the steers a goal was given its checkpoint keeps. */
+const KEPT_STEERS_CHARS = 8_000;
+/**
+ * The most of an objective's 4,000 characters the user's messages take on an engine the goal moves to, and the
+ * carry-over note beside a forum brief: the rest of the preface has to fit too. What is left out is steered.
+ */
+const MOVED_WORDS_CHARS = 1_500;
+const MOVED_NOTE_CHARS = 1_000;
 /** The first words of a forum digest, which hands over titles rather than posts. */
 const DIGEST_HEAD = 'New on the team forum since the last digest';
 const MAX_BACKOFF_MS = 15 * 60_000;
@@ -440,29 +461,40 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   const taken: Array<{ entry: SteerEntry; handed: boolean }> = [];
   // What waits for the turn: one item per forum post (a push, the queued steer
   // it was also written as, or both), or per steer that has no post.
-  const pending: Array<{ text: string; ids: string[]; held: number[]; digest?: boolean }> = [];
+  // `given`: it is in a turn. `inbox`: posts from before this process, of which more may wait.
+  type Waiting = { text: string; ids: string[]; held: number[]; digest?: boolean; inbox?: boolean; given?: boolean };
+  const pending: Waiting[] = [];
+  // What the live session's adapter took, for as long as it can say which of it no turn has read yet.
+  const accepted: Waiting[] = [];
   // Forum posts already in a turn: a steer pushed and handed over is not handed over again when the queue gives it.
   const handed = new Set<string>();
   let gaveBack = false;
+  let session: GoalSession | undefined;
+  const steerGiven = (i: number) => {
+    const { entry } = taken[i];
+    taken[i].handed = true;
+    const known = (data.steers ?? []).filter((s) => !sameSteer(s, entry));
+    const kept = [...known, entry];
+    while (kept.length > 1 && kept.reduce((n, s) => n + s.text.length, 0) > KEPT_STEERS_CHARS) kept.shift();
+    data.steers = kept;
+  };
   const takeSteers = () => {
     if (gaveBack) return;
     for (const entry of ctx.takeSteerEntries()) {
       const index = taken.push({ entry, handed: false }) - 1;
-      if (entry.postId && handed.has(entry.postId)) {
-        taken[index].handed = true;
-        continue;
-      }
-      const same = entry.postId ? pending.find((p) => p.ids.includes(entry.postId!)) : undefined;
+      const same = entry.postId ? [...pending, ...accepted].find((p) => p.ids.includes(entry.postId!)) : undefined;
       if (same) same.held.push(index);
-      else pending.push({ text: entry.text, ids: entry.postId ? [entry.postId] : [], held: [index] });
+      if (same?.given || (entry.postId && handed.has(entry.postId))) steerGiven(index);
+      else if (!same) pending.push({ text: entry.text, ids: entry.postId ? [entry.postId] : [], held: [index] });
     }
     // The items that hold steers, put back in their own places in the order the steers were taken.
     const slots = pending.flatMap((p, i) => (p.held.length ? [i] : []));
     const ordered = slots.map((i) => pending[i]).sort((a, b) => Math.min(...a.held) - Math.min(...b.held));
     slots.forEach((slot, k) => (pending[slot] = ordered[k]));
   };
-  const handOver = (item: (typeof pending)[number], via: ForumDeliveryVia) => {
-    for (const i of item.held) taken[i].handed = true;
+  const handOver = (item: Waiting, via: ForumDeliveryVia) => {
+    item.given = true;
+    for (const i of item.held) steerGiven(i);
     const ids = item.ids.filter((id) => !handed.has(id));
     for (const id of ids) handed.add(id);
     if (forum && ids.length) {
@@ -474,9 +506,63 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         );
       }
     }
+    if (item.inbox) takeInbox();
+  };
+  /** The posts the goal has not had from while no process ran it, or it was between turns as one stopped. */
+  const takeInbox = () => {
+    if (!forum) return;
+    const { text, ids } = forumTurnInboxParts(forum.runId, self, { readOnly: spec.sandboxMode === 'read-only' });
+    const known = (id: string) => handed.has(id) || [...pending, ...accepted].some((p) => p.ids.includes(id));
+    if (text && !ids.every(known)) pending.push({ text, ids, held: [], inbox: true });
+  };
+  /** Hands over what the adapter has put into a turn since, and takes back what a failed turn returned to it. */
+  const settleAccepted = () => {
+    if (gaveBack || !session?.undelivered) return;
+    const left = [...session.undelivered()];
+    const waiting = new Set<Waiting>();
+    for (const item of [...accepted].reverse()) {
+      const i = left.lastIndexOf(item.text);
+      if (i < 0) continue;
+      left.splice(i, 1);
+      waiting.add(item);
+    }
+    for (const item of [...accepted]) {
+      if (!waiting.has(item)) {
+        if (!item.given) handOver(item, item.digest ? 'digest' : 'push');
+      } else if (item.given) {
+        item.given = false;
+        for (const i of item.held) taken[i].handed = false;
+        for (const id of item.ids) handed.delete(id);
+      }
+    }
+  };
+  /** The adapter is about to go, or to drop what it holds: what no turn has read waits here again. */
+  const takeBack = () => {
+    settleAccepted();
+    pending.unshift(...accepted.filter((item) => !item.given));
+    accepted.length = 0;
+  };
+  /** Steers and pushes into the session, oldest first; `idle`: also with no turn running, to open the next one. */
+  const steerInto = async (live: GoalSession, idle = false) => {
+    // The queue is read before each one: a steer pushed during the last hand-over is placed by when it was
+    // queued, not after whatever came by push meanwhile.
+    for (;;) {
+      takeSteers();
+      const item = pending[0];
+      if (!item || !(idle || live.turnActive)) break;
+      const r = await live.steer(item.text).catch(() => ({ steered: false }));
+      if (!r.steered) break;
+      pending.splice(pending.indexOf(item), 1);
+      if (live.undelivered) {
+        item.given = false;
+        accepted.push(item);
+        settleAccepted();
+      } else handOver(item, item.digest ? 'digest' : 'push');
+    }
   };
   const giveBack = () => {
     if (gaveBack) return;
+    settleAccepted();
     gaveBack = true;
     const back = taken.filter((t) => !t.handed).map((t) => t.entry.text);
     if (back.length) ctx.untakeSteer(back);
@@ -517,6 +603,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     ...(prior?.handedOver ? { handedOver: prior.handedOver } : {}),
     ...(prior?.budgetFrom !== undefined ? { budgetFrom: prior.budgetFrom } : {}),
     ...(prior?.judging ? { judging: { ...prior.judging } } : {}),
+    ...(prior?.steers?.length ? { steers: prior.steers } : {}),
   };
   /** What the judges spent in this node, part of its spend. */
   const judgeCost = () => data.judging?.costUsd ?? 0;
@@ -531,7 +618,9 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
    * session (a new process, a resumed run) starts without it, so each resume
    * hands it over.
    */
-  const resumeGoal = (s: GoalSession): Promise<GoalSnapshot> => {
+  const resumeGoal = async (s: GoalSession): Promise<GoalSnapshot> => {
+    // Where the adapter holds steers for the next turn, what waits opens the turn the resume starts.
+    if (s.undelivered) await steerInto(s, true);
     const budget = budgetLeft();
     return s.setGoal({
       status: 'active',
@@ -837,10 +926,10 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   // One session at a time; a new one after the app-server exits, on the same
   // thread. Named per visit, attempt and reopen, so an abandoned attempt that is
   // still unwinding cannot stop the live one's session.
-  let session: GoalSession | undefined;
   let opened = 0;
   const release = async () => {
     readCost();
+    takeBack();
     if (session) {
       session.off('goal:updated', onGoal);
       session.off(SESSION_EVENT.TEXT, onActivity);
@@ -965,18 +1054,25 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   // waits with the steers and reaches the turn in flight within a tick. It is
   // recorded as delivered only once it is in the turn. A Codex objective holds
   // 4,000 characters, so a Codex goal gets the short brief.
-  const forumIntro = forum
-    ? forumBrief(forum.runId, self, forumTeamOf(forum.runId), forum.config, {
-        readOnly: spec.sandboxMode === 'read-only',
-        ...(codex ? { compact: true } : {}),
-      })
-    : undefined;
+  // A goal on an engine new to it is short too, everywhere but on Claude Code: the
+  // user's messages and what the engine before left share the objective with it.
+  const briefFor = (moved: boolean) =>
+    forum
+      ? forumBrief(forum.runId, self, forumTeamOf(forum.runId), forum.config, {
+          readOnly: spec.sandboxMode === 'read-only',
+          ...(codex || (moved && !claude) ? { compact: true } : {}),
+          ...(moved ? { userPosts: 'none' } : {}),
+        })
+      : undefined;
+  // A new thread for a goal that was at work before: nothing on it says what the user told the goal.
+  const startsOver = !startThread && (at > 0 || !!data.steers?.length);
+  const forumIntro = resuming ? undefined : briefFor(startsOver);
   const leaveForum = forum
     ? forumHub(forum.runId, forum.config).join(
         self,
         (text, ids) => {
           if (ids.length > 0 && ids.every((id) => handed.has(id))) return 'queued';
-          const same = pending.find((p) => p.ids.some((id) => ids.includes(id)));
+          const same = [...pending, ...accepted].find((p) => p.ids.some((id) => ids.includes(id)));
           if (same) {
             for (const id of ids) if (!same.ids.includes(id)) same.ids.push(id);
           } else {
@@ -988,6 +1084,100 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         { cwd: spec.cwd || ctx.cwd, readOnly: spec.sandboxMode === 'read-only' },
       )
     : undefined;
+  // A goal picked up on its thread gets no brief: the posts it has not had are steered in.
+  if (resuming) takeInbox();
+  /**
+   * Sets the goal with what the agent must hear first in front of it, and hands over the steers that went with
+   * it. `moved`: on a thread new to a goal that was at work before, the user's messages come first, those the
+   * engine before was given too; what has no room is steered into the live turn.
+   */
+  const beginGoal = async (p: {
+    moved: boolean;
+    intro?: string;
+    interrupted?: string;
+    repair?: string;
+    judged?: string;
+  }): Promise<GoalSnapshot> => {
+    // Every steer waiting goes in ahead of the goal; one the forum brief shows whole is not repeated.
+    takeSteers();
+    const prefaced = pending.filter((item) => item.held.length > 0);
+    for (const item of prefaced) pending.splice(pending.indexOf(item), 1);
+    const preface: string[] = [];
+    // Each of the user's messages, and where its text ends in the preface.
+    const words: Array<{ item: Waiting; end: number }> = [];
+    // On an engine the goal moved to, what the engine before it left.
+    const handedOver = at > 0 ? data.handedOver : undefined;
+    if (p.moved) {
+      const waiting = prefaced.flatMap((item) => item.held.map((h) => taken[h].entry));
+      const told = (data.steers ?? []).filter((e) => !waiting.some((w) => sameSteer(e, w)));
+      const ids = new Set([...told, ...waiting].map((e) => e.postId));
+      const posts = forum ? forumUserPosts(forum.runId, self, forumTeamOf(forum.runId)) : [];
+      const said: Array<{ item: Waiting; text: string }> = [
+        ...told.map((e) => ({ text: e.text, item: { text: e.text, ids: [], held: [] } })),
+        ...posts
+          .filter((post) => !ids.has(post.id))
+          .map((post) => ({ text: post.text, item: { text: post.text, ids: [post.id], held: [] } })),
+        ...prefaced.map((item) => ({ text: item.held.map((h) => taken[h].entry.text).join('\n\n'), item })),
+      ];
+      let front = 'What the user has said about this objective so far:';
+      let room = claude ? Number.POSITIVE_INFINITY : MOVED_WORDS_CHARS;
+      for (const { item, text } of said) {
+        room = text.length <= room ? room - text.length : 0;
+        if (room > 0) front += `\n\n${text}`;
+        words.push({ item, end: room > 0 ? front.length : Number.POSITIVE_INFINITY });
+      }
+      if (words.some((w) => Number.isFinite(w.end))) preface.push(front);
+      preface.push(...[handedOver, p.interrupted, p.repair, p.intro].filter((part): part is string => !!part));
+    } else {
+      const parts = [handedOver, p.interrupted].filter((part): part is string => !!part);
+      preface.push(...parts, ...(p.intro ? [p.intro] : []));
+      // In its post, when the forum brief shows it whole, or as a part of its own after the brief.
+      const introAt = parts.length ? parts.join('\n\n').length + 2 : 0;
+      for (const item of prefaced) {
+        const ends = item.held.map((h) => {
+          const inBrief = steerEndInBrief(taken[h].entry, p.intro);
+          return inBrief !== undefined
+            ? introAt + inBrief
+            : (preface.push(taken[h].entry.text), preface.join('\n\n').length);
+        });
+        words.push({ item, end: Math.max(...ends) });
+      }
+      if (p.repair) preface.push(p.repair);
+    }
+    if (p.judged) preface.push(p.judged);
+    // On Claude the condition is the caller's objective, word for word; steers
+    // and the failing checks go in ahead of it as context (see setGoal there),
+    // never cut. Elsewhere they share the objective's 4,000 characters.
+    const composed = claude ? undefined : composeObjectiveKept(preface, spec.objective);
+    let goal: GoalSnapshot;
+    try {
+      goal = composed
+        ? await setObjective(session!, { objective: composed.objective, tokenBudget: budgetLeft() })
+        : await setObjective(session!, {
+            objective: spec.objective,
+            tokenBudget: budgetLeft(),
+            ...(preface.length ? { context: preface.join('\n\n') } : {}),
+          });
+    } catch (err) {
+      pending.unshift(...prefaced);
+      throw err;
+    }
+    // Handed over with the objective: the messages whose text it kept, in their
+    // order, up to the first one the cut dropped. That one and those after it
+    // wait for the live turn, or go back to the run's queue when the goal ends,
+    // so what goes back stays the tail.
+    const kept = claude ? Number.MAX_SAFE_INTEGER : (composed?.kept ?? 0);
+    const cutAt = words.findIndex((w) => w.end > kept);
+    const sent = cutAt < 0 ? words : words.slice(0, cutAt);
+    for (const { item } of sent) handOver(item, 'turn');
+    // A push of a post that is among them has nothing left to say.
+    const wordIds = new Set(words.flatMap((w) => w.item.ids));
+    const repeated = pending.filter((w) => !w.held.length && w.ids.length && w.ids.every((id) => wordIds.has(id)));
+    for (const item of repeated) pending.splice(pending.indexOf(item), 1);
+    pending.unshift(...words.slice(sent.length).map((w) => w.item));
+    if (repeated.some((item) => item.inbox)) takeInbox();
+    return goal;
+  };
   try {
     const opening = await open(startThread);
     if (opening) return fail(opening);
@@ -1015,53 +1205,18 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       // A goal that picks its thread back up (above) has the conversation of what
       // it did; one starting a new thread after an interruption does not.
       const interrupted = interruptedNotice(ctx, node.id);
-      // Every steer waiting goes in ahead of the goal; one the forum brief shows whole is not repeated.
-      takeSteers();
-      const prefaced = pending.filter((p) => p.held.length > 0);
-      for (const item of prefaced) pending.splice(pending.indexOf(item), 1);
-      // On an engine the goal moved to, what the engine before it left goes first.
-      const handedOver = at > 0 ? data.handedOver : undefined;
-      const preface = [
-        ...(handedOver ? [handedOver] : []),
-        ...(interrupted ? [interrupted] : []),
-        ...(forumIntro ? [forumIntro] : []),
-      ];
-      // Where each steer's text ends in the preface: in its post, when the forum
-      // brief shows it whole, or as a part of its own after the brief.
-      const introAt = interrupted ? interrupted.length + 2 : 0;
-      const textEnd = new Map<number, number>();
-      for (const i of prefaced.flatMap((p) => p.held)) {
-        const inBrief = steerEndInBrief(taken[i].entry, forumIntro);
-        if (inBrief !== undefined) textEnd.set(i, introAt + inBrief);
-        else textEnd.set(i, (preface.push(taken[i].entry.text), preface.join('\n\n').length));
-      }
-      if (brief) preface.push(brief);
       // What the judges found, when they sent a finished goal back; any other new
       // objective starts its judging rounds afresh.
-      if (judgeFeedback) preface.push(judgeFeedback);
-      else if (data.judging) data.judging = { ...data.judging, rejections: 0 };
+      if (!judgeFeedback && data.judging) data.judging = { ...data.judging, rejections: 0 };
       if (startThread) await session!.clearGoal();
-      // On Claude the condition is the caller's objective, word for word; steers
-      // and the failing checks go in ahead of it as context (see setGoal there),
-      // never cut. Elsewhere they share the objective's 4,000 characters.
-      const composed = claude ? undefined : composeObjectiveKept(preface, spec.objective);
-      const goal = composed
-        ? await setObjective(session!, { objective: composed.objective, tokenBudget: budgetLeft() })
-        : await setObjective(session!, {
-            objective: spec.objective,
-            tokenBudget: budgetLeft(),
-            ...(preface.length ? { context: preface.join('\n\n') } : {}),
-          });
+      const goal = await beginGoal({
+        moved: startsOver,
+        intro: forumIntro,
+        interrupted,
+        repair: brief,
+        judged: judgeFeedback,
+      });
       data.repairOf = red;
-      // Handed over with the objective: the steers whose text it kept, in the
-      // order taken, up to the first one the cut dropped. That one and those
-      // after it wait for the live turn, or go back to the run's queue when the
-      // goal ends, so what goes back stays the tail.
-      const kept = composed?.kept ?? Number.POSITIVE_INFINITY;
-      const cutAt = prefaced.findIndex((item) => item.held.some((i) => (textEnd.get(i) ?? 0) > kept));
-      const sent = cutAt < 0 ? prefaced : prefaced.slice(0, cutAt);
-      for (const item of sent) handOver(item, 'turn');
-      pending.unshift(...prefaced.slice(sent.length));
       absorb(goal);
     }
     publish(true);
@@ -1133,15 +1288,14 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       };
       const from = fallbackLabel(ring[at]);
       const left = { engine: engineName as string, ...(data.model ? { model: data.model } : {}) };
-      // An engine that never ran has only what it was handed itself to hand on.
-      const carryOver = absent
-        ? back.handedOver
-        : goalCarryOver({
-            from: data.model ? `${engineName} (${data.model})` : engineName,
-            cwd: spec.cwd || ctx.cwd,
-            reason: limit.message,
-            lastMessage: data.lastMessage,
-          });
+      const leaving = data.model ? `${engineName} (${data.model})` : engineName;
+      /** The goal on a thread new to it, on the engine it is on now. */
+      const beginMoved = () =>
+        beginGoal({
+          moved: true,
+          intro: briefFor(true),
+          repair: red !== undefined ? goalRepairBrief(ctx, claude) : undefined,
+        });
       let released = false;
       for (let step = 1; step < ring.length; step++) {
         const next = (back.index + step) % ring.length;
@@ -1161,25 +1315,23 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
           timeUsedSeconds: data.timeUsedSeconds,
           costUsd: data.costUsd ?? 0,
         };
-        data.handedOver = carryOver;
         useEngine(next);
+        // An engine that never ran has only what it was handed itself to hand on.
+        data.handedOver = absent
+          ? back.handedOver
+          : goalCarryOver({
+              from: leaving,
+              cwd: spec.cwd || ctx.cwd,
+              reason: limit.message,
+              lastMessage: data.lastMessage,
+              ...(forum && !claude ? { maxChars: MOVED_NOTE_CHARS } : {}),
+            });
         data.threadId = '';
         const problem = await open(undefined);
         let goal: GoalSnapshot | undefined;
         if (!problem) {
           try {
-            const brief = red !== undefined ? goalRepairBrief(ctx, claude) : undefined;
-            const preface = [...(carryOver ? [carryOver] : []), ...(brief ? [brief] : [])];
-            goal = claude
-              ? await setObjective(session!, {
-                  objective: spec.objective,
-                  tokenBudget: budgetLeft(),
-                  ...(preface.length ? { context: preface.join('\n\n') } : {}),
-                })
-              : await setObjective(session!, {
-                  objective: composeObjective(preface, spec.objective),
-                  tokenBudget: budgetLeft(),
-                });
+            goal = await beginMoved();
           } catch (err) {
             ctx.logger.warn?.(
               `[goal ${ctx.runId}/${spec.id}] ${fallbackLabel(ring[next])}: the goal was not set: ${(err as Error).message}`,
@@ -1231,20 +1383,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         return false;
       }
       // Refused before its first turn, it has no thread to go back to: the goal is set again on a new one.
-      const brief = red !== undefined ? goalRepairBrief(ctx, claude) : undefined;
-      const preface = [...(back.handedOver && back.index > 0 ? [back.handedOver] : []), ...(brief ? [brief] : [])];
-      absorb(
-        claude
-          ? await setObjective(session!, {
-              objective: spec.objective,
-              tokenBudget: budgetLeft(),
-              ...(preface.length ? { context: preface.join('\n\n') } : {}),
-            })
-          : await setObjective(session!, {
-              objective: composeObjective(preface, spec.objective),
-              tokenBudget: budgetLeft(),
-            }),
-      );
+      absorb(await beginMoved());
       return false;
     };
 
@@ -1282,18 +1421,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       }
       const live = session!;
 
-      // Steers and pushes into the turn in flight, oldest first. The queue is
-      // read before each one: a steer pushed during the last hand-over is placed
-      // by when it was queued, not after whatever came by push meanwhile.
-      for (;;) {
-        takeSteers();
-        const item = pending[0];
-        if (!item || !live.turnActive) break;
-        const r = await live.steer(item.text).catch(() => ({ steered: false }));
-        if (!r.steered) break;
-        pending.splice(pending.indexOf(item), 1);
-        handOver(item, item.digest ? 'digest' : 'push');
-      }
+      settleAccepted();
+      await steerInto(live);
 
       const polled = Date.now() - lastPoll >= POLL_EVERY_MS;
       if (polled) {
@@ -1334,6 +1463,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
           if (tooOften) return tooOften;
           ctx.logger.info(`[goal ${ctx.runId}/${spec.id}] the judges sent the goal back to work`);
           // Back to work on the same thread, the objective with what the judges found ahead of it.
+          takeBack();
           await live.clearGoal().catch(() => undefined);
           absorb(
             claude

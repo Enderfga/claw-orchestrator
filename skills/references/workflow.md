@@ -745,7 +745,9 @@ what an unattended run needs around that loop.
   the defaults file names Claude Code only by the time it starts or resumes. A goal there starts on a new thread
   with the objective and, in front of it, what the engine before handed over: that it stopped on a usage
   limit and why, its last reply (at most about 3,000 characters), and to check the workspace before relying
-  on it. The failing checks of a red verdict in force go with it. It is the same node: `tokensUsed`,
+  on it. In front of that go the user's messages the goal has had: the steers (`steers` in the node's data)
+  and, on a run with a forum, the user's posts. The failing checks of a red verdict in force and the forum brief
+  go with it; what has no room in the 4,000 characters of an objective is steered into the first turn. It is the same node: `tokensUsed`,
   `timeUsedSeconds` and `costUsd` run on across engines (`carried` holds what the engines left used), a
   `tokenBudget` covers them all, and the run's ledger row splits the spend by engine (`spentBefore`). The
   node's data shows the engine it is on (`fallback`, the index into the goal's own engine then its
@@ -785,7 +787,11 @@ resetsAt? }]`; `clawo workflow show` prints them. An engine left is set aside un
   before the goal is set is put in front of the objective. On a run with a
   forum the steer also arrives as the user's post, pushed to the goal; it is
   handed over once, and a post pushed to the goal is recorded as delivered
-  only once it is in a turn. A steer the goal took and could not hand over
+  only once it is in a turn. On an engine whose steers open the next turn, a
+  steer counts as handed over once that turn starts, and waits again when the
+  turn fails, the process exits or the goal moves to another engine. A goal
+  resumed on its thread is steered the posts it has not had, those from while
+  nothing ran included. A steer the goal took and could not hand over
   before it ended goes back to the run's queue, for the next node. On Codex
   the forum brief in front of the objective is the short one (at most five
   posts a section, no listing of every title), to leave room in the

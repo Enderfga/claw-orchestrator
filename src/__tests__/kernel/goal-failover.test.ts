@@ -14,7 +14,8 @@ import { RunKernel, validateSpec } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
 import type { GoalNodeData } from '../../kernel/nodes/goal.js';
 import { goalWorkflow } from '../../kernel/templates/index.js';
-import { loadRun } from '../../kernel/store.js';
+import { loadRun, readEvents } from '../../kernel/store.js';
+import { forumPost, forumRuntimePost, forumSnapshot, forumSpoolDir } from '../../kernel/forum.js';
 import { TurnGoalSession } from '../../turn-goal-session.js';
 import { readRunOutcomes } from '../../run-ledger.js';
 import type { WorkflowSpec } from '../../kernel/types.js';
@@ -44,7 +45,7 @@ afterEach(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-type Reply = string | Error;
+type Reply = string | Error | (() => Promise<string | Error>);
 
 /** A one-shot engine session: each send is one turn, answered from its script; each turn costs $0.10. */
 class FakeHost extends EventEmitter {
@@ -62,7 +63,8 @@ class FakeHost extends EventEmitter {
   async send(message: string): Promise<{ text: string }> {
     this.prompts.push(message);
     await new Promise((r) => setTimeout(r, 1));
-    const next = this.script.shift() ?? 'still working';
+    const scripted = this.script.shift() ?? 'still working';
+    const next = typeof scripted === 'function' ? await scripted() : scripted;
     this.tokensIn += 100;
     this.tokensOut += 10;
     this.costUsd += 0.1;
@@ -310,6 +312,115 @@ describe('a goal with fallbackEngines', () => {
       }),
     ).toThrow(/agent 'a' runs a goal, and fallbackEngines/);
   });
+});
+
+describe('what a goal was told, when its engine or its process goes', () => {
+  const retry = { capacityRetry: { max: 3, backoffMs: 5 } };
+  const until = async (cond: () => boolean) => {
+    for (let i = 0; i < 1000 && !cond(); i++) await new Promise((r) => setTimeout(r, 5));
+    expect(cond()).toBe(true);
+  };
+  /** A turn that ends when the test says how. */
+  const heldTurn = () => {
+    let end!: (r: string | Error) => void;
+    const ended = new Promise<string | Error>((r) => (end = r));
+    return { turn: () => ended, end };
+  };
+  const consumed = (runId: string) =>
+    readEvents(runId).flatMap((e) => (e.type === 'steer_consumed' ? [[e.node, e.count]] : []));
+  const RULE = 'do not touch the public API';
+
+  it('gives the next engine the steers the one before took, read or still waiting for its next turn', async () => {
+    const first = heldTurn();
+    const third = heldTurn();
+    const m = fakeManager({ grok: [[first.turn, 'Kept the API.', third.turn]] });
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal({ fallbackEngines: ['agy'], ...retry }));
+    const taken = async (text: string) => {
+      kernel.steer(run.runId, text);
+      const adapter = m.goalSession(String(m.starts[0].name)) as unknown as TurnGoalSession;
+      await until(() => adapter.undelivered().includes(text));
+    };
+    await until(() => m.order()[0]?.prompts.length === 1);
+    await taken(RULE);
+    first.end('Wrote src/a.ts.');
+    await until(() => m.order()[0].prompts.length === 3);
+    await taken('log every round');
+    third.end(new Error(GROK_LIMIT));
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    const [grok, agy] = m.order();
+    expect(grok.prompts[1]).toContain(RULE);
+    expect(agy.prompts[0]).toContain(RULE);
+    expect(agy.prompts[0]).toContain('log every round');
+    expect(agy.prompts[0]).toContain('another coding agent, grok');
+    expect(consumed(run.runId)).toEqual([['goal', 2]]);
+  });
+
+  it('gives a reopened session the steer that waited when the engine exited', async () => {
+    const first = heldTurn();
+    const m = fakeManager({ grok: [['Wrote src/a.ts.', first.turn], ['GOAL COMPLETE']] });
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal(retry));
+    await until(() => m.order()[0]?.prompts.length === 2);
+    kernel.steer(run.runId, RULE);
+    const adapter = m.goalSession(String(m.starts[0].name)) as unknown as TurnGoalSession;
+    await until(() => adapter.undelivered().length === 1);
+    m.order()[0].emit('close', 1);
+    first.end(new Error('grok exited with code 1'));
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    expect(m.starts[1].resumeSessionId).toBe('grok-conv');
+    expect(m.order()[1].prompts[0]).toContain(RULE);
+    expect(consumed(run.runId)).toEqual([['goal', 1]]);
+  });
+
+  it('puts the goal on its forum again on the next engine, with what the user posted', async () => {
+    const first = heldTurn();
+    const m = fakeManager({ grok: [[first.turn]] });
+    const kernel = kernelWith(m);
+    const run = await kernel.start({ ...oneGoal({ fallbackEngines: ['agy'], ...retry }), forum: true });
+    await until(() => m.order()[0]?.prompts.length === 1);
+    await forumRuntimePost(run.runId, { from: 'user', title: 'INFO: the schema', body: 'never touch the schema' });
+    first.end(new Error(GROK_LIMIT));
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    const agy = m.order()[1].prompts[0];
+    expect(agy).toContain('You are "goal", one agent of a team that shares a forum');
+    expect(agy).toContain('--title "TAG: one-line summary"');
+    expect(agy.split('never touch the schema')).toHaveLength(2);
+    expect(agy.indexOf('never touch the schema')).toBeLessThan(agy.indexOf('You are "goal"'));
+    expect(agy).toContain('make the tests pass');
+  });
+
+  it('steers into a resumed goal the posts it had not had, and records them only then', async () => {
+    const m = fakeManager({ grok: [['Wrote src/a.ts.', new Error(GROK_LIMIT)]] });
+    const kernel = kernelWith(m);
+    const slow = { capacityRetry: { max: 3, backoffMs: 60_000 } };
+    const run = await kernel.start({ ...oneGoal(slow), forum: true });
+    await until(() => (loadRun(run.runId)?.nodes.goal.data as GoalNodeData | undefined)?.status === 'usageLimited');
+    await forumRuntimePost(run.runId, { from: 'user', title: 'INFO: the database', body: 'use postgres' });
+    forumPost(forumSpoolDir(run.runId), 'tester', { title: 'ASK @goal which port?' });
+    await kernel.shutdown();
+    // More than one hand-over holds, posted while nothing ran.
+    for (let i = 1; i <= 22; i++) await forumRuntimePost(run.runId, { from: 'user', title: `INFO: rule ${i}.` });
+
+    // A turn for each hand-over: a steer that waits is answered before the goal ends.
+    const m2 = fakeManager({ grok: [['GOAL COMPLETE', 'GOAL COMPLETE', 'GOAL COMPLETE']] });
+    const kernel2 = kernelWith(m2);
+    const vias = () =>
+      forumSnapshot(run.runId).events.flatMap((e) => (e.type === 'delivered' && e.who === 'goal' ? [e.via] : []));
+    expect(vias()).toEqual([]);
+    await kernel2.resume(run.runId);
+    const done = await kernel2.wait(run.runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    const said = m2.order()[0].prompts.join('\n');
+    for (const text of ['use postgres', 'ASK @goal which port?', 'INFO: rule 1.', 'INFO: rule 22.']) {
+      expect(said).toContain(text);
+    }
+    expect(vias()).toHaveLength(24);
+    expect(vias()).not.toContain('brief');
+  }, 20_000);
 });
 
 describe('a goal that moves to another engine, after a crash', () => {

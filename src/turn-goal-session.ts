@@ -27,6 +27,7 @@
  * Text the node steers in reaches the turn in flight where the engine takes
  * input mid-turn (`deliverMidTurn`), and otherwise opens the next turn, which
  * runs also when the turn in flight declared an ending without having seen it. A turn
+ * that fails gives the steers it carried back to the next one. A turn
  * in flight cannot be cut short: a pause or a spent budget takes effect when it
  * ends, and the node's cancel stops the session itself.
  *
@@ -157,6 +158,8 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
   private _epoch = 0;
   private _undeclared = 0;
   private _pending: string[] = [];
+  /** The steers the turn in flight opened with, back in `_pending` when it fails. */
+  private _carried: string[] = [];
   private readonly _tokensAtOpen: number;
   private readonly _seedTokens: number;
   private _budgetFrom = 0;
@@ -170,6 +173,7 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
   private readonly _onClose = (...args: unknown[]) => {
     this._closed = true;
     this._endTurn();
+    this._takeBack();
     // What the dead session spent, so the node hands it to the one it reopens.
     if (this._goal) this.emit('goal:updated', this._snapshot());
     this.emit(SESSION_EVENT.CLOSE, ...args);
@@ -261,7 +265,11 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
       if (p.budgetFrom !== undefined) this._budgetFrom = p.budgetFrom;
       this._setStatus('active');
       this._undeclared = 0;
-      if (!this._turnActive) this._startTurn(this._continuation());
+      if (!this._turnActive) {
+        // Refused before its first turn, there is no conversation that was given the objective.
+        const first = this.codexThreadId === undefined ? turnGoalPrompt(this._goal.objective) : undefined;
+        this._startTurn(this._continuation(first));
+      }
     }
     return this._snapshot();
   }
@@ -284,6 +292,7 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
     this._epoch += 1;
     this._goal = null;
     this._pending = [];
+    this._carried = [];
   }
 
   async steer(text: string): Promise<{ steered: boolean }> {
@@ -295,6 +304,10 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
     // Opens the next turn of the loop.
     this._pending.push(text);
     return { steered: true };
+  }
+
+  undelivered(): readonly string[] {
+    return this._pending;
   }
 
   async interrupt(): Promise<{ interrupted: boolean }> {
@@ -338,9 +351,13 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
     this.emit('codex:error', this._lastError);
   }
 
-  private _continuation(): string {
-    const steers = this._pending.splice(0);
-    return steers.length ? `${steers.join('\n\n')}\n\n${TURN_GOAL_CONTINUE}` : TURN_GOAL_CONTINUE;
+  private _continuation(text = TURN_GOAL_CONTINUE): string {
+    this._carried = this._pending.splice(0);
+    return [...this._carried, text].join('\n\n');
+  }
+
+  private _takeBack(): void {
+    this._pending.unshift(...this._carried.splice(0));
   }
 
   private _budgetSpent(): boolean {
@@ -356,7 +373,7 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
 
   /** Run one turn and act on how it ended; the next one starts from here while the goal is active. */
   private _startTurn(text: string): void {
-    if (this._closed) return;
+    if (this._closed) return this._takeBack();
     const epoch = this._epoch;
     if (this._turnActive) {
       this._next = { text, epoch };
@@ -376,6 +393,8 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
 
   private _turnEnded(epoch: number, result: unknown, err: unknown): void {
     this._endTurn();
+    if (err !== undefined) this._takeBack();
+    else this._carried = [];
     const next = this._next;
     this._next = null;
     if (next && next.epoch === this._epoch && this._goal) {

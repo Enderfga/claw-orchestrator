@@ -177,6 +177,33 @@ describe('AgyGoalSession', () => {
     expect(host.sent).toHaveLength(2);
   });
 
+  it('keeps a steer for the resumed run when the run that carried it failed', async () => {
+    const host = new FakeHost();
+    const goal = new AgyGoalSession(host);
+    await goal.setGoal({ objective: 'x' });
+    await goal.steer('Also do A.');
+    await tick();
+    expect(host.sent[1]).toBe(`Also do A.\n\n${AGY_GOAL_CONTINUE}`);
+    expect(goal.undelivered()).toEqual([]);
+    host.fail(new Error('socket hang up'));
+    await tick();
+    expect(goal.undelivered()).toEqual(['Also do A.']);
+    await goal.setGoal({ status: 'active' });
+    expect(host.sent[2]).toBe(`/goal x\n\nAlso do A.\n\n${AGY_GOAL_RESUME_NOTE}`);
+  });
+
+  it('still holds a steer when the host closes on the run it cut', async () => {
+    const host = new FakeHost();
+    host.interruptRun = () => true;
+    const goal = new AgyGoalSession(host);
+    await goal.setGoal({ objective: 'x' });
+    await goal.steer('Also do A.');
+    host.emit('close', 1);
+    host.fail(new Error('Antigravity exited with code null'));
+    await tick();
+    expect(goal.undelivered()).toEqual(['Also do A.']);
+  });
+
   it('does not steer with no run in flight, or with no conversation yet', async () => {
     const host = new FakeHost();
     const goal = new AgyGoalSession(host);

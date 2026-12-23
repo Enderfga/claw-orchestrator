@@ -15,6 +15,7 @@ import {
   TurnGoalSession,
   classifyTurnError,
   parseGoalDeclaration,
+  turnGoalPrompt,
 } from '../turn-goal-session.js';
 import { RunKernel } from '../kernel/engine.js';
 import { registerDefaultExecutors } from '../kernel/nodes/index.js';
@@ -165,7 +166,9 @@ describe('TurnGoalSession', () => {
   });
 
   it('turns a usage limit into usageLimited and a failed login into blocked; resuming continues the conversation', async () => {
-    const host = new FakeTurnHost([new Error('429: rate limit reached, try later'), 'GOAL COMPLETE']);
+    const host = new FakeTurnHost([new Error('429: rate limit reached, try later'), 'GOAL COMPLETE'], {
+      conversation: 'conv-1',
+    });
     const g = adapter(host);
     await g.setGoal({ objective: 'x' });
     await until(() => g.goal?.status === 'usageLimited');
@@ -222,6 +225,33 @@ describe('TurnGoalSession', () => {
       expect(host.prompts[1]).toBe(`Use port 8080.\n\n${TURN_GOAL_CONTINUE}`);
       expect(seen.filter((s) => s !== 'active')).toEqual(['complete']);
     }
+  });
+
+  it('gives the objective again when the first turn was refused before a conversation existed', async () => {
+    const host = new FakeTurnHost([new Error('429: rate limit reached, try later'), 'GOAL COMPLETE']);
+    const g = adapter(host);
+    await g.setGoal({ objective: 'port the parser' });
+    await until(() => g.goal?.status === 'usageLimited');
+    await g.steer('Use port 8080.');
+    await g.setGoal({ status: 'active' });
+    await until(() => g.goal?.status === 'complete');
+    expect(host.prompts[1]).toBe(`Use port 8080.\n\n${turnGoalPrompt('port the parser')}`);
+  });
+
+  it('keeps a steer whose turn failed for the next one, and says which steers no turn has read', async () => {
+    const host = new FakeTurnHost(['first', new Error('socket hang up'), 'GOAL COMPLETE'], { conversation: 'c' });
+    const g = adapter(host);
+    await g.setGoal({ objective: 'x' });
+    await g.steer('Use port 8080.');
+    expect(g.undelivered()).toEqual(['Use port 8080.']);
+    await until(() => host.prompts.length === 2);
+    expect(g.undelivered()).toEqual([]);
+    await until(() => g.goal?.status === 'paused');
+    expect(g.undelivered()).toEqual(['Use port 8080.']);
+    await g.setGoal({ status: 'active' });
+    await until(() => g.goal?.status === 'complete');
+    expect(host.prompts[2]).toBe(`Use port 8080.\n\n${TURN_GOAL_CONTINUE}`);
+    expect(g.undelivered()).toEqual([]);
   });
 
   it('gives up, blocked, on an agent that keeps stopping without declaring anything', async () => {

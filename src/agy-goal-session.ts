@@ -119,6 +119,9 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
   private _cut: Cut | null = null;
   /** A process to start once the one being cut has ended: a prompt, or the steers to continue with. */
   private _queued: { text?: string; steers?: string[]; epoch: number; arming: boolean } | null = null;
+  /** The steers the running process was given, and those no process has: a failed one gives its own back. */
+  private _carried: string[] = [];
+  private _unsent: string[] = [];
   /** Settles once the process running now (if any) has ended. */
   private _settling: Promise<void> = Promise.resolve();
   private _unmarked = 0;
@@ -139,6 +142,9 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
   private readonly _onClose = (...args: unknown[]) => {
     this._closed = true;
     this._endTurn();
+    this._unsent = [...this._carried, ...this.undelivered()];
+    this._carried = [];
+    this._queued = null;
     if (this._goal) this.emit('goal:updated', this._snapshot());
     this.emit(SESSION_EVENT.CLOSE, ...args);
   };
@@ -254,6 +260,8 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
     const armed = this._armed;
     this._goal = null;
     this._armed = false;
+    this._carried = [];
+    this._unsent = [];
     if (this._turnActive) this._cutTurn('clear');
     // agy would drive a goal it still holds on the next message of this conversation.
     if (armed && this.host.conversationId) {
@@ -276,6 +284,10 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
     return { steered: true };
   }
 
+  undelivered(): readonly string[] {
+    return [...this._unsent, ...(this._queued?.steers ?? [])];
+  }
+
   async interrupt(): Promise<{ interrupted: boolean }> {
     if (!this._turnActive) return { interrupted: false };
     return { interrupted: this._cutTurn('interrupt') };
@@ -284,7 +296,8 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
   // ─── Internals ─────────────────────────────────────────────────────────
 
   private _resumePrompt(): string {
-    return `/goal ${(this._goal as GoalSnapshot).objective}\n\n${AGY_GOAL_RESUME_NOTE}`;
+    this._carried = this._unsent.splice(0);
+    return [`/goal ${(this._goal as GoalSnapshot).objective}`, ...this._carried, AGY_GOAL_RESUME_NOTE].join('\n\n');
   }
 
   private _sessionTokens(): number {
@@ -344,7 +357,10 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
 
   /** Start a goal process, or, with one running, cut it and start this one when it has ended. */
   private _start(text: string, arming: boolean): void {
-    if (this._closed) return;
+    if (this._closed) {
+      this._unsent.unshift(...this._carried.splice(0));
+      return;
+    }
     if (this._turnActive) {
       this._queued = { text, epoch: this._epoch, arming };
       this._cutTurn('steer');
@@ -371,12 +387,18 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
     const raw = typeof (result as { text?: unknown })?.text === 'string' ? (result as { text: string }).text : '';
     const reply = readAgyGoalReply(raw);
     if (epoch !== this._epoch) {
+      this._carried = [];
       // A new objective was set, or the goal cleared, while this ran: its ending is no longer news.
       if (queued && queued.epoch === this._epoch && this._goal) this._start(queuedText(queued), queued.arming);
       return;
     }
     if (reply.ending) this._armed = false;
     if (!this._goal) return;
+    const capped = err !== undefined && /^Timeout waiting for Antigravity/.test(String((err as Error)?.message ?? err));
+    if (err !== undefined && !cut && !capped) this._unsent.unshift(...this._carried);
+    this._carried = [];
+    // The steers it was cut for go to the process that follows, when one does.
+    if (queued?.steers) this._unsent.push(...queued.steers);
     if (result !== undefined) {
       const event = (result as { event?: Record<string, unknown> }).event ?? {};
       this.emit(SESSION_EVENT.RESULT, { ...event, type: 'result', result: reply.text });
@@ -386,7 +408,8 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
     if (reply.ending === 'complete') {
       if (!queued?.steers || this._goal.status !== 'active' || this._budgetSpent()) return this._setStatus('complete');
       this.emit('goal:updated', this._snapshot());
-      return this._start(`/goal ${this._goal.objective}\n\n${queued.steers.join('\n\n')}`, true);
+      this._carried = this._unsent.splice(0);
+      return this._start([`/goal ${this._goal.objective}`, ...this._carried].join('\n\n'), true);
     }
     if (reply.ending === 'cancelled') {
       this._fail('the agent cancelled the goal (<!-- GOAL_CANCELLED -->)', null);
@@ -394,7 +417,9 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
     }
     if (queued && this._goal.status === 'active') {
       this.emit('goal:updated', this._snapshot());
-      return this._start(queuedText(queued), queued.arming);
+      if (!queued.steers) return this._start(queuedText(queued), queued.arming);
+      this._carried = this._unsent.splice(0);
+      return this._start(queuedText({ steers: this._carried }), queued.arming);
     }
     if (cut === 'budget') return this._setStatus('budgetLimited');
     if (cut) {
@@ -405,7 +430,7 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
 
     if (err !== undefined) {
       const message = err instanceof Error ? err.message : String(err);
-      if (/^Timeout waiting for Antigravity/.test(message) && this._goal.status === 'active') {
+      if (capped && this._goal.status === 'active') {
         // The process reached its own cap with the goal still running: carry on in a new one.
         this._segments += 1;
         if (this._segments < MAX_GOAL_SEGMENTS) {

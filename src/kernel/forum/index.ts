@@ -131,6 +131,13 @@ export {
   type ReplyBlock,
 } from './post.js';
 export { forumInbox, forumList, forumRead } from './read.js';
-export { forumBrief, forumMarkDelivered, forumTurnInbox, type ForumBriefOptions } from './brief.js';
+export {
+  forumBrief,
+  forumMarkDelivered,
+  forumTurnInbox,
+  forumTurnInboxParts,
+  forumUserPosts,
+  type ForumBriefOptions,
+} from './brief.js';
 export { ForumHub, forumHub, onForum, type ForumJoinOptions } from './hub.js';
 export { forumMetrics, type ForumMetrics } from './metrics.js';

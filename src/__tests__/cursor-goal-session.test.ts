@@ -121,6 +121,24 @@ describe('CursorGoalSession', () => {
     expect(host.procs).toHaveLength(2);
   });
 
+  it('keeps a steer whose process failed for the next one, and sets a goal again that no chat holds', async () => {
+    const host = new FakeHost();
+    const goal = new CursorGoalSession(host);
+    await goal.setGoal({ objective: 'x' });
+    host.end(1, { error: 'socket hang up' });
+    await flush();
+    await goal.steer('use the other file');
+    await goal.setGoal({ status: 'active' });
+    expect(host.procs[1].text).toBe('/goal x\n\nuse the other file');
+    expect(goal.undelivered()).toEqual([]);
+    host.end(1, { error: 'socket hang up' });
+    await flush();
+    expect(goal.undelivered()).toEqual(['use the other file']);
+    host.stats.cursorChatId = 'chat-1';
+    await goal.setGoal({ status: 'active' });
+    expect(host.procs[2].text).toBe(`use the other file\n\n${CURSOR_GOAL_CONTINUE}`);
+  });
+
   it('checks the token budget when a process ends, before continuing', async () => {
     const host = new FakeHost();
     const goal = new CursorGoalSession(host);
@@ -156,6 +174,7 @@ describe('CursorGoalSession', () => {
     const host = new FakeHost();
     const goal = new CursorGoalSession(host);
     await goal.setGoal({ objective: 'x' });
+    host.stats.cursorChatId = 'chat-1';
     await goal.setGoal({ status: 'paused' });
     expect(host.interrupts).toBe(1);
     host.end(1, { error: 'the Cursor turn was interrupted' });
