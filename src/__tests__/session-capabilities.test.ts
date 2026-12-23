@@ -631,4 +631,36 @@ describe('native goal loops', () => {
     await start(() => new PlainSession(), 'g');
     expect(() => mgr.goalSession('g', undefined, { native: true })).toThrow(/native goal loop is not supported on agy/);
   });
+
+  it('is not idled out while its goal is active or in a turn, and is once its engine is gone', async () => {
+    let ready = true;
+    class GoalEngine extends CapableSession {
+      get isReady() {
+        return ready;
+      }
+    }
+    const s = await start(() => new GoalEngine(), 'long');
+    const goal = Object.assign(new EventEmitter(), { goal: { status: 'active' }, turnActive: false });
+    s.nativeGoal = goal as unknown as GoalSession;
+    mgr.goalSession('long', undefined, { native: true });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const m = mgr as any;
+    const cleanup = (): boolean => {
+      m.sessions.get('long').lastActivity = 0;
+      m._cleanupIdleSessions();
+      return mgr.hasSession('long');
+    };
+    expect(cleanup()).toBe(true);
+    goal.goal.status = 'paused';
+    goal.turnActive = true;
+    expect(cleanup()).toBe(true);
+    // Its last turn just ended: idle from now on, not from when the goal was set.
+    goal.turnActive = false;
+    m._cleanupIdleSessions();
+    expect(mgr.hasSession('long')).toBe(true);
+    // A goal whose engine died still reads active.
+    goal.goal.status = 'active';
+    ready = false;
+    expect(cleanup()).toBe(false);
+  });
 });

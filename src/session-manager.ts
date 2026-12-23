@@ -5273,7 +5273,8 @@ export class SessionManager {
    * Whether the session, or a session working for it, is doing something: a
    * send in flight or queued, an orchestrated send between its steps, a
    * delegated task running, a delegate call starting a child, a run started
-   * for it running, background work a turn left running that has not reported back.
+   * for it running, background work a turn left running that has not reported back,
+   * a goal at work, whose turns pass through no send.
    */
   private _busy(name: string, managed: ManagedSession, depth = 0): boolean {
     if (managed.sendChain || managed.orchestration || managed.delegatesStarting) return true;
@@ -5281,6 +5282,9 @@ export class SessionManager {
     if ([...(managed.delegateRuns?.values() ?? [])].some((job) => !job.task.done)) return true;
     if (this._runningRuns(name, managed).length) return true;
     if ((managed.session.pendingBackground?.() ?? 0) > 0) return true;
+    // The goal of an engine that died may still read active.
+    const goal = this._heldGoals.get(name)?.inner;
+    if (goal && managed.session.isReady && (goal.goal?.status === 'active' || goal.turnActive)) return true;
     if (depth >= 16) return false;
     for (const [child, m] of this.sessions) {
       if ((m.config.executorOf === name || m.config.delegatedBy === name) && this._busy(child, m, depth + 1)) {
