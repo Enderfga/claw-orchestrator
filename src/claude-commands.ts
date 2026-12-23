@@ -301,10 +301,16 @@ export function claudeCommandNames(initialize: unknown, lists: ClaudeInitLists):
 
 // ─── Quota ──────────────────────────────────────────────────────────────────
 
-/** A utilization as a percentage: the stream reports a fraction (0.31), the usage endpoint may report 31. */
-function percent(u: unknown): number | undefined {
+/**
+ * What a utilization is multiplied by to give a percentage: the stream's
+ * `rate_limit_event` reports a fraction (0.31, and above 1 in overage),
+ * `get_usage` a percentage already (31).
+ */
+type UtilizationScale = 1 | 100;
+
+function percent(u: unknown, scale: UtilizationScale): number | undefined {
   if (typeof u !== 'number' || !Number.isFinite(u) || u < 0) return undefined;
-  return Math.round((u <= 1 ? u * 100 : u) * 10) / 10;
+  return Math.round(u * scale * 10) / 10;
 }
 
 /** A reset time as ISO: epoch seconds (the stream) or a date string (the usage endpoint). */
@@ -314,8 +320,13 @@ function isoTime(t: unknown): string | undefined {
   return undefined;
 }
 
-function window(name: string, utilization: unknown, resetsAt: unknown): QuotaWindow | undefined {
-  const used = percent(utilization);
+function window(
+  name: string,
+  utilization: unknown,
+  scale: UtilizationScale,
+  resetsAt: unknown,
+): QuotaWindow | undefined {
+  const used = percent(utilization, scale);
   if (used === undefined) return undefined;
   const resets = isoTime(resetsAt);
   return {
@@ -336,11 +347,11 @@ export function quotaFromRateLimit(info: unknown, readAt: string): EngineQuota |
   const windows: QuotaWindow[] = [];
   for (const [name, w] of Object.entries(asRecord(i.unifiedWindows))) {
     const o = asRecord(w);
-    const win = window(name, o.utilization, o.resetsAt ?? o.resets_at);
+    const win = window(name, o.utilization, 100, o.resetsAt ?? o.resets_at);
     if (win) windows.push(win);
   }
   if (!windows.length) {
-    const win = window(typeof i.rateLimitType === 'string' ? i.rateLimitType : 'limit', i.utilization, i.resetsAt);
+    const win = window(typeof i.rateLimitType === 'string' ? i.rateLimitType : 'limit', i.utilization, 100, i.resetsAt);
     if (win) windows.push(win);
   }
   if (!windows.length && typeof i.status !== 'string') return undefined;
@@ -360,13 +371,13 @@ export function quotaFromUsage(response: unknown, readAt: string): EngineQuota |
   for (const [name, w] of Object.entries(limits)) {
     if (name === 'model_scoped') continue;
     const o = asRecord(w);
-    const win = window(name, o.utilization, o.resets_at ?? o.resetsAt);
+    const win = window(name, o.utilization, 1, o.resets_at ?? o.resetsAt);
     if (win) windows.push(win);
   }
   if (Array.isArray(limits.model_scoped)) {
     for (const m of limits.model_scoped) {
       const o = asRecord(m);
-      const win = window(`weekly ${String(o.display_name ?? 'model')}`, o.utilization, o.resets_at);
+      const win = window(`weekly ${String(o.display_name ?? 'model')}`, o.utilization, 1, o.resets_at);
       if (win) windows.push(win);
     }
   }
