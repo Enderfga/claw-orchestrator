@@ -821,9 +821,15 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     // on this engine; refused where the engine cannot be held to the tools it denies.
     const refused = toolLimitsProblem(engineName, limits);
     if (refused) return `could not start the ${engineName} session: ${refused}`;
+    // Codex sandboxes a goal that names no sandbox; the engine it moves to keeps it in one, where it has one.
+    const sandboxMode =
+      spec.sandboxMode ??
+      (at > 0 && ring[0].engine === 'codex-app' && WORKSPACE_SANDBOX_ENGINES.has(engineName)
+        ? 'workspace-write'
+        : undefined);
     const held = heldPermissions(
       {
-        ...(spec.sandboxMode ? { sandboxMode: spec.sandboxMode } : {}),
+        ...(sandboxMode ? { sandboxMode } : {}),
         ...(spec.disallowedTools?.length ? { disallowedTools: spec.disallowedTools } : {}),
       },
       engineName,
@@ -836,11 +842,9 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         cwd: spec.cwd || ctx.cwd,
         model: current.model,
         effort: (current.effort ?? spec.effort) as never,
-        ...(claude
-          ? spec.claudeAccount
-            ? { claudeAccount: spec.claudeAccount }
-            : {}
-          : { sandboxMode: held.sandboxMode }),
+        ...(claude && spec.claudeAccount ? { claudeAccount: spec.claudeAccount } : {}),
+        // Claude Code has one sandbox, `workspace-write`; without it, it runs as its own defaults say.
+        ...(!claude || held.sandboxMode === 'workspace-write' ? { sandboxMode: held.sandboxMode } : {}),
         ...(held.disallowedTools?.length ? { disallowedTools: held.disallowedTools } : {}),
         ...(engineName === 'acp' && current.acpAgent ? { acpAgent: current.acpAgent } : {}),
         ...(engineName === 'a2a' && (current.a2aAgent ?? spec.a2aAgent)

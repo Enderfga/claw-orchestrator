@@ -224,6 +224,69 @@ describe('a goal with fallbackEngines', () => {
     expect((done!.nodes.goal.data as GoalNodeData).failovers).toBeUndefined();
   });
 
+  it('keeps a Codex goal in the sandbox it ran in by default on the engine it moves to', async () => {
+    const limit = new Error("You've hit your usage limit.");
+    for (const [over, sandboxMode] of [
+      [{}, 'workspace-write'],
+      [{ sandboxMode: 'danger-full-access' }, undefined],
+    ] as const) {
+      const m = fakeManager({ 'codex-app': [[limit]], claude: [['GOAL COMPLETE']] });
+      const kernel = kernelWith(m);
+      const goalSession = m.goalSession;
+      m.goalSession = (name: string, open?: Record<string, unknown>) => {
+        // A codex-app thread has its id from the start.
+        const host = m.hosts.get(name)!;
+        host.conversation ??= `${host.engine}-conv`;
+        return goalSession(name, open);
+      };
+      const done = await kernel.wait(
+        (await kernel.start(oneGoal({ engine: 'codex', fallbackEngines: ['claude'], ...over }))).runId,
+      );
+      expect(done!.nodes.goal.state).toBe('succeeded');
+      expect(m.starts.map((s) => [s.engine, s.sandboxMode])).toEqual([
+        ['codex-app', 'sandboxMode' in over ? over.sandboxMode : undefined],
+        ['claude', sandboxMode],
+      ]);
+    }
+  });
+
+  it('fails at once on an engine that is not installed, after trying the fallback engines', async () => {
+    const missing = (bin: string) => new Error(`spawn ${bin} ENOENT`);
+    const slow = { capacityRetry: { max: 20, backoffMs: 60_000 } };
+    const alone = fakeManager({ grok: [[missing('grok')]] });
+    let kernel = kernelWith(alone);
+    let done = await kernel.wait((await kernel.start(oneGoal(slow))).runId);
+    expect(done!.nodes.goal.error).toMatch(/grok could not be started: spawn grok ENOENT.*installed/);
+    expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(0);
+
+    const moves = fakeManager({ grok: [[missing('grok')]], agy: [['GOAL COMPLETE']] });
+    kernel = kernelWith(moves);
+    done = await kernel.wait((await kernel.start(oneGoal({ ...slow, fallbackEngines: ['agy'] }))).runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    // grok did nothing, so nothing is said of a usage limit or of its work.
+    expect(moves.order()[1].prompts[0]).not.toContain('another coding agent');
+
+    const none = fakeManager({ grok: [[missing('grok')]], agy: [[missing('agy')]] });
+    kernel = kernelWith(none);
+    done = await kernel.wait((await kernel.start(oneGoal({ ...slow, fallbackEngines: ['agy'] }))).runId);
+    expect(done!.nodes.goal.error).toMatch(/could not be started: spawn agy ENOENT/);
+  });
+
+  it('says so when it is the working directory that is missing, and retries an engine that has run a turn', async () => {
+    const gone = path.join(tmp, 'gone');
+    const m = fakeManager({ grok: [[new Error('spawn grok ENOENT')]] });
+    let kernel = kernelWith(m);
+    let done = await kernel.wait((await kernel.start(oneGoal({ cwd: gone }))).runId);
+    expect(done!.nodes.goal.error).toContain(`the working directory ${gone} does not exist`);
+
+    // An engine CLI its own updater is replacing is missing for a moment.
+    const updating = fakeManager({ grok: [['started', new Error('spawn grok ENOENT'), 'GOAL COMPLETE']] });
+    kernel = kernelWith(updating);
+    done = await kernel.wait((await kernel.start(oneGoal({ capacityRetry: { max: 3, backoffMs: 5 } }))).runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(1);
+  });
+
   it('is set from the goal template, and only to goal engines that hold what the goal asks', () => {
     const spec = goalWorkflow({ task: 'x', cwd: tmp, engine: 'grok', fallbackEngines: ['codex', 'acp:kimi-code'] });
     expect(spec.nodes[0]).toMatchObject({ kind: 'goal', fallbackEngines: ['codex', 'acp:kimi-code'] });

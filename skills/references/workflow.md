@@ -751,7 +751,9 @@ resetsAt? }]`; `clawo workflow show` prints them. An engine left is set aside un
   goal's own once it is no longer set aside; an engine that does not start or does not take the goal is set
   aside too. With every engine set aside the goal is back on the thread it had and waits out the limit as
   above. A failover is not a resume attempt. A resumed run reattaches the thread of the engine it was on.
-  `disallowedTools` refuses a fallback engine that cannot hold it (only `claude` and `grok` can).
+  `disallowedTools` refuses a fallback engine that cannot hold it (only `claude` and `grok` can). A goal
+  keeps its `sandboxMode` on the engine it moves to, and a Codex goal that names none keeps Codex's default,
+  `workspace-write`, on Claude Code, Grok and Cursor.
   Codex also marks a goal `blocked` when its turn fails on one of those capacity
   errors (a model at capacity ends the turn with `serverOverloaded`); that goal is
   resumed the same way, on the same thread. A goal `blocked` for any other reason
@@ -843,7 +845,8 @@ stream-json mode:
   re-reads the whole cached conversation, which would spend a budget on re-reading. `tokenBudget` counts from when the current
   objective was set, across pauses, and also in a session reopened after its process exits or by a
   resumed run: the node keeps where on the thread the objective was set and hands it back. Past it the turn is interrupted and the goal ends
-  `budgetLimited`. The loop runs with permissions bypassed, so a goal on Claude Code with
+  `budgetLimited`. The loop runs with permissions bypassed; `sandboxMode: 'workspace-write'` holds its
+  commands in Claude Code's own sandbox (no network, no writes outside the workspace). A goal on Claude Code with
   `sandboxMode: 'read-only'` fails at start, as does a read-only goal whose `fallbackEngines` (its own,
   or the defaults file's for its engine) name Claude Code; put the boundary in `launcher`, or run a
   read-only goal on another engine.

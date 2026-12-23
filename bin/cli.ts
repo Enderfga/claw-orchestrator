@@ -2118,7 +2118,7 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
   )
   .option('-m, --model <model>', "Model (default: the engine's own)")
   .option('--effort <level>', 'Reasoning effort')
-  .option('--sandbox <mode>', 'Sandbox: read-only | workspace-write | danger-full-access (Claude Code has none)')
+  .option('--sandbox <mode>', 'Sandbox: read-only | workspace-write | danger-full-access (Claude Code: not read-only)')
   .option(
     '--claude-account <name>',
     'Claude Code: the account to run under, or auto for the rotation; at a usage limit the goal moves to the next account',

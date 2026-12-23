@@ -1175,6 +1175,23 @@ describe('goal node on claude', () => {
     });
   });
 
+  it('runs the claude session in the sandbox the goal asks for, or the session it is for has', async () => {
+    const m = fakeManager(() => {
+      const s = new FakeGoalSession('thread-S');
+      s.onSet = (_p, self) => self.move('complete');
+      return s;
+    });
+    Object.assign(m, { goalSession: (name: string) => m.sessions.get(name) });
+    const kernel = kernelWith(m);
+    await kernel.wait((await kernel.start(oneGoal({ engine: 'claude', sandboxMode: 'workspace-write' }))).runId);
+    expect(m.starts[0]).toMatchObject({ engine: 'claude', sandboxMode: 'workspace-write' });
+    const limits = { permissionLimits: { permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' } } as const;
+    await kernel.wait((await kernel.start(oneGoal({ engine: 'claude' }), limits)).runId);
+    expect(m.starts[1]).toMatchObject({ permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' });
+    await kernel.wait((await kernel.start(oneGoal({ engine: 'claude' }))).runId);
+    expect(m.starts[2].sandboxMode).toBeUndefined();
+  });
+
   it('refuses at start a goal on an engine that runs no goal, instead of running it on codex', async () => {
     const m = fakeManager(() => {
       const s = new FakeGoalSession('t');
