@@ -206,12 +206,48 @@ describe('execEngine', () => {
     expect(err?.message).toMatch(/maxBuffer/);
   });
 
+  it('keeps a character split across two chunks', async () => {
+    const script =
+      'const b = Buffer.from("你"); for (const s of [process.stdout, process.stderr]) s.write(b.subarray(0, 1));' +
+      'setTimeout(() => { for (const s of [process.stdout, process.stderr]) s.write(b.subarray(1)); }, 100);';
+    expect(await execEngine(process.execPath, ['-e', script])).toEqual({ stdout: '你', stderr: '你' });
+  });
+
   it('rejects when the binary does not exist', async () => {
     const err = await execEngine('clawo-definitely-missing-binary-xyz', []).then(
       () => null,
       (e: unknown) => e as Error,
     );
     expect(err).not.toBeNull();
+  });
+});
+
+describe('an engine that cannot be started', () => {
+  const failure = (bin: string, options: Parameters<typeof spawnEngine>[2] = {}) =>
+    new Promise<string>((resolve) => {
+      spawnEngine(bin, [], { stdio: 'ignore', ...options }).on('error', (e) => resolve(e.message));
+    });
+  const empty = { env: { PATH: '/clawo-no-such-dir' } };
+
+  it('says the CLI is not on the PATH, and the variable that names it', async () => {
+    const said = await failure('codex', empty);
+    expect(said).toMatch(/^spawn codex ENOENT/);
+    expect(said).toMatch(/not found on the PATH of the clawo process/);
+    expect(said).toContain('CODEX_BIN');
+    expect(await failure('some-agent', empty)).not.toMatch(/_BIN/);
+    await expect(execEngine('grok', [], empty)).rejects.toThrow(/spawn grok ENOENT.*GROK_BIN/);
+  });
+
+  it('names a launcher that is missing, not the engine it runs', async () => {
+    const said = await failure('codex', { ...empty, launcher: ['sandbox-xyz', 'task'] });
+    expect(said).toMatch(/spawn sandbox-xyz ENOENT.*sandbox-xyz was not found/);
+    expect(said).not.toContain('CODEX_BIN');
+  });
+
+  it('names a path that does not exist, and a working directory that does not', async () => {
+    expect(await failure('/clawo-no-such-dir/codex')).toMatch(/ENOENT: there is no such file/);
+    const said = await failure(process.execPath, { cwd: '/clawo-no-such-dir' });
+    expect(said).toMatch(/ENOENT.*working directory \/clawo-no-such-dir does not exist/);
   });
 });
 

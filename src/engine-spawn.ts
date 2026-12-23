@@ -30,7 +30,7 @@
  */
 import crossSpawn from 'cross-spawn';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { execFileSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
@@ -325,6 +325,40 @@ function engineEnv(base: NodeJS.ProcessEnv | undefined, cwd: string | undefined)
   return env;
 }
 
+/** The variable that names each engine's executable, by the name clawo runs without it. */
+const BIN_VARIABLES: ReadonlyMap<string, string> = new Map([
+  ['claude', 'CLAUDE_BIN'],
+  ['codex', 'CODEX_BIN'],
+  ['agy', 'AGY_BIN'],
+  ['grok', 'GROK_BIN'],
+  ['cursor-agent', 'CURSOR_BIN'],
+  ['opencode', 'OPENCODE_BIN'],
+  ['gemini', 'GEMINI_BIN'],
+]);
+
+/**
+ * Have a spawn that fails say what is missing. Node reports ENOENT alike for a
+ * command that is not on the PATH, a path that names no file and a working
+ * directory that does not exist. This listener comes before the caller's, so
+ * each wrapper reports the longer message, which still starts with Node's own.
+ */
+function explainSpawnFailure(child: ChildProcess, command: string, cwd: string | undefined): ChildProcess {
+  child.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code !== 'ENOENT') return;
+    if (cwd && !existsSync(cwd)) {
+      err.message += `: the working directory ${cwd} does not exist`;
+    } else if (/[\\/]/.test(command)) {
+      if (!existsSync(resolvePath(cwd ?? '.', command))) err.message += `: there is no such file as ${command}`;
+    } else {
+      const variable = BIN_VARIABLES.get(command);
+      err.message +=
+        `: ${command} was not found on the PATH of the clawo process. Install it, or add its directory to ` +
+        `that PATH${variable ? `, or set ${variable} to its path` : ''}`;
+    }
+  });
+  return child;
+}
+
 /**
  * Streaming spawn for engine CLIs. Same signature and return type as
  * `node:child_process` spawn, so call sites change by one import line.
@@ -348,9 +382,11 @@ export function spawnEngine(
     // The launcher is what gets spawned, so it decides whether this argv goes
     // through cmd.exe.
     const [head, ...rest] = launcher;
-    return trackOpen(crossSpawn(head, prepareArgs(head, [...rest, bin, ...args], env, cwd), { ...spawnOptions, env }));
+    const child = crossSpawn(head, prepareArgs(head, [...rest, bin, ...args], env, cwd), { ...spawnOptions, env });
+    return trackOpen(explainSpawnFailure(child, head, cwd));
   }
-  return trackOpen(crossSpawn(bin, prepareArgs(bin, args, env, cwd), { ...spawnOptions, env }));
+  const child = crossSpawn(bin, prepareArgs(bin, args, env, cwd), { ...spawnOptions, env });
+  return trackOpen(explainSpawnFailure(child, bin, cwd));
 }
 
 export interface ExecEngineOptions {
@@ -404,6 +440,7 @@ export function execEngine(bin: string, args: string[], opts: ExecEngineOptions 
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
+      explainSpawnFailure(child, bin, cwd);
     } catch (e) {
       reject(e instanceof Error ? e : new Error(String(e)));
       return;
