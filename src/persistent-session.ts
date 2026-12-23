@@ -200,6 +200,21 @@ interface BackgroundTask {
  * are `null`, which clears the setting so the CLI's own default applies
  * (measured on 2.1.332: `effortLevel: 'auto'` is ignored, `null` clears it).
  */
+/**
+ * The reason a failed result gives in `errors`; `[ede_diagnostic]` entries are the CLI's own diagnostics,
+ * which an interrupted turn carries too.
+ */
+function resultErrors(errors: unknown): string {
+  if (!Array.isArray(errors)) return '';
+  const said = errors.filter((e): e is string => typeof e === 'string' && !e.startsWith('[ede_diagnostic]'));
+  return sanitizeSecrets(
+    said
+      .map((e) => e.trim())
+      .filter(Boolean)
+      .join('; '),
+  );
+}
+
 function cliEffort(level: EffortLevel | undefined): string | null {
   if (!level || level === 'auto') return null;
   return level === 'ultra' ? 'max' : level;
@@ -450,6 +465,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _modelRanSinceResult = false;
   /** Results that are not turns (a local command, a compaction), for `_waitForTurnComplete`. */
   private _notTurns = new WeakSet<object>();
+  /** Failed results that came without text and carry their `errors` as it, for `_waitForTurnComplete`. */
+  private _reasonOnly = new WeakSet<object>();
   /** This session's messages whose answer was a model turn, oldest first: what `rewind` counts back through. */
   private _turnMessages: string[] = [];
   /** Compactions the CLI reported (`system/compact_boundary`), and the last one. */
@@ -1374,6 +1391,15 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       case 'result': {
         const e = event as Record<string, unknown>;
         this._resultCount++;
+        // A turn that failed outside the model has its reason in `errors`, and no text. A turn at its
+        // max-turns limit is told by its subtype.
+        if (e.is_error && !e.result && e.subtype !== 'error_max_turns') {
+          const reason = resultErrors(e.errors);
+          if (reason) {
+            e.result = reason;
+            this._reasonOnly.add(event);
+          }
+        }
         const endsEngineTurn = this._engineTurnOpen;
         this._engineTurnOpen = false;
         // The turn's spend is the result's to say now.
@@ -2425,8 +2451,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         }
         settled = true;
         cleanup();
-        let text =
-          ((event as Record<string, unknown>).result as string) || streamedText || allAssistantText.trim() || '';
+        const said = ((event as Record<string, unknown>).result as string) || '';
+        const wrote = streamedText || allAssistantText.trim();
+        // What the turn wrote before it failed stays its text; the reason is the event's.
+        let text = (this._reasonOnly.has(event) ? wrote || said : said || wrote) || '';
         const finish = (plan: string | undefined) => {
           // In plan mode the model writes its answer to the plan file and ends
           // with a summary; headless, it has no ExitPlanMode to hand the plan
