@@ -70,4 +70,23 @@ describe('engine environment', () => {
       }
     },
   );
+
+  it.skipIf(process.platform === 'win32')('a purge of every project takes all: true, never a string', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'clawo-engine-env-'));
+    dirs.push(dir);
+    const bin = join(dir, 'claude.mjs');
+    writeFileSync(bin, `#!${process.execPath}\nprocess.stdout.write(process.argv.slice(2).join(' '));\n`);
+    chmodSync(bin, 0o755);
+
+    const mgr = new SessionManager({ claudeBin: bin, maxConcurrentSessions: 1 });
+    try {
+      await expect(mgr.purgeProject({ path: dir, all: 'false' as never, dryRun: false })).rejects.toThrow(
+        /`all` must be true or false/,
+      );
+      expect((await mgr.purgeProject({ path: dir, all: false })).stdout).toBe(`project purge --dry-run ${dir}`);
+      expect((await mgr.purgeProject({ all: true })).stdout).toBe('project purge --all --dry-run');
+    } finally {
+      await mgr.shutdown();
+    }
+  });
 });

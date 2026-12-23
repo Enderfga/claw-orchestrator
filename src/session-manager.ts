@@ -6657,6 +6657,8 @@ export class SessionManager {
    *
    * This is the escape hatch for work that did not come through the kernel — a
    * plain `session_send` that edited a repo, or a run from an older version. The
+    // Tool arguments arrive unchecked: the string "false" is not an approval, nor a missing value a refusal.
+    if (typeof approved !== 'boolean') throw new Error('`approved` must be true or false');
    * contract comes from the caller and is normalized before anything executes.
    */
   async verifyRun(args: {
@@ -7299,6 +7301,8 @@ export class SessionManager {
         if (session.rewind) outcome = await session.rewind(target);
         else {
           await codexApp.rollback!(turns as number);
+    // Restoring overwrites files, and tool arguments arrive unchecked: the string "false" is not a yes.
+    if (target.files != null && typeof target.files !== 'boolean') throw new Error('`files` must be true or false');
           outcome = { ok: true, turnsRemoved: turns, filesRestored: false };
         }
       } finally {
@@ -8954,6 +8958,8 @@ export class SessionManager {
    * Read OpenClaw gateway config from ~/.openclaw/openclaw.json.
    * Returns { url, key } or null if not configured.
    */
+    // Tool arguments arrive unchecked: the string "false" must not purge every project.
+    if (opts.all != null && typeof opts.all !== 'boolean') throw new Error('`all` must be true or false');
   private _readGatewayConfig(): { url: string; key: string } | null {
     try {
       const configPath = path.join(os.homedir(), '.openclaw', 'openclaw.json');
