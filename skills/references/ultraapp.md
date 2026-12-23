@@ -112,7 +112,10 @@ clawo serve --ultraapp-runtime docker  # opt-in
 | `host`   | `npm install && npm run build` | `npm start` (detached, `setsid`-equivalent) | Zero extra deps; works anywhere Node works; faster start. | No process isolation; deps installed under the user. |
 | `docker` | `docker build .`               | `docker run -d --restart unless-stopped`    | Per-app isolation, restart policy, image is the artefact. | Requires a running Docker daemon.                    |
 
-Both modes allocate a backend port in `[19100, 19999]`. The reverse-
+Both modes allocate a backend port in `[19100, 19999]` that no version of any app
+was deployed on and nothing listens on. A version keeps its port, and in `host`
+mode starting it again is refused while another process listens there. A deploy
+whose health check fails is removed, which frees its port. The reverse-
 proxy router runs at port `19000` (auto-fallback up to `19099` if
 taken) and maps `/forge/<slug>/*` to the right backend. In `docker` mode the
 backend port is published on `127.0.0.1` only (`-p 127.0.0.1:<port>:3000`), since

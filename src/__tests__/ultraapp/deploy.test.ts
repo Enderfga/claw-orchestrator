@@ -1,18 +1,33 @@
 import { describe, it, expect, vi } from 'vitest';
-import { deployArtifact, allocatePort } from '../../ultraapp/deploy.js';
+import * as net from 'node:net';
+import { deployArtifact, allocatePort, portFree } from '../../ultraapp/deploy.js';
+
+// The ports of the machine the tests run on do not matter here.
+const portFreeFn = async () => true;
 
 describe('allocatePort', () => {
-  it('returns a port in [19100, 19999] not in use', () => {
+  it('returns a port in [19100, 19999] not in use', async () => {
     const taken = new Set([19100, 19101, 19102]);
-    const p = allocatePort(taken);
+    const p = await allocatePort(taken, portFreeFn);
     expect(p).toBeGreaterThanOrEqual(19103);
     expect(p).toBeLessThanOrEqual(19999);
     expect(taken.has(p)).toBe(false);
   });
-  it('throws if all ports taken', () => {
+  it('throws if all ports taken', async () => {
     const taken = new Set<number>();
     for (let i = 19100; i <= 19999; i++) taken.add(i);
-    expect(() => allocatePort(taken)).toThrow(/no free port/i);
+    await expect(allocatePort(taken)).rejects.toThrow(/no free port/i);
+  });
+  it('passes over a port something listens on, on loopback or on every address', async () => {
+    for (const host of ['127.0.0.1', '0.0.0.0', undefined]) {
+      const srv = net.createServer();
+      await new Promise<void>((r) => srv.listen(0, host, r));
+      const { port } = srv.address() as net.AddressInfo;
+      expect(await portFree(port)).toBe(false);
+      await new Promise((r) => srv.close(r));
+      expect(await portFree(port)).toBe(true);
+    }
+    expect(await allocatePort(new Set(), async (p) => p !== 19100)).toBe(19101);
   });
 });
 
@@ -32,6 +47,7 @@ describe('deployArtifact', () => {
       dockerRun,
       router,
       fetchFn,
+      portFreeFn,
       takenPorts: new Set(),
     });
     expect(r.ok).toBe(true);
@@ -55,6 +71,7 @@ describe('deployArtifact', () => {
       dockerRun,
       router,
       fetchFn: vi.fn(),
+      portFreeFn,
       takenPorts: new Set(),
     });
     expect(r.ok).toBe(false);
@@ -77,6 +94,7 @@ describe('deployArtifact', () => {
       dockerRun,
       router,
       fetchFn: vi.fn(),
+      portFreeFn,
       takenPorts: new Set(),
     });
     expect(r.ok).toBe(false);
@@ -99,6 +117,7 @@ describe('deployArtifact', () => {
       dockerRun,
       router,
       fetchFn,
+      portFreeFn,
       takenPorts: new Set(),
       healthTimeoutMs: 100,
       healthIntervalMs: 25,
@@ -124,6 +143,7 @@ describe('deployArtifact', () => {
       dockerRun,
       router,
       fetchFn,
+      portFreeFn,
       takenPorts: taken,
     });
     expect(r.ok).toBe(true);

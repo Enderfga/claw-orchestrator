@@ -19,6 +19,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { BuildResult, DockerRunResult, PsResult } from './docker.js';
+import { portFree } from './deploy.js';
 import { withoutServerCredential } from '../kernel/secrets.js';
 import { pidStart } from '../workspace-lock.js';
 
@@ -256,6 +257,12 @@ export async function hostStart(name: string, port?: number): Promise<{ ok: bool
   const proc = procState(entry);
   if (proc === 'unknown') return unverified(name, entry.pid);
   if (proc === 'running') return { ok: true };
+  // With the port held by something else, the app would exit at once and its URL
+  // serve the other process. A moment is given to an app that is still stopping.
+  for (let tries = 0; !(await portFree(entry.port)); tries++) {
+    if (tries === 10) return { ok: false, error: `port ${entry.port} of ${name} is in use by another process` };
+    await new Promise((r) => setTimeout(r, 200));
+  }
   // Re-spawn using saved metadata
   const r = await hostRun({
     image: entry.cwd,

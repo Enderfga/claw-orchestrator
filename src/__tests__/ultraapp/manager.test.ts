@@ -1090,7 +1090,13 @@ describe('UltraappManager', () => {
         const deployFn = vi.fn().mockImplementation(async (a: { router: { register(s: string, p: number): void } }) => {
           // A real deploy routes to the new backend before its health check.
           a.router.register('demo', 19103);
-          return { ok: false, reason: 'health check timed out' };
+          return {
+            ok: false,
+            reason: 'health check timed out',
+            containerName: 'ultraapp-demo-v3',
+            port: 19103,
+            imageTag: 'ultraapp/demo:v3',
+          };
         });
         const mgr = new UltraappManager({
           store,
@@ -1105,14 +1111,32 @@ describe('UltraappManager', () => {
         writeVersion(store, id, 'v1', { deployedAt: '2026-10-01T00:00:00.000Z', port: 19101 });
         writeVersion(store, id, 'v2', { deployedAt: '2026-10-02T00:00:00.000Z', port: 19102 });
         writeVersion(store, id, 'v3');
+        // Another app, stopped: it has no route, but starts on its recorded port.
+        const other = await store.createRun();
+        writeVersion(store, other, 'v1');
+        await store.recordDeploy(other, 'v1', {
+          url: 'http://localhost:19000/forge/other/',
+          port: 19150,
+          containerName: 'ultraapp-other-v1',
+          imageTag: 'ultraapp/other:v1',
+        });
 
         const r = await mgr.promoteVersion(id, 'v3');
         expect(r.ok).toBe(false);
         expect(r.error).toMatch(/health check timed out/);
         // v1 is stopped and unrouted, but a promote back would bring it up on 19101.
-        expect([...deployFn.mock.calls[0][0].takenPorts]).toEqual(expect.arrayContaining([19101, 19102]));
+        expect([...deployFn.mock.calls[0][0].takenPorts]).toEqual(expect.arrayContaining([19101, 19102, 19150]));
         expect(router.register).toHaveBeenLastCalledWith('demo', 19102);
         expect(rt.hostStop).not.toHaveBeenCalled();
+        // The process that did not come up is not left holding its port.
+        expect(rt.hostRm).toHaveBeenCalledWith('ultraapp-demo-v3', 19103);
+
+        // With no live version to go back to, the route goes too.
+        const first = await mgr.createRun();
+        await mgr.applySpecEdit(first, [{ op: 'replace', path: '/meta/name', value: 'first' }]);
+        writeVersion(store, first, 'v1');
+        expect((await mgr.promoteVersion(first, 'v1')).ok).toBe(false);
+        expect(router.deregister).toHaveBeenLastCalledWith('first');
       } finally {
         rt.restore();
       }

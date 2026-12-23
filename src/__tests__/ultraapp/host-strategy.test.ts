@@ -5,7 +5,7 @@
  * verifies the URL responds, stops it, restarts it, deletes it. No mocks
  * for spawn — the whole point is to prove host-spawn really works.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -202,6 +202,26 @@ http.createServer((req, res) => {
     const restart = await hostStart(testName);
     expect(restart.ok).toBe(true);
     expect(await waitForUp(port)).toBe(true);
+  });
+
+  it('hostStart refuses while something else listens on the port', async () => {
+    await hostRun({ image: cwd, name: testName, hostPort: port, env: { HOST_CWD: cwd } });
+    expect(await waitForUp(port)).toBe(true);
+    await hostStop(testName);
+    const other = http.createServer((_req, res) => res.end('another app'));
+    await vi.waitFor(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          other.once('error', reject);
+          other.listen(port, resolve);
+        }),
+      { timeout: 3000 },
+    );
+    try {
+      expect(await hostStart(testName)).toEqual({ ok: false, error: expect.stringContaining(`port ${port}`) });
+    } finally {
+      await new Promise((r) => other.close(r));
+    }
   });
 
   it('hostPs reports running and exited state', async () => {

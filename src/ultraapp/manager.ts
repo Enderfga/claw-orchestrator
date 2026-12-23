@@ -717,12 +717,12 @@ export class UltraappManager {
       worktreePath: args.worktreePath,
       version: args.version,
     });
-    // Every port a version of this app was deployed on stays reserved, so a
-    // version promoted back later comes up on the port it was recorded with.
-    const taken = new Set([
-      ...router.list().map((r) => r.port),
-      ...arts.flatMap((a) => (a.deploy ? [a.deploy.port] : [])),
-    ]);
+    // Every port a version of any app was deployed on stays reserved, so a
+    // stopped app, or a version promoted back, comes up on its recorded port.
+    const taken = new Set(router.list().map((r) => r.port));
+    for (const { runId } of await this.opts.store.listRuns()) {
+      for (const a of await this.opts.store.readArtifacts(runId)) if (a.deploy) taken.add(a.deploy.port);
+    }
     const deploy = this.opts.deployFn ?? deployArtifact;
     const useDocker = this.opts.runtimeMode === 'docker';
     const dep = await deploy({
@@ -758,8 +758,15 @@ export class UltraappManager {
     });
     if (!dep.ok) {
       // The deploy registers its route before the health check, so a failed one
-      // would leave the app routed to a backend that never came up.
-      if (replaced) router.register(args.slug, replaced.port);
+      // would leave the app routed to a backend that never came up, and its
+      // process, which no version records, holding the port.
+      if (live) router.register(args.slug, live.deploy.port);
+      else router.deregister(args.slug);
+      if (dep.containerName && dep.port) {
+        await this.runtime()
+          .rm(dep.containerName, dep.port)
+          .catch(() => undefined);
+      }
       return { ok: false, reason: `deploy: ${dep.reason ?? 'unknown'}` };
     }
 
