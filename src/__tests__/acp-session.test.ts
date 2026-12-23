@@ -241,6 +241,18 @@ describe('acp engine', () => {
     await expect(turn(slow, 'SLOW', 300)).rejects.toThrow(/Timeout/);
   });
 
+  it('ends the error of an agent that exits with its code and what it printed last', async () => {
+    const s = new PersistentAcpSession({
+      name: 'acp-test',
+      cwd: os.tmpdir(),
+      acpAgent: { name: 'broken', command: 'sh', args: ['-c', 'echo "bad option --acp" >&2; exit 2'] },
+    } as SessionConfig);
+    live.push(s);
+    await expect(s.start()).rejects.toThrow(/broken exited \(code 2\); its stderr ended: bad option --acp$/);
+    const crashing = await open({}, { FIXTURE_STDERR: 'FATAL heap' });
+    await expect(turn(crashing, 'CRASH')).rejects.toThrow(/exited \(code 3\); its stderr ended: FATAL heap$/);
+  });
+
   it('interrupts the prompt in flight with session/cancel: it ends cancelled, and the session carries on', async () => {
     const s = await open({ permissionMode: 'bypassPermissions' });
     expect(s.interruptRun()).toBe(false);

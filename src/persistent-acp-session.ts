@@ -97,6 +97,10 @@ const TURN_WORK_UPDATES = new Set([
 ]);
 /** How long a mode, model or effort change may take the agent. */
 const SETTING_TIMEOUT_MS = 30_000;
+/** How long an exited agent's stderr may take to be read to its end. */
+const STDERR_DRAIN_MS = 500;
+/** How long after its connection closed an agent's exit may take to be reported. */
+const EXIT_REPORT_MS = 2_000;
 /** How long `listCommands` waits for the agent's first command list. */
 const COMMANDS_WAIT_MS = 5_000;
 /**
@@ -408,6 +412,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private turnMedia: GrokMedia[] = [];
   private toolPrompts = new Map<string, string>();
   private turnFail: ((e: Error) => void) | null = null;
+  /** Rejects when the agent process has ended, with its exit code and the end of its stderr. */
+  private exited?: Promise<never>;
   /** The turn's prompt has been sent and not answered yet: what `session/cancel` reaches. */
   private promptPending = false;
   /** `interruptRun` was asked to stop the turn in flight. */
@@ -612,8 +618,27 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     try {
       return await this._start();
     } catch (err) {
+      const reason = await this._exitReason(err);
       this.stop();
-      throw err;
+      throw reason;
+    }
+  }
+
+  /**
+   * What to report for `err`: when it says the connection closed, the agent's exit, with its code and what
+   * it printed last. stdout ends before the exit is reported, so that is waited for. `err` itself when it
+   * says something else, when clawo stopped the agent, or when the agent closed stdout and lives on.
+   */
+  private async _exitReason(err: unknown): Promise<unknown> {
+    if (!this.proc || !this.exited || !(err instanceof Error && /connection closed/i.test(err.message))) return err;
+    let timer: NodeJS.Timeout | undefined;
+    const lives = new Promise<unknown>((resolve) => {
+      timer = setTimeout(() => resolve(err), EXIT_REPORT_MS);
+    });
+    try {
+      return await Promise.race([this.exited.catch((exit: unknown) => exit), lives]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -653,17 +678,29 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         this._isReady = false;
         this._disposeEnvironment();
         this._endRuns();
-        const err = new Error(
-          `ACP agent ${this.agent.name} exited (${signal ?? `code ${code}`})${stderrTail.suffix()}`,
-        );
-        this.turnFail?.(err);
-        this.turnFail = null;
-        this.conn?.close(err);
-        reject(err);
-        this.emit(SESSION_EVENT.CLOSE, code ?? 0);
+        // The reason it printed may still be in the pipe; `close` follows once that is read, unless
+        // a process it left behind holds the pipe open.
+        const ended = (): void => {
+          clearTimeout(timer);
+          proc.removeListener('close', ended);
+          const err = new Error(
+            `ACP agent ${this.agent.name} exited (${signal ?? `code ${code}`})${stderrTail.suffix()}`,
+          );
+          // Not of an agent started since.
+          if (!this.proc || this.proc === proc) {
+            this.turnFail?.(err);
+            this.turnFail = null;
+            this.conn?.close(err);
+          }
+          reject(err);
+          this.emit(SESSION_EVENT.CLOSE, code ?? 0);
+        };
+        const timer = setTimeout(ended, STDERR_DRAIN_MS);
+        proc.once('close', ended);
       });
     });
     exited.catch(() => undefined);
+    this.exited = exited;
 
     const stream = acp.ndJsonStream(
       Writable.toWeb(proc.stdin!) as WritableStream<Uint8Array>,
@@ -1033,11 +1070,11 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       if (!(err instanceof Error && err.message.startsWith(`ACP agent ${this.agent.name} stopped`))) {
         this._stats.turns++;
       }
-      // The connection usually ends (stdout EOF) before the exit is reported.
-      if (err instanceof Error && /connection closed/i.test(err.message)) {
+      const reason = await this._exitReason(err);
+      if (reason instanceof Error && /connection closed/i.test(reason.message)) {
         throw new Error(`ACP agent ${this.agent.name} exited mid-turn`);
       }
-      throw err;
+      throw reason;
     } finally {
       clearTimeout(timer);
       this.promptPending = false;
@@ -1077,6 +1114,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       this.state.applied(setting, response);
       this._addHistory({ time: new Date().toISOString(), type: 'setting', event: setting });
     } catch (err) {
+      const reason = await this._exitReason(err);
+      if (reason !== err) throw reason;
       throw new Error(`ACP agent ${this.agent.name} refused ${describeSetting(setting)}: ${errorText(err)}`);
     } finally {
       clearTimeout(timer);
