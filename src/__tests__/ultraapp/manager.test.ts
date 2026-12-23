@@ -653,8 +653,8 @@ describe('UltraappManager', () => {
         writeVersion(store, id, 'v2', { deployedAt: '2026-10-01T00:00:00.000Z', port: 19102 });
 
         expect(await mgr.promoteVersion(id, 'v2')).toEqual({ ok: true });
-        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v1');
-        expect(rt.hostStart).toHaveBeenCalledWith('ultraapp-demo-v2');
+        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v1', 19101);
+        expect(rt.hostStart).toHaveBeenCalledWith('ultraapp-demo-v2', 19102);
         expect(rt.dockerStart).not.toHaveBeenCalled();
         expect(rt.dockerStop).not.toHaveBeenCalled();
         expect(router.register).toHaveBeenLastCalledWith('demo', 19102);
@@ -680,13 +680,13 @@ describe('UltraappManager', () => {
 
         // v2 is live; roll back to v1.
         expect(await mgr.promoteVersion(id, 'v1')).toEqual({ ok: true });
-        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v2');
-        expect(rt.hostStart).toHaveBeenCalledWith('ultraapp-demo-v1');
+        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v2', 19102);
+        expect(rt.hostStart).toHaveBeenCalledWith('ultraapp-demo-v1', 19101);
         expect(router.register).toHaveBeenLastCalledWith('demo', 19101);
 
         // v1 is the live version now, so it is the one a stop acts on.
         await mgr.stopContainer(id);
-        expect(rt.hostStop).toHaveBeenLastCalledWith('ultraapp-demo-v1');
+        expect(rt.hostStop).toHaveBeenLastCalledWith('ultraapp-demo-v1', 19101);
       } finally {
         rt.restore();
       }
@@ -736,7 +736,7 @@ describe('UltraappManager', () => {
         expect(deployFn).toHaveBeenCalledWith(
           expect.objectContaining({ version: 'v2', worktreePath: v2!.worktreePath }),
         );
-        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v1');
+        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v1', 19101);
         const arts = await store.readArtifacts(id);
         expect(arts.find((a) => a.version === 'v2')?.deploy?.containerName).toBe('ultraapp-demo-v2');
       } finally {
@@ -846,7 +846,7 @@ describe('UltraappManager', () => {
         // v1 keeps its own tree and deploy record, so it can be promoted back.
         expect(fs.readFileSync(path.join(arts[0].worktreePath, 'built-for.txt'), 'utf8')).toBe('first');
         expect(arts[0].deploy?.containerName).toBe('ultraapp-demo-v1');
-        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v1');
+        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v1', 19101);
       } finally {
         synth.mockRestore();
         rt.restore();

@@ -658,7 +658,7 @@ export class UltraappManager {
     });
     if (replaced) {
       await this.runtime()
-        .stop(replaced.containerName)
+        .stop(replaced.containerName, replaced.port)
         .catch(() => undefined);
     }
 
@@ -709,13 +709,16 @@ export class UltraappManager {
     return { ok: true, url: dep.url, evidenceId, passed: true };
   }
 
-  /** Start, stop and remove a deployed version's process under the configured runtime. */
+  /**
+   * Start, stop and remove a deployed version's process under the configured runtime.
+   * `port` is the version's own: a host process another deploy recorded under the same name is left alone.
+   */
   private runtime() {
     const docker = this.opts.runtimeMode === 'docker';
     return {
-      start: (name: string) => (docker ? dockerStart(name) : hostStart(name)),
-      stop: (name: string) => (docker ? dockerStop(name) : hostStop(name)),
-      rm: (name: string) => (docker ? dockerRm(name) : hostRm(name)),
+      start: (name: string, port: number) => (docker ? dockerStart(name) : hostStart(name, port)),
+      stop: (name: string, port: number) => (docker ? dockerStop(name) : hostStop(name, port)),
+      rm: (name: string, port: number) => (docker ? dockerRm(name) : hostRm(name, port)),
       rmi: (tag: string) => (docker ? dockerRmi(tag) : hostRmi(tag)),
     };
   }
@@ -726,7 +729,7 @@ export class UltraappManager {
     if (!live) return { ok: false, error: 'no deployed artifact' };
     const spec = await this.opts.store.readSpec(runId);
     return startContainerAndRegister(live.deploy.containerName, spec.meta.name, live.deploy.port, this.opts.router, {
-      dockerStartFn: this.runtime().start,
+      dockerStartFn: (name) => this.runtime().start(name, live.deploy.port),
     });
   }
 
@@ -735,8 +738,8 @@ export class UltraappManager {
     const live = liveVersion(await this.opts.store.readArtifacts(runId));
     if (!live) return { ok: false, error: 'no deployed artifact' };
     const spec = await this.opts.store.readSpec(runId);
-    return stopContainerAndDeregister(live.deploy.containerName, spec.meta.name, this.opts.router, {
-      dockerStopFn: this.runtime().stop,
+    return stopContainerAndDeregister(live.deploy.containerName, spec.meta.name, live.deploy.port, this.opts.router, {
+      dockerStopFn: (name) => this.runtime().stop(name, live.deploy.port),
     });
   }
 
@@ -753,10 +756,11 @@ export class UltraappManager {
     // holds its process record (host) or container and image (docker).
     for (const a of arts) {
       if (!a.deploy || !spec || !this.opts.router) continue;
-      await deleteContainerAndDeregister(a.deploy.containerName, spec.meta.name, this.opts.router, {
-        dockerRmFn: rt.rm,
+      const { containerName, port, imageTag } = a.deploy;
+      await deleteContainerAndDeregister(containerName, spec.meta.name, port, this.opts.router, {
+        dockerRmFn: (name) => rt.rm(name, port),
       });
-      await rt.rmi(a.deploy.imageTag).catch(() => {
+      await rt.rmi(imageTag).catch(() => {
         /* image may not exist */
       });
     }

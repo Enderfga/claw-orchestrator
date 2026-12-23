@@ -87,8 +87,8 @@ describe('versions', () => {
     });
     expect(r.ok).toBe(true);
     expect(router.deregister).toHaveBeenCalledWith('foo');
-    expect(stopContainer).toHaveBeenCalledWith('ultraapp-foo-v1');
-    expect(startContainer).toHaveBeenCalledWith('ultraapp-foo-v2');
+    expect(stopContainer).toHaveBeenCalledWith('ultraapp-foo-v1', 19101);
+    expect(startContainer).toHaveBeenCalledWith('ultraapp-foo-v2', 19102);
     expect(router.register).toHaveBeenCalledWith('foo', 19102);
   });
 
@@ -151,7 +151,7 @@ describe('versions', () => {
       stopContainer: vi.fn().mockResolvedValue({ ok: true }),
     });
     expect(r.ok).toBe(false);
-    expect(startContainer).toHaveBeenLastCalledWith('ultraapp-foo-v1');
+    expect(startContainer).toHaveBeenLastCalledWith('ultraapp-foo-v1', 19101);
     expect(router.register).toHaveBeenCalledWith('foo', 19101);
   });
 });
