@@ -2051,6 +2051,7 @@ export class SessionManager {
     // `noSessionPersistence`, so those sessions were written to the registry and
     // auto-resumed on the next start under the same name.
     const skipPersist = !!(config.skipPersistence || config.noSessionPersistence);
+    const replaced = adopt ? this.sessions.get(name) : undefined;
     const persisted = skipPersist ? undefined : this.persistedSessions.get(name);
     // Unified: only use resumeSessionId (claudeResumeId is an internal alias, not exposed)
     // The defaults file (src/clawo-config.ts) decides what a caller leaves out:
@@ -2374,6 +2375,10 @@ export class SessionManager {
     if (!memberEnv && channels.includes('shell')) memberEnv = await this._delegateEnv(name);
     let stopped = false;
     try {
+      // Stopped before there was a process to stop: an engine started now would bring the session back.
+      if (adopt && (!replaced || this.sessions.get(name) !== replaced)) {
+        throw new Error(`session '${name}' was stopped while it was starting`);
+      }
       const started = runInLineage(this._lineage(name, fullConfig), () =>
         runWithSessionEnv(memberEnv, () => session.start()),
       );
@@ -6793,6 +6798,8 @@ export class SessionManager {
       // Callers that want the session resumable (autoloop terminate that
       // should still allow /autoloop/<id>/resume to reattach the Planner's
       // Claude conversation) pass keepPersisted: true.
+      // A send still ending would save it again.
+      managed.skipPersistence = true;
       this._forgetPersisted(name);
       this._savePersisted();
     }
@@ -7784,52 +7791,51 @@ export class SessionManager {
         const saved = this.persistedSessions.get(name);
         if (saved) this.persistedSessions.delete(name);
         const oldPid = managed.session.pid;
-        try {
-          await this._startReservedSession(
-            name,
-            config,
-            () => undefined,
-            (fresh) => {
-              const old = managed.session;
-              // The refused turn's own row, on the engine that refused it, and its spend in the send's usage.
-              const before = managed.ledgerMark ?? this._statsSnapshot(managed);
-              const at = this._statsSnapshot(managed);
-              ctx.moves.tokensIn += Math.max(0, at.tokensIn - before.tokensIn);
-              ctx.moves.tokensOut += Math.max(0, at.tokensOut - before.tokensOut);
-              ctx.moves.costUsd += Math.max(0, at.costUsd - before.costUsd);
-              this._recordRunTurn(name, managed, before, ctx.startedAt, limit.message, ctx.parent, {
-                ...ctx.dims,
-                limited: limit.kind,
-              });
-              let spent = 0;
-              try {
-                const total = old.getCost()?.totalUsd;
-                spent = Number.isFinite(total) ? total : 0;
-              } catch {
-                // An engine that cannot price its turns has spent nothing we can count.
-              }
-              retire(state.retired, old.getStats(), spent);
-              old.stop();
-              managed.session = fresh.session;
-              managed.config = fresh.config;
-              managed.claudeSessionId = fresh.claudeSessionId;
-              managed.lastActivity = fresh.lastActivity;
-              managed.cannotCompact = undefined;
-              // The ledger's `engineVersion` is the new engine's.
-              if (fresh.versionRead) managed.versionRead = fresh.versionRead;
-              else delete managed.versionRead;
-              if (fresh.account) managed.account = fresh.account;
-              else delete managed.account;
-              return managed;
-            },
-          );
-        } catch (err) {
-          if (saved && !this.persistedSessions.has(name)) this.persistedSessions.set(name, saved);
-          throw err;
-        }
-        if (saved && !this.persistedSessions.has(name)) {
+        const moved = this._startReservedSession(
+          name,
+          config,
+          () => undefined,
+          (fresh) => {
+            const old = managed.session;
+            // The refused turn's own row, on the engine that refused it, and its spend in the send's usage.
+            const before = managed.ledgerMark ?? this._statsSnapshot(managed);
+            const at = this._statsSnapshot(managed);
+            ctx.moves.tokensIn += Math.max(0, at.tokensIn - before.tokensIn);
+            ctx.moves.tokensOut += Math.max(0, at.tokensOut - before.tokensOut);
+            ctx.moves.costUsd += Math.max(0, at.costUsd - before.costUsd);
+            this._recordRunTurn(name, managed, before, ctx.startedAt, limit.message, ctx.parent, {
+              ...ctx.dims,
+              limited: limit.kind,
+            });
+            let spent = 0;
+            try {
+              const total = old.getCost()?.totalUsd;
+              spent = Number.isFinite(total) ? total : 0;
+            } catch {
+              // An engine that cannot price its turns has spent nothing we can count.
+            }
+            retire(state.retired, old.getStats(), spent);
+            old.stop();
+            managed.session = fresh.session;
+            managed.config = fresh.config;
+            managed.claudeSessionId = fresh.claudeSessionId;
+            managed.lastActivity = fresh.lastActivity;
+            managed.cannotCompact = undefined;
+            // The ledger's `engineVersion` is the new engine's.
+            if (fresh.versionRead) managed.versionRead = fresh.versionRead;
+            else delete managed.versionRead;
+            if (fresh.account) managed.account = fresh.account;
+            else delete managed.account;
+            return managed;
+          },
+        );
+        // The start read the registry as it was called. The entry is back while it runs, so what
+        // stops the session meanwhile decides whether its conversation stays.
+        if (saved) this.persistedSessions.set(name, saved);
+        await moved;
+        if (saved && this.persistedSessions.get(name)?.claudeSessionId === saved.claudeSessionId) {
           // No entry for the new engine yet (it has no id before its first turn): the old one goes.
-          this._persistDirty.add(name);
+          this._forgetPersisted(name);
           this._debouncedSave();
         }
         if (oldPid !== undefined && oldPid !== managed.session.pid) this._pidCommands.delete(oldPid);
@@ -9237,7 +9243,8 @@ export class SessionManager {
    * and the new one resumes its conversation. What the old one counted stays the
    * session's (the spend its cap reads, its turns and tokens), as do its
    * conversation record, its executor and delegates, and its failover state. When
-   * the new start fails, the old configuration is started again the same way.
+   * the new start fails, the old configuration is started again the same way,
+   * unless it failed because the session was stopped.
    */
   private async _restartEngine(
     name: string,
@@ -9273,6 +9280,8 @@ export class SessionManager {
     try {
       return await this._startReservedSession(name, config, () => undefined, adopt);
     } catch (err) {
+      // Stopped while its engine was starting again: nothing to go back to.
+      if (this.sessions.get(name) !== managed) throw err;
       try {
         await this._startReservedSession(name, rollback, () => undefined, adopt);
       } catch (rollbackErr) {

@@ -57,6 +57,8 @@ type Behaviour = (message: string) => string | { throw: string } | { refuse: str
 
 let behaviour: Record<string, Behaviour>;
 let failStart: Set<string>;
+/** Engines whose start is never answered. */
+let hangStart: Set<string>;
 
 class FakeSession extends EventEmitter implements ISession {
   sends: Array<{ message: string; options?: SessionSendOptions }> = [];
@@ -64,6 +66,7 @@ class FakeSession extends EventEmitter implements ISession {
   ok = 0;
   costUsd = 0;
   stopped = false;
+  started = false;
   readonly perSendModel = true;
   readonly sessionId: string;
   /** Claude Code and grok take `plan` on a send; codex is asked in the message. */
@@ -92,6 +95,8 @@ class FakeSession extends EventEmitter implements ISession {
     return undefined;
   }
   async start(): Promise<this> {
+    this.started = true;
+    if (hangStart.has(this.engine)) return new Promise(() => undefined);
     if (failStart.has(this.engine)) throw new Error(`${this.engine}: command not found`);
     return this;
   }
@@ -195,6 +200,10 @@ function newManager(): SessionManager {
   return m;
 }
 
+const until = async (done: () => boolean): Promise<void> => {
+  while (!done()) await new Promise((r) => setTimeout(r, 5));
+};
+
 /** Every engine session made for `name`, in order. */
 const sessionsOf = (name: string): FakeSession[] => made.filter((m) => m.name === name).map((m) => m.session);
 const on = (name: string, engine: string): FakeSession => sessionsOf(name).find((s) => s.engine === engine)!;
@@ -204,6 +213,7 @@ beforeEach(() => {
   process.env.CLAWO_RUNS_DIR = path.join(tmpDir, 'runs');
   behaviour = {};
   failStart = new Set();
+  hangStart = new Set();
   made = [];
   mgr = newManager();
 });
@@ -639,6 +649,40 @@ describe('a session with fallbackEngines', () => {
     const r = await mgr.sendMessage('s', 'q');
     expect(r.output).toBe('agy answers');
     expect(r.failovers?.map((m) => m.to)).toEqual(['agy']);
+  });
+
+  it.each([
+    ['ends', {}],
+    ['stays resumable', { keepPersisted: true }],
+  ])('stopped while its next engine starts, its conversation %s as the stop says', async (_, opts) => {
+    await mgr.startSession({ name: 'f', engine: 'claude', cwd: tmpDir, fallbackEngines: ['codex', 'grok'] });
+    await mgr.sendMessage('f', 'one');
+    const conversation = on('f', 'claude').sessionId;
+    behaviour.claude = () => ({ refuse: 'You have hit your usage limit' });
+    hangStart.add('codex');
+    const send = mgr.sendMessage('f', 'two').catch(() => undefined);
+    await until(() => !!on('f', 'codex')?.started);
+    await mgr.stopSession('f', opts);
+    await send;
+    expect(mgr.hasSession('f')).toBe(false);
+    expect(on('f', 'grok')).toBeUndefined();
+    expect(mgr.listPersistedSessions().find((p) => p.name === 'f')?.claudeSessionId).toBe(
+      'keepPersisted' in opts ? conversation : undefined,
+    );
+  });
+
+  it.each(['stop', 'shutdown'])('is not started again by a %s while its engine restarts', async (how) => {
+    await mgr.startSession({ name: 's', engine: 'claude', cwd: tmpDir });
+    await mgr.sendMessage('s', 'one');
+    hangStart.add('claude');
+    const update = expect(mgr.updateTools('s', { allowedTools: ['Read'] })).rejects.toThrow(
+      /was stopped while it was starting/,
+    );
+    await until(() => !!sessionsOf('s')[1]?.started);
+    await (how === 'stop' ? mgr.stopSession('s') : mgr.shutdown());
+    await update;
+    expect(sessionsOf('s').map((s) => s.stopped)).toEqual([true, true]);
+    expect(mgr.hasSession('s')).toBe(false);
   });
 
   it('drops a model named for the send, and skips an engine that cannot take the images', async () => {
