@@ -5349,7 +5349,11 @@ export class SessionManager {
         const limit = classifyUsageLimit(this._engineOf(m), { text: error, session: m.session });
         return limit ? { ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}) } : undefined;
       },
-      isInterruptError: (name, error) => error === interruptedReason(name),
+      // The session's record too: a turn run as a mode ends with the mode's own account of an interrupt.
+      isInterruptError: (name, error) => {
+        const halted = this.sessions.get(name)?.halted;
+        return [interruptedReason(name), stoppedReason(name)].some((r) => r === error || r === halted);
+      },
       isBudgetError: (error) => /^Budget exceeded for session /.test(error),
       withLandHold: (coordinator, member, fn) => this._withSwarmLandHold(coordinator, member, fn),
       retiredUsd: (coordinator) => this.sessions.get(coordinator)?.retiredWorkersUsd ?? 0,
@@ -6740,6 +6744,8 @@ export class SessionManager {
         );
     }
     // A mode running off it stops with it: a workflow run is cancelled (a mode's child is one of its delegates).
+    // Its send ends here, before the session does, and for this reason.
+    if (managed.modeInterrupt) managed.halted ??= stoppedReason(name);
     await managed.modeInterrupt?.().catch(() => undefined);
     // So do the runs started for it (a mode, a delegated job); their ends tell it nothing now. A
     // delegated run still starting, not linked to it yet, is cancelled once it has started.

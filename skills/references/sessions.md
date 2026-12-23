@@ -789,7 +789,7 @@ registry, and takes nothing that widens what it may do from the defaults file â€
 tree (`git merge-tree`). A conflict is not merged: clawo merges the coordinator's HEAD into the worker's branch
 instead and hands the conflicting files to the worker to resolve, then the coordinator lands again. Until they are
 resolved a land is refused, and clawo commits none of git's conflict markers; a conflicting file without markers (a
-binary one, or one a side deleted) counts as resolved once it changed or `git add` took it. A merge that
+binary one, one `.gitattributes` keeps git from merging, or one a side deleted) counts as resolved once it changed or `git add` took it. A merge that
 would write a file with uncommitted changes in the coordinator's directory is refused, as is a land after the
 coordinator's directory moved to another branch. The land holds the coordinator's workspace and the worker's sends.
 Git runs with hooks, fsmonitor and submodule recursion off. Stopping a worker or ending the swarm never deletes a
@@ -802,7 +802,7 @@ workers may run on (all when absent); workers at a time (default 4, at most 16);
 may run (default 30 minutes, then it is interrupted). The coordinator's
 `maxBudgetUsd` covers every worker, stopped ones included. Two workers trading more than six posts without the
 coordinator in between have the next one sent to the coordinator. The posts a failed turn carried are handed again
-after 30 seconds, except when a person interrupted the turn. A member whose turns fail twice in a row is `failing`,
+after 30 seconds, except when a person interrupted the turn or stopped the worker. A member whose turns fail twice in a row is `failing`,
 and the coordinator is told: posts to it are held until the coordinator posts to it, and a worker that posts to it
 hears so. One at a usage limit with no engine left waits until it lifts, its posts too.
 The swarm ends `done` (`<swarm-done>`), `budget`, `failed` (its turns, or a coordinator whose turns keep failing),

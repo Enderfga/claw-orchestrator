@@ -92,7 +92,7 @@ export interface SwarmHost {
   usageLimit(name: string, error: string): { resetsAt?: string } | undefined;
   /** Whether an error is the spend cap. */
   isBudgetError(error: string): boolean;
-  /** Whether an error is a person's interrupt of the session. */
+  /** Whether a turn that ended with this error was ended by a person: the session interrupted, or stopped. */
   isInterruptError(name: string, error: string): boolean;
   /** Run `fn` holding the coordinator's workspace (under a name of the swarm's own) and the member's sends. */
   withLandHold<T>(coordinator: string, member: string, fn: () => Promise<T>): Promise<T>;
@@ -154,6 +154,8 @@ export class SwarmRuntime {
   private stopping = false;
   /** A worker is being added: its session may still be starting. */
   private adding = false;
+  /** Workers whose session is being started again for a post: settles once it is up, or has failed to. */
+  private readonly starting = new Map<SwarmMember, Promise<void>>();
   /** When a member whose turn failed may be handed posts again. */
   private readonly retryAt = new WeakMap<SwarmMember, number>();
 
@@ -438,7 +440,8 @@ export class SwarmRuntime {
     const turn = this.turnOf.get(session);
     if (turn) {
       // What a failed turn carried is handed again, unless a person stopped the turn: starting it again is theirs.
-      const again = paused || (!!end.error && !this.host.isInterruptError(session, end.error));
+      // A swarm being put to sleep stops its workers itself.
+      const again = paused || (!!end.error && (this.stopping || !this.host.isInterruptError(session, end.error)));
       recordSettled(this.state.board, m.name, turn, !end.error, again);
       this.turnOf.delete(session);
     }
@@ -654,15 +657,25 @@ export class SwarmRuntime {
       }
       if (!this.host.hasSession(m.session)) {
         if (m.name === COORDINATOR) continue;
+        const start = this.host.startWorker(this.state, m);
+        this.starting.set(
+          m,
+          start.catch(() => undefined),
+        );
         try {
-          await this.host.startWorker(this.state, m);
+          await start;
         } catch (err) {
+          if (this.live(m.name) !== m) continue;
           m.state = 'failing';
           m.failedAt = lastPostId(this.state.board);
           m.lastError = (err as Error).message;
           this.post('orchestrator', [COORDINATOR], `${m.name} could not start again: ${m.lastError}`);
           continue;
+        } finally {
+          this.starting.delete(m);
         }
+        // Killed while it started: the kill, which waited for the session, stops it.
+        if (this.live(m.name) !== m) continue;
         if (this.ended || this.stopping) return this.retireLate(m);
       }
       if (!this.host.isIdle(m.session)) {
@@ -921,6 +934,8 @@ export class SwarmRuntime {
       { ts: new Date().toISOString(), type: 'leave', who: m.name, expire: true, ...(upTo ? { upTo } : {}) },
     ]);
     this.save();
+    // A session still starting cannot be stopped yet.
+    await this.starting.get(m);
     const left = await this.retire(m, { kill: true, reason: 'the coordinator removed this worker from the swarm' });
     const branch = m.workspace.branch ? `; its branch ${m.workspace.branch} is kept` : '';
     const worktree = left ? `; its worktree ${m.workspace.worktree} is kept, its work not all committed: ${left}` : '';

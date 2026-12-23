@@ -64,6 +64,7 @@ class ScriptedSession extends EventEmitter implements ISession {
   }
   stop(): void {
     this.stopped = true;
+    this.emit('stopped');
   }
   pause(): void {}
   resume(): void {}
@@ -143,7 +144,9 @@ function newManager(): SessionManager {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (m as any)._createSession = (engine: string, config: SessionConfig): ISession => {
     const s = new ScriptedSession(engine, config);
-    s.replies.push(...(script.get(config.name!) ?? []));
+    // An agent of a workflow run is named for its run: all of them share one script.
+    const key = config.name!.startsWith('wf-') ? 'wf-*' : config.name!;
+    s.replies.push(...(script.get(key) ?? []));
     script.delete(config.name!);
     byName.set(config.name!, [...(byName.get(config.name!) ?? []), s]);
     return s;
@@ -184,6 +187,15 @@ const blocked =
     if (s.interrupts > before) throw new Error('the engine was stopped');
     return then;
   };
+
+/** A turn that runs until its session is interrupted or stopped, and fails with what the engine says of it. */
+const cut: Reply = async (_m, s) => {
+  while (!s.interrupts && !s.stopped) {
+    await Promise.race([new Promise((r) => s.once('stopped', r)), new Promise((r) => setTimeout(r, 5))]);
+  }
+  throw new Error('the engine was stopped');
+};
+const agents = () => [...byName.keys()].filter((n) => n.startsWith('wf-'));
 
 /** The coordinator's directory as a repository with `lib.txt` in it. */
 function initRepo(): (...args: string[]) => string {
@@ -384,6 +396,70 @@ describe('a swarm', () => {
     past();
     await new Promise((r) => setTimeout(r, 100));
     expect(live('c-w').sends).toHaveLength(1);
+  });
+
+  it('does not start a worker again that its user stopped in its turn', async () => {
+    script.set('c', [ADD('w'), 'noted']);
+    script.set('c-w', [cut]);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => live('c-w')?.sends.length === 1);
+    await mgr.stopSession('c-w');
+    await until(() => swarmState() === 'waiting');
+    past();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(mgr.hasSession('c-w')).toBe(false);
+    expect(byName.get('c-w')).toHaveLength(1);
+  });
+
+  it.each(['interruptSession', 'stopSession'] as const)(
+    'leaves a worker that runs its turns as a mode alone too after %s',
+    async (how) => {
+      script.set('c', [ADD('w', ' mode="boost@clawo"'), 'noted']);
+      script.set('wf-*', [cut]);
+      await startCoordinator();
+      await mgr.sendMessage('c', 'go');
+      await until(() => agents().some((n) => live(n).sends.length === 1));
+      const before = agents().length;
+      await mgr[how]('c-w');
+      await until(() => swarmState() === 'waiting');
+      past();
+      await new Promise((r) => setTimeout(r, 200));
+      expect(agents()).toHaveLength(before);
+      expect(mgr.hasSession('c-w')).toBe(how === 'interruptSession');
+    },
+  );
+
+  it('hands a brief again after a restart when the stop of the coordinator cut its turn', async () => {
+    script.set('c', [ADD('w') + '\n' + ADD('x')]);
+    script.set('c-w', [cut]);
+    script.set('c-x', [cut]);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => live('c-w')?.sends.length === 1);
+    await mgr.stopSession('c', { keepPersisted: true });
+    script.set('c-w', ['[done] after the restart']);
+    await mgr.startSession({ name: 'c', cwd: tmpDir, engine: 'claude' });
+    await until(() => byName.get('c-w')!.length === 2 && live('c-w').sends.length === 1);
+    expect(live('c-w').sends[0]).toContain('You own w.');
+  });
+
+  it('stops a worker killed while its session was starting again, and runs no turn on it', async () => {
+    script.set('c', [ADD('w')]);
+    script.set('c-w', ['[done] one']);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => live('c').sends.length === 2 && swarmState() === 'waiting');
+    await mgr.stopSession('c', { keepPersisted: true });
+    slowStarts.set('c-w', 300);
+    await mgr.startSession({ name: 'c', cwd: tmpDir, engine: 'claude' });
+    runtime(mgr).post('coordinator', ['w'], 'more');
+    await until(() => byName.get('c-w')!.length === 2);
+    await runtime(mgr).kill('w');
+    await new Promise((r) => setTimeout(r, 400));
+    expect(member('w').state).toBe('killed');
+    expect(mgr.hasSession('c-w')).toBe(false);
+    expect(live('c-w').sends).toEqual([]);
   });
 
   it('unattended: a [stall] whose turn failed is told again, and the swarm ends', async () => {
