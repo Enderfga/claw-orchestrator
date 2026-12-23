@@ -261,3 +261,27 @@ describe('a number a command cannot read', () => {
     expect(r.stderr).toContain('a budget of 0 is no spend cap');
   }, 30_000);
 });
+
+describe('text of several words without its quotes', () => {
+  it('is refused rather than cut to its first word', async () => {
+    for (const args of [
+      ['solve', 'fix', 'the', 'login', 'bug'],
+      ['goal', 'make', 'tests', 'pass'],
+      ['mode', 'boost', 'fix', 'the', 'parser'],
+      ['session-send', 's', 'delete', 'nothing', 'yet'],
+      ['workflow', 'steer', 'wf-1', 'do', 'not', 'push'],
+    ]) {
+      const r = await run(args);
+      expect([args, r.code]).toEqual([args, 1]);
+      expect(r.stderr).toMatch(/too many arguments/);
+      expect(r.stderr).toMatch(/goes in quotes/);
+    }
+    expect(requests).toEqual([]);
+  }, 60_000);
+
+  it('still takes a default command, and arguments a command joins itself', async () => {
+    const r = await run(['session-command', 's', '/review', 'the', 'last', 'commit']);
+    expect(r.code).toBe(0);
+    expect(requests[0].body).toMatchObject({ command: '/review', args: 'the last commit' });
+  }, 30_000);
+});

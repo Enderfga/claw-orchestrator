@@ -142,6 +142,12 @@ function usage(message: string): void {
 
 const program = new Command();
 program.name('clawo').description('Claw Orchestrator CLI').version(getCliVersion());
+// commander drops arguments past the declared ones unless told not to: an unquoted task would be cut to its
+// first word. Set before the first command, which inherits it.
+program.allowExcessArguments(false).configureOutput({
+  outputError: (text, write) =>
+    write(/too many arguments/.test(text) ? `${text}A text of several words goes in quotes.\n` : text),
+});
 
 // `clawo acp` runs the `clawo-acp` entry point in this process. It exists so the
 // server is discoverable from `clawo --help`, and so an ACP client can be
@@ -152,6 +158,7 @@ program
   .command('acp')
   .description('Run as an Agent Client Protocol agent over stdio (for Zed, JetBrains, dsh, …)')
   .allowUnknownOption()
+  .allowExcessArguments(true)
   .action(async () => {
     await import('./acp-server.js');
   });
