@@ -143,18 +143,19 @@ carry it, and only on an engine that takes messages mid-turn (Claude Code,
 **What the loop posts.** Each envelope is posted once, under the role that sent
 it, or as `orchestrator` when the runner or an operator sent it:
 
-| Envelope                       | Post                                                                                                                     |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
-| user chat                      | The user's post `INFO @planner: …` to the Planner alone (its @names address no other role), handed over as its turn.     |
-| `directive`                    | `INFO @coder: iter N directive — <goal>`, with constraints and criteria; the Coder's turn.                               |
-| `directive_ack`                | `ASK @planner: iter N — <question>` when the Coder needs a clarification; the Planner's turn.                            |
-| `iter_artifacts`               | `DONE: iter N — <summary>`: files changed, the evaluation, paths to `diff.patch` and `eval_output.json`; never the diff. |
-| `review_verdict`               | `WIN: iter N advance` or `FAIL: iter N hold/rollback`, with the audit notes and the acceptance result, for the Planner.  |
-| `phase_error`, `send_timeout`  | `FAIL @planner: …` with the error.                                                                                       |
-| `pause`, `resume`, `terminate` | `INFO: loop paused / resumed / terminated — <reason>`, for the user.                                                     |
-| `push_user`                    | `INFO`, `FAIL` or `ASK` for the user, as the push goes out (a repeat the push dedup drops is not posted).                |
+| Envelope                       | Post                                                                                                                      |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| user chat                      | The user's post `INFO @planner: …` to the Planner alone (its @names address no other role), handed over as its turn.      |
+| `directive`                    | `INFO @coder: iter N directive — <goal>`, with constraints and criteria; the Coder's turn.                                |
+| `directive_ack`                | `ASK @planner: iter N — <question>` when the Coder needs a clarification; the Planner's turn.                             |
+| `iter_artifacts`               | `DONE: iter N — <summary>`: files changed, the evaluation, paths to `diff.patch` and `eval_output.json`; never the diff.  |
+| `review_verdict`               | `WIN: iter N advance` or `FAIL: iter N hold/rollback`, with the audit notes and the acceptance result, for the Planner.   |
+| `phase_error`, `send_timeout`  | `FAIL @planner: …` with the error.                                                                                        |
+| `pause`, `resume`, `terminate` | `INFO: loop paused / resumed / terminated — <reason>`, for the user.                                                      |
+| `push_user`                    | `INFO`, `FAIL` or `ASK` (a decision the Planner asks for), as the push goes out (a repeat the dedup drops is not posted). |
 
-`review_request` and `iter_done` are not posted. A Planner turn whose controls
+The next `directive` answers the clarifications still open, and the user's next chat the last decision the Planner
+asked for, so neither stays listed as an open ASK. `review_request` and `iter_done` are not posted. A Planner turn whose controls
 were refused also posts `FAIL @planner: control rejected (iter N)` with the
 diagnostic, so the Planner sees it with its next turn. Each `coder_log` entry is
 also an `INFO` post by the Coder (`coder_log.jsonl` is still written). Reply blocks

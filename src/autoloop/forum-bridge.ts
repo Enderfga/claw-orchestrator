@@ -37,6 +37,8 @@ import {
   forumSnapshot,
   forumTeamOf,
   isForumName,
+  isVouched,
+  openAsksOf,
   type Deliver,
   type ForumAuthority,
   type ForumBriefOptions,
@@ -431,6 +433,7 @@ export class AutoloopForumBridge {
         title: `INFO @${planner}: ${firstLine(text) || 'chat'}`,
         body: text,
         to: [planner],
+        re: this.openEnvelopeAsks('push_user', 'user').slice(-1),
         // Written to the Planner: an @name in it does not address another role.
         mentions: false,
         via: 'envelope',
@@ -505,7 +508,8 @@ export class AutoloopForumBridge {
   private mirrorPush(env: AnyAutoloopMessage, fromAgent: boolean): void {
     if (env.type !== 'push_user' || !this.claim(env)) return;
     const p = env.payload;
-    const tag = p.level === 'decision' ? 'ASK' : p.level === 'error' ? 'FAIL' : 'INFO';
+    // Only the Planner asks: a decision-level push of the runner's says why the loop stopped.
+    const tag = p.level === 'decision' ? (fromAgent ? 'ASK' : 'FAIL') : p.level === 'error' ? 'FAIL' : 'INFO';
     this.write({
       from: this.authorOf(env, fromAgent),
       title: `${tag}: ${firstLine(p.summary) || p.level}`,
@@ -544,6 +548,8 @@ export class AutoloopForumBridge {
             .filter(Boolean)
             .join('\n\n'),
           to: [n.coder],
+          // What the Planner directs next is its answer to what the Coder asked.
+          re: this.openEnvelopeAsks('directive_ack', n.planner),
           data,
         };
       }
@@ -657,6 +663,20 @@ export class AutoloopForumBridge {
         };
       default:
         return undefined;
+    }
+  }
+
+  /** The mirrored envelopes of `type` to `to` that ask something nothing has answered yet, oldest first. */
+  private openEnvelopeAsks(type: 'directive_ack' | 'push_user', to: string): string[] {
+    try {
+      const from = [this.nameOf(type === 'push_user' ? 'planner' : 'coder'), 'orchestrator'];
+      return openAsksOf(this.target.id, from)
+        .filter((p) => (p.data as { type?: unknown } | undefined)?.type === type && p.to.includes(to))
+        .filter((p) => isVouched(this.target.id, p))
+        .map((p) => p.id);
+    } catch (err) {
+      this.warn(`could not read the open questions: ${(err as Error).message}`);
+      return [];
     }
   }
 
