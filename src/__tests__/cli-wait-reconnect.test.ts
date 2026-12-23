@@ -25,6 +25,8 @@ let streams = 0;
 let dropping = false;
 /** The server does not know the run. */
 let gone = false;
+/** The server restarted: the run's record still says running, and no process runs it. */
+let detached = false;
 let drops = 0;
 
 const run = (state: string) => ({
@@ -60,7 +62,7 @@ beforeAll(async () => {
         }
         res.setHeader('content-type', 'application/json');
         const done = Date.now() - startedAt > 4000;
-        return res.end(JSON.stringify({ ok: true, run: run(done ? 'completed' : 'running') }));
+        return res.end(JSON.stringify({ ok: true, run: run(done && !detached ? 'completed' : 'running'), detached }));
       }
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ ok: false, error: 'no such route' }));
@@ -73,7 +75,7 @@ beforeAll(async () => {
 afterAll(() => new Promise<void>((r) => server.close(() => r())));
 
 beforeEach(() => {
-  dropping = gone = false;
+  dropping = gone = detached = false;
   streams = drops = 0;
 });
 
@@ -113,6 +115,17 @@ describe('clawo … --wait', () => {
     expect(plain.stderr).not.toContain('Failed');
     expect(plain.stdout).toContain('run-1  completed');
   }, 60_000);
+
+  it('ends on a run a restarted server left suspended, and says how to continue it', async () => {
+    dropping = detached = true;
+    const json = await fanout('--json');
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.stdout)).toMatchObject({ runId: 'run-1', state: 'running' });
+    expect(json.stderr).toMatch(/run-1 is suspended.*clawo workflow resume run-1/);
+    const plain = await fanout();
+    expect(plain.code).toBe(1);
+    expect(plain.stderr.match(/clawo workflow resume run-1/g)).toHaveLength(1);
+  }, 30_000);
 
   it('ends at once on a run the server does not know, with the run id and the reason', async () => {
     gone = true;

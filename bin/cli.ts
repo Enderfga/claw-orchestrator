@@ -1736,7 +1736,14 @@ const RUN_DONE = new Set(['completed', 'failed', 'cancelled']);
 /** How long a run's state is asked for again when no usable answer comes: a dropped connection, a server restarting. */
 const RUN_STATE_RETRY_MS = 60_000;
 
-type RunRead = { run: RunSnapshot; error?: undefined } | { run?: undefined; error: string };
+/** `detached`: no process runs it (`runIsDetached`), and none will until it is resumed. */
+type RunRead = { run: RunSnapshot; detached: boolean; error?: undefined } | { run?: undefined; error: string };
+
+/** Whether there is nothing left to wait for: the run ended, nothing runs it, or it cannot be read. */
+const waitOver = (r: RunRead): boolean => !r.run || r.detached || RUN_DONE.has(r.run.state);
+
+const detachedNote = (runId: string): string =>
+  `${runId} is suspended: no process runs it (did the server restart?). Continue it with: clawo workflow resume ${runId}`;
 
 /** A run's state, asked for again while the server cannot be reached or is busy. What it answers (no such run) is final. */
 async function runState(runId: string): Promise<RunRead> {
@@ -1745,7 +1752,7 @@ async function runState(runId: string): Promise<RunRead> {
     let error: string;
     try {
       const { status, body } = await call(`/workflow/${encodeURIComponent(runId)}/state`);
-      if (body.ok && body.run) return { run: body.run as RunSnapshot };
+      if (body.ok && body.run) return { run: body.run as RunSnapshot, detached: body.detached === true };
       error = String(body.error ?? 'the server sent no run');
       if (status !== 429 && status < 500) return { error };
     } catch (err) {
@@ -1775,11 +1782,12 @@ function printVerdict(runId: string, run: RunSnapshot): number {
  */
 async function followRun(runId: string): Promise<number> {
   let latest = await runState(runId);
-  const lost = (error: string): number => {
-    fail(error);
+  const end = (r: RunRead): number => {
+    if (r.run && !r.detached) return printVerdict(runId, r.run);
+    fail(r.run ? detachedNote(runId) : r.error);
     return 1;
   };
-  if (!latest.run) return lost(latest.error);
+  if (!latest.run) return end(latest);
   const first = latest.run;
   const kinds = new Map(Object.values(first.nodes).map((n) => [n.id, n.kind]));
   const last = new Map<string, string>();
@@ -1795,7 +1803,7 @@ async function followRun(runId: string): Promise<number> {
     .sort((x, y) => stamp(x).localeCompare(stamp(y)))) {
     line(n.id, n.state);
   }
-  if (RUN_DONE.has(first.state)) return printVerdict(runId, first);
+  if (waitOver(latest)) return end(latest);
 
   const headers: Record<string, string> = {};
   const token = getAuthToken();
@@ -1816,7 +1824,7 @@ async function followRun(runId: string): Promise<number> {
       });
       if (ended) break;
       latest = await runState(runId);
-      if (!latest.run || RUN_DONE.has(latest.run.state)) break;
+      if (waitOver(latest)) break;
     }
     ctrl.abort();
   })();
@@ -1852,15 +1860,15 @@ async function followRun(runId: string): Promise<number> {
     }
     if (ctrl.signal.aborted) break;
     latest = await runState(runId);
-    if (!latest.run || RUN_DONE.has(latest.run.state)) break;
+    if (waitOver(latest)) break;
     await new Promise((res) => setTimeout(res, 2000));
   }
   ended = true;
   wake();
   await watch.catch(() => {});
   // The stream said the run ended; its record says how.
-  if (latest.run && !RUN_DONE.has(latest.run.state)) latest = await runState(runId);
-  return latest.run ? printVerdict(runId, latest.run) : lost(latest.error);
+  if (!waitOver(latest)) latest = await runState(runId);
+  return end(latest);
 }
 
 async function startWorkflow(
@@ -1886,10 +1894,11 @@ async function startWorkflow(
     process.exitCode = await followRun(runId);
     return runId;
   }
-  const { run, error } = await waitQuietly(runId);
-  console.log(JSON.stringify(run ?? { ok: false, runId, error }, null, 2));
-  if (!run) fail(error);
-  else process.exitCode = run.state === 'completed' ? 0 : 1;
+  const read = await waitQuietly(runId);
+  console.log(JSON.stringify(read.run ?? { ok: false, runId, error: read.error }, null, 2));
+  if (!read.run) fail(read.error);
+  else if (read.detached) fail(detachedNote(runId));
+  else process.exitCode = read.run.state === 'completed' ? 0 : 1;
   return runId;
 }
 
@@ -1897,7 +1906,7 @@ async function startWorkflow(
 async function waitQuietly(runId: string): Promise<RunRead> {
   for (;;) {
     const r = await runState(runId);
-    if (!r.run || RUN_DONE.has(r.run.state)) return r;
+    if (waitOver(r)) return r;
     await new Promise((res) => setTimeout(res, 2000));
   }
 }
