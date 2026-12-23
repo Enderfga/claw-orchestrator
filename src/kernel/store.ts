@@ -738,7 +738,7 @@ function withRunLock<T>(runId: string, fn: () => T, logger?: Logger): LockResult
 }
 
 /** Whether the run directory is still there at all. A gone run is not contention. */
-function runDirExists(runId: string): boolean {
+export function runDirExists(runId: string): boolean {
   try {
     return fs.existsSync(runDir(runId));
   } catch {
@@ -803,6 +803,9 @@ function acquireLocked(runId: string, ownerId: string): RunGuard {
   return { runId, incarnationId: lease.incarnationId, ownerId, acquisitionId: lease.acquisitionId, fence };
 }
 
+export const runExistsMessage = (runId: string): string =>
+  `Run '${runId}' already exists — pick another id, or resume it instead of starting over`;
+
 /**
  * Create a run and claim it, atomically.
  *
@@ -821,7 +824,7 @@ export function createAndAcquire(runId: string, spec: WorkflowSpec, ownerId: str
     fs.mkdirSync(dir);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error(`Run '${runId}' already exists — pick another id, or resume it instead of starting over`);
+      throw new Error(runExistsMessage(runId));
     }
     throw err;
   }

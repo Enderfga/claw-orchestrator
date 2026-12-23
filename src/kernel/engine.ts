@@ -118,6 +118,8 @@ import {
   nodeArtifactPath,
   readEvents,
   runDir,
+  runDirExists,
+  runExistsMessage,
   runIsDetached,
   summarize,
   type CommitBatch,
@@ -1409,6 +1411,9 @@ export class RunKernel extends EventEmitter {
     if (!isValidRunId(runId)) {
       throw new Error(`Invalid run id ${JSON.stringify(runId)}: must be a single path segment ([A-Za-z0-9._-])`);
     }
+    // Before anything is kept for the id or a live run of it is retired: a run
+    // that exists stays as it is. `createAndAcquire` decides between processes.
+    if (runDirExists(runId)) throw new Error(runExistsMessage(runId));
     let cwd = opts.cwd || spec.cwd || process.cwd();
     const now = new Date().toISOString();
 
@@ -1459,11 +1464,11 @@ export class RunKernel extends EventEmitter {
 
     if (opts.secrets) this._secrets.set(runId, opts.secrets);
     if (opts.tag) this._tags.set(runId, opts.tag);
-    // A run id may be reused once its previous run is gone — a failed start
-    // frees it. But two live runs with the same id in one process would write
-    // over each other's checkpoints, so the old one is stopped and waited for
-    // first. This is the in-process half of what the lease does across
-    // processes.
+    // A run id may be reused once its previous run is gone: a failed start or a
+    // delete frees it, while the old handle may still be stopping. Two live runs
+    // with the same id in one process would write over each other's checkpoints,
+    // so the old one is stopped and waited for first. This is the in-process half
+    // of what the lease does across processes.
     await this._retire(runId);
     // Creating and claiming are one step, and the directory creation is itself
     // the claim: two processes cannot both come away believing they made this

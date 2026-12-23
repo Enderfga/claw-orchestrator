@@ -1006,6 +1006,23 @@ function leftBehind(runId: string, edit: (r: RunRecord) => void): void {
   releaseLease(crashed);
 }
 
+describe('a start with the id of a run that exists', () => {
+  it('is refused and leaves the live run running', async () => {
+    const { kernel } = makeKernel({ human_gate: async () => ({ ok: true, awaitHuman: true }) });
+    const spec: WorkflowSpec = { name: 'gated', nodes: [{ id: 'g', kind: 'human_gate', prompt: 'ok?' }] };
+    await kernel.start(spec, { runId: 'dup', tag: 'first' });
+    await vi.waitFor(() => expect(loadRun('dup')!.state).toBe('awaiting_human'));
+
+    await expect(kernel.start(spec, { runId: 'dup', tag: 'second' })).rejects.toThrow(/'dup' already exists/);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(loadRun('dup')!.state).toBe('awaiting_human');
+    expect(kernel.approve('dup', true)).toBe(true);
+    expect((await kernel.wait('dup'))!.state).toBe('completed');
+    // The refused start did not take the run's tag over.
+    expect(kernel.delete('dup', { expectTag: 'second' })).toBe(false);
+  });
+});
+
 describe('the error of a node that runs again', () => {
   it('is gone once a later visit passes, in the record and in its replay', async () => {
     let checks = 0;
