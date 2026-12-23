@@ -611,7 +611,9 @@ describe('PersistentGrokSession — asides', () => {
     const s = await withConversation();
     const before = s.getStats();
     const procs = script((_a, p) => finish(p, modelTurn('two files', 0.03)));
-    expect(await s.askAside('/which files changed?')).toEqual({ text: 'two files' });
+    const spent: unknown[] = [];
+    expect(await s.askAside('/which files changed?', { onSpend: (x) => spent.push(x) })).toEqual({ text: 'two files' });
+    expect(spent).toMatchObject([{ costUsd: 0.03 }]);
     const args = printRuns(procs)[0].args;
     expect(args).toEqual(
       expect.arrayContaining(['--resume', SID, '--fork-session', '--max-turns', '1', '--no-subagents', '--verbatim']),

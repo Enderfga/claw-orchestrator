@@ -136,4 +136,52 @@ describe('auto-proxy caller authentication', () => {
     expect(status).toBe(413);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it('forwards a prompt whose characters are split between chunks as it was sent', async () => {
+    const base = new URL((mgr as unknown as { _proxyBaseUrl(p: number): string })._proxyBaseUrl(port));
+    const text = '中文'.repeat(60_000);
+    const body = JSON.stringify({ model: 'gw-model', max_tokens: 1, messages: [{ role: 'user', content: text }] });
+    expect((await send(`${base.pathname}/real/gw-model/v1/messages`, { body })).status).toBe(200);
+    const sent = String((fetchSpy.mock.calls[0] as [string, RequestInit])[1].body);
+    expect(sent.includes('\ufffd')).toBe(false);
+    expect(sent.includes(text)).toBe(true);
+  });
+});
+
+describe('a session manager shut down while a session starts', () => {
+  it('leaves no proxy or session endpoint listening', async () => {
+    const m = new SessionManager({ logger: silent });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const internals = m as any;
+    const ensure = internals._ensureProxyServer.bind(m);
+    let waiting!: () => void;
+    const reached = new Promise<void>((r) => (waiting = r));
+    const listening: http.Server[] = [];
+    const listen = net.Server.prototype.listen;
+    const spy = vi.spyOn(net.Server.prototype, 'listen').mockImplementation(function (this: http.Server, ...args) {
+      listening.push(this);
+      return listen.apply(this, args as never);
+    });
+    internals._ensureProxyServer = () => {
+      const started = ensure();
+      waiting();
+      return started;
+    };
+    try {
+      const start = m
+        .startSession({ name: 'late', cwd: process.cwd(), engine: 'claude', model: 'gpt-5.5', skipPersistence: true })
+        .then(
+          () => 'started',
+          (e: Error) => e.message,
+        );
+      await reached;
+      await m.shutdown();
+      expect(await start).toMatch(/session manager has shut down/);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(listening.length).toBeGreaterThan(0);
+      expect(listening.filter((s) => s.listening)).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

@@ -110,6 +110,8 @@ export function asideSessionConfig(config: SessionConfig, engine: EngineType): S
     'agent',
     'agents',
     'mcpServers',
+    // A mode in which the agent accepts its own edits asks for no permission, so `plan` could refuse nothing.
+    'acpMode',
   ] as const) {
     delete (out as unknown as Record<string, unknown>)[key];
   }

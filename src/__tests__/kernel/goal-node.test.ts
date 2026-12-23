@@ -606,6 +606,40 @@ describe('goal workflow', () => {
     expect(second.sets[0].objective).toMatch(/---\n\ncreate done\.txt$/);
   });
 
+  it('repairs on a new conversation when the checkpoint holds a session label, which resumes nothing', async () => {
+    const cwd = path.join(tmp, 'repo');
+    fs.mkdirSync(cwd);
+    const m = fakeManager((_c, n) => {
+      const s = new FakeGoalSession(n === 1 ? 'cursor-1798049596656-dz84' : 'cursor-live-chat');
+      s.onSet = (p, self) => {
+        // Second objective: the repair. Only then is the work actually done.
+        if (p.objective?.includes('did not pass the acceptance checks'))
+          fs.writeFileSync(path.join(cwd, 'done.txt'), 'x');
+        self.move('complete');
+      };
+      return s;
+    });
+    const contract = {
+      checks: [
+        {
+          id: 'done-file',
+          type: 'command' as const,
+          cmd: process.execPath,
+          args: ['-e', "process.exit(require('fs').existsSync('done.txt') ? 0 : 1)"],
+        },
+      ],
+    };
+    const spec = goalWorkflow({ task: 'create done.txt', cwd, contract, maxRepairs: 1, engine: 'cursor' });
+    const kernel = kernelWith(m);
+    const done = await kernel.wait((await kernel.start(spec, { contract } as never)).runId);
+
+    expect(done!.state).toBe('completed');
+    expect(done!.outcome).toBe('verified');
+    expect(m.starts).toHaveLength(2);
+    expect(m.starts[1].resumeSessionId).toBeUndefined();
+    expect([...m.sessions.values()][1].sets[0].objective).toContain('done-file');
+  });
+
   it('sizes the verifier from the checks, so an hours-long judge is not cut at 30 minutes', () => {
     const spec = goalWorkflow({
       task: 't',

@@ -40,7 +40,7 @@
 
 import { ChildProcess } from 'node:child_process';
 import { LineReader } from './line-reader.js';
-import { killEngineTree, signalEngineGroup, spawnEngine, STOPPED_ENGINE_GRACE_MS } from './engine-spawn.js';
+import { killEngineGroupLater, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -61,6 +61,7 @@ import type {
   RewindTarget,
   RewindOutcome,
   AsideOutcome,
+  AsideSpend,
   ContextBreakdown,
   StreamCallbacks,
 } from './types.js';
@@ -809,19 +810,9 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       this._rl = null;
     }
     if (this.proc) {
-      // The app-server and the commands its turns started, then SIGKILL for a
-      // group that ignored the SIGTERM.
-      const proc = this.proc;
-      killEngineTree(proc);
-      const escalate = setTimeout(() => {
-        try {
-          signalEngineGroup(proc, 'SIGKILL');
-        } catch {
-          // Already gone.
-        }
-      }, STOPPED_ENGINE_GRACE_MS);
-      escalate.unref?.();
-      proc.once('close', () => clearTimeout(escalate));
+      // The app-server and the commands its turns started.
+      killEngineTree(this.proc);
+      killEngineGroupLater(this.proc);
       this.proc = null;
     }
     this._isReady = false;
@@ -2331,7 +2322,10 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
    * added to it, no tools. It samples after the thread's latest turn, the one
    * in flight included. Its usage is in the response only, so it is added here.
    */
-  async askAside(question: string, opts: { timeout?: number } = {}): Promise<AsideOutcome> {
+  async askAside(
+    question: string,
+    opts: { timeout?: number; onSpend?: (spend: AsideSpend) => void } = {},
+  ): Promise<AsideOutcome> {
     if (!this._isReady || !this.threadId) throw new Error('Session not ready. Call start() first.');
     const inFlight = this.currentTurnId;
     const expectedTurnId =
@@ -2365,10 +2359,18 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       }
       throw err;
     }
-    this._recordExtraUsage({
+    const usage = {
       input: resp?.inputTokens ?? 0,
       cached: resp?.cachedInputTokens ?? 0,
       output: resp?.outputTokens ?? 0,
+    };
+    const cost = codexCostParts(this._turnPricedModel(), usage);
+    this._recordExtraUsage(usage);
+    opts.onSpend?.({
+      tokensIn: usage.input,
+      tokensOut: usage.output,
+      cachedTokens: usage.cached,
+      costUsd: cost.input + cost.cached + cost.output,
     });
     if (typeof resp?.text !== 'string') {
       throw new Error(

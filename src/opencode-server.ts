@@ -20,7 +20,7 @@ import { randomBytes } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 
 import { LineReader } from './line-reader.js';
-import { killEngineTree, spawnEngine } from './engine-spawn.js';
+import { killEngineGroupLater, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { sanitizeSecrets } from './sanitize.js';
 
 /** The commands OpenCode 2.4.2 ships; every other one `GET /api/command` lists is the user's or a project's. */
@@ -152,8 +152,11 @@ export class OpencodeServer {
     });
   }
 
-  /** End the server and what it started (its PTY daemon among them). Idempotent. */
-  stop(): void {
+  /**
+   * End the server and what it started (its PTY daemon among them). Idempotent. `idle`: the session goes on
+   * without a server for now, and a command its agent left running in the background is not ended with it.
+   */
+  stop(opts: { idle?: boolean } = {}): void {
     const proc = this._proc;
     this._proc = null;
     this._exited = true;
@@ -164,9 +167,17 @@ export class OpencodeServer {
       // Already closed.
     }
     // Stdin closing ends it within milliseconds; the group kill covers one that hangs.
-    const kill = setTimeout(() => killEngineTree(proc), 1_500);
-    kill.unref?.();
-    proc.once('close', () => clearTimeout(kill));
+    const end = (): void => {
+      clearTimeout(hung);
+      proc.off('exit', end);
+      killEngineTree(proc);
+      if (!opts.idle) killEngineGroupLater(proc);
+    };
+    const hung = setTimeout(end, 1_500);
+    hung.unref?.();
+    if (opts.idle) proc.once('close', () => clearTimeout(hung));
+    // The commands the agent was running are the server's children, and outlive it.
+    else proc.once('exit', end);
   }
 
   /**

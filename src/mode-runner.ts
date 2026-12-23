@@ -50,6 +50,7 @@ import { GOAL_ENGINES, type NodeSpec, type RunRecord, type SwarmNode, type Workf
 import {
   clawoRefusal,
   modeRouteContext,
+  outsideWorktree,
   resolveModeRoute,
   withUltracodeChild,
   type ModeDefaults,
@@ -626,7 +627,7 @@ export async function decideModeRoute(
   }
   // Claude Code's workflows are a setting of the session: one started without it runs the
   // workflow in a child that has it.
-  return withUltracodeChild(decision, view.config.ultracode === true);
+  return withUltracodeChild(decision, view.config.ultracode === true, !!view.config.worktree);
 }
 
 /** What of a session seen as `view` its modes' routes depend on, its quota aside. */
@@ -638,6 +639,7 @@ export function modeSessionFacts(view: ModeSessionView): ModeSessionFacts {
     ...(view.allowedEngines ? { allowedEngines: view.allowedEngines } : {}),
     ...(view.limits?.disallowedTools?.length ? { deniesTools: true } : {}),
     ...(view.budgetLeftUsd !== undefined ? { capped: true } : {}),
+    ...(view.config.worktree ? { ownWorktree: true } : {}),
   };
 }
 
@@ -703,6 +705,7 @@ export async function runMode(
   // A goal runs as a workflow on every route, as clawo's route does.
   refuseWith(options, opts.verb === 'goal' ? 'clawo' : decision.kind, opts.verb);
   if (opts.verb !== 'goal' && backgroundBusy(decision, view, opts.verb)) {
+    if (view.config.worktree) throw new Error(outsideWorktree(opts.verb));
     try {
       ownTarget(view);
     } catch (err) {
@@ -739,6 +742,13 @@ async function runOnSession(
   startedAt: number,
   onDispatch?: () => void,
 ): Promise<SendResult> {
+  // The checks run in the session's directory, which the engine's worktree keeps its edits off.
+  if (opts.contract && view.config.worktree) {
+    throw new Error(
+      "contract and worktree cannot be combined: the contract's checks run in the session's directory, " +
+        "not in the worktree the session's engine made",
+    );
+  }
   const command = commandFor(decision, opts);
   // A writing mode under a contract tells its agent what the runtime checks and what it may not change.
   const checked = opts.contract && !view.readOnly ? normalizeContract(opts.contract) : undefined;

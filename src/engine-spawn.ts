@@ -159,6 +159,21 @@ export function signalEngineGroup(child: ChildProcess, signal: NodeJS.Signals): 
   child.kill(signal);
 }
 
+/**
+ * SIGKILL what is left of a stopped engine's process group once the grace period is over. Not called off when
+ * the engine closes: a command it was running can ignore the SIGTERM and outlive it.
+ */
+export function killEngineGroupLater(child: ChildProcess): void {
+  const timer = setTimeout(() => {
+    try {
+      signalEngineGroup(child, 'SIGKILL');
+    } catch {
+      // Already gone.
+    }
+  }, STOPPED_ENGINE_GRACE_MS);
+  timer.unref?.();
+}
+
 /** Engine processes told to stop, whether through `killEngineTree` or a direct `kill`. */
 const terminationRequested = new WeakSet<ChildProcess>();
 
@@ -263,9 +278,12 @@ export class EngineProcessSet {
     }
   }
 
-  /** Ask every tracked process that has not been asked yet to stop. */
+  /** Stop every tracked process, for good: those not asked yet are asked now, and none outlives the grace period. */
   killAll(): void {
-    for (const child of this.live) if (!this.isStopping(child)) killEngineTree(child);
+    for (const child of this.live) {
+      if (!this.isStopping(child)) killEngineTree(child);
+      killEngineGroupLater(child);
+    }
   }
 
   private isStopping(child: ChildProcess): boolean {

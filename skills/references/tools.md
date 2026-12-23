@@ -133,8 +133,9 @@ Send a message and get the response.
 | `awaitBackground` | boolean          |          | Return once the background work this message's turn leaves running has reported back, with the full text of the turns that report it, instead of with the launch reply (as the session field). Default: the session's `awaitBackground`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `stream`          | boolean          |          | Also return the text chunks, in the order they arrived, as `chunks[]` on the result. The turn reaches the caller as it runs whatever this says: as MCP progress notifications when the call carries a `progressToken`, as partial results on a host that takes them (OpenClaw's `onUpdate`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 
-Returns `{ ok, output, sessionId, error?, usage, permissionDenials?, images?, videos?, localCommand?, orchestration?, failovers?, workspaceWaitMs?, structuredOutput?, structuredOutputError?, mode?, budgetLimited?, stopDetail?, chunks? }`.
+Returns `{ ok, output, sessionId, error?, usage, permissionDenials?, images?, videos?, localCommand?, orchestration?, failovers?, workspaceWaitMs?, structuredOutput?, structuredOutputError?, mode?, budgetLimited?, stopDetail?, backgroundLost?, chunks? }`.
 `stopDetail` says why the engine cut the turn short (Grok's step limit, say) when it did: `output` is what it had written, and the turn is not a success.
+`backgroundLost` says how many pieces of background work ended unreported because the send left the engine process they ran in, for another account or engine, at a usage limit; the send itself is no failure for it.
 `mode` is what a send run as a mode returns: `{ verb, route: { kind: 'native' | 'source' | 'clawo', engine, command?, setting?, rpc?, template?, reason, session?, runId? }, verdict?, verdictReason?, text, textPath?, structured?, branch?, changedFiles?, images?, videos?, members: [{ name, engine, model?, role?, tokensIn, tokensOut, costUsd }], costUsd, durationMs, status, error? }`. `status` is `done`, `failed`, `budgetLimited` or `timedOut`; `verdict` is `verified`, `refuted`, `self-assessed`, `unconfirmed` or `not-run`, with `verdictReason` where it needs one; `output` is the mode's text, the whole of it in `textPath` past 20,000 characters; a clawo-route mode stopped before its final answer returns the output of its newest step that holds the work, its text starting `[partial: the run stopped before its final answer; …]`. A native route's `costUsd` (and the send's `usage`) is the larger of what its turns reported and what the session spent while it ran, background work included ([sessions.md](./sessions.md#modes)).
 `budgetLimited: true` marks a turn stopped while it ran because its session tree passed a `maxBudgetUsd`: `output` is what it had written and `error` the cap's message; its ledger row has `limited: 'budget'`. A send whose engine failed the stopped turn instead of answering fails with the same message ([observability.md](./observability.md#spend-caps)).
 `failovers` lists the engines the send moved the session to on usage limits (`fallbackEngines`), in order:
@@ -307,7 +308,10 @@ without the conversation before it, so it has nothing to compact either (`ok: tr
 ### `session_update_tools`
 
 Update tool permissions at runtime. Restarts the engine with `--resume`, under the same session: its
-spend, turns, conversation record and fallback state stay. Refused while a turn is in flight.
+spend, turns, conversation record and fallback state stay. Refused while a turn is in flight or waiting, an
+orchestrated send is running, or background work a turn launched has not reported back. An orchestrated
+session's executors are held to its denied tools too: when a change alters them, each running executor is stopped,
+and the next task starts it again on its conversation under the new list (the change is refused while one is at work).
 
 | Parameter         | Type     | Description                                                                        |
 | ----------------- | -------- | ---------------------------------------------------------------------------------- |
@@ -321,7 +325,8 @@ spend, turns, conversation record and fallback state stay. Refused while a turn 
 
 Hot-swap model mid-conversation; refused while a turn is in flight. In place where the engine can
 (`live: true`: no restart, nothing reloaded); otherwise the engine restarts with `--resume`
-(`live: false`, `restarted: true`), keeping the session's spend, turns and conversation record.
+(`live: false`, `restarted: true`), keeping the session's spend, turns and conversation record; that restart is
+refused where `session_update_tools` is.
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |
@@ -473,7 +478,8 @@ Returns `{ ok, text }`.
 Engines: Claude Code (`side_question`, possible while a turn runs), `codex-app` (`thread/sample`, the turn in
 flight included), `codex` (`thread/sample` on a short-lived app-server; refused while a turn runs), Grok (one
 round with every tool removed, on a fork of the conversation that stays in grok's session store) and OpenCode 2
-(its server's `generate`), each without tools; what it spends is in the session's totals.
+(its server's `generate`), each without tools; what it spends is in the
+session's totals, and in a run-ledger row of its own (`nodeKind: 'aside'`), on Claude Code in the next turn's row.
 
 On every other engine — Antigravity, Cursor, OpenCode 1, `acp`, `a2a`, custom engines — a throwaway session of the
 same engine and model, in the same directory, answers it: started read-only (`sandboxMode: 'read-only'`; an ACP
@@ -607,7 +613,7 @@ Resume a previously recorded Codex thread by UUID/name, or pick the most recent 
 
 > Note: `codex exec resume` does not accept `--sandbox` or `-C`, and a resumed thread does not keep the sandbox it was started with, so the thread runs in `workspace-write`, restated as a `-c` override. The `cwd` parameter only sets the spawn's working directory so `--last`'s session-picker scopes correctly. A `session_id` starting with `-` is refused.
 
-Returns `{ ok, text, threadId?, usage?, events }`. `text` is the turn's final message (codex's `--output-last-message`), not the commentary before it; `usage` is codex's thread-cumulative count.
+Returns `{ ok, text, threadId?, usage?, events }`. `text` is the turn's final message (codex's `--output-last-message`), not the commentary before it; `usage` is codex's thread-cumulative count. The run ledger has a row for the run, failed ones included, under session `codex_resume`, with what this turn alone spent.
 
 ### `codex_review`
 

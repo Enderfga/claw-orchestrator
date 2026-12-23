@@ -493,6 +493,48 @@ describe('spend cap on a turn in flight', () => {
     expect(rows[0].error).toMatch(/^Budget exceeded for session "teamwork"/);
     await mgr.shutdown();
   });
+
+  it("counts what the send's earlier turn cost while the turn sent again runs", async () => {
+    const mgr = makeManager();
+    await start(mgr, 'again', { maxBudgetUsd: 1.5, jsonSchema: '{"type":"object"}' });
+    const s = engines.get('again')!;
+    const outcome = sending(mgr, 'again');
+    await until(() => s.running);
+    s.end('not a value', 1);
+    await until(() => s.turns === 2);
+    s.live = 0.4; // 1.4 in all
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_POLL_MS);
+    expect(s.interrupts).toBe(0);
+    s.live = 0.6; // 1.6
+    await vi.advanceTimersByTimeAsync(LIVE_BUDGET_POLL_MS);
+    expect(s.interrupts).toBe(1);
+    expect((await outcome).result!.error).toMatch(/^Budget exceeded for session "again"/);
+    await mgr.shutdown();
+  });
+
+  it('keeps under the cap what the turn of a stopped agent spent, live at the stop and once its engine has counted it', async () => {
+    const mgr = makeManager();
+    await start(mgr, 'top', { maxBudgetUsd: 5 });
+    await start(mgr, 'mid', { delegatedBy: 'top' });
+    await start(mgr, 'kid', { delegatedBy: 'mid' });
+    const kid = engines.get('kid')!;
+    const outcome = sending(mgr, 'kid');
+    await until(() => kid.running);
+    kid.live = 4;
+    await mgr.stopSession('kid');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const spent = () => (mgr as any)._treeSpentUsd('top', (mgr as any).sessions.get('top')) as number;
+    expect(spent()).toBeCloseTo(4);
+    // The session it worked for is gone too by the time the engine's process has closed.
+    await mgr.stopSession('mid');
+    expect(spent()).toBeCloseTo(4);
+    kid.live = 5.3;
+    kid.die();
+    await outcome;
+    expect(spent()).toBeCloseTo(5.3);
+    expect(mgr.getStatus('top').budgetExhausted).toBe(true);
+    await mgr.shutdown();
+  });
 });
 
 describe('spend cap on a turn and the engine it runs on', () => {

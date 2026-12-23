@@ -252,3 +252,48 @@ describe('the goal classifiers read limits the same way', () => {
     expect(classifyClaudeError('Context limit reached · /compact or /clear to continue')).toBeNull();
   });
 });
+
+describe('a 429 in a failure text', () => {
+  it('is a throttle where it is a status, and not where it is any other number', () => {
+    for (const text of [
+      '429',
+      '429 status code (no body)',
+      'API Error: 429 {',
+      'Error code: 429 - {',
+      'status code 429',
+      'HTTP/1.1 429',
+      '{"statusCode":429}',
+      'last status: 429 Too Many Requests',
+      'the server responded with 429',
+      'warning: x\n429 {"error":{}}',
+      'warning: x\n  429: Client Error',
+      'Unexpected server response: 429',
+      'Request failed: 429',
+      'API returned a 429',
+      'the endpoint returned 429',
+      'got 429 from upstream',
+      'received a 429 response',
+    ]) {
+      expect(usageLimitKind(text), text).toBe('rate');
+    }
+    for (const text of [
+      'Process exited with code 1: TypeError at foo.js:429:12',
+      'max_tokens: 429 > 128',
+      'request id 429',
+      'Error: unexpected token\n  428 | const a = {\n> 429 | }',
+      'Tests: 3 failed | 429 passed',
+      '1 failing\n  429 passing (3s)',
+      'the query returned 429 rows',
+    ]) {
+      expect(usageLimitKind(text), text).toBeUndefined();
+    }
+  });
+
+  it('names the line that says the limit, not a warning printed before it', () => {
+    const limit = classifyUsageLimit('cursor', {
+      text: "warning: on macOS the 'workspace' sandbox profile does not block network access\nError: You've reached your usage limit for now. Resets in 2h.",
+      now: NOW,
+    });
+    expect(limit?.message).toBe("Error: You've reached your usage limit for now. Resets in 2h.");
+  });
+});

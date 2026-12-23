@@ -36,6 +36,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { isOneShotLabel } from '../../base-oneshot-session.js';
 import { SESSION_EVENT } from '../../constants.js';
 import {
   READ_ONLY_CLAUDE_GOAL,
@@ -435,7 +436,11 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   // Codex writes a thread to disk with its first turn, so a thread whose goal
   // was never set cannot be resumed, and there is nothing on it to keep.
   const priorThread =
-    typeof prior?.threadId === 'string' && prior.threadId && (prior.status !== 'unset' || prior.tokensUsed > 0)
+    typeof prior?.threadId === 'string' &&
+    prior.threadId &&
+    // A checkpoint of an earlier version can hold the label its session had instead of a conversation id.
+    !isOneShotLabel(prior.threadId) &&
+    (prior.status !== 'unset' || prior.tokensUsed > 0)
       ? prior.threadId
       : undefined;
   // A thread whose goal had not finished is picked up where it was. A finished

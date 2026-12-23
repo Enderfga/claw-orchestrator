@@ -1172,3 +1172,29 @@ describe('native autoloop_resume facade', () => {
     });
   });
 });
+
+describe('project_purge', () => {
+  it('only lists what it would delete unless dry_run is false', async () => {
+    const dir = fs.mkdtempSync(`${os.tmpdir()}/clawo-purge-`);
+    const claudeBin = `${dir}/claude`;
+    fs.writeFileSync(claudeBin, '#!/bin/sh\necho "$@"\n', { mode: 0o755 });
+    const { tools, services } = collectRegistration({ claudeBin });
+    const purge = tools.find((t) => t.name === 'project_purge')!;
+    try {
+      for (const [args, argv] of [
+        [{}, 'project purge --dry-run'],
+        [{ path: '/x/y' }, 'project purge --dry-run /x/y'],
+        [{ path: '/x/y', dry_run: false }, 'project purge --yes /x/y'],
+        [{ all: true, path: '/x/y' }, 'project purge --all --dry-run'],
+        [{ all: true, path: '/x/y', dry_run: false }, 'project purge --all --yes'],
+      ] as const) {
+        const { details: r } = (await purge.execute('t', args)) as { details: { stdout: string } };
+        expect(r).toMatchObject({ dryRun: !argv.includes('--yes') });
+        expect(r.stdout.trim()).toBe(argv);
+      }
+    } finally {
+      services[0]?.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

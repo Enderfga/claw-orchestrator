@@ -69,6 +69,7 @@ export function printSendResult(result: Result, opts: { json?: boolean; streamed
   for (const m of (result.failovers as Array<{ from: string; to: string; reason: string }> | undefined) ?? []) {
     io.err(`[usage limit on ${m.from}: answered by ${m.to} — ${m.reason}]\n`);
   }
+  if (typeof result.backgroundLost === 'string') io.err(`[${result.backgroundLost}]\n`);
   // The images and videos the engine generated, as files on this machine.
   for (const [field, kind] of [
     ['images', 'image'],

@@ -1178,6 +1178,11 @@ export interface SendResult {
    */
   failovers?: FailoverRecord[];
   /**
+   * Background work that ended unreported because the send moved the session off the engine process it
+   * ran in, to another account or engine, at a usage limit. Not an `error`: the turn sent again was answered.
+   */
+  backgroundLost?: string;
+  /**
    * The turn was stopped while it ran because its session tree passed a
    * `maxBudgetUsd` (`LiveBudgetWatch`): `output` is what it had written,
    * `error` the cap's message, and its run-ledger row has `limited: 'budget'`.
@@ -1372,6 +1377,14 @@ export interface AsideOutcome {
   text: string;
 }
 
+/** What a side question the engine answered itself spent, as the session's stats counted it. */
+export interface AsideSpend {
+  tokensIn: number;
+  tokensOut: number;
+  cachedTokens: number;
+  costUsd: number;
+}
+
 export interface ContextBreakdown {
   totalTokens: number;
   windowTokens?: number;
@@ -1544,8 +1557,15 @@ export interface ISession {
   applyTurnCommand?(command: string, message: string): string;
   /** Compact, and resolve once the compaction is done. Preferred over `compact()` when present. */
   compactDetailed?(summary?: string): Promise<CompactOutcome>;
-  /** Answer a question from the conversation's context without adding to it. */
-  askAside?(question: string, opts?: { timeout?: number }): Promise<AsideOutcome>;
+  /**
+   * Answer a question from the conversation's context without adding to it. `onSpend` is called as
+   * its spend enters the session's stats, whether or not it got an answer; never on an engine that
+   * reports that spend with a later turn's (Claude Code).
+   */
+  askAside?(
+    question: string,
+    opts?: { timeout?: number; onSpend?: (spend: AsideSpend) => void },
+  ): Promise<AsideOutcome>;
   /**
    * Why clawo's side question (a throwaway read-only session of the same engine,
    * `capability-fallbacks.ts`) cannot run for this session, where it has no

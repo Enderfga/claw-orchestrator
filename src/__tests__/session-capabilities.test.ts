@@ -17,6 +17,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type {
   AsideOutcome,
+  AsideSpend,
   CommandOutcome,
   CompactOutcome,
   ContextBreakdown,
@@ -476,12 +477,58 @@ describe('asides and rewinds', () => {
     await expect(mgr.rewindSession('cx', { messageId: 'm1' })).rejects.toThrow(/by turns/);
   });
 
+  it('drops the turns codex_rollback removed from the handoff record', async () => {
+    const s = await start(() => new CodexAppLike(), 'cx', { engine: 'codex-app' });
+    await mgr.sendMessage('cx', 'one');
+    await mgr.sendMessage('cx', 'two');
+    expect(await mgr.codexRollback('cx', 1)).toEqual({ ok: true, numTurns: 1 });
+    expect(s.rollbacks).toEqual([1]);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const transcript = (mgr as any).sessions.get('cx').transcript;
+    expect(transcript.entries.map((e: { text: string }) => e.text)).toEqual(['one', 'reply: one']);
+  });
+
   it('refuses a rewind on an engine that has none, and a target that is not one thing', async () => {
     await start(() => new PlainSession(), 'p');
     await expect(mgr.rewindSession('p', { turns: 1 })).rejects.toThrow(/rewind is not supported on agy/);
     await start(() => new CapableSession(), 'r');
     await expect(mgr.rewindSession('r', {})).rejects.toThrow(/one of the two/);
     await expect(mgr.rewindSession('r', { turns: 0 })).rejects.toThrow(/at least 1/);
+  });
+
+  it("gives a side question the engine answers a row of what it spent, left out of the running turn's", async () => {
+    let endTurn!: () => void;
+    class Spending extends CapableSession {
+      hold = false;
+      async send(sent: string | unknown[], options?: SessionSendOptions): Promise<TurnResult> {
+        if (this.hold) await new Promise<void>((r) => (endTurn = r));
+        return super.send(sent, options);
+      }
+      async askAside(question: string, opts?: { onSpend?: (s: AsideSpend) => void }): Promise<AsideOutcome> {
+        this.costUsd += 0.5;
+        opts?.onSpend?.({ tokensIn: 0, tokensOut: 0, cachedTokens: 0, costUsd: 0.5 });
+        if (question === 'bad') throw new Error('no text answer');
+        return { text: 'yes' };
+      }
+    }
+    const s = await start(() => new Spending(), 'as');
+    s.hold = true;
+    const sent = mgr.sendMessage('as', 'work');
+    for (let i = 0; i < 100 && !endTurn; i++) await new Promise((r) => setImmediate(r));
+    await mgr.askAside('as', 'which file?');
+    endTurn();
+    expect((await sent).usage?.costUsd).toBeCloseTo(0.25);
+    await expect(mgr.askAside('as', 'bad')).rejects.toThrow('no text answer');
+    const rows = readRunLedger({ session: 'as' }).map((r) => [r.nodeKind, r.costUsd, r.ok, r.error]);
+    expect(rows).toHaveLength(3);
+    expect(rows).toEqual(
+      expect.arrayContaining([
+        ['aside', 0.5, true, undefined],
+        [undefined, 0.25, true, undefined],
+        ['aside', 0.5, false, 'no text answer'],
+      ]),
+    );
+    expect(mgr.getStatus('as').costUsd).toBeCloseTo(1.25);
   });
 });
 
@@ -523,6 +570,63 @@ describe('live model and effort switches', () => {
     expect(await mgr.switchEffort('p', 'low')).toEqual({ effort: 'low', live: false });
     expect(p.effort).toBe('low');
     await expect(mgr.switchEffort('p', 'loud' as EffortLevel)).rejects.toThrow(/effort must be one of/);
+  });
+
+  it('refuses a restart while a send waits, an orchestrated send runs or background work is pending', async () => {
+    let pending = 0;
+    class Restarted extends PlainSession {
+      pendingBackground(): number {
+        return pending;
+      }
+    }
+    await start(() => new Restarted(), 'r');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const managed = (mgr as any).sessions.get('r');
+    const both = async (why: RegExp): Promise<void> => {
+      await expect(mgr.updateTools('r', { allowedTools: ['Read'] })).rejects.toThrow(why);
+      await expect(mgr.switchModel('r', 'opus')).rejects.toThrow(why);
+    };
+    managed.sendChain = Promise.resolve();
+    await both(/has work in progress or waiting/);
+    managed.sendChain = undefined;
+    managed.orchestrateChain = Promise.resolve();
+    await both(/has work in progress or waiting/);
+    managed.orchestrateChain = undefined;
+    pending = 2;
+    await both(/2 pieces of background work/);
+    expect(made).toHaveLength(1);
+    pending = 0;
+    await mgr.updateTools('r', { allowedTools: ['Read'] });
+    expect(made).toHaveLength(2);
+  });
+
+  it('still switches the model in place while a send waits', async () => {
+    const s = await start(() => new CapableSession(), 'sw');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (mgr as any).sessions.get('sw').sendChain = Promise.resolve();
+    expect((await mgr.switchModel('sw', 'opus')).live).toBe(true);
+    expect(s.liveModel).toMatch(/^claude-opus/);
+  });
+
+  it("takes a proxied session back to a Claude model off the proxy, and keeps a caller's own baseUrl", async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const m = mgr as any;
+    m._ensureProxyServer = async () => 18999;
+    const configs: SessionConfig[] = [];
+    m._createSession = (_engine: string, config: SessionConfig): ISession => {
+      configs.push(config);
+      return new PlainSession();
+    };
+    await mgr.startSession({ name: 'px', cwd: tmpDir, engine: 'claude', model: 'gpt-5.5' });
+    expect(configs[0].baseUrl).toMatch(/18999/);
+    await mgr.switchModel('px', 'opus');
+    expect(configs[1].baseUrl).toBeUndefined();
+    await mgr.switchModel('px', 'gpt-5.5');
+    expect(configs[2].baseUrl).toMatch(/18999/);
+
+    await mgr.startSession({ name: 'own', cwd: tmpDir, engine: 'claude', model: 'gpt-5.5', baseUrl: 'http://own' });
+    await mgr.switchModel('own', 'opus');
+    expect(configs[4].baseUrl).toBe('http://own');
   });
 });
 
@@ -585,6 +689,33 @@ describe('turns the engine starts itself', () => {
   });
 });
 
+describe('stopping a session', () => {
+  it('runs one stop for two calls, so the name is free only once the session is gone', async () => {
+    await start(() => new PlainSession(), 'slow');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const m = mgr as any;
+    let finish!: () => void;
+    m.sessions.get('slow').modeInterrupt = () => new Promise<void>((r) => (finish = r));
+    await mgr.sendMessage('slow', 'hi');
+    const first = mgr.stopSession('slow', { keepPersisted: true });
+    let second = false;
+    const again = mgr.stopSession('slow').then(() => (second = true));
+    // Nor does the idle cleanup take it from under the stop.
+    m.sessions.get('slow').lastActivity = 0;
+    m._cleanupIdleSessions();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(second).toBe(false);
+    expect(mgr.hasSession('slow')).toBe(true);
+    finish();
+    await Promise.all([first, again]);
+    expect(mgr.hasSession('slow')).toBe(false);
+    // The second stop did not ask to keep the registry's entry.
+    expect(mgr.listPersistedSessions().some((p) => p.name === 'slow')).toBe(false);
+    await start(() => new PlainSession(), 'slow');
+    expect(mgr.hasSession('slow')).toBe(true);
+  });
+});
+
 describe('quota', () => {
   // The engines' own readers would run their CLIs; these tests register their own.
   beforeEach(() => {
@@ -641,5 +772,37 @@ describe('native goal loops', () => {
   it('refuses native on an engine that has no goal loop of its own', async () => {
     await start(() => new PlainSession(), 'g');
     expect(() => mgr.goalSession('g', undefined, { native: true })).toThrow(/native goal loop is not supported on agy/);
+  });
+
+  it('is not idled out while its goal is active or in a turn, and is once its engine is gone', async () => {
+    let ready = true;
+    class GoalEngine extends CapableSession {
+      get isReady() {
+        return ready;
+      }
+    }
+    const s = await start(() => new GoalEngine(), 'long');
+    const goal = Object.assign(new EventEmitter(), { goal: { status: 'active' }, turnActive: false });
+    s.nativeGoal = goal as unknown as GoalSession;
+    mgr.goalSession('long', undefined, { native: true });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const m = mgr as any;
+    const cleanup = (): boolean => {
+      m.sessions.get('long').lastActivity = 0;
+      m._cleanupIdleSessions();
+      return mgr.hasSession('long');
+    };
+    expect(cleanup()).toBe(true);
+    goal.goal.status = 'paused';
+    goal.turnActive = true;
+    expect(cleanup()).toBe(true);
+    // Its last turn just ended: idle from now on, not from when the goal was set.
+    goal.turnActive = false;
+    m._cleanupIdleSessions();
+    expect(mgr.hasSession('long')).toBe(true);
+    // A goal whose engine died still reads active.
+    goal.goal.status = 'active';
+    ready = false;
+    expect(cleanup()).toBe(false);
   });
 });

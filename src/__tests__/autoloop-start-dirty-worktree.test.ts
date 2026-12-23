@@ -1728,4 +1728,18 @@ describe('workflow autoloop node fresh-start boundary', () => {
       ignoreMode: 'deleted',
     });
   }, 20_000);
+
+  it('frees the id of a run whose start was refused because the id is taken', async () => {
+    const workspace = createTempRepo();
+    repos.push(workspace);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const kernel = (mgr as any).kernel;
+    kernel.start = async () => {
+      throw new Error("Run 'taken' already exists");
+    };
+    await expect(mgr.autoloopStart({ runId: 'taken', workspace, plannerEngine: 'codex' })).rejects.toThrow(
+      /already exists/,
+    );
+    await expect(mgr.autoloopDelete('taken')).resolves.toBe(false);
+  });
 });

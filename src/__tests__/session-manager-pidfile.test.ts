@@ -147,6 +147,20 @@ describe('SessionManager PID-file cross-process safety', () => {
     expect(after['stale-session']).toBeUndefined();
     expect(mgr.listSessions().length).toBe(0);
   });
+
+  it('keeps the entry of another live owner whose session has the same name', () => {
+    fs.mkdirSync(path.dirname(PID_FILE), { recursive: true });
+    const theirs = { pid: 4242, ownerPid: process.ppid, since: '2026-05-13T00:00:00Z' };
+    fs.writeFileSync(PID_FILE, JSON.stringify({ review: theirs }));
+    const mgr = new SessionManager();
+    const internals = mgr as unknown as { _activePids: Map<string, number>; _savePids: () => void };
+    internals._activePids.set('review', 5151);
+    internals._savePids();
+    internals._savePids();
+    const entries = Object.values(JSON.parse(fs.readFileSync(PID_FILE, 'utf8')) as Record<string, { pid: number }>);
+    expect(entries.map((e) => e.pid).sort()).toEqual([4242, 5151]);
+  });
+
   // An ACP agent (`kimi acp`) or a custom engine runs a binary that is on no fixed
   // list. The command line recorded with its pid is what identifies it later.
   describe('an orphan whose binary is on no list', () => {
@@ -179,11 +193,13 @@ describe('SessionManager PID-file cross-process safety', () => {
       const command = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).trim();
       return { pid, command };
     };
-    const record = (pid: number, command: string) => {
+    const record = (pid: number, command: string, started?: number) => {
       fs.mkdirSync(path.dirname(PID_FILE), { recursive: true });
       fs.writeFileSync(
         PID_FILE,
-        JSON.stringify({ 'acp-session': { pid, ownerPid: deadOwner(), since: '2026-10-26T00:00:00Z', command } }),
+        JSON.stringify({
+          'acp-session': { pid, ownerPid: deadOwner(), since: '2026-10-26T00:00:00Z', command, started },
+        }),
       );
     };
 
@@ -199,6 +215,25 @@ describe('SessionManager PID-file cross-process safety', () => {
       }
     });
 
+    it('keeps its entry through the saves of a process that outlives its owner', () => {
+      const mgr = new SessionManager();
+      const { pid, command } = orphan();
+      const saved = (): number[] =>
+        Object.values(JSON.parse(fs.readFileSync(PID_FILE, 'utf8')) as Record<string, { pid: number }>).map(
+          (e) => e.pid,
+        );
+      try {
+        record(pid, command);
+        (mgr as unknown as { _savePids: () => void })._savePids();
+        expect(saved()).toEqual([pid]);
+        record(pid, 'kimi acp');
+        (mgr as unknown as { _savePids: () => void })._savePids();
+        expect(saved()).toEqual([]);
+      } finally {
+        process.kill(pid, 'SIGKILL');
+      }
+    });
+
     it('is left alone when the pid now runs something else', async () => {
       const { pid } = orphan();
       try {
@@ -206,6 +241,52 @@ describe('SessionManager PID-file cross-process safety', () => {
         new SessionManager();
         await new Promise((r) => setTimeout(r, 500));
         expect(alive(pid)).toBe(true);
+      } finally {
+        process.kill(pid, 'SIGKILL');
+      }
+    });
+
+    it('is told from another engine CLI that got its pid by when the process started', async () => {
+      const startedAt = (pid: number) =>
+        Date.parse(
+          `${execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], {
+            encoding: 'utf8',
+            env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+          }).trim()} UTC`,
+        );
+      // Its command line names an engine binary, as the user's own `claude` in a terminal does.
+      const cli = () => {
+        const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '/usr/local/bin/claude'], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        child.unref();
+        return child.pid!;
+      };
+      const users = cli();
+      const ours = cli();
+      try {
+        record(users, 'claude -p', startedAt(users) - 60_000);
+        new SessionManager();
+        // The same process, under a title it gave itself since.
+        record(ours, 'claude -p', startedAt(ours));
+        new SessionManager();
+        await new Promise((r) => setTimeout(r, 500));
+        expect(alive(users)).toBe(true);
+        expect(alive(ours)).toBe(false);
+      } finally {
+        for (const pid of [users, ours]) if (alive(pid)) process.kill(pid, 'SIGKILL');
+      }
+    });
+
+    it('is recorded with when its process started', () => {
+      const { pid } = orphan();
+      try {
+        const mgr = new SessionManager();
+        (mgr as unknown as { _trackPid: (name: string, s: { pid: number }) => void })._trackPid('s', { pid });
+        const [entry] = Object.values(JSON.parse(fs.readFileSync(PID_FILE, 'utf8')) as Record<string, unknown>);
+        expect(entry).toMatchObject({ name: 's', pid, started: expect.any(Number) });
+        expect(Math.abs(Date.now() - (entry as { started: number }).started)).toBeLessThan(30_000);
       } finally {
         process.kill(pid, 'SIGKILL');
       }

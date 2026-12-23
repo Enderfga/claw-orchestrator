@@ -57,8 +57,8 @@ type Behaviour = (message: string) => string | { throw: string } | { refuse: str
 
 let behaviour: Record<string, Behaviour>;
 let failStart: Set<string>;
-/** Engines whose start is never answered. */
-let hangStart: Set<string>;
+/** A start on the engine waits for this first. */
+const holdStart = new Map<string, Promise<void>>();
 
 class FakeSession extends EventEmitter implements ISession {
   sends: Array<{ message: string; options?: SessionSendOptions }> = [];
@@ -74,13 +74,16 @@ class FakeSession extends EventEmitter implements ISession {
     return this.engine === 'claude' || this.engine === 'grok';
   }
   readonly threadId: string;
+  /** What an ACP agent and an A2A agent resume by. */
+  readonly agentSessionId: string;
+  readonly a2aContextId: string;
   constructor(
     readonly engine: string,
     readonly config: SessionConfig,
   ) {
     super();
     this.sessionId = `${engine}-conv-${Math.random().toString(36).slice(2, 8)}`;
-    this.threadId = this.sessionId;
+    this.threadId = this.agentSessionId = this.a2aContextId = this.sessionId;
   }
   get isReady() {
     return true;
@@ -96,7 +99,7 @@ class FakeSession extends EventEmitter implements ISession {
   }
   async start(): Promise<this> {
     this.started = true;
-    if (hangStart.has(this.engine)) return new Promise(() => undefined);
+    await holdStart.get(this.engine);
     if (failStart.has(this.engine)) throw new Error(`${this.engine}: command not found`);
     return this;
   }
@@ -200,6 +203,7 @@ function newManager(): SessionManager {
   return m;
 }
 
+const never = new Promise<void>(() => undefined);
 const until = async (done: () => boolean): Promise<void> => {
   while (!done()) await new Promise((r) => setTimeout(r, 5));
 };
@@ -209,11 +213,13 @@ const sessionsOf = (name: string): FakeSession[] => made.filter((m) => m.name ==
 const on = (name: string, engine: string): FakeSession => sessionsOf(name).find((s) => s.engine === engine)!;
 
 beforeEach(() => {
+  // The registry is the file's: a session of an earlier test is not resumed by its name.
+  fs.rmSync(process.env.CLAWO_SESSIONS_DIR!, { recursive: true, force: true });
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-failover-'));
   process.env.CLAWO_RUNS_DIR = path.join(tmpDir, 'runs');
   behaviour = {};
   failStart = new Set();
-  hangStart = new Set();
+  holdStart.clear();
   made = [];
   mgr = newManager();
 });
@@ -659,7 +665,7 @@ describe('a session with fallbackEngines', () => {
     await mgr.sendMessage('f', 'one');
     const conversation = on('f', 'claude').sessionId;
     behaviour.claude = () => ({ refuse: 'You have hit your usage limit' });
-    hangStart.add('codex');
+    holdStart.set('codex', never);
     const send = mgr.sendMessage('f', 'two').catch(() => undefined);
     await until(() => !!on('f', 'codex')?.started);
     await mgr.stopSession('f', opts);
@@ -674,15 +680,42 @@ describe('a session with fallbackEngines', () => {
   it.each(['stop', 'shutdown'])('is not started again by a %s while its engine restarts', async (how) => {
     await mgr.startSession({ name: 's', engine: 'claude', cwd: tmpDir });
     await mgr.sendMessage('s', 'one');
-    hangStart.add('claude');
-    const update = expect(mgr.updateTools('s', { allowedTools: ['Read'] })).rejects.toThrow(
-      /was stopped while it was starting/,
-    );
+    holdStart.set('claude', never);
+    const update = expect(mgr.updateTools('s', { allowedTools: ['Read'] })).rejects.toThrow("Session 's' was stopped");
     await until(() => !!sessionsOf('s')[1]?.started);
     await (how === 'stop' ? mgr.stopSession('s') : mgr.shutdown());
     await update;
     expect(sessionsOf('s').map((s) => s.stopped)).toEqual([true, true]);
     expect(mgr.hasSession('s')).toBe(false);
+  });
+
+  it('stays on the messaging forum when no other engine starts', async () => {
+    await start({ fallbackEngines: ['codex'] });
+    failStart.add('codex');
+    behaviour.grok = () => ({ throw: GROK_LIMIT });
+    await expect(mgr.sendMessage('s', 'q')).rejects.toThrow(/usage limit/);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect((mgr as any)._messaging.isMember('s')).toBe(true);
+    // A start that fails for a session of its own leaves nothing behind.
+    await expect(mgr.startSession({ name: 'n', cwd: tmpDir, engine: 'codex' })).rejects.toThrow(/not found/);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect((mgr as any)._messaging.isMember('n')).toBe(false);
+  });
+
+  it('stays stopped when it is stopped while the next engine starts, and tries no other', async () => {
+    await start();
+    behaviour.grok = () => ({ throw: GROK_LIMIT });
+    let up!: () => void;
+    holdStart.set('codex', new Promise<void>((r) => (up = r)));
+    const failed = expect(mgr.sendMessage('s', 'q')).rejects.toThrow("Session 's' was stopped");
+    await until(() => !!on('s', 'codex'));
+    await mgr.stopSession('s');
+    up();
+    await failed;
+    expect(mgr.hasSession('s')).toBe(false);
+    expect(on('s', 'codex').stopped).toBe(true);
+    expect(sessionsOf('s').map((x) => x.engine)).toEqual(['grok', 'codex']);
+    expect(mgr.listPersistedSessions().map((p) => p.name)).not.toContain('s');
   });
 
   it('drops a model named for the send, and skips an engine that cannot take the images', async () => {
@@ -766,5 +799,248 @@ describe('a session with fallbackEngines', () => {
     expect(carried).toContain('<user>\nadd a.ts\n</user>');
     expect(carried).toContain('write a.ts');
     expect(carried).toMatch(/<executor-report task="1" ok="true">\nwrote a\.ts/);
+  });
+
+  it('refuses a rewind or a command that waited behind a send which moved the session to another engine', async () => {
+    await start();
+    const grok = on('s', 'grok');
+    const ran: string[] = [];
+    Object.assign(grok, {
+      commandStyle: 'rpc',
+      rewind: async () => (ran.push('rewind'), { ok: true, turnsRemoved: 1 }),
+      runCommand: async (name: string) => (ran.push(name), { name, ok: true, text: '', startedTurn: true }),
+    });
+    behaviour.grok = () => ({ throw: GROK_LIMIT });
+    const sent = mgr.sendMessage('s', 'question');
+    const rewind = mgr.rewindSession('s', { turns: 1 }).catch((e: Error) => e.message);
+    const command = mgr.runSessionCommand('s', 'compact').catch((e: Error) => e.message);
+    expect((await sent).output).toBe('codex answers');
+    expect(await rewind).toMatch(/now runs on codex.*ask again/);
+    expect(await command).toMatch(/now runs on codex.*ask again/);
+    expect(ran).toEqual([]);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect((mgr as any).sessions.get('s').transcript.entries).toHaveLength(2);
+  });
+
+  it('comes back to an engine on the model it was switched to there, and names that model in its records', async () => {
+    await start({ engine: 'claude', model: 'opus', fallbackEngines: ['codex'] });
+    await mgr.switchModel('s', 'haiku');
+    behaviour.claude = () => ({ refuse: "You've hit your weekly limit" });
+    await mgr.sendMessage('s', 'one');
+    expect(mgr.listPersistedSessions().find((p) => p.name === 's')).toMatchObject({ failoverPrimary: 'claude:haiku' });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (mgr as any).sessions.get('s').failover.setAside.clear();
+    behaviour.claude = () => 'claude answers';
+    behaviour.codex = () => ({ throw: CODEX_LIMIT });
+    expect((await mgr.sendMessage('s', 'two')).output).toBe('claude answers');
+    expect(sessionsOf('s').at(-1)!.config.model).toBe('haiku');
+    expect(mgr.getStatus('s').failovers?.map((m) => `${m.from}>${m.to}`)).toEqual([
+      'claude:haiku>codex',
+      'codex>claude:haiku',
+    ]);
+  });
+
+  it('comes back to an engine with the settings it had there, and what was changed since', async () => {
+    await start({
+      engine: 'claude',
+      model: 'opus',
+      permissionMode: 'plan',
+      agents: { reviewer: { description: 'reviews', prompt: 'review' } },
+      settings: '{"a":1}',
+      instructionDirs: ['docs/rules'],
+      mcpConfig: 'mcp.json',
+      allowedTools: ['Bash(git *)'],
+      resumeSessionId: 'an-earlier-conversation',
+      fallbackEngines: ['codex'],
+    });
+    behaviour.claude = () => ({ refuse: "You've hit your weekly limit" });
+    await mgr.sendMessage('s', 'one');
+    expect(on('s', 'codex').config.agents).toBeUndefined();
+    mgr.setEffort('s', 'high');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (mgr as any).sessions.get('s').failover.setAside.clear();
+    behaviour.claude = () => 'claude answers';
+    behaviour.codex = () => ({ throw: CODEX_LIMIT });
+    expect((await mgr.sendMessage('s', 'two')).output).toBe('claude answers');
+    const back = sessionsOf('s').at(-1)!.config;
+    expect(back).toMatchObject({
+      engine: 'claude',
+      model: 'opus',
+      permissionMode: 'plan',
+      agents: { reviewer: { description: 'reviews', prompt: 'review' } },
+      settings: '{"a":1}',
+      instructionDirs: ['docs/rules'],
+      mcpConfig: 'mcp.json',
+      allowedTools: ['Bash(git *)'],
+      effort: 'high',
+    });
+    expect(back.sandboxMode).toBeUndefined();
+    expect(back.resumeSessionId).toBeUndefined();
+  });
+
+  it('keeps the tool lists set on another engine when it comes back', async () => {
+    await start({ engine: 'claude', model: 'opus', allowedTools: ['Read'], fallbackEngines: ['grok'] });
+    behaviour.claude = () => ({ refuse: "You've hit your weekly limit" });
+    await mgr.sendMessage('s', 'one');
+    await mgr.updateTools('s', { disallowedTools: ['Bash'], merge: true });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (mgr as any).sessions.get('s').failover.setAside.clear();
+    behaviour.claude = () => 'claude answers';
+    behaviour.grok = () => ({ throw: GROK_LIMIT });
+    await mgr.sendMessage('s', 'two');
+    expect(sessionsOf('s').at(-1)!.config).toMatchObject({
+      engine: 'claude',
+      allowedTools: ['Read'],
+      disallowedTools: ['Bash'],
+    });
+  });
+
+  it('comes back to an entry that names an effort on the effort set since', async () => {
+    await start({ engine: 'claude', model: 'opus', fallbackEngines: [{ engine: 'codex', effort: 'low' }] as never });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const freed = () => (mgr as any).sessions.get('s').failover.setAside.clear();
+    behaviour.claude = () => ({ refuse: "You've hit your weekly limit" });
+    await mgr.sendMessage('s', 'one');
+    expect(sessionsOf('s').at(-1)!.config).toMatchObject({ engine: 'codex', effort: 'low' });
+    mgr.setEffort('s', 'high');
+    freed();
+    behaviour.claude = () => 'claude answers';
+    behaviour.codex = () => ({ throw: CODEX_LIMIT });
+    await mgr.sendMessage('s', 'two');
+    freed();
+    behaviour.claude = () => ({ refuse: "You've hit your weekly limit" });
+    behaviour.codex = () => 'codex answers';
+    await mgr.sendMessage('s', 'three');
+    expect(sessionsOf('s').at(-1)!.config).toMatchObject({ engine: 'codex', effort: 'high' });
+  });
+
+  describe('with defaults for the engine it moves to', () => {
+    const saved = process.env.CLAWO_CONFIG;
+    const defaults = (engines: unknown) => {
+      process.env.CLAWO_CONFIG = path.join(tmpDir, 'config.json');
+      fs.writeFileSync(process.env.CLAWO_CONFIG, JSON.stringify({ engines }));
+    };
+    afterEach(() => {
+      if (saved === undefined) delete process.env.CLAWO_CONFIG;
+      else process.env.CLAWO_CONFIG = saved;
+    });
+
+    it.each([
+      ['tools', { tools: ['Read', 'Edit'] }],
+      ['disallowedTools', { disallowedTools: ['WebFetch'] }],
+    ])("restarts there under that engine's default %s, whatever else is on its list", async (_field, claude) => {
+      defaults({ claude });
+      await start({ engine: 'grok', fallbackEngines: ['claude:opus', 'codex'] });
+      behaviour.grok = () => ({ throw: GROK_LIMIT });
+      expect((await mgr.sendMessage('s', 'one')).output).toBe('claude answers');
+      await mgr.updateTools('s', { allowedTools: ['Read'], merge: true });
+      expect(sessionsOf('s').at(-1)!.config).toMatchObject({ engine: 'claude', allowedTools: ['Read'], ...claude });
+      // A tool denied now is one codex could not be held to.
+      await expect(mgr.updateTools('s', { disallowedTools: ['Bash'], merge: true })).rejects.toThrow(/codex/);
+      expect(mgr.listSessions()).toHaveLength(1);
+    });
+
+    it('takes no default ACP mode there on a session that reads only', async () => {
+      defaults({ acp: { acpMode: 'accept-edits' } });
+      behaviour.grok = () => ({ throw: GROK_LIMIT });
+      await start({ engine: 'grok', sandboxMode: 'read-only', fallbackEngines: ['acp:kimi-code'] });
+      await mgr.sendMessage('s', 'q');
+      expect(on('s', 'acp').config.permissionMode).toBe('plan');
+      expect(on('s', 'acp').config.acpMode).toBeUndefined();
+      await mgr.stopSession('s');
+      made = [];
+      await start({ engine: 'grok', fallbackEngines: ['acp:kimi-code'] });
+      await mgr.sendMessage('s', 'q');
+      expect(on('s', 'acp').config.acpMode).toBe('accept-edits');
+    });
+  });
+
+  it('holds a session to its built-in tool set on every engine it may move to', async () => {
+    const claude = { engine: 'claude', model: 'opus' } as const;
+    await expect(
+      start({ ...claude, tools: ['Read', 'Grep'], fallbackEngines: ['grok', 'claude:haiku'] }),
+    ).rejects.toThrow(/fallbackEngines: grok cannot be held to the session's tools \(Read, Grep\)/);
+    await expect(start({ ...claude, tools: '', fallbackEngines: ['codex'] })).rejects.toThrow(
+      /session's tools \(none\)/,
+    );
+    await expect(start({ ...claude, restricted: true, fallbackEngines: ['codex'] })).rejects.toThrow(/restricted/);
+    // `default` is the whole set, and `tools` means nothing on an engine that is not Claude Code.
+    await expect(start({ ...claude, tools: 'default', fallbackEngines: ['codex'] })).resolves.toBeTruthy();
+    await mgr.stopSession('s');
+    await expect(start({ engine: 'grok', tools: 'Read', fallbackEngines: ['codex'] })).resolves.toBeTruthy();
+    await mgr.stopSession('s');
+
+    await start({
+      ...claude,
+      tools: ['Read'],
+      restricted: true,
+      strictMcpConfig: true,
+      fallbackEngines: ['claude:haiku'],
+    });
+    let calls = 0;
+    behaviour.claude = () => (calls++ === 0 ? { refuse: "You've hit your weekly limit" } : 'haiku answers');
+    expect((await mgr.sendMessage('s', 'q')).output).toBe('haiku answers');
+    expect(sessionsOf('s').at(-1)!.config).toMatchObject({
+      model: 'haiku',
+      tools: ['Read'],
+      restricted: true,
+      strictMcpConfig: true,
+    });
+    await mgr.handoffSession('s', { engine: 'claude', newName: 't' });
+    expect(sessionsOf('t').at(-1)!.config).toMatchObject({ tools: ['Read'], restricted: true, strictMcpConfig: true });
+  });
+
+  // `agy` has no resume id before its first turn, `codex` here has one from its start.
+  it.each([['codex'], ['agy']])(
+    'keeps the conversation resumable by name until %s, which it moved to, has answered a turn',
+    async (next) => {
+      await start({ engine: 'claude', model: 'opus', fallbackEngines: ['claude:haiku', next] });
+      await mgr.sendMessage('s', 'first');
+      const id = on('s', 'claude').sessionId;
+      const entry = () => mgr.listPersistedSessions().find((p) => p.name === 's');
+      behaviour.claude = () => ({ refuse: "You've hit your weekly limit" });
+      behaviour.codex = () => ({ throw: CODEX_LIMIT });
+      behaviour.agy = () => ({ throw: 'You have exhausted your quota on this model.' });
+      await expect(mgr.sendMessage('s', 'second')).rejects.toThrow();
+      expect(sessionsOf('s')).toHaveLength(3);
+      expect(entry()).toMatchObject({ engine: 'claude', claudeSessionId: id });
+      await mgr.shutdown();
+
+      behaviour = {};
+      mgr = newManager();
+      made = [];
+      await mgr.startSession({ name: 's' });
+      expect(on('s', 'claude').config).toMatchObject({
+        model: 'opus',
+        resumeSessionId: id,
+        fallbackEngines: ['claude:haiku', next],
+      });
+
+      // Once an engine it moved to has answered, the entry is that engine's; one that gave no id leaves none.
+      behaviour.claude = () => ({ refuse: "You've hit your weekly limit" });
+      await mgr.sendMessage('s', 'third');
+      if (next === 'codex') {
+        expect(entry()).toMatchObject({ engine: 'codex', claudeSessionId: on('s', 'codex').threadId });
+      } else expect(entry()).toBeUndefined();
+    },
+  );
+
+  it.each([
+    ['acp', 'acpAgent', 'kimi-code', 'dsh'],
+    ['custom', 'customEngine', 'zcode', { name: 'mine', bin: 'mine', persistent: false, args: {} }],
+    ['a2a', 'a2aAgent', 'https://agent.example.com', 'https://other.example.com'],
+  ])('resumed by name on the %s engine it moved to, it runs the same agent', async (engine, field, agent, other) => {
+    await start({ fallbackEngines: [`${engine}:${agent}`] });
+    behaviour.grok = () => ({ throw: GROK_LIMIT });
+    await mgr.sendMessage('s', 'q');
+    const id = on('s', engine).sessionId;
+    await mgr.stopSession('s', { keepPersisted: true });
+    await mgr.startSession({ name: 's', cwd: tmpDir });
+    expect(sessionsOf('s').at(-1)!.config).toMatchObject({ engine, [field]: agent, resumeSessionId: id });
+    // Another agent under the name does not get this one's conversation.
+    await mgr.stopSession('s', { keepPersisted: true });
+    await mgr.startSession({ name: 's', cwd: tmpDir, engine: engine as SessionConfig['engine'], [field]: other });
+    expect(sessionsOf('s').at(-1)!.config).toMatchObject({ [field]: other });
+    expect(sessionsOf('s').at(-1)!.config.resumeSessionId).toBeUndefined();
   });
 });

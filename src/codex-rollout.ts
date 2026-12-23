@@ -247,6 +247,11 @@ export function lastTurnModel(text: string): string | undefined {
   return model;
 }
 
+/** The model a thread last ran on, as its rollout recorded it. */
+export function rolloutModel(file: string): string | undefined {
+  return searchTail(file, lastTurnModel);
+}
+
 /** The sub-agent threads `text` names (`SubAgentActivity.agent_thread_id`), in order, once each. */
 export function subAgentThreadIds(text: string): string[] {
   const ids: string[] = [];

@@ -29,6 +29,10 @@
  * is refused when no other route takes it, rather than sent to clawo's route,
  * which cannot run it.
  *
+ * A session whose engine works in a worktree it made for itself takes the native
+ * route only: a child and a run work in the session's directory, the checkout
+ * the worktree keeps its edits off.
+ *
  * Nothing here runs anything; `mode-runner.ts` takes the decision.
  */
 
@@ -107,6 +111,8 @@ export interface ModeRouteContext {
   deniesTools?: boolean;
   /** The session has a spend cap: `auto` takes no entry whose spend is seen only at its end (`spendAtEnd`). */
   capped?: boolean;
+  /** The session's engine works in a worktree it made for itself (`worktree`): no route but the native one. */
+  ownWorktree?: boolean;
   /** What the engines a mode can be sent to run natively; `SOURCE_NATIVE_MODES` when absent. */
   sources?: Readonly<Record<string, NativeModes>>;
 }
@@ -184,6 +190,8 @@ export interface ModeSessionFacts {
   deniesTools?: boolean;
   /** The session, or one it works for, has a spend cap. */
   capped?: boolean;
+  /** The session's engine works in a worktree it made for itself (`worktree`). */
+  ownWorktree?: boolean;
 }
 
 /** The resolver's context for a session: its facts and the defaults file's `modes`. */
@@ -195,6 +203,7 @@ export function modeRouteContext(facts: ModeSessionFacts, defaults: ModeDefaults
     ...(facts.allowedEngines ? { allowedEngines: facts.allowedEngines } : {}),
     ...(facts.deniesTools ? { deniesTools: true } : {}),
     ...(facts.capped ? { capped: true } : {}),
+    ...(facts.ownWorktree ? { ownWorktree: true } : {}),
     defaults,
   };
 }
@@ -203,13 +212,26 @@ export function modeRouteContext(facts: ModeSessionFacts, defaults: ModeDefaults
  * Claude Code's workflows are a setting of the session (`ultracode`): one started without it runs
  * a native workflow in a child on its engine that has it, a `source` route on the session's own engine.
  */
-export function withUltracodeChild(decision: ModeRouteDecision, ultracode: boolean): ModeRouteDecision {
+export function withUltracodeChild(
+  decision: ModeRouteDecision,
+  ultracode: boolean,
+  ownWorktree = false,
+): ModeRouteDecision {
   if (decision.kind !== 'native' || decision.setting !== 'ultracode' || ultracode) return decision;
+  if (ownWorktree) throw new Error(outsideWorktree('workflow'));
   return {
     ...decision,
     kind: 'source',
     reason: `${decision.reason}; the session runs without ultracode, so a child with it runs the workflow`,
   };
+}
+
+/** Why a mode that would work in the directory of a session with a worktree of its engine's own is refused. */
+export function outsideWorktree(verb: ModeVerb): string {
+  return (
+    `${verb} and worktree cannot be combined here: its agents would work in the session's directory, ` +
+    "not in the worktree the session's engine made; only a mode the engine runs natively works there"
+  );
 }
 
 /**
@@ -221,8 +243,12 @@ export function withUltracodeChild(decision: ModeRouteDecision, ultracode: boole
  */
 export function resolveModeRoute(opts: ModeOptions, ctx: ModeRouteContext): ModeRouteDecision {
   const route = typeof opts.route === 'string' && opts.route.trim() ? opts.route.trim() : 'auto';
-  if (route === 'auto') return autoRoute(opts, ctx);
-  return explicitRoute(opts, ctx, route, `route '${route}'`);
+  const decision = route === 'auto' ? autoRoute(opts, ctx) : explicitRoute(opts, ctx, route, `route '${route}'`);
+  // A goal runs in a session of its own on every route.
+  if (ctx.ownWorktree && (decision.kind !== 'native' || opts.verb === 'goal')) {
+    throw new Error(outsideWorktree(opts.verb));
+  }
+  return decision;
 }
 
 function autoRoute(opts: ModeOptions, ctx: ModeRouteContext): ModeRouteDecision {

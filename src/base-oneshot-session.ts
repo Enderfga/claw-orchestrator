@@ -84,6 +84,11 @@ export interface TokenCounts {
 
 // ─── BaseOneShotSession ────────────────────────────────────────────────────
 
+/** The label `start()` gives a session until its engine names the conversation: it resumes nothing. */
+export function isOneShotLabel(id: string | undefined): boolean {
+  return !!id && /^(?:codex|grok|cursor|opencode)-\d+-/.test(id);
+}
+
 export abstract class BaseOneShotSession extends EventEmitter implements ISession {
   protected options: SessionConfig;
   protected engineBin: string;

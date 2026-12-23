@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { asideSessionConfig } from '../capability-fallbacks.js';
 import { TURN_NOTE_RE } from '../turn-limits.js';
 import { EventEmitter } from 'node:events';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
@@ -375,6 +376,35 @@ describe('SessionManager', () => {
 
       await mgr.startSession({ name: 'stayed', cwd: '/tmp', engine: 'claude' });
       expect(createdConfigs.at(-1)?.resumeSessionId).toBe('stayed-claude-id');
+    });
+
+    // The label a one-shot engine's session has before its first turn resumes nothing: a goal that kept it as its
+    // conversation could not go on after its first visit.
+    it.each(['cursor', 'opencode', 'grok'] as const)(
+      'gives a goal no conversation id on %s before its turn',
+      async (engine) => {
+        await mgr.startSession({ name: 'g', cwd: '/tmp', engine });
+        lastMock().sessionId = `${engine}-1798049596656-dz84`;
+        const goal = mgr.goalSession('g')!;
+        expect(goal.codexThreadId).toBeUndefined();
+        lastMock().sessionId = `${engine}-live-abc`;
+        expect(goal.codexThreadId).toBe(`${engine}-live-abc`);
+      },
+    );
+
+    // Another process may have used the session since this one read its entry.
+    it('drops an entry past its time from its own view only, not from the shared file', async () => {
+      const internals = mgr as unknown as {
+        persistedSessions: Map<string, Record<string, unknown>>;
+        _persistDirty: Set<string>;
+        _refreshPersisted(): void;
+        _cleanupIdleSessions(): void;
+      };
+      internals._refreshPersisted = () => undefined;
+      internals.persistedSessions.set('daily', { name: 'daily', lastActivity: Date.now() - 8 * 24 * 3_600_000 });
+      internals._cleanupIdleSessions();
+      expect(internals.persistedSessions.has('daily')).toBe(false);
+      expect(internals._persistDirty.has('daily')).toBe(false);
     });
 
     // ── TTL cleanup must forget the PID it stopped.
@@ -1048,6 +1078,25 @@ describe('SessionManager', () => {
       expect(mock.sendCalls.map((c) => c.message)).toEqual(['hello']);
     });
 
+    it('does not send a message interrupted while the compact runs, and sends the next', async () => {
+      await mgr.startSession({ name: 'ac-int', cwd: '/tmp', autoCompactPercent: 50 });
+      const mock = lastMock();
+      mock.contextPercentOverride = 90;
+      Object.assign(mock, { interruptTurn: () => true });
+      let compacted!: () => void;
+      mock.compact = () => new Promise((r) => (compacted = () => r({ text: '', event: { type: 'result' } })));
+      const sent = mgr.sendMessage('ac-int', 'the wrong one');
+      const failed = expect(sent).rejects.toThrow(/interrupted/);
+      await vi.waitFor(() => expect(compacted).toBeDefined());
+      await mgr.interruptSession('ac-int');
+      compacted();
+      await failed;
+      expect(mock.sendCalls).toEqual([]);
+      mock.contextPercentOverride = 5;
+      await mgr.sendMessage('ac-int', 'the right one');
+      expect(mock.sendCalls.map((c) => c.message)).toEqual(['the right one']);
+    });
+
     it.each([0, 100, Number.NaN])('rejects an out-of-range threshold (%s)', async (value) => {
       await expect(mgr.startSession({ name: 'ac-bad', cwd: '/tmp', autoCompactPercent: value })).rejects.toThrow(
         'autoCompactPercent must be a number from 1 to 99',
@@ -1477,6 +1526,19 @@ describe('SessionManager', () => {
       expect(h.details[0].ready).toBe(true);
       expect(h.details[0].turns).toBeDefined();
     });
+
+    it('counts what a session spent before its engine was restarted, as session_list does', async () => {
+      await mgr.startSession({ name: 'h', cwd: '/tmp' });
+      await mgr.sendMessage('h', 'hello');
+      await mgr.switchModel('h', 'sonnet');
+      const listed = mgr.listSessions()[0];
+      expect(listed.stats.turns).toBe(1);
+      expect(mgr.health().details[0]).toMatchObject({
+        turns: 1,
+        turnsSucceeded: 1,
+        costUsd: listed.costUsd,
+      });
+    });
   });
 
   // ─── Shutdown ───────────────────────────────────────────────────────
@@ -1541,6 +1603,31 @@ describe('SessionManager', () => {
       // Second shutdown should not throw
       await mgr.shutdown();
     });
+
+    it('stops a session that is still starting, and starts no other', async () => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const create = (mgr as any)._createSession;
+      let up: (() => void) | undefined;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any)._createSession = (...a: unknown[]) => {
+        const m = create(...a) as MockSession;
+        m.start = async () => {
+          await new Promise<void>((r) => (up = r));
+          return m;
+        };
+        return m;
+      };
+      const failed = expect(mgr.startSession({ name: 'slow', cwd: '/tmp' })).rejects.toThrow('shut down');
+      await vi.waitFor(() => expect(up).toBeDefined());
+      await mgr.shutdown();
+      // Its process goes with the manager, whether or not the start ever ends.
+      expect(lastMock().stopCalled).toBe(1);
+      up!();
+      await failed;
+      expect(mgr.listSessions()).toEqual([]);
+      await expect(mgr.startSession({ name: 'late', cwd: '/tmp' })).rejects.toThrow('shut down');
+      expect(mockSessions).toHaveLength(1);
+    });
   });
 
   // ─── TTL Cleanup ────────────────────────────────────────────────────
@@ -1558,6 +1645,180 @@ describe('SessionManager', () => {
       expect(shortTtlMgr.listSessions().length).toBe(0);
 
       await shortTtlMgr.shutdown();
+    });
+  });
+
+  describe('TTL cleanup after a long turn', () => {
+    it('counts idle time from the end of a turn, not from its start', async () => {
+      const m = createManager({ sessionTtlMinutes: 1 });
+      await m.startSession({ name: 'long', cwd: '/tmp' });
+      let finish!: () => void;
+      lastMock().sendImplementation = () =>
+        new Promise((r) => (finish = () => r({ text: 'done', event: { type: 'result' } })));
+      const sent = m.sendMessage('long', 'go');
+      await vi.waitFor(() => expect(lastMock().sendCalls).toHaveLength(1));
+      // Past the TTL with no cleanup in between, then the turn ends.
+      vi.setSystemTime(Date.now() + 61 * 60_000);
+      finish();
+      await sent;
+      vi.advanceTimersByTime(60_000);
+      expect(m.hasSession('long')).toBe(true);
+      vi.advanceTimersByTime(2 * 60_000);
+      expect(m.hasSession('long')).toBe(false);
+      await m.shutdown();
+    });
+  });
+
+  describe('a session whose engine process has exited', () => {
+    const dead = async (extra: Partial<SessionConfig> = {}) => {
+      await mgr.startSession({ name: 'x', cwd: '/tmp', ...extra });
+      await mgr.sendMessage('x', 'first');
+      const old = lastMock();
+      old.setReady(false);
+      return old;
+    };
+
+    it('starts it again on its conversation for the next send, keeping what it counted', async () => {
+      const old = await dead();
+      const spent = mgr.getCost('x').totalUsd;
+      const r = await mgr.sendMessage('x', 'second');
+      expect(r.output).toBe('response to: second');
+      expect(lastMock()).not.toBe(old);
+      expect(createdConfigs.at(-1)!.resumeSessionId).toBe(old.sessionId);
+      expect(lastMock().sendCalls.map((c) => c.message)).toEqual(['second']);
+      expect(mgr.getStatus('x').stats.turns).toBe(2);
+      expect(mgr.getCost('x').totalUsd).toBeCloseTo(spent * 2);
+    });
+
+    it('starts it again when session_start names it, and for a command', async () => {
+      await dead();
+      await mgr.startSession({ name: 'x', cwd: '/tmp' });
+      expect(mockSessions).toHaveLength(2);
+      expect(mgr.getStatus('x').stats.isReady).toBe(true);
+      const ran: string[] = [];
+      const withCommands = (m: MockSession) =>
+        Object.assign(m, {
+          runCommand: async (name: string) => {
+            if (!m.isReady) throw new Error('Session not ready');
+            ran.push(name);
+            return { name, ok: true, text: '', startedTurn: false };
+          },
+        });
+      withCommands(lastMock()).setReady(false);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const create = (mgr as any)._createSession;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any)._createSession = (...a: unknown[]) => withCommands(create(...a));
+      expect((await mgr.runSessionCommand('x', 'usage')).ok).toBe(true);
+      expect(ran).toEqual(['usage']);
+      expect(mockSessions).toHaveLength(3);
+    });
+
+    it('goes on with the record of a conversation that cannot be resumed', async () => {
+      await dead({ noSessionPersistence: true });
+      await mgr.sendMessage('x', 'second');
+      expect(createdConfigs.at(-1)!.resumeSessionId).toBeUndefined();
+      expect(String(lastMock().sendCalls[0].message)).toMatch(/first[\s\S]*second/);
+    });
+
+    it('starts it again on the conversation it was to fork, when it exits before its first turn', async () => {
+      const source = '11111111-1111-4111-8111-111111111111';
+      await mgr.startSession({ name: 'x', cwd: '/tmp', resumeSessionId: source, forkSession: true });
+      // A fork has no id of its own before its first turn.
+      lastMock().sessionId = undefined as never;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any).sessions.get('x').claudeSessionId = undefined;
+      lastMock().setReady(false);
+      await mgr.sendMessage('x', 'first');
+      expect(createdConfigs).toHaveLength(2);
+      expect(createdConfigs[1]).toMatchObject({ resumeSessionId: source, forkSession: true });
+    });
+
+    it('says so when it cannot be started again, and tries once more on the next send', async () => {
+      await dead();
+      const spent = mgr.getCost('x').totalUsd;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const create = (mgr as any)._createSession;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any)._createSession = (...a: unknown[]) => {
+        const m = create(...a);
+        m.start = () => Promise.reject(new Error('no memory'));
+        return m;
+      };
+      await expect(mgr.sendMessage('x', 'second')).rejects.toThrow(
+        "the claude process of session 'x' has exited and could not be started again: no memory",
+      );
+      expect(mgr.getCost('x').totalUsd).toBeCloseTo(spent);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any)._createSession = create;
+      expect((await mgr.sendMessage('x', 'third')).output).toBe('response to: third');
+      expect(mgr.getCost('x').totalUsd).toBeCloseTo(spent * 2);
+    });
+  });
+
+  describe('an engine a start names', () => {
+    it('is refused when there is none by that name, with the two fields when it reads engine:model', async () => {
+      await expect(
+        mgr.startSession({ name: 'e', cwd: '/tmp', engine: 'agy:gemini-4-carbon-high' as never }),
+      ).rejects.toThrow(/unknown engine 'agy:gemini-4-carbon-high'.*-e agy -m gemini-4-carbon-high/);
+      await expect(mgr.startSession({ name: 'e', cwd: '/tmp', engine: 'gpt' as never })).rejects.toThrow(
+        /unknown engine 'gpt': engine must be one of claude/,
+      );
+      expect(mockSessions).toHaveLength(0);
+    });
+
+    it('is not taken from a registry entry that holds none, nor is that entry resumed', async () => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any).persistedSessions.set('old', {
+        name: 'old',
+        claudeSessionId: 'conv',
+        cwd: '/tmp',
+        engine: 'claude:opus',
+        lastActivity: Date.now(),
+      });
+      const info = await mgr.startSession({ name: 'old' });
+      expect(info.engine).toBe('claude');
+      expect(createdConfigs[0].resumeSessionId).toBeUndefined();
+    });
+  });
+
+  describe('a message that starts with an absolute path', () => {
+    it('runs through the turnCommand and is held to the jsonSchema, as any message', async () => {
+      await mgr.startSession({ name: 'tc', cwd: '/tmp' });
+      Object.assign(lastMock(), { commandStyle: 'text' });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any).sessions.get('tc').config.turnCommand = '/review';
+      await mgr.sendMessage('tc', '/repo/src/a.ts please');
+      await mgr.sendMessage('tc', '/compact');
+      expect(lastMock().sendCalls.map((c) => c.message)).toEqual(['/review /repo/src/a.ts please', '/compact']);
+
+      await mgr.startSession({ name: 'js', cwd: '/tmp', jsonSchema: '{"type":"object","required":["ok"]}' });
+      lastMock().sendImplementation = async () => ({ text: '{"ok":true}', event: { type: 'result' } });
+      const r = await mgr.sendMessage('js', '/repo/src/a.ts - is it fine?');
+      expect(r.structuredOutput).toEqual({ ok: true });
+    });
+  });
+
+  describe('a model for one send on Claude Code', () => {
+    it('goes to it as named when it is an alias, and the ledger row names the model that ran', async () => {
+      const runs = process.env.CLAWO_RUNS_DIR;
+      process.env.CLAWO_RUNS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-sm-alias-'));
+      try {
+        await mgr.startSession({ name: 'al', cwd: '/tmp', model: 'sonnet' });
+        Object.assign(lastMock(), { perSendModel: true });
+        await mgr.sendMessage('al', 'one', { model: 'opus' });
+        Object.assign(lastMock(), { engineModel: 'claude-opus-9' });
+        await mgr.sendMessage('al', 'two', { model: 'opus' });
+        await mgr.sendMessage('al', 'three', { model: 'claude-opus-4-8' });
+        expect(lastMock().sendCalls.map((c) => c.options?.model)).toEqual(['opus', 'opus', 'claude-opus-4-8']);
+        const { readRunLedger } = await import('../run-ledger.js');
+        const { resolveAlias } = await import('../models.js');
+        const rows = readRunLedger({ session: 'al' }).sort((a, b) => a.turn - b.turn);
+        expect(rows.map((r) => r.model)).toEqual([resolveAlias('opus'), 'claude-opus-9', 'claude-opus-4-8']);
+      } finally {
+        if (runs === undefined) delete process.env.CLAWO_RUNS_DIR;
+        else process.env.CLAWO_RUNS_DIR = runs;
+      }
     });
   });
 
@@ -1611,6 +1872,34 @@ describe('SessionManager', () => {
       managed.claudeSessionId = undefined;
 
       await expect(mgr.switchModel('no-id', 'sonnet')).rejects.toThrow('has no claude session ID');
+    });
+
+    it('leaves a session stopped while its engine restarts stopped', async () => {
+      await mgr.startSession({ name: 'sw', cwd: '/tmp' });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const create = (mgr as any)._createSession;
+      let up: (() => void) | undefined;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any)._createSession = (...a: unknown[]) => {
+        const m = create(...a) as MockSession;
+        const start = m.start.bind(m);
+        m.start = async () => {
+          await new Promise<void>((r) => (up = r));
+          return start();
+        };
+        return m;
+      };
+      const failed = expect(mgr.switchModel('sw', 'sonnet')).rejects.toThrow("Session 'sw' was stopped");
+      await vi.waitFor(() => expect(up).toBeDefined());
+      await mgr.stopSession('sw');
+      expect(lastMock().stopCalled).toBe(1);
+      up!();
+      await failed;
+      // A start that ends after the stop is stopped again: it may have opened a process since.
+      await vi.waitFor(() => expect(lastMock().stopCalled).toBe(2));
+      expect(mgr.hasSession('sw')).toBe(false);
+      expect(mockSessions).toHaveLength(2);
+      expect(mgr.listPersistedSessions().map((s) => s.name)).not.toContain('sw');
     });
 
     // ── The guard checks the registry, not a frozen prefix list.
@@ -1798,6 +2087,24 @@ describe('SessionManager', () => {
         expect(createdConfigs.at(-1)).toMatchObject({ engine: 'claude', model: undefined });
         await mgr.startSession({ name: 'cfg-gpt-codex', cwd: '/tmp', engine: 'codex', model: undefined });
         expect(createdConfigs.at(-1)).toMatchObject({ engine: 'codex', model: 'gpt-6.2-sol' });
+      } finally {
+        delete process.env.CLAWO_CONFIG;
+        fs.rmSync(cfgDir, { recursive: true, force: true });
+      }
+    });
+
+    it('takes no ACP mode from the defaults file for a session started for another, nor from the session for an aside', async () => {
+      const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-sm-config-'));
+      process.env.CLAWO_CONFIG = path.join(cfgDir, 'config.json');
+      try {
+        fs.writeFileSync(process.env.CLAWO_CONFIG, JSON.stringify({ engines: { acp: { acpMode: 'auto' } } }));
+        await mgr.startSession({ name: 'ro', cwd: '/tmp', engine: 'codex', sandboxMode: 'read-only' });
+        const acp = { cwd: '/tmp', engine: 'acp', acpAgent: 'agy-acp' } as const;
+        await mgr.startSession({ ...acp, name: 'ro-k', permissionMode: 'plan', delegatedBy: 'ro' });
+        expect(createdConfigs.at(-1)?.acpMode).toBeUndefined();
+        await mgr.startSession({ ...acp, name: 'own' });
+        expect(createdConfigs.at(-1)?.acpMode).toBe('auto');
+        expect(asideSessionConfig(createdConfigs.at(-1)!, 'acp')).not.toHaveProperty('acpMode');
       } finally {
         delete process.env.CLAWO_CONFIG;
         fs.rmSync(cfgDir, { recursive: true, force: true });
@@ -3231,6 +3538,20 @@ describe('SessionManager', () => {
       expect(createdConfigs.at(-1)).toMatchObject({ engine: 'cursor', chrome: true });
     });
 
+    it("resumes on a Claude Code alias as named, and on an overridden one's model", async () => {
+      await mgr.startSession({ name: 'alias', cwd: '/tmp', model: 'opus' });
+      await mgr.stopSession('alias', { keepPersisted: true });
+      await mgr.startSession({ name: 'alias', cwd: '/tmp' });
+      expect(createdConfigs.at(-1)!.model).toBe('opus');
+
+      // The overrides are not stored, so the name alone would lose the model it stood for.
+      const modelOverrides = { opus: 'claude-opus-4-1' };
+      await mgr.startSession({ name: 'over', cwd: '/tmp', model: 'opus', modelOverrides });
+      await mgr.stopSession('over', { keepPersisted: true });
+      await mgr.startSession({ name: 'over', cwd: '/tmp' });
+      expect(createdConfigs.at(-1)!.model).toBe('claude-opus-4-1');
+    });
+
     it('persists and restores the real Codex thread ID', async () => {
       await mgr.startSession({ name: 'codex-persist', cwd: '/tmp', engine: 'codex', sandboxMode: 'read-only' });
       lastMock().threadId = '019c6dcb-93ad-7dc1-b531-418d213b8761';
@@ -3286,6 +3607,67 @@ describe('SessionManager', () => {
 
     it('councilReject throws for unknown council', async () => {
       await expect(mgr.councilReject('unknown', 'bad work')).rejects.toThrow("Council 'unknown' not found");
+    });
+  });
+
+  // ─── Agent, skill and rule files ──────────────────────────────────────
+
+  describe('agent, skill and rule files', () => {
+    let dir: string;
+    beforeEach(() => (dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-sm-files-'))));
+    afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    it('writes an agent with a name, and descriptions YAML reads whatever they hold', () => {
+      const description = 'Use when: "reviewing"\nmore';
+      const file = mgr.createAgent('rev', dir, description, 'Review.');
+      expect(fs.readFileSync(file, 'utf8')).toBe(
+        `---\nname: rev\ndescription: ${JSON.stringify(description)}\n---\n\nReview.\n`,
+      );
+      expect(mgr.listAgents(dir)[0]).toMatchObject({ name: 'rev', description });
+
+      const skill = mgr.createSkill('deploy', dir, { description, trigger: 'on: deploy' });
+      expect(fs.readFileSync(skill, 'utf8')).toContain(
+        `description: ${JSON.stringify(description)}\ntrigger: "on: deploy"\n`,
+      );
+      expect(mgr.listSkills(dir)[0]).toMatchObject({ name: 'deploy', description });
+
+      const rule = mgr.createRule('ts', dir, { description, paths: '**/*.ts', condition: 'a: b' });
+      expect(fs.readFileSync(rule, 'utf8')).toContain('paths: "**/*.ts"\nif: "a: b"\n');
+      expect(mgr.listRules(dir)[0]).toMatchObject({ description, paths: '**/*.ts', condition: 'a: b' });
+      // A list, or a value already quoted, is YAML as it stands.
+      const list = mgr.createRule('list', dir, { paths: '["src/**", "bin/**"]', condition: "'a: b'" });
+      expect(fs.readFileSync(list, 'utf8')).toContain(`paths: ["src/**", "bin/**"]\nif: 'a: b'\n`);
+    });
+
+    it('reads an unquoted description as it stands', () => {
+      fs.mkdirSync(path.join(dir, '.claude', 'agents'), { recursive: true });
+      fs.writeFileSync(path.join(dir, '.claude', 'agents', 'old.md'), '---\ndescription: "Fast" reviews\n---\n');
+      expect(mgr.listAgents(dir)[0].description).toBe('"Fast" reviews');
+    });
+
+    it('refuses to create what exists, and leaves it as it is', () => {
+      for (const [kind, create] of [
+        ['agent', () => mgr.createAgent('x', dir, 'd', 'mine')],
+        ['skill', () => mgr.createSkill('x', dir, { prompt: 'mine' })],
+        ['rule', () => mgr.createRule('x', dir, { content: 'mine' })],
+      ] as const) {
+        const file = create();
+        const before = fs.readFileSync(file, 'utf8');
+        expect(create).toThrow(`${kind} 'x' already exists at ${file}`);
+        expect(fs.readFileSync(file, 'utf8')).toBe(before);
+      }
+    });
+
+    it('lists a skill linked into the directory, and skips a dangling link', () => {
+      const skills = path.join(dir, '.claude', 'skills');
+      const elsewhere = path.join(dir, 'linked');
+      fs.mkdirSync(skills, { recursive: true });
+      fs.mkdirSync(elsewhere);
+      fs.writeFileSync(path.join(elsewhere, 'SKILL.md'), '---\ndescription: shared\n---\n');
+      fs.symlinkSync(elsewhere, path.join(skills, 'linked'));
+      fs.symlinkSync(path.join(dir, 'gone'), path.join(skills, 'gone'));
+      fs.symlinkSync('loop', path.join(skills, 'loop'));
+      expect(mgr.listSkills(dir)).toEqual([{ name: 'linked', hasSkillMd: true, description: 'shared' }]);
     });
   });
 

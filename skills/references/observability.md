@@ -61,7 +61,9 @@ without double-counting.
 Rows written before `clawoVersion` and `engineVersion` were recorded have neither;
 every read surface takes them as they are.
 
-A side question answered on a throwaway session (an engine with no side questions
+A side question is a row with `nodeKind: 'aside'`. One the engine answers itself holds what it spent, which the
+turn running beside it does not count again; Claude Code reports that spend with the session's next turn, so there
+it is in that turn's row and has none of its own. One answered on a throwaway session (an engine with no side questions
 of its own, see `session_aside`) is a row of the session it was asked of, with that
 session's name, `nodeKind: 'aside'`, and the throwaway's tokens and cost. That spend
 is not in the session's engine `stats`; it is in the session's `costUsd` and counts

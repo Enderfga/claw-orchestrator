@@ -622,6 +622,21 @@ describe('children a session starts', () => {
 });
 
 describe("what an agent's workflow is held to", () => {
+  it('is a session with full access on Codex, delegated or sent alike, but not one in a launcher', async () => {
+    const held = (extra: Partial<SessionConfig>) => {
+      internals().sessions.get('p').config = { ...managedConfig('p'), ...extra };
+      const m = internals().sessions.get('p');
+      internals()._delegateModeOptions('p', m, m.config.delegation, oneAgent(), undefined);
+      const delegated = vi.mocked(agentSpec.normalizeAgentSpec).mock.calls.at(-1)![1];
+      expect(delegated).toEqual(internals()._agentSpecParent('p', m));
+      return { runsCommands: delegated.runsCommands, permissionMode: delegated.permissionMode };
+    };
+    await start({ engine: 'codex', sandboxMode: 'danger-full-access' });
+    expect(held({})).toEqual({ runsCommands: true, permissionMode: 'bypassPermissions' });
+    expect(held({ launcher: ['box'] })).toMatchObject({ runsCommands: false });
+    expect(held({ launcher: undefined, sandboxMode: undefined })).toMatchObject({ runsCommands: false });
+  });
+
   it("carries the session's delegation.modes", async () => {
     await start({ delegation: { modes: ['workflow', 'review'] } });
     const parent = internals()._agentSpecParent('p', internals().sessions.get('p')) as AgentSpecParent;

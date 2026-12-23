@@ -42,6 +42,7 @@ import { join, resolve as resolvePath } from 'node:path';
 
 import type {
   AsideOutcome,
+  AsideSpend,
   CommandOutcome,
   CompactOutcome,
   ContextBreakdown,
@@ -140,7 +141,7 @@ interface CodexError {
  * them — a non-fatal `error` item (a warning carries `severity: "warning"`), a hook's prompt, a sub-agent's
  * activity (its spawn is a `collab_tool_call`), and a named output handed to the thread with no new call.
  */
-const CODEX_NON_TOOL_ITEMS: ReadonlySet<string> = new Set([
+export const CODEX_NON_TOOL_ITEMS: ReadonlySet<string> = new Set([
   'agent_message',
   'reasoning',
   'todo_list',
@@ -1535,7 +1536,10 @@ export class PersistentCodexSession extends BaseOneShotSession {
    * A side question (`thread/sample` on a short-lived app-server): answered
    * from the thread's context after its latest turn, not added to it, no tools.
    */
-  async askAside(question: string, opts: { timeout?: number } = {}): Promise<AsideOutcome> {
+  async askAside(
+    question: string,
+    opts: { timeout?: number; onSpend?: (spend: AsideSpend) => void } = {},
+  ): Promise<AsideOutcome> {
     // Loading the thread appends to its rollout, which a running `codex exec`
     // writes too: the aside waits for no turn, it refuses beside one.
     const resp = await this._withThread('a side question', async (client, threadId) => {
@@ -1552,10 +1556,18 @@ export class PersistentCodexSession extends BaseOneShotSession {
         outputTokens?: number | null;
       };
     });
-    this._addExtraUsage({
+    const usage = {
       input: resp?.inputTokens ?? 0,
       cached: resp?.cachedInputTokens ?? 0,
       output: resp?.outputTokens ?? 0,
+    };
+    const cost = codexCostParts(this._billedModel(), usage);
+    this._addExtraUsage(usage);
+    opts.onSpend?.({
+      tokensIn: usage.input,
+      tokensOut: usage.output,
+      cachedTokens: usage.cached,
+      costUsd: cost.input + cost.cached + cost.output,
     });
     if (typeof resp?.text !== 'string') {
       throw new Error(

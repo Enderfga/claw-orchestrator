@@ -145,8 +145,8 @@ export interface ModeCapability {
  * the resolver's decision without a quota reading, as a send takes it. A verb
  * the resolver refuses (a route in the defaults file that cannot be taken, or no
  * route at all: a workflow with no engine to run it by name, a swarm in a
- * session that only reads) is left out. For a live session, `deniesTools`, `capped` and
- * `ultracode` are its own: a session that denies tools calls no engine that
+ * session that only reads) is left out. For a live session, `deniesTools`, `capped`,
+ * `ownWorktree` and `ultracode` are its own: a session that denies tools calls no engine that
  * cannot hold it to that, and Claude Code's workflows run in a child with
  * `ultracode` when the session runs without it.
  */
@@ -158,6 +158,7 @@ export function autoModeRoutes(
     allowedEngines?: string[];
     deniesTools?: boolean;
     capped?: boolean;
+    ownWorktree?: boolean;
     ultracode?: boolean;
   } = {},
 ): Partial<Record<ModeVerb, ModeCapability>> {
@@ -170,6 +171,7 @@ export function autoModeRoutes(
       ...(opts.allowedEngines ? { allowedEngines: opts.allowedEngines } : {}),
       ...(opts.deniesTools ? { deniesTools: true } : {}),
       ...(opts.capped ? { capped: true } : {}),
+      ...(opts.ownWorktree ? { ownWorktree: true } : {}),
     },
     modeDefaults(),
   );
@@ -177,7 +179,8 @@ export function autoModeRoutes(
     try {
       const resolved = resolveModeRoute({ verb }, ctx);
       // An engine described without a session has no ultracode setting to go by.
-      const d = opts.ultracode === undefined ? resolved : withUltracodeChild(resolved, opts.ultracode);
+      const d =
+        opts.ultracode === undefined ? resolved : withUltracodeChild(resolved, opts.ultracode, opts.ownWorktree);
       const entry =
         d.kind === 'native'
           ? nativeModes?.[verb]
@@ -213,6 +216,7 @@ export interface DescribeContext {
     allowedEngines?: string[];
     deniesTools?: boolean;
     capped?: boolean;
+    ownWorktree?: boolean;
     ultracode?: boolean;
   };
   /** A live session's delegation channels, as the session manager reads them from its config. */
@@ -274,6 +278,7 @@ export function describeCapabilities(session: ISession, ctx: DescribeContext): E
       ...(ctx.modes?.allowedEngines ? { allowedEngines: ctx.modes.allowedEngines } : {}),
       ...(ctx.modes?.deniesTools ? { deniesTools: true } : {}),
       ...(ctx.modes?.capped ? { capped: true } : {}),
+      ...(ctx.modes?.ownWorktree ? { ownWorktree: true } : {}),
       ...(ctx.modes?.ultracode !== undefined ? { ultracode: ctx.modes.ultracode } : {}),
     }),
     delegationChannels: ctx.delegationChannels ?? delegationChannels(engine, { engine }, false),
