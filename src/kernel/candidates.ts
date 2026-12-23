@@ -364,6 +364,9 @@ export async function selectCandidate(args: SelectArgs): Promise<Selection> {
     };
   }
 
+  // What was compared when a cancel came is not a comparison: no winner, and an unfinished check counts against nobody.
+  const cancelled = (): Selection => ({ reason: 'cancelled', decidedBy: 'none', candidates: list(), costUsd });
+
   // 1. The contract.
   const checks = args.contract?.checks.length ? args.contract : undefined;
   const results = new Map<string, CheckResult[]>();
@@ -374,15 +377,18 @@ export async function selectCandidate(args: SelectArgs): Promise<Selection> {
       const report = reports.get(c.agent)!;
       try {
         const r = await args.evaluate(c);
+        if (args.signal?.aborted) break;
         results.set(c.agent, r);
         report.passed = contractPassed(r);
         const failed = r.filter((x) => x.required && !x.passed).map((x) => x.id);
         if (failed.length) report.failed = failed;
       } catch (err) {
+        if (args.signal?.aborted) break;
         report.passed = false;
         report.error = (err as Error).message;
       }
     }
+    if (args.signal?.aborted) return cancelled();
     pool = pool.filter((c) => reports.get(c.agent)!.passed === true);
     if (pool.length === 0) {
       return {
@@ -426,8 +432,9 @@ export async function selectCandidate(args: SelectArgs): Promise<Selection> {
   }
 
   // 3. Judges, among those still tied.
+  if (args.signal?.aborted) return cancelled();
   let judges: Selection['judges'];
-  if (args.judges?.length && pool.length > 1 && !args.signal?.aborted) {
+  if (args.judges?.length && pool.length > 1) {
     const names = pool.map((c) => c.agent);
     const diffs = await Promise.all(pool.map((c) => args.diff(c).catch(() => '')));
     const prompt = judgePrompt(args.task, pool, diffs);
@@ -448,8 +455,9 @@ export async function selectCandidate(args: SelectArgs): Promise<Selection> {
         return args.judge(target, i, prompt, schema);
       }),
     );
+    for (const a of answers) costUsd += a.costUsd;
+    if (args.signal?.aborted) return cancelled();
     judges = answers.map((a) => {
-      costUsd += a.costUsd;
       const v = a.value as { winner?: unknown; reason?: unknown } | undefined;
       const vote = typeof v?.winner === 'string' && names.includes(v.winner) ? v.winner : undefined;
       if (vote) reports.get(vote)!.votes = (reports.get(vote)!.votes ?? 0) + 1;

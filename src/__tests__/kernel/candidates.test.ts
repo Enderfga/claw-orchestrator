@@ -158,6 +158,37 @@ describe('selectCandidate', () => {
     expect(empty.winner).toBeUndefined();
   });
 
+  it('picks none once cancelled, and holds an unfinished check against no candidate', async () => {
+    const signal = { aborted: false };
+    const checked = await selectCandidate(
+      args({
+        contract,
+        signal,
+        evaluate: async (c) => {
+          if (c.agent === 'b') signal.aborted = true;
+          return [result('tests', c.agent !== 'b'), result('speed', true, 1)];
+        },
+      }),
+    );
+    expect(checked.winner).toBeUndefined();
+    expect(checked).toMatchObject({ decidedBy: 'none', reason: 'cancelled' });
+    expect(checked.candidates.map((c) => c.passed)).toEqual([true, undefined, undefined]);
+
+    const judging = { aborted: false };
+    const judged = await selectCandidate(
+      args({
+        signal: judging,
+        judges: [{ engine: 'claude' }],
+        judge: async () => {
+          judging.aborted = true;
+          return { judge: 'j', engine: 'claude', costUsd: 1, value: { winner: 'a', reason: 'r' } };
+        },
+      }),
+    );
+    expect(judged.winner).toBeUndefined();
+    expect(judged).toMatchObject({ decidedBy: 'none', reason: 'cancelled', costUsd: 1 });
+  });
+
   it('counts the agents that failed or left no branch beside the candidates', async () => {
     // Two agents ran; one failed before it left a branch.
     const one = await selectCandidate(
@@ -298,6 +329,26 @@ describe('a fan-out in worktrees and a verifier with candidates', () => {
     expect(done.nodes.pick.state).toBe('failed');
     expect(done.nodes.pick.error).toBe('no candidate to land: none of the 2 candidates passed the contract');
     expect(fs.existsSync(path.join(repo, 'answer.txt'))).toBe(false);
+  });
+
+  it('lands nothing when the run is cancelled while the candidates are checked', async () => {
+    const m = writingManager();
+    const kernel = registerDefaultExecutors(new RunKernel({ manager: m as never, nodeTimeoutMs: 60_000 }));
+    const spec = pickSpec();
+    // The first candidate passes at once; the second's check is still running at the cancel.
+    const check = {
+      type: 'command',
+      cmd: 'sh',
+      args: ['-c', `grep -q 41 answer.txt || { touch ${repo}/.wf/at; sleep 20; }`],
+    };
+    (spec.nodes[1] as { contract: unknown }).contract = { checks: [{ spec: check, required: true }] };
+    const head = git(repo, 'rev-parse', 'HEAD');
+    const run = await kernel.start(spec);
+    while (!fs.existsSync(path.join(repo, '.wf', 'at'))) await new Promise((r) => setTimeout(r, 20));
+    kernel.cancel(run.runId);
+    const done = (await kernel.wait(run.runId))!;
+    expect(done.state).toBe('cancelled');
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(head);
   });
 
   it('is checked at start: candidates name a fan-out whose agents have worktrees', () => {
