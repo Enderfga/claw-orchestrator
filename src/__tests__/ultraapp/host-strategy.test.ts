@@ -6,6 +6,7 @@
  * for spawn — the whole point is to prove host-spawn really works.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -214,5 +215,44 @@ http.createServer((req, res) => {
     const ps2 = await hostPs();
     const me2 = ps2.containers.find((c) => c.name === testName);
     expect(me2?.state).toBe('exited');
+  });
+
+  describe('a recorded pid that another process has now', () => {
+    let other: ChildProcess;
+    const stateFile = path.join(os.homedir(), '.claw-orchestrator', 'host-procs.json');
+
+    beforeEach(async () => {
+      other = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
+      await new Promise((r) => other.once('spawn', r));
+      fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+      const since = new Date(Date.now() - 3_600_000).toISOString();
+      fs.writeFileSync(stateFile, JSON.stringify({ [testName]: { pid: other.pid, port, cwd, env: {}, since } }));
+    });
+    afterEach(() => {
+      other.kill('SIGKILL');
+    });
+
+    it('is not signalled by a stop, and reads as exited', async () => {
+      expect((await hostPs()).containers).toEqual([expect.objectContaining({ name: testName, state: 'exited' })]);
+      expect(await hostStop(testName)).toEqual({ ok: true });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(other.signalCode).toBeNull();
+    });
+
+    it('does not count as the app running: a start starts it', async () => {
+      expect(await hostStart(testName)).toEqual({ ok: true });
+      expect(await waitForUp(port)).toBe(true);
+      expect(other.signalCode).toBeNull();
+    });
+  });
+
+  it('acts only on the process deployed on the port it was asked about', async () => {
+    await hostRun({ image: cwd, name: testName, hostPort: port, env: { HOST_CWD: cwd } });
+    expect(await waitForUp(port)).toBe(true);
+    for (const act of [hostStop, hostStart, hostRm]) {
+      expect(await act(testName, port + 1)).toMatchObject({ ok: false });
+    }
+    expect((await get(port, '/')).status).toBe(200);
+    expect(await hostStop(testName, port)).toEqual({ ok: true });
   });
 });

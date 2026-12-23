@@ -254,7 +254,7 @@ const startCache = new Map<number, { value: string | undefined; at: number }>();
  * When `pid` was started: `/proc` on Linux, `ps` elsewhere (in one locale and
  * time zone, so two processes read the same text). Undefined where neither tells.
  */
-function pidStart(pid: number): string | undefined {
+export function pidStart(pid: number): string | undefined {
   const proc = processStartTime(pid);
   if (proc !== undefined || process.platform === 'linux' || process.platform === 'win32') return proc;
   const cached = startCache.get(pid);

@@ -20,6 +20,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { BuildResult, DockerRunResult, PsResult } from './docker.js';
 import { withoutServerCredential } from '../kernel/secrets.js';
+import { pidStart } from '../workspace-lock.js';
 
 const STATE_FILE = path.join(os.homedir(), '.claw-orchestrator', 'host-procs.json');
 
@@ -51,6 +52,51 @@ function isAlive(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+/** When `pid` was started, in epoch ms; undefined where the system does not tell. */
+function startedAt(pid: number): number | undefined {
+  const start = pidStart(pid);
+  if (start === undefined) return undefined;
+  // Linux gives clock ticks since boot, 100 a second: counted from this process, whose wall-clock start is known.
+  const ms =
+    process.platform === 'linux'
+      ? Date.now() - process.uptime() * 1000 + (Number(start) - Number(pidStart(process.pid))) * 10
+      : Date.parse(`${start} UTC`);
+  return Number.isNaN(ms) ? undefined : ms;
+}
+
+/** Start times are read to the second or worked out from this process's own. */
+const START_SLACK_MS = 2_000;
+
+/**
+ * Whether the recorded process is still the one running under its pid.
+ *
+ * Entries outlive their processes, across reboots too, and the pid may since have
+ * been given to something else. `since` is written right after the spawn, so a
+ * process that started later than that is not the app.
+ */
+function procState(entry: HostProcEntry): 'running' | 'gone' | 'unknown' {
+  if (!isAlive(entry.pid)) return 'gone';
+  const started = startedAt(entry.pid);
+  if (started === undefined) return isAlive(entry.pid) ? 'unknown' : 'gone';
+  return started > Date.parse(entry.since) + START_SLACK_MS ? 'gone' : 'running';
+}
+
+/**
+ * The record under `name`, or why it cannot be acted on.
+ *
+ * Names come from the app name and version, so runs sharing an app name could
+ * replace each other's record. With `port`, the port the caller's version was
+ * deployed on, a record another run left is refused.
+ */
+function findEntry(name: string, port?: number): { entry: HostProcEntry } | { error: string } {
+  const entry = readState()[name];
+  if (!entry) return { error: `no host proc named ${name}` };
+  if (port !== undefined && entry.port !== port) {
+    return { error: `host proc ${name} belongs to another deploy, on port ${entry.port}` };
+  }
+  return { entry };
 }
 
 export interface HostBuildArgs {
@@ -163,11 +209,19 @@ export async function hostRun(args: HostRunArgs): Promise<DockerRunResult> {
   return { ok: true, containerName: args.name };
 }
 
-export async function hostStop(name: string): Promise<{ ok: boolean; error?: string }> {
-  const state = readState();
-  const entry = state[name];
-  if (!entry) return { ok: false, error: `no host proc named ${name}` };
-  if (isAlive(entry.pid)) {
+/** A live pid whose start time cannot be read is neither signalled nor replaced. */
+const unverified = (name: string, pid: number) => ({
+  ok: false,
+  error: `cannot tell whether pid ${pid} is still ${name}: its start time could not be read`,
+});
+
+export async function hostStop(name: string, port?: number): Promise<{ ok: boolean; error?: string }> {
+  const found = findEntry(name, port);
+  if ('error' in found) return { ok: false, error: found.error };
+  const { entry } = found;
+  const proc = procState(entry);
+  if (proc === 'unknown') return unverified(name, entry.pid);
+  if (proc === 'running') {
     try {
       // Kill the process group (child + grandchildren via npm)
       process.kill(-entry.pid, 'SIGTERM');
@@ -195,11 +249,13 @@ export async function hostStop(name: string): Promise<{ ok: boolean; error?: str
   return { ok: true };
 }
 
-export async function hostStart(name: string): Promise<{ ok: boolean; error?: string }> {
-  const state = readState();
-  const entry = state[name];
-  if (!entry) return { ok: false, error: `no host proc named ${name}` };
-  if (isAlive(entry.pid)) return { ok: true }; // already running
+export async function hostStart(name: string, port?: number): Promise<{ ok: boolean; error?: string }> {
+  const found = findEntry(name, port);
+  if ('error' in found) return { ok: false, error: found.error };
+  const { entry } = found;
+  const proc = procState(entry);
+  if (proc === 'unknown') return unverified(name, entry.pid);
+  if (proc === 'running') return { ok: true };
   // Re-spawn using saved metadata
   const r = await hostRun({
     image: entry.cwd,
@@ -210,9 +266,11 @@ export async function hostStart(name: string): Promise<{ ok: boolean; error?: st
   return r.ok ? { ok: true } : { ok: false, error: r.error };
 }
 
-export async function hostRm(name: string): Promise<{ ok: boolean; error?: string }> {
-  await hostStop(name).catch(() => ({ ok: true }));
+export async function hostRm(name: string, port?: number): Promise<{ ok: boolean; error?: string }> {
+  const stopped = await hostStop(name, port);
   const state = readState();
+  // The record stays while its process may still be running.
+  if (!stopped.ok && state[name]) return stopped;
   delete state[name];
   writeState(state);
   return { ok: true };
@@ -227,7 +285,7 @@ export async function hostPs(): Promise<PsResult> {
   const state = readState();
   const containers = Object.entries(state).map(([name, entry]) => ({
     name,
-    state: isAlive(entry.pid) ? 'running' : 'exited',
+    state: procState(entry) === 'gone' ? 'exited' : 'running',
     ports: `${entry.port}->${entry.port}`,
   }));
   return { containers };
