@@ -92,10 +92,14 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * `setupWorktrees` only ever creates `{projectDir}/.worktrees/{agent}`, so
  * containment under that directory is the actual predicate.
  *
+ * The user may keep worktrees of their own under `.worktrees/` too, so with
+ * `seats` only those seats' are returned, and one that has another branch
+ * checked out than its seat's is not.
+ *
  * `--porcelain` because the human-readable format is whitespace-separated and
  * `split(/\s+/)[0]` truncates any path containing a space.
  */
-export async function councilWorktreePaths(projectDir: string): Promise<string[]> {
+export async function councilWorktreePaths(projectDir: string, seats?: string[]): Promise<string[]> {
   const listed = await spawnAsync('git', ['-C', projectDir, 'worktree', 'list', '--porcelain'], {
     timeout: GIT_CMD_TIMEOUT_MS,
   }).catch(() => ({ stdout: '', stderr: '' }));
@@ -111,10 +115,23 @@ export async function councilWorktreePaths(projectDir: string): Promise<string[]
   const self = real(projectDir);
   const root = path.join(self, '.worktrees') + path.sep;
   return listed.stdout
-    .split('\n')
-    .filter((l) => l.startsWith('worktree '))
-    .map((l) => real(l.slice('worktree '.length).trim()))
-    .filter((p) => p && p !== self && (p + path.sep).startsWith(root));
+    .split('\n\n')
+    .map((entry) => {
+      const lines = entry.split('\n');
+      const at = lines.find((l) => l.startsWith('worktree '));
+      return {
+        path: at ? real(at.slice('worktree '.length).trim()) : '',
+        // Absent on a detached HEAD.
+        branch: lines.find((l) => l.startsWith('branch '))?.slice('branch '.length),
+      };
+    })
+    .filter((w) => w.path && w.path !== self && (w.path + path.sep).startsWith(root))
+    .filter(
+      (w) =>
+        !seats ||
+        seats.some((s) => w.path === root + s && (w.branch === undefined || w.branch === `refs/heads/council/${s}`)),
+    )
+    .map((w) => w.path);
 }
 
 function spawnAsync(
@@ -259,6 +276,15 @@ async function commitSeatWork(wtDir: string, agentName: string, round: number): 
     SEAT_COMMIT_TIMEOUT_MS,
   );
   return true;
+}
+
+/** Remove a directory that holds nothing; one that holds something, or is not there, is left. */
+function removeIfEmpty(dir: string): void {
+  try {
+    fs.rmdirSync(dir);
+  } catch {
+    // Not empty, or not there.
+  }
 }
 
 /** Best-effort cleanup of already-created worktrees when a batch creation fails */
@@ -1243,12 +1269,15 @@ export class Council extends EventEmitter {
         r.stdout
           .trim()
           .split('\n')
-          .filter((b) => b.startsWith('council/')),
+          .filter((b) => session.config.agents.some((a) => b === `council/${a.name}`)),
       )
       .catch(() => [] as string[]);
 
     // Gather worktrees
-    const councilWorktrees = await councilWorktreePaths(dir);
+    const councilWorktrees = await councilWorktreePaths(
+      dir,
+      session.config.agents.map((a) => a.name),
+    );
 
     // Check plan.md
     const planPath = path.join(dir, 'plan.md');
@@ -1318,10 +1347,6 @@ export class Council extends EventEmitter {
   }
 
   /**
-   * Internal cleanup helper — removes worktrees, branches, plan.md, and reviews/.
-   * Each cleanup step is independently gated by the `options` flags.
-   */
-  /**
    * Where the council's work started: the merge-base between the current HEAD and
    * the first council branch. Falls back to HEAD (working-tree changes only) when
    * there are no council branches to fork from.
@@ -1338,8 +1363,15 @@ export class Council extends EventEmitter {
     return 'HEAD';
   }
 
+  /**
+   * Internal cleanup helper — removes the seats' worktrees, branches and review
+   * files, and plan.md. Each step is independently gated by the `options` flags.
+   * What the council did not make stays: the user may keep worktrees under
+   * `.worktrees/` and files under `reviews/`.
+   */
   private async _cleanup(
     projectDir: string,
+    seats: string[],
     options: {
       removeWorktrees?: boolean;
       deleteBranches?: boolean;
@@ -1361,7 +1393,7 @@ export class Council extends EventEmitter {
 
     // Remove council worktrees
     if (options.removeWorktrees) {
-      for (const wtPath of await councilWorktreePaths(projectDir)) {
+      for (const wtPath of await councilWorktreePaths(projectDir, seats)) {
         const removed = await spawnAsync('git', ['-C', projectDir, 'worktree', 'remove', '--force', wtPath], {
           timeout: WORKTREE_CMD_TIMEOUT_MS,
         })
@@ -1374,26 +1406,7 @@ export class Council extends EventEmitter {
         // so a failed remove still reported the path as cleaned up.
         if (removed) result.worktreesRemoved.push(wtPath);
       }
-      // Also remove .worktrees directory if it exists
-      const dotWorktrees = path.join(projectDir, '.worktrees');
-      if (fs.existsSync(dotWorktrees)) {
-        // Remove any remaining worktree dirs via git first
-        for (const entry of fs.readdirSync(dotWorktrees)) {
-          const wtPath = path.join(dotWorktrees, entry);
-          if (fs.statSync(wtPath).isDirectory()) {
-            await spawnAsync('git', ['-C', projectDir, 'worktree', 'remove', '--force', wtPath], {
-              timeout: WORKTREE_CMD_TIMEOUT_MS,
-            }).catch(() => {});
-            if (!result.worktreesRemoved.includes(wtPath)) result.worktreesRemoved.push(wtPath);
-          }
-        }
-        // Clean up the directory itself if empty
-        try {
-          fs.rmSync(dotWorktrees, { recursive: true, force: true });
-        } catch {
-          // May fail if not empty; that's ok
-        }
-      }
+      removeIfEmpty(path.join(projectDir, '.worktrees'));
       await spawnAsync('git', ['-C', projectDir, 'worktree', 'prune'], { timeout: GIT_CMD_TIMEOUT_MS }).catch(() => {});
     }
 
@@ -1405,11 +1418,12 @@ export class Council extends EventEmitter {
         { timeout: GIT_CMD_TIMEOUT_MS },
       ).catch(() => ({ stdout: '', stderr: '' }));
       for (const branch of branchResult.stdout.trim().split('\n')) {
-        if (branch.startsWith('council/')) {
+        if (seats.some((s) => branch === `council/${s}`)) {
           await spawnAsync('git', ['-C', projectDir, 'branch', '-D', branch], {
             timeout: GIT_CMD_TIMEOUT_MS,
-          }).catch((err) => this.logger.error(`Failed to delete branch ${branch}:`, err.message));
-          result.branchesDeleted.push(branch);
+          })
+            .then(() => result.branchesDeleted.push(branch))
+            .catch((err) => this.logger.error(`Failed to delete branch ${branch}:`, err.message));
         }
       }
     }
@@ -1421,18 +1435,22 @@ export class Council extends EventEmitter {
       if (result.planDeleted) fs.unlinkSync(planPath);
     }
 
-    // Remove reviews/
+    // Remove the seats' review files (`reviews/<seat>-on-<target>.md`)
     if (options.removeReviews) {
       const reviewsDir = path.join(projectDir, 'reviews');
-      result.reviewsDeleted = fs.existsSync(reviewsDir);
-      if (result.reviewsDeleted) fs.rmSync(reviewsDir, { recursive: true, force: true });
+      const entries = fs.existsSync(reviewsDir) ? fs.readdirSync(reviewsDir) : [];
+      for (const f of entries.filter((e) => e.endsWith('.md') && seats.some((s) => e.startsWith(`${s}-on-`)))) {
+        fs.unlinkSync(path.join(reviewsDir, f));
+        result.reviewsDeleted = true;
+      }
+      if (result.reviewsDeleted) removeIfEmpty(reviewsDir);
     }
 
     return result;
   }
 
   /**
-   * Accept the council's work: clean up worktrees, branches, plan.md, and reviews/.
+   * Accept the council's work: clean up its seats' worktrees, branches and reviews, and plan.md.
    * Should only be called after reviewing via `review()`.
    */
   async accept(): Promise<CouncilAcceptResult> {
@@ -1445,7 +1463,8 @@ export class Council extends EventEmitter {
       spawnAsync('git', ['-C', dir, 'checkout', 'master'], { timeout: GIT_CMD_TIMEOUT_MS }).catch(() => {}),
     );
 
-    const { worktreesRemoved, branchesDeleted, planDeleted, reviewsDeleted } = await this._cleanup(dir, {
+    const seats = session.config.agents.map((a) => a.name);
+    const { worktreesRemoved, branchesDeleted, planDeleted, reviewsDeleted } = await this._cleanup(dir, seats, {
       removeWorktrees: true,
       deleteBranches: true,
       removePlan: true,

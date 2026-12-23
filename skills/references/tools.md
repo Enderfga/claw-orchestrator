@@ -862,7 +862,7 @@ post that names another seat and answers its round report, or says it approves o
 
 ### `council_accept`
 
-Accept and finalize council work. Cleans up all council scaffolding: removes worktrees, deletes `council/*` branches, removes `plan.md` and `reviews/` directory. The status `accepted` is recorded on the run, so `council_status` reports it, after a restart too.
+Accept and finalize council work. Cleans up what this council made: removes its agents' worktrees, deletes their `council/<agent>` branches, removes `plan.md` and their review files (`reviews/<agent>-on-*.md`). Other worktrees under `.worktrees/` and other files in `reviews/` stay. The status `accepted` is recorded on the run, so `council_status` reports it, after a restart too.
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |
