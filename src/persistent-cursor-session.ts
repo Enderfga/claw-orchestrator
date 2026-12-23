@@ -29,7 +29,7 @@ import type {
   TurnResult,
   GoalSessionOpen,
 } from './types.js';
-import { estimateTokens, getContextWindow, getModelPricing } from './models.js';
+import { getContextWindow, getModelPricing } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
@@ -773,6 +773,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
       let stderr = '';
       let settled = false;
       let gotUsageFromEvents = false;
+      let dropEstimate: (() => void) | undefined;
       let settleTimer: ReturnType<typeof setTimeout> | undefined;
 
       const proc = spawnEngine(this.engineBin, args, {
@@ -804,10 +805,16 @@ export class PersistentCursorSession extends BaseOneShotSession {
       };
       this._runState = run;
 
+      /** Count the turn by its text when the engine reported no usage for it. */
+      const estimateUsage = () => {
+        if (!gotUsageFromEvents && run.text.length > 0) dropEstimate = this._estimateTurnUsage(message, run.text);
+      };
+
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
           killEngineTree(proc);
+          estimateUsage();
           reject(new Error('Timeout waiting for Cursor response'));
         }
       }, timeout);
@@ -889,6 +896,8 @@ export class PersistentCursorSession extends BaseOneShotSession {
         }
         this._handleStreamEvent(event, run, run.detached ? {} : options, appendText, () => {
           gotUsageFromEvents = true;
+          dropEstimate?.();
+          dropEstimate = undefined;
           run.usageSinceTick = true;
         });
         rearmSettle();
@@ -939,13 +948,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
         const ok = code === 0 && !run.interrupted;
         this._recordTurnComplete(ok);
 
-        // Fallback: estimate tokens if stream events didn't provide usage
-        if (!gotUsageFromEvents && run.text.length > 0) {
-          this._stats.tokensIn += estimateTokens(message);
-          this._stats.tokensOut += estimateTokens(run.text);
-          this._updateCost();
-          this._markTurnEstimated();
-        }
+        estimateUsage();
 
         this._addHistory({ text: run.text, code });
 

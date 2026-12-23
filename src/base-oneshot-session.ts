@@ -22,7 +22,7 @@ import {
   type CostBreakdown,
   getModelPricing as _getModelPricingBase,
 } from './types.js';
-import { resolveAlias, getContextWindow } from './models.js';
+import { estimateTokens, resolveAlias, getContextWindow } from './models.js';
 import { EngineProcessSet, killEngineTree } from './engine-spawn.js';
 import { MAX_HISTORY_ITEMS, DEFAULT_HISTORY_LIMIT, SESSION_EVENT } from './constants.js';
 
@@ -268,7 +268,9 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
       return;
     }
     const delta = this._stats.tokensIn - before;
-    if (delta > 0) this._lastTurnTokensIn = delta;
+    if (delta <= 0) return;
+    // An estimate covers this turn's message only, not the conversation before it.
+    this._lastTurnTokensIn = this._stats.tokensEstimated ? Math.max(delta, this._lastTurnTokensIn) : delta;
   }
 
   /**
@@ -504,7 +506,27 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
   }
 
   /**
-   * Call from the estimateTokens() fallback branch of a subclass's _run(). Marks
+   * Count a turn whose engine reported no usage by the length of its text, marked
+   * as estimated. The function returned takes the estimate back, for usage that
+   * still arrives from a process that is being stopped.
+   */
+  protected _estimateTurnUsage(prompt: string, reply: string): () => void {
+    const tokensIn = estimateTokens(prompt);
+    const tokensOut = estimateTokens(reply);
+    this._stats.tokensIn += tokensIn;
+    this._stats.tokensOut += tokensOut;
+    this._markTurnEstimated();
+    this._updateCost();
+    return () => {
+      this._stats.tokensIn -= tokensIn;
+      this._stats.tokensOut -= tokensOut;
+      this._stats.tokensEstimated = false;
+      this._updateCost();
+    };
+  }
+
+  /**
+   * Call when a turn's figures are not the engine's full count of it. Marks
    * this turn's token counts (and therefore its cost) as estimated so the run
    * ledger can label them instead of presenting a guess as a measurement.
    */

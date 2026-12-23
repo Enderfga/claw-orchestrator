@@ -83,7 +83,7 @@ import type {
   StreamEvent,
   TurnResult,
 } from './types.js';
-import { estimateTokens, FALLBACK_MODEL } from './models.js';
+import { FALLBACK_MODEL } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { AUX_TIMEOUT_MS, SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
@@ -301,6 +301,8 @@ interface TurnState {
   /** Tool callIDs that ended in error state. */
   erroredTools: Set<string>;
   gotUsage: boolean;
+  /** Takes the turn's estimated usage back, for a step reported after the turn was cut. */
+  dropEstimate?: () => void;
   /** The message of the last `error` event, so a failed turn says why. */
   errorMessage?: string;
   /** OpenCode 2 refused the `#variant` this turn asked for (`Variant unavailable`). */
@@ -887,9 +889,21 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
       proc.stdin?.on('error', () => {});
       proc.stdin?.end(message);
 
+      /** Count the turn's tool calls, and its tokens by its text when no step reported them. */
+      const countTurn = (text: string): void => {
+        this._stats.toolCalls += state.seenTools.size;
+        this._stats.toolErrors += state.erroredTools.size;
+        if (!state.gotUsage && text.length > 0) state.dropEstimate = this._estimateTurnUsage(message, text);
+      };
+      // Per-part text snapshots as a single string, in insertion order.
+      const replyText = (): string => Array.from(state.textParts.values()).join('');
+
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
+          countTurn(replyText());
+          // The step cut short reported nothing, so what the others reported is a lower bound.
+          if (state.gotUsage) this._markTurnEstimated();
           // On the held server the turn runs in the server: stop it there too.
           if (server) this._stopServerTurn(proc);
           killEngineTree(proc);
@@ -978,25 +992,13 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
           return;
         }
 
-        // Collapse per-part text snapshots to a single string in insertion order.
-        const finalText = Array.from(state.textParts.values()).join('');
-
-        // Account tool usage stats (count uniques only).
-        this._stats.toolCalls += state.seenTools.size;
-        this._stats.toolErrors += state.erroredTools.size;
+        const finalText = replyText();
+        countTurn(finalText);
 
         // One expression for the outcome, feeding the counter here and the
         // `stop_reason` below.
         const ok = code === 0;
         this._recordTurnComplete(ok);
-
-        // Fallback: estimate tokens if step_finish never arrived.
-        if (!state.gotUsage && finalText.length > 0) {
-          this._stats.tokensIn += estimateTokens(message);
-          this._stats.tokensOut += estimateTokens(finalText);
-          this._markTurnEstimated();
-          this._updateCost();
-        }
 
         this._addHistory({ text: finalText, code });
 
@@ -1136,6 +1138,8 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
         if (tokens) {
           this._addUsage(tokens, part.cost, true);
           state.gotUsage = true;
+          state.dropEstimate?.();
+          state.dropEstimate = undefined;
         }
         break;
       }

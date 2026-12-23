@@ -1675,3 +1675,55 @@ describe('OpenCode session options', () => {
     });
   });
 });
+
+describe('OpenCode output lines and cut turns', () => {
+  const start = async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReset();
+    mockSpawn.mockReturnValue(proc);
+    const session = new PersistentOpencodeSession({ name: 't', cwd: '/tmp', model: 'anthropic/claude-sonnet-5-5' });
+    await session.start();
+    return { proc, session };
+  };
+
+  it('reads a reply that holds a U+2028 as one event', async () => {
+    const { proc, session } = await start();
+    const sent = session.send('hi', { waitForComplete: true }) as Promise<{ text: string }>;
+    setTimeout(() => {
+      feedLines(proc, [envelope('text', { part: { id: 'p1', text: 'before \u2028 after' } })]);
+      setTimeout(() => closeProc(proc, 0), 10);
+    }, 5);
+    expect((await sent).text).toBe('before \u2028 after');
+  });
+
+  it('estimates a timed-out turn that reported no step, and counts its tools', async () => {
+    const { proc, session } = await start();
+    const sent = session.send('hello there', { waitForComplete: true, timeout: 40 });
+    setTimeout(
+      () =>
+        feedLines(proc, [
+          envelope('tool_use', { part: { callID: 'c1', state: { status: 'running' } } }),
+          envelope('text', { part: { id: 'p1', text: 'x'.repeat(400) } }),
+        ]),
+      5,
+    );
+    await expect(sent).rejects.toThrow(/Timeout waiting for OpenCode/);
+    expect(session.getStats()).toMatchObject({ tokensOut: 100, toolCalls: 1, tokensEstimated: true });
+    expect(session.getStats().costUsd).toBeGreaterThan(0);
+  });
+
+  it('keeps the steps a timed-out turn reported, marked as a lower bound', async () => {
+    const { proc, session } = await start();
+    const sent = session.send('hello there', { waitForComplete: true, timeout: 40 });
+    setTimeout(
+      () =>
+        feedLines(proc, [
+          envelope('text', { part: { id: 'p1', text: 'x'.repeat(400) } }),
+          envelope('step_finish', { part: { tokens: { input: 900, output: 30 } } }),
+        ]),
+      5,
+    );
+    await expect(sent).rejects.toThrow(/Timeout waiting for OpenCode/);
+    expect(session.getStats()).toMatchObject({ tokensIn: 900, tokensOut: 30, tokensEstimated: true });
+  });
+});

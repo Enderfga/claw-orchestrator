@@ -1095,3 +1095,67 @@ describe('PersistentCursorSession headless features', () => {
     });
   });
 });
+
+describe('PersistentCursorSession — output lines and cut turns', () => {
+  const start = async (extra: Record<string, unknown> = {}) => {
+    const proc = createMockProcess();
+    mockSpawn.mockReset();
+    mockSpawn.mockReturnValue(proc);
+    const session = new PersistentCursorSession({ name: 't', cwd: '/tmp', ...extra });
+    await session.start();
+    return { proc, session };
+  };
+  const text = (t: string) =>
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: t }] } });
+
+  it('reads an event that holds a U+2028 or U+2029 as one line', async () => {
+    const { proc, session } = await start();
+    const sent = session.send('hi', { waitForComplete: true }) as Promise<{ text: string }>;
+    setTimeout(() => {
+      feedLines(proc, [
+        JSON.stringify({
+          type: 'tool_call',
+          subtype: 'completed',
+          tool_call: { readToolCall: { result: { success: { content: 'a\u2028b\u2029c' } } } },
+        }),
+        text('One constant.'),
+      ]);
+      setTimeout(() => closeProc(proc, 0), 10);
+    }, 5);
+    expect((await sent).text).toBe('One constant.');
+  });
+
+  it('estimates a turn that streamed text and timed out, until Cursor reports its usage', async () => {
+    const { proc, session } = await start({ model: 'claude-sonnet-5-5' });
+    const sent = session.send('hello there', { waitForComplete: true, timeout: 40 });
+    setTimeout(() => feedLines(proc, [text('x'.repeat(400))]), 5);
+    await expect(sent).rejects.toThrow(/Timeout waiting for Cursor/);
+    const cut = session.getStats();
+    expect(cut).toMatchObject({ tokensOut: 100, tokensEstimated: true });
+    expect(cut.tokensIn).toBeGreaterThan(0);
+    expect(cut.costUsd).toBeGreaterThan(0);
+    // Usage written on the way out replaces the estimate.
+    feedLines(proc, [JSON.stringify({ type: 'result', usage: { inputTokens: 5000, outputTokens: 700 } })]);
+    await new Promise((r) => setTimeout(r, 10));
+    closeProc(proc, 143);
+    expect(session.getStats()).toMatchObject({ tokensIn: 5000, tokensOut: 700, tokensEstimated: false });
+  });
+
+  it('keeps the context of the turns before a turn that was only estimated', async () => {
+    const { proc, session } = await start({ model: 'claude-haiku-4-5' });
+    const sent = session.send('hi', { waitForComplete: true });
+    setTimeout(() => {
+      feedLines(proc, [JSON.stringify({ type: 'result', result: 'ok', usage: { inputTokens: 100_000 } })]);
+      setTimeout(() => closeProc(proc, 0), 5);
+    }, 5);
+    await sent;
+    const { contextPercent } = session.getStats();
+    expect(contextPercent).toBeGreaterThan(10);
+    const next = createMockProcess();
+    mockSpawn.mockReturnValue(next);
+    const cut = session.send('hi', { waitForComplete: true, timeout: 40 });
+    setTimeout(() => feedLines(next, [text('half')]), 5);
+    await expect(cut).rejects.toThrow(/Timeout/);
+    expect(session.getStats().contextPercent).toBe(contextPercent);
+  });
+});
