@@ -1101,8 +1101,11 @@ and `read <id>` — with the Node binary, CLI path, forum directory and its own 
 engine that can run a shell command uses it and no `clawo` on the `PATH` is needed. A title starts with
 one tag: `WIN`, `FAIL`, `ASK`, `FIX`, `DONE`, `INFO` (other leading capitals, such as a room code in
 `R1 FAIL: …`, are passed over; a post with none counts as `OTHER`). `@name` addresses a member; a post
-id in the text or `--re` refers to a post. The brief starts with the user's posts in full, then the
-posts that name the member and that it has not seen, the open ASKs and the FAILs so far. Each mode
+id in the text or `--re` refers to a post. The brief starts with the user's last ten posts — whole for a member
+that cannot run the command, up to 64,000 characters between them; cut at 1,500 each for one that can read the
+rest — then the posts that name the member and that it has not seen, the open ASKs and the FAILs so far. When
+posts are left out it says so. A node's new session (a retry, another visit) is also listed what the tool caller
+posted to it as `orchestrator`, and a retry whatever the failed attempt was handed. Each mode
 writes its own norms into the brief: a coding agent posts a clear WIN or FAIL with what it measured; a
 council seat leaves its round report and vote to its reply and posts reviews as
 `WIN: approve @seat …` / `FAIL @seat: request changes …`; a reviewer posts each finding as

@@ -569,6 +569,7 @@ async function runTurnAgents(
             agentPreface: (agent: string) =>
               forumBrief(forum.runId, nameOf(agent), forumTeamOf(forum.runId), forum.config, {
                 readOnly: readOnly(agent),
+                retriedAt: ctx.retriedAt,
                 ...(agent === synthesis ? {} : { ...writeOnly, ...norms }),
               }),
             ...(spec.forumBriefAfter ? { agentPrefaceAfter: true } : {}),

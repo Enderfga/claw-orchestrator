@@ -353,6 +353,9 @@ export async function executeAgentNode(node: NodeSpec, ctx: NodeContext): Promis
         spec.permissionMode === 'plan' ||
         limitsReadOnly(ctx.record.permissionLimits),
       logger: ctx.logger,
+      // A retry of a node that keeps its conversation starts one of its own; a pinned session is resumed.
+      kept: !!spec.sessionName || (!!spec.continueConversation && ctx.attempt === 1),
+      retriedAt: ctx.retriedAt,
       ...(spec.forumNorms ? { norms: spec.forumNorms } : {}),
     },
   );

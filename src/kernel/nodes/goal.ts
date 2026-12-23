@@ -905,6 +905,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   const forumIntro = forum
     ? forumBrief(forum.runId, self, forumTeamOf(forum.runId), forum.config, {
         readOnly: spec.sandboxMode === 'read-only',
+        kept: !!startThread,
+        retriedAt: ctx.retriedAt,
         ...(codex ? { compact: true } : {}),
       })
     : undefined;

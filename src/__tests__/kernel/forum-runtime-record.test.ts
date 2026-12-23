@@ -127,3 +127,48 @@ describe('a short brief', () => {
     expect(full).toContain('5'.repeat(1_400));
   });
 });
+
+describe('a brief for a member that cannot look posts up', () => {
+  const long = (tag: string, n = 2_000) => `${'must hold. '.repeat(n / 10)}END-${tag}`;
+
+  it('carries the user’s posts whole, read-only or write-only, and cut for one that has the command', async () => {
+    const id = makeRun();
+    await forum.forumRuntimePost(id, { from: 'user', title: 'INFO: rules', body: long('A') });
+    const brief = (opts: object) => forum.forumBrief(id, 'coder', ['planner', 'coder'], {}, opts);
+    expect(brief({ readOnly: true })).toContain('END-A');
+    expect(brief({ canRead: false })).toContain('END-A');
+    expect(brief({})).not.toContain('END-A');
+    // The prompt around the brief has it whole already.
+    const post = forum.forumSnapshot(id).posts[0].id;
+    expect(brief({ readOnly: true, carried: new Set([post]) })).not.toContain('END-A');
+  });
+
+  it('is bounded, newest first, and says what is missing and where it is', async () => {
+    const id = makeRun();
+    for (let i = 0; i < 12; i++) {
+      await forum.forumRuntimePost(id, { from: 'user', title: `INFO: note ${i}`, body: long(`N${i}.`, 20_000) });
+    }
+    const brief = forum.forumBrief(id, 'coder', ['planner', 'coder'], {}, { readOnly: true });
+    expect(brief.length).toBeLessThan(90_000);
+    expect(brief).toContain('END-N11.');
+    expect(brief).not.toContain('END-N2.');
+    expect(brief).toMatch(/2 earlier posts from the user not shown; the user's posts whole: \S+posts\.jsonl /);
+    const file = /whole: (\S+)/.exec(brief)![1];
+    expect(fs.readFileSync(file, 'utf8')).toContain('END-N0.');
+    // A write-only member is not pointed at its teammates' posts, and one with the command lists them.
+    const writeOnly = forum.forumBrief(id, 'coder', ['planner', 'coder'], {}, { readOnly: true, canRead: false });
+    expect(writeOnly).toContain('2 earlier posts from the user not shown');
+    expect(writeOnly).not.toContain('posts.jsonl');
+    expect(forum.forumBrief(id, 'coder', ['planner', 'coder'], {})).toContain('not shown; list has them');
+  });
+
+  it('names the file in a short brief, unless its caller hands over the rest', async () => {
+    const id = makeRun();
+    await forum.forumRuntimePost(id, { from: 'user', title: 'INFO: rules', body: long('A') });
+    const opts = { readOnly: true, compact: true };
+    expect(forum.forumBrief(id, 'coder', ['coder'], {}, opts)).toContain('posts.jsonl');
+    expect(forum.forumBrief(id, 'coder', ['coder'], {}, { ...opts, onUserPosts: () => {} })).not.toContain(
+      'posts.jsonl',
+    );
+  });
+});

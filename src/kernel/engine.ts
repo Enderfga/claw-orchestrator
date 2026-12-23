@@ -285,6 +285,8 @@ export interface NodeContext {
    * one's session.
    */
   attempt: number;
+  /** For a retry, when this attempt started (ISO): what its forum brief needs to tell the failed one's deliveries. */
+  retriedAt?: string;
   /**
    * How long this attempt may run: the node's `timeoutMs`, or the kernel's node
    * default; undefined for the kinds that own their timeout (autoloop, goal). A
@@ -2474,6 +2476,7 @@ export class RunKernel extends EventEmitter {
         cwd: txn.record.cwd,
         ...(txn.record.parentSession ? { parentSession: txn.record.parentSession } : {}),
         attempt,
+        ...(attempt > 1 ? { retriedAt: new Date().toISOString() } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs, deadlineAt: Date.now() + Math.min(timeoutMs, MAX_TIMER_MS) } : {}),
         ...(txn.record.spec.maxBudgetUsd !== undefined
           ? { budgetUsd: Math.max(0, txn.record.spec.maxBudgetUsd - (txn.record.costUsd ?? 0)) }

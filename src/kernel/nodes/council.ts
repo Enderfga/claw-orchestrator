@@ -316,6 +316,8 @@ export function councilForumHooks(
   const seatNames = opts.seats.map((s) => memberOf(s.name) ?? s.name);
   let steerRound = 0;
   let steers: SteerEntry[] = [];
+  /** By seat, the user's posts its prompt of this round carries whole, after its brief. */
+  const inPrompt = new Map<string, Set<string>>();
 
   const hooks: Partial<CouncilConfig> = {
     runId: ctx.runId,
@@ -338,6 +340,7 @@ export function councilForumHooks(
         warn(`could not read the user's posts for ${who}: ${(err as Error).message}`);
       }
       const ids = new Set(pending.map((p) => p.id));
+      inPrompt.set(agent, ids);
       const texts = pending.map(injectionText);
       for (const id of ids) handed[id] = round;
       for (const s of steers) {
@@ -410,6 +413,7 @@ export function councilForumHooks(
     try {
       return forumBrief(forum.id, self, forumTeamOf(forum.id), forum.config, {
         readOnly: readOnly(agent),
+        carried: inPrompt.get(agent),
         norms: councilForumNorms(readOnly(agent)),
       });
     } catch (err) {
