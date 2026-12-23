@@ -134,3 +134,41 @@ describe('auto-proxy caller authentication', () => {
     expect(sent.includes(text)).toBe(true);
   });
 });
+
+describe('a session manager shut down while a session starts', () => {
+  it('leaves no proxy or session endpoint listening', async () => {
+    const m = new SessionManager({ logger: silent });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const internals = m as any;
+    const ensure = internals._ensureProxyServer.bind(m);
+    let waiting!: () => void;
+    const reached = new Promise<void>((r) => (waiting = r));
+    const listening: http.Server[] = [];
+    const listen = net.Server.prototype.listen;
+    const spy = vi.spyOn(net.Server.prototype, 'listen').mockImplementation(function (this: http.Server, ...args) {
+      listening.push(this);
+      return listen.apply(this, args as never);
+    });
+    internals._ensureProxyServer = () => {
+      const started = ensure();
+      waiting();
+      return started;
+    };
+    try {
+      const start = m
+        .startSession({ name: 'late', cwd: process.cwd(), engine: 'claude', model: 'gpt-5.5', skipPersistence: true })
+        .then(
+          () => 'started',
+          (e: Error) => e.message,
+        );
+      await reached;
+      await m.shutdown();
+      expect(await start).toMatch(/session manager has shut down/);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(listening.length).toBeGreaterThan(0);
+      expect(listening.filter((s) => s.listening)).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});

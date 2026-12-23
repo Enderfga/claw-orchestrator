@@ -419,6 +419,13 @@ export class DelegationEndpoint {
   }
 
   close(): void {
+    // One still starting is closed once it listens.
+    if (!this._server) {
+      void this._starting?.then(
+        () => this._server && this.close(),
+        () => undefined,
+      );
+    }
     this._server?.close();
     this._server?.closeAllConnections?.();
     this._server = undefined;

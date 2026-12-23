@@ -2567,6 +2567,8 @@ export class SessionManager {
     const refuseStopped = (): void => {
       if (!this._closed && (!replaces || this.sessions.get(name) === replaces.managed)) return;
       session.stop();
+      // The start may have opened the endpoint again after the shutdown closed it.
+      if (this._closed) this._delegation?.close();
       // Unless another session has the name by now, or is starting under it.
       if (!this.sessions.has(name) && !this._pendingSessions.has(name)) {
         this._messaging.leave(name);
@@ -9607,6 +9609,12 @@ export class SessionManager {
       });
 
       server.listen(0, '127.0.0.1', () => {
+        // Shut down while it started: nothing would close it any more.
+        if (this._closed) {
+          server.close();
+          resolve(null);
+          return;
+        }
         const addr = server.address() as { port: number };
         this._proxyServer = server;
         this._proxyToken = token;
