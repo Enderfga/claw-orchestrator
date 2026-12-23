@@ -746,7 +746,7 @@ async function runOnSession(
   const command = commandFor(decision, opts);
   // A writing mode under a contract tells its agent what the runtime checks and what it may not change.
   const checked = opts.contract && !view.readOnly ? normalizeContract(opts.contract) : undefined;
-  const noted = checked ? message + contractNote(checked) : message;
+  const noted = checked ? message + contractNote(checked, view.cwd) : message;
   const asked = decision.instruction ? `${noted}\n\n${instructionFor(decision.instruction, opts)}` : noted;
   const text = decision.setting === 'ultracode' ? workflowMessage(asked, opts) : asked;
   // A mode that is the engine at an effort (Codex's ultra) runs at it; another effort asked for is refused.

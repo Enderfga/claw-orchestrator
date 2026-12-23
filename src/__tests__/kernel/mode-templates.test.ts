@@ -190,7 +190,22 @@ describe('mode templates: the specs', () => {
     const ro = deepResearchWorkflow(input({ readOnly: true, contract: checked }));
     for (const a of agentsOf(ro)) expect(JSON.stringify(a.obj)).not.toContain('are protected');
     // A contract that lets the tests change says only what else it protects.
-    expect(contractNote({ ...checked, protectTests: false })).toContain('These may not be changed: eval/judge.mjs');
+    expect(contractNote({ ...checked, protectTests: false }, tmp)).toContain(
+      'These may not be changed: eval/judge.mjs',
+    );
+  });
+
+  it("names the files a contract's checks run by path among what may not change", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-note-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'main.py'), 'print(1)\n');
+      const c = { checks: [{ type: 'command', cmd: 'python3', args: ['main.py'] }] } as unknown as AcceptanceContract;
+      const prompt = node<AgentNode>(boostWorkflow(input({ contract: c, cwd: dir })), 'implement').prompt;
+      expect(prompt).toContain('protected, and so are main.py: a run');
+      expect(contractNote({ ...c, protectTests: false }, dir)).not.toContain('may not be changed');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('writing: boost, teamwork and best-of-n run in a worktree when asked; deep-research and review only read', () => {

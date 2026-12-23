@@ -9,7 +9,13 @@ import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { runChecks, runContract } from '../../verify/runner.js';
 import { normalizeContract } from '../../verify/contract.js';
-import { isTestPath, needsTestSnapshot, snapshotTests, type TestSnapshot } from '../../verify/protected-tests.js';
+import {
+  isTestPath,
+  needsTestSnapshot,
+  protectedPathsFor,
+  snapshotTests,
+  type TestSnapshot,
+} from '../../verify/protected-tests.js';
 import { RunKernel } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
 
@@ -232,6 +238,72 @@ describe('protected tests', () => {
     } finally {
       fs.rmSync(plain, { recursive: true, force: true });
     }
+  });
+});
+
+describe('tsconfig added with new code', () => {
+  it('is allowed where there was no JavaScript or TypeScript when the run started', async () => {
+    const snap = await snapshotTests(repo);
+    write('packages/b/tsconfig.json', '{}\n');
+    write('packages/b/index.ts', 'export {};\n');
+    expect((await guard(snap))?.passed).toBe(true);
+    // Lint configuration cascades, so it stays refuted in a new directory too.
+    write('packages/b/.eslintrc.json', '{"rules":{}}\n');
+    expect((await guard(snap))?.detail).toContain('packages/b/.eslintrc.json');
+    fs.rmSync(path.join(repo, 'packages/b/.eslintrc.json'));
+    for (const f of ['src/tsconfig.json', 'tsconfig.json']) {
+      write(f, '{}\n');
+      expect((await guard(snap))?.detail).toContain(f);
+      fs.rmSync(path.join(repo, f));
+    }
+    // A record from before the source directories were kept holds them all to the older rule.
+    expect((await guard({ ...snap!, sourceDirs: undefined }))?.passed).toBe(false);
+  });
+
+  it('is allowed at the root of a repository that held no code', async () => {
+    git('rm -rq .');
+    write('README.md', 'to be written\n');
+    const snap = await snapshotTests(repo);
+    write('tsconfig.json', '{}\n');
+    write('src/index.ts', 'export {};\n');
+    expect((await guard(snap))?.passed).toBe(true);
+  });
+});
+
+describe('files named by a check', () => {
+  const paths = (cmd: string, ...args: string[]) =>
+    protectedPathsFor([normalizeContract({ checks: [{ type: 'command', cmd, args }] })!], repo);
+
+  it('are not protected when a linter, formatter or type checker reads them', () => {
+    write('src/foo.ts', 'export {};\n');
+    write('src/foo.py', 'x = 1\n');
+    write('lint/strict.cjs', 'module.exports = {};\n');
+    expect(paths('npx', 'eslint', 'src/foo.ts')).toEqual([]);
+    expect(paths('eslint', '--fix', 'src/foo.ts')).toEqual([]);
+    expect(paths('pnpm', 'exec', 'prettier', '--check', 'src/foo.ts')).toEqual([]);
+    expect(paths('npx', 'prettier@3', '-c', 'src/foo.ts')).toEqual([]);
+    expect(paths('uv', 'run', 'ruff', 'check', 'src/foo.py')).toEqual([]);
+    expect(paths('python3', '-m', 'mypy', '--strict', 'src/foo.py')).toEqual([]);
+    // Its settings stay protected.
+    expect(paths('npx', 'eslint', '-c', 'lint/strict.cjs', 'src/foo.ts')).toEqual(['lint/strict.cjs']);
+  });
+
+  it('are protected when the check runs them, wrapped or not', () => {
+    write('eval/judge.ts', '\n');
+    write('eval/expected.json', '{}\n');
+    write('tools/eslint', '#!/bin/sh\n');
+    expect(paths('npx', 'tsx', 'eval/judge.ts', 'eval/expected.json')).toEqual(['eval/judge.ts', 'eval/expected.json']);
+    expect(paths('uv', 'run', 'python', 'eval/judge.ts')).toEqual(['eval/judge.ts']);
+    expect(paths('env', 'X=1', 'node', 'eval/judge.ts')).toEqual(['eval/judge.ts']);
+    expect(paths('./tools/eslint', 'src/sum.js')).toEqual(['tools/eslint']);
+  });
+
+  it('are named with the reason when a change to one refutes the run', async () => {
+    write('src/main.py', 'print(1)\n');
+    const c = normalizeContract({ checks: [{ type: 'command', cmd: 'true', args: ['src/main.py'] }] })!;
+    const snap = await snapshotTests(repo, protectedPathsFor([c], repo));
+    write('src/main.py', 'print(2)\n');
+    expect((await guard(snap, c))?.detail).toContain('src/main.py (a check runs it, or protectPaths names it)');
   });
 });
 

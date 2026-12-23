@@ -475,7 +475,12 @@ async function candidateTests(
       if (f in atStart.files) files[f] = atStart.files[f];
     } else if (f in now.files) files[f] = now.files[f];
   }
-  return { root: now.root, files, ...(atStart.extra?.length ? { extra: atStart.extra } : {}) };
+  return {
+    root: now.root,
+    files,
+    ...(atStart.extra?.length ? { extra: atStart.extra } : {}),
+    ...(atStart.sourceDirs ? { sourceDirs: atStart.sourceDirs } : {}),
+  };
 }
 
 function realPath(p: string): string {

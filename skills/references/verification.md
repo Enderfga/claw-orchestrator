@@ -273,12 +273,17 @@ whether it passed or not and runs again before every fixer round.
   `.eslintrc*`, `.eslintignore`, `.prettierrc*`, `prettier.config.*`, `.prettierignore`,
   `biome.json(c)`, `ruff.toml`/`.ruff.toml`, `mypy.ini`, `.flake8`, `.pylintrc`,
   `.golangci.y(a)ml` and `.stylelintrc*` — edited, deleted, or added anywhere (a new
-  `.eslintrc` in a subdirectory loosens the rules there). Loosening one is the cheapest
+  `.eslintrc` in a subdirectory loosens the rules there). A `tsconfig*.json`/`jsconfig*.json`
+  added where the run started with no JavaScript or TypeScript, at or below its directory,
+  is allowed: a new package brings its own. Loosening one is the cheapest
   way to turn a lint or type check green.
 - **Named by the contract:** `protectPaths`, files or directories relative to the run's
   directory (a judge's config, its fixtures), and every repository file a command check
   runs by path — `node eval/judge.mjs`, `bash scripts/check.sh`, `./run.sh` — so a judge
-  cannot be rewritten to exit 0. A contract with `protectPaths` is protected even without a
+  cannot be rewritten to exit 0. The files such a command is given are protected too
+  (`eval/expected.json`), except what a linter, formatter or type checker reads
+  (`npx eslint src/foo.ts`, `ruff check`, `tsc`, `mypy`), whose settings file stays
+  protected. A contract with `protectPaths` is protected even without a
   command check.
 - **Allowed:** adding test files, packages, and test configuration that governs no test
   the run started with (a new package with its own `jest.config.ts`). New configuration
@@ -288,7 +293,7 @@ whether it passed or not and runs again before every fixer round.
   `site-packages/`, `.venv/`), which ship their own tests and configs.
 - **Told to the agents:** in a mode that writes under a contract, on every route, the
   agents are told what the contract checks and what this check protects: the tests and
-  configuration that exist when the work starts, and `protectPaths`, may not be changed or
+  configuration that exist when the work starts, `protectPaths` and the files a check runs by path, may not be changed or
   deleted, while a new test file of their own is fine.
 - **Opting out:** set `"protectTests": false` when changing existing tests is the task. The
   paths the contract names in `protectPaths` stay protected: the check then covers those only.
@@ -322,7 +327,7 @@ the check to fail on `baseSha`:
   reproduces the bug: a repro test that must fail before the fix.
 - **How it runs:** only after the command passes on the candidate tree (so a
   failing candidate pays no base-run overhead). The same command runs in a
-  temporary detached git worktree of `baseSha`, with `node_modules` and `.venv`
+  temporary detached git worktree of `baseSha`, with the dependency directories
   linked in, as a `metric` check's base run does. The test files the run started
   with that differ from `baseSha` (a repro test written and not yet committed,
   say) are copied into that worktree first, so the check runs the same tests

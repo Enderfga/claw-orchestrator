@@ -47,7 +47,8 @@ import {
   type AgentPermissions,
   type PermissionLimits,
 } from '../limits.js';
-import type { AcceptanceContract, CheckSpec } from '../../verify/contract.js';
+import { normalizeContract, type AcceptanceContract, type CheckSpec } from '../../verify/contract.js';
+import { isTestPath, protectedPathsFor } from '../../verify/protected-tests.js';
 import type {
   AgentNode,
   FanoutAgentSpec,
@@ -245,7 +246,7 @@ function prepare(verb: ModeVerb, input: ModeTemplateInput, opts: { readOnly?: bo
   const budget = input.maxBudgetUsd;
   return {
     // A writing run under a contract tells its agents what the runtime checks, and what it may not change.
-    task: input.contract && !readOnly ? task + contractNote(input.contract) : task,
+    task: input.contract && !readOnly ? task + contractNote(input.contract, input.cwd) : task,
     cwd: input.cwd,
     addDir: (input.addDir ?? []).filter((d) => typeof d === 'string' && !!d.trim()),
     engines,
@@ -264,11 +265,12 @@ function prepare(verb: ModeVerb, input: ModeTemplateInput, opts: { readOnly?: bo
 /**
  * What the agents of a writing run with a contract are told of it: the checks the
  * runtime runs on their work, and what those checks protect. A test or check
- * configuration that exists at the start, and every `protectPaths` entry, may not
+ * configuration that exists at the start, every `protectPaths` entry, and every
+ * file in `cwd` a check runs by path, may not
  * be changed or deleted: the run is refuted when one is (`protected-tests.ts`), and
  * an agent that "improves" the tests throws its round away.
  */
-export function contractNote(contract: AcceptanceContract): string {
+export function contractNote(contract: AcceptanceContract, cwd: string): string {
   const checks = (Array.isArray(contract?.checks) ? contract.checks : []).map((c) => {
     // A normalized check carries its spec; a caller's may be the spec itself.
     const spec = ((c as { spec?: unknown }).spec ?? c) as Partial<CheckSpec> & Record<string, unknown>;
@@ -289,7 +291,10 @@ export function contractNote(contract: AcceptanceContract): string {
     }
   });
   const protects = contract?.protectTests !== false;
-  const extra = (contract?.protectPaths ?? []).filter((p) => typeof p === 'string' && p.trim());
+  const named = (contract?.protectPaths ?? []).filter((p) => typeof p === 'string' && p.trim());
+  // The tests among them are covered by the sentence about tests.
+  const run = protects ? protectedPathsFor([normalizeContract(contract)], cwd).filter((p) => !isTestPath(p)) : [];
+  const extra = [...new Set([...named, ...run])];
   return (
     `\n\nThe runtime checks the work with these acceptance checks:\n${checks.join('\n')}` +
     (protects
