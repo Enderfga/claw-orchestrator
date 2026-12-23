@@ -235,6 +235,25 @@ describe('a directory below the repository root', () => {
     });
     expect(results.map((r) => r.passed)).toEqual([false, true]);
   });
+
+  it("reads '.' as that directory, and '..' as the one above it with all it holds", async () => {
+    const base = await captureBaseline(repo);
+    const policy = async () => {
+      const c = normalizeContract({
+        checks: [
+          { type: 'diff_policy', requirePaths: ['.'] },
+          { type: 'diff_policy', forbidPaths: ['.'] },
+          { type: 'diff_policy', requirePaths: ['..'] },
+        ],
+      })!;
+      const ctx = { cwd: path.join(repo, 'pkg'), artifactDir: path.join(repo, '.a'), baseSha: base };
+      return (await runChecks(c, ctx)).map((r) => r.passed);
+    };
+    fs.writeFileSync(path.join(repo, 'other/new.js'), 'outside\n');
+    expect(await policy()).toEqual([false, true, true]);
+    fs.writeFileSync(path.join(repo, 'pkg/src/new.js'), 'inside\n');
+    expect(await policy()).toEqual([true, false, true]);
+  });
 });
 
 describe('a change too large for the default capture', () => {
@@ -311,6 +330,17 @@ describe('treeFingerprint', () => {
     fs.writeFileSync(path.join(repo, 'existing.txt/in'), 'x\n');
     await moved();
   });
+
+  it('holds still when a linked worktree inside the tree is edited, seen from the main or another worktree', async () => {
+    await git('worktree', 'add', '-q', '.wt/x');
+    await git('worktree', 'add', '-q', '.wt/y');
+    const outer = path.join(repo, '.wt/y');
+    await git('-C', outer, 'worktree', 'add', '-q', 'inner', '-b', 'inner');
+    const before = [await treeFingerprint(repo), await treeFingerprint(outer)];
+    fs.writeFileSync(path.join(repo, '.wt/x/existing.txt'), 'edited\n');
+    fs.writeFileSync(path.join(outer, 'inner/existing.txt'), 'edited\n');
+    expect([await treeFingerprint(repo), await treeFingerprint(outer)]).toEqual(before);
+  });
 });
 
 describe('diff_policy check', () => {
@@ -364,12 +394,20 @@ describe('isUnder', () => {
     expect(isUnder('./src/a.ts', 'src/')).toBe(true);
   });
 
-  it("treats '.' and '' as the repo root, so a require-anything policy works", () => {
+  it("treats '.' and '' as the run's directory, so a require-anything policy works", () => {
     // Found by the end-to-end run: `requirePaths: ['.']` reported "no change
     // under any of: ." while a created file sat right there in the change set.
     expect(isUnder('created-by-agent.ts', '.')).toBe(true);
     expect(isUnder('deep/nested/file.ts', '.')).toBe(true);
     expect(isUnder('a.ts', '')).toBe(true);
     expect(isUnder('a.ts', './')).toBe(true);
+  });
+
+  it('takes a path that only climbs as the directory it reaches', () => {
+    expect(isUnder('../other/a.ts', '.')).toBe(false);
+    expect(isUnder('..config/a.ts', '.')).toBe(true);
+    expect(isUnder('../other/a.ts', '..')).toBe(true);
+    expect(isUnder('a.ts', '../')).toBe(true);
+    expect(isUnder('../../a.ts', '..')).toBe(false);
   });
 });

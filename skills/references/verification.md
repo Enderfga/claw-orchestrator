@@ -157,7 +157,10 @@ they use the plumbing `git diff-index` and `git --no-optional-locks status`, so 
 commit running in the same repository at that moment cannot fail on `index.lock`
 because of them.
 
-`requirePaths: ["."]` means "the run must have changed something".
+`requirePaths: ["."]` means "the run must have changed something in the directory it works
+in". For a run in a subdirectory, a change elsewhere in the repository does not count, and
+`forbidPaths: ["."]` does not cover it either; `..` is the directory above, with everything
+in it.
 
 ## Evidence bundles
 

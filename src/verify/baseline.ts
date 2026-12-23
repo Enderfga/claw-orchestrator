@@ -78,6 +78,13 @@ function records(out: string): string[] {
   return out.split('\0').filter(Boolean);
 }
 
+/** The `.git` directory a repository shares with all its linked worktrees. */
+async function commonDirOf(root: string): Promise<string | undefined> {
+  const r = await exec('git', ['-C', root, 'rev-parse', '--git-common-dir'], { timeoutMs: GIT_TIMEOUT_MS });
+  // Relative in the main worktree, absolute in a linked one.
+  return r.code === 0 ? fs.promises.realpath(path.resolve(root, r.out.trim())) : undefined;
+}
+
 /** Untracked files of the whole repository, relative to its root. */
 async function untrackedFiles(root: string): Promise<string[]> {
   const r = await exec('git', ['-C', root, 'ls-files', '-z', '--others', '--exclude-standard'], {
@@ -206,7 +213,9 @@ export async function capturePatch(cwd: string, baseSha: string | undefined): Pr
  *
  * So this hashes content: HEAD, then the path and what is on disk (mode, bytes,
  * a symlink's target, a submodule's own fingerprint) of every file that differs
- * from it or is untracked, anywhere in the repository. The listing comes from
+ * from it or is untracked, anywhere in the repository. A linked worktree of the
+ * repository that sits inside it is another checkout, where other agents may be
+ * at work, and counts only as being there. The listing comes from
  * `git status`, which looks past stale stat data where `diff-index --raw` reports
  * it as a change; `--no-optional-locks` keeps it from writing the index.
  *
@@ -235,20 +244,23 @@ async function fingerprintOf(root: string): Promise<string | undefined> {
   // Each record is `XY path`. The state stays out of the digest: staging a file does not change the tree.
   const files = records(status.out).map((r) => r.slice(3));
   for (const file of files.sort()) {
-    hash.update(`\0${file}\0${await diskState(path.join(root, file))}`);
+    hash.update(`\0${file}\0${await diskState(root, file)}`);
   }
   return hash.digest('hex');
 }
 
-/** What is on disk at `abs`, as one line that differs when it does. */
-async function diskState(abs: string): Promise<string> {
+/** What is on disk at `file` of the repository at `root`, as one line that differs when it does. */
+async function diskState(root: string, file: string): Promise<string> {
+  const abs = path.join(root, file);
   try {
     const st = await fs.promises.lstat(abs);
     if (st.isSymbolicLink()) return `link:${await fs.promises.readlink(abs)}`;
     if (st.isDirectory()) {
       // A submodule or a nested repository. Any other directory would have git answer for the repository around it.
       const own = await repoOf(abs);
-      return own && own.prefix === '' ? `repo:${await fingerprintOf(own.root)}` : 'dir';
+      if (!own || own.prefix !== '') return 'dir';
+      if ((await commonDirOf(own.root)) === (await commonDirOf(root))) return 'worktree';
+      return `repo:${await fingerprintOf(own.root)}`;
     }
     if (!st.isFile()) return 'special';
     const bytes = crypto.createHash('sha256');
@@ -263,17 +275,18 @@ async function diskState(abs: string): Promise<string> {
 /**
  * True when `file` sits under `prefix`.
  *
- * Segment-aware, so `srcfoo/a.ts` is not under `src`. `.` and `''` both mean the
- * repo root and match everything — without that, a policy of `requirePaths: ['.']`
- * ("the run must change something") reports that nothing changed no matter what
- * the run did.
+ * Both are relative to the run's directory. Segment-aware, so `srcfoo/a.ts` is not
+ * under `src`. `.` and `''` both mean that directory and match everything in it, so
+ * `requirePaths: ['.']` says "the run must change something here"; `..` is the
+ * directory above, with everything in it.
  */
 export function isUnder(file: string, prefix: string): boolean {
   const norm = (p: string): string =>
     p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '').replace(/^\.$/, '');
   const f = norm(file);
   const p = norm(prefix);
-  if (p === '') return true;
+  const climbs = (x: string): number => /^(?:\.\.(?:\/|$))*/.exec(x)![0].split('..').length - 1;
+  if (/^(?:\.\.(?:\/|$))*$/.test(p)) return climbs(f) <= climbs(p);
   return f === p || f.startsWith(p + '/');
 }
 
