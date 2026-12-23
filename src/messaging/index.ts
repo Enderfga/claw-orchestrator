@@ -18,7 +18,17 @@
 import crypto from 'node:crypto';
 import { MAX_INBOX_SIZE } from '../constants.js';
 import { agentBlocks, BlockRelay, withoutBlocks } from '../kernel/forum/grammar.js';
-import { lastPostId, messagesFor, pendingFor, recordDelivered, recordSettled } from '../kernel/forum/ledger.js';
+import {
+  lastPostId,
+  messagesFor,
+  pendingByMember,
+  pendingFor,
+  recordDelivered,
+  recordExpired,
+  recordSettled,
+  tryClaimSync,
+  type Pending,
+} from '../kernel/forum/ledger.js';
 import {
   pidAlive,
   readMembers,
@@ -79,6 +89,11 @@ function expireMsFromEnv(env: NodeJS.ProcessEnv = process.env): number | undefin
 /** How often the delivery lease is kept fresh, and how old it is when nobody holds it. */
 const LEASE_BEAT_MS = 5_000;
 const LEASE_STALE_MS = 15_000;
+
+/** How often the messages and records of members no process delivers to are looked at. */
+const TIDY_MS = 60_000;
+/** A message this long past its time is recorded expired with no notice: it is no news to its sender. */
+const STALE_NOTICE_MS = 24 * 3600_000;
 
 /** How often a post nobody waits for is tried while the forum is busy, and how long between two tries. */
 const BUSY_TRIES = 5;
@@ -209,6 +224,7 @@ export class Messaging {
   private readonly ttyRegistered = new Map<string, number>();
   private leaseTimer?: NodeJS.Timeout;
   private holdsLease = false;
+  private lastTidy = 0;
   /** This messaging, among others on the forum in this process or another: whose door holds a peer's conversation. */
   readonly instance = `${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
   /** This clawo's peers, and the links to their doors. */
@@ -291,7 +307,7 @@ export class Messaging {
 
   /**
    * Take a session off the forum. `expire`: its conversation is over; what it
-   * has not had is no longer its mail, and a later session under the name starts with none.
+   * has not had is no longer its mail (its senders are told), and a later session under the name starts with none.
    */
   leave(session: string, opts: { expire?: boolean } = {}): void {
     const name = this.memberOf.get(session);
@@ -303,6 +319,7 @@ export class Messaging {
     this.busyMarked.delete(name);
     clearSessionBusy(this.forumId, name);
     try {
+      if (opts.expire) this.returnMail(name);
       const upTo = opts.expire ? lastPostId(this.forumId) : undefined;
       recordRuntimeEvents(this.forumId, [
         {
@@ -322,6 +339,18 @@ export class Messaging {
     } catch (err) {
       this.logger?.warn(`[messaging] ${session}: leave not recorded: ${(err as Error).message}`);
     }
+  }
+
+  /** What waits for a session whose conversation is over goes to nobody: recorded so, and its senders told. */
+  private returnMail(name: string): void {
+    const { pending } = pendingFor(this.forumId, name);
+    if (!pending.length) return;
+    recordExpired(
+      this.forumId,
+      name,
+      pending.map((p) => p.id),
+    );
+    this.noticeUndelivered(name, pending, 'was not handed over: the session was stopped.');
   }
 
   isMember(session: string): boolean {
@@ -364,6 +393,10 @@ export class Messaging {
         if (this.holdsLease) {
           this.syncTtyMembers();
           this.syncPeerMembers();
+          if (Date.now() - this.lastTidy >= TIDY_MS) {
+            this.lastTidy = Date.now();
+            this.tidyUnreached();
+          }
         } else this.dropTtyMembers();
       } catch (err) {
         this.logger?.warn(`[messaging] terminal delivery: ${(err as Error).message}`);
@@ -439,6 +472,51 @@ export class Messaging {
       this.deliverer.remove(name);
       this.ttyRegistered.delete(name);
     }
+  }
+
+  /**
+   * For members no process delivers to (a stopped session, a remote agent whose door let it go): what
+   * waited past its time expires and its sender is told, as a deliverer does it for the rest; and a
+   * remote agent not seen for that long, with nothing waiting, goes off the record. It is back on it
+   * with its next message.
+   */
+  private tidyUnreached(): void {
+    const members = readMembers(this.forumId);
+    const waiting = pendingByMember(this.forumId, { expireMs: this.expireMs });
+    const reached = (name: string): boolean =>
+      this.deliverer.has(name) ||
+      members[name]?.kind === 'tty' ||
+      pidAlive(members[name]?.host?.pid) ||
+      isReservedForumName(name);
+    for (const [name, { expired }] of waiting) {
+      if (!expired.length || reached(name)) continue;
+      const taken = tryClaimSync(this.forumId, name, () => {
+        const late = pendingFor(this.forumId, name, { expireMs: this.expireMs }).expired;
+        recordExpired(
+          this.forumId,
+          name,
+          late.map((p) => p.id),
+        );
+        return late;
+      });
+      const fresh = Date.now() - this.expireMs - STALE_NOTICE_MS;
+      if (taken.ok) {
+        this.noticeExpired(
+          name,
+          taken.value.filter((p) => Date.parse(p.ts) > fresh),
+        );
+      }
+    }
+    const before = Date.now() - this.expireMs;
+    const gone = (m: MemberRecord): boolean =>
+      m.kind === 'remote' &&
+      !pidAlive(m.host?.pid) &&
+      Date.parse(m.lastSeen) < before &&
+      !waiting.get(m.name)?.pending.length;
+    if (!Object.values(members).some(gone)) return;
+    updateMembers(this.forumId, (now) => {
+      for (const m of Object.values(now)) if (gone(m)) delete now[m.name];
+    });
   }
 
   private dropTtyMembers(): void {
@@ -860,22 +938,31 @@ export class Messaging {
   }
 
   private noticeExpired(member: string, posts: ForumPost[]): void {
+    const minutes = Math.round(this.expireMs / 60_000);
+    this.noticeUndelivered(member, posts, `could not be handed over within ${minutes} minutes and expired.`);
+  }
+
+  /** Tell the senders of `posts`, those still on the forum, that `member` was not handed them, and why. */
+  private noticeUndelivered(member: string, posts: ForumPost[], why: string): void {
+    const members = readMembers(this.forumId);
     const bySender = new Map<string, ForumPost[]>();
     for (const p of posts) {
       if (kindOf(p) === 'notice' || isReservedForumName(p.from)) continue;
+      // Gone for good: a later member under its name did not write this.
+      if (!members[p.from] && !this.peers.isOutboundMember(p.from)) continue;
       const list = bySender.get(p.from) ?? [];
       list.push(p);
       bySender.set(p.from, list);
     }
     for (const [sender, list] of bySender) {
-      this.sendSoon(`the notice to ${sender} that its message expired`, () =>
+      this.sendSoon(`the notice to ${sender} that ${member} did not get its message`, () =>
         postMessage(this.forumId, {
           from: 'orchestrator',
           to: [sender],
           kind: 'notice',
           re: list.map((p) => p.id),
           summary: `not delivered to ${member}`,
-          text: `${list.length === 1 ? `Your message ${list[0].id}` : `Your messages ${list.map((p) => p.id).join(', ')}`} to ${member} could not be handed over within ${Math.round(this.expireMs / 60_000)} minutes and expired.`,
+          text: `${list.length === 1 ? `Your message ${list[0].id}` : `Your messages ${list.map((p) => p.id).join(', ')}`} to ${member} ${why}`,
         }),
       );
     }
@@ -919,6 +1006,7 @@ export class Messaging {
   /** Everyone on the forum. */
   who(): MemberView[] {
     const members = readMembers(this.forumId);
+    const waiting = pendingByMember(this.forumId, { expireMs: this.expireMs });
     const onRecord = Object.values(members).map((m): MemberView => {
       const local = this.sessionOf.has(m.name);
       const session = local ? this.sessionOf.get(m.name) : m.session?.session;
@@ -940,12 +1028,12 @@ export class Messaging {
           ? { agent: m.tty.agent, where: m.tty.tmuxSession ? `${m.tty.tmuxSession}:${m.tty.window ?? ''}` : m.tty.pane }
           : {}),
         ...(m.remote?.peer ? { peer: m.remote.peer } : {}),
-        pending: pendingFor(this.forumId, m.name, { expireMs: this.expireMs }).pending.length,
+        pending: waiting.get(m.name)?.pending.length ?? 0,
         local,
       };
     });
     // A peer's agent that also wrote here is one member: listed once, as the peer's.
-    const peerMembers = this.peerMembers();
+    const peerMembers = this.peerMembers(waiting);
     const reached = new Map(peerMembers.map((v) => [v.name, v]));
     const merged = onRecord.map((v) => {
       const p = reached.get(v.name);
@@ -960,7 +1048,7 @@ export class Messaging {
    * The members each peer this clawo reaches publishes to it, as last read (`whoNow` reads them):
    * absent when the peer could not be reached, and a peer never reached shown as one line.
    */
-  private peerMembers(): MemberView[] {
+  private peerMembers(waiting: Map<string, Pending>): MemberView[] {
     const out: MemberView[] = [];
     for (const rec of this.peers.list()) {
       if (!rec.outbound) continue;
@@ -987,7 +1075,7 @@ export class Messaging {
           peer: rec.name,
           state: known?.error ? 'absent' : 'idle',
           where,
-          pending: pendingFor(this.forumId, name, { expireMs: this.expireMs }).pending.length,
+          pending: waiting.get(name)?.pending.length ?? 0,
           local: false,
         });
       }

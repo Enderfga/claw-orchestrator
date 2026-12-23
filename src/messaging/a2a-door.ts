@@ -53,7 +53,7 @@ const PREFIX = 'a2a-';
 const DEFAULT_WAIT_MS = 1_800_000;
 /** How often a peer's open waits look at its link again: one closed since ends them. */
 const LINK_CHECK_MS = 2_000;
-/** Contexts whose delivery endpoint the door keeps; past it the longest idle are let go, and registered again on their next message. */
+/** Contexts whose delivery endpoint the door keeps at most. One let go is registered again on its next message. */
 const MAX_LIVE_CONTEXTS = 200;
 
 /** The JSON-RPC path of a forum's door. */
@@ -411,7 +411,11 @@ export class ForumA2aManager implements A2aManager {
       this.messaging.delivery.remove(ctx.name);
       try {
         updateMembers(this.forumId, (members) => {
-          if (members[ctx.name]?.host?.instance === this.messaging.instance) delete members[ctx.name].host;
+          const m = members[ctx.name];
+          if (m?.host?.instance !== this.messaging.instance) return;
+          delete m.host;
+          // When it was last here, for letting its record go too (`Messaging.tidyUnreached`).
+          m.lastSeen = new Date(Math.max(ctx.used, Date.parse(m.lastSeen) || 0)).toISOString();
         });
       } catch {
         // Its record says a live process holds it until this one ends.
@@ -420,12 +424,12 @@ export class ForumA2aManager implements A2aManager {
     }
   }
 
-  /** Past MAX_LIVE_CONTEXTS, let the longest idle contexts go (never `keep`, the one starting now). */
+  /** Let the contexts go that were not used for as long as a message waits, and past MAX_LIVE_CONTEXTS the longest idle (never `keep`, the one starting now). */
   private letIdleGo(keep: DoorContext): void {
-    if (this.contexts.size <= MAX_LIVE_CONTEXTS) return;
+    const old = Date.now() - this.messaging.expireMs;
     const idle = [...this.contexts.values()].filter((c) => !c.wait && c !== keep).sort((a, b) => a.used - b.used);
     for (const c of idle) {
-      if (this.contexts.size <= MAX_LIVE_CONTEXTS) break;
+      if (this.contexts.size <= MAX_LIVE_CONTEXTS && c.used >= old) break;
       this.drop(c);
     }
   }

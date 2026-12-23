@@ -327,6 +327,35 @@ describe('a forum door', () => {
     ).toBe('second answer');
   });
 
+  it('a context long unused leaves the forum, and is back with its next message', async () => {
+    const before = process.env.CLAWO_MESSAGE_EXPIRE_HOURS;
+    // 720 ms.
+    process.env.CLAWO_MESSAGE_EXPIRE_HOURS = '0.0002';
+    const { Messaging } = await import('../messaging/index.js');
+    const old = mgr.messaging;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (mgr as any)._messaging = new Messaging();
+    old.close();
+    try {
+      await start('reviewer');
+      await boot();
+      const say = async (skill: string | undefined, contextId: string) =>
+        (await rpc('SendMessage', toMember(skill, 'hi', { contextId }))).body.result.task.status.state;
+      expect(await say('reviewer', 'once')).toBe('TASK_STATE_COMPLETED');
+      await settle(800);
+      expect(await say('reviewer', 'later')).toBe('TASK_STATE_COMPLETED');
+      const beat = new Messaging({ forumId: forumId() });
+      beat.startTtyDelivery();
+      beat.close();
+      expect(Object.keys(readMembers(forumId())).sort()).toEqual(['a2a-later', 'reviewer']);
+      expect(await say(undefined, 'once')).toBe('TASK_STATE_COMPLETED');
+      expect(readMembers(forumId())['a2a-once']).toBeDefined();
+    } finally {
+      if (before === undefined) delete process.env.CLAWO_MESSAGE_EXPIRE_HOURS;
+      else process.env.CLAWO_MESSAGE_EXPIRE_HOURS = before;
+    }
+  });
+
   it('a post to the remote member that is not the answer arrives as a status update', async () => {
     await start('reviewer');
     await start('lead');

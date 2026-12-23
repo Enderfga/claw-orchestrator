@@ -81,8 +81,35 @@ export function isMessageFor(id: string, p: ForumPost, who: string): boolean {
 
 /** The posts waiting for `who`, in its current membership (after its last leave with `expire`). */
 export function pendingFor(id: string, who: string, opts: PendingOptions = {}): Pending {
-  const { posts } = viewOf(id);
-  const events = forumRuntimeEvents(id);
+  return pendingAmong(id, who, viewOf(id).posts, forumRuntimeEvents(id), opts);
+}
+
+/** `pendingFor` of everyone a post was sent to by name, in one pass over the forum; who has nothing is left out. */
+export function pendingByMember(id: string, opts: PendingOptions = {}): Map<string, Pending> {
+  const posts = new Map<string, ForumPost[]>();
+  const events = new Map<string, ForumEvent[]>();
+  const add = <T>(map: Map<string, T[]>, who: string, item: T): void => {
+    const list = map.get(who);
+    if (list) list.push(item);
+    else map.set(who, [item]);
+  };
+  for (const p of viewOf(id).posts) for (const who of new Set(p.direct ?? [])) add(posts, who, p);
+  for (const e of forumRuntimeEvents(id)) add(events, e.who, e);
+  const out = new Map<string, Pending>();
+  for (const [who, sent] of posts) {
+    const p = pendingAmong(id, who, sent, events.get(who) ?? [], opts);
+    if (p.pending.length || p.expired.length) out.set(who, p);
+  }
+  return out;
+}
+
+function pendingAmong(
+  id: string,
+  who: string,
+  posts: ForumPost[],
+  events: ForumEvent[],
+  opts: PendingOptions,
+): Pending {
   const epoch = epochOf(events, who);
   const { byPost, expired: gone } = deliveries(events, who);
   const now = opts.now ?? Date.now();
