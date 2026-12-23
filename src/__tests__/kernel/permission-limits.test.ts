@@ -419,6 +419,77 @@ describe('Fanout and Council hold their default to the limits', () => {
     expect(m.configs).toHaveLength(0);
   });
 
+  it('holds the synthesis pass to the tools the session denies', async () => {
+    const permissionLimits = { disallowedTools: ['WebFetch'] };
+    const run = async (synthesisEngine?: 'claude' | 'codex') => {
+      const m = recorder();
+      const done = await new Fanout(
+        {
+          task: 't',
+          projectDir: tmp,
+          agents: [
+            { name: 'a', engine: 'grok' },
+            { name: 'b', engine: 'claude' },
+          ],
+          synthesize: true,
+          ...(synthesisEngine ? { synthesisEngine } : {}),
+          permissionLimits,
+        },
+        m as never,
+      ).run();
+      return { m, done };
+    };
+    const claude = await run('claude');
+    expect(claude.done.synthesis).toBe('ok');
+    expect(claude.m.of('-synthesis')[0]).toMatchObject({ engine: 'claude', disallowedTools: ['WebFetch'] });
+
+    // An engine that cannot hold them is refused before any agent is paid for.
+    const codex = await run('codex');
+    expect(codex.done.status).toBe('error');
+    expect(codex.done.error).toMatch(/synthesis: the session denies tools \(WebFetch\)/);
+    expect(codex.m.configs).toHaveLength(0);
+
+    // Unnamed, the pass goes to an agent's engine when the default one cannot hold them.
+    const savedConfig = process.env.CLAWO_CONFIG;
+    process.env.CLAWO_CONFIG = path.join(tmp, 'config.json');
+    fs.writeFileSync(process.env.CLAWO_CONFIG, JSON.stringify({ defaults: { engine: 'codex' } }));
+    try {
+      const unnamed = await run();
+      expect(unnamed.m.of('-synthesis')[0]).toMatchObject({ engine: 'grok', disallowedTools: ['WebFetch'] });
+    } finally {
+      if (savedConfig === undefined) delete process.env.CLAWO_CONFIG;
+      else process.env.CLAWO_CONFIG = savedConfig;
+    }
+  });
+
+  it('a fan-out node whose synthesis is refused says why', async () => {
+    const m = recorder();
+    const kernel = kernelWith(m);
+    const run = await kernel.start(
+      {
+        name: 'f',
+        cwd: tmp,
+        nodes: [
+          {
+            id: 'f',
+            kind: 'fanout',
+            prompt: 'go',
+            agents: [
+              { name: 'a', engine: 'claude' },
+              { name: 'b', engine: 'claude' },
+            ],
+            synthesize: true,
+            synthesisEngine: 'codex',
+          },
+        ],
+      },
+      { permissionLimits: { disallowedTools: ['WebFetch'] } },
+    );
+    const done = (await kernel.wait(run.runId))!;
+    expect(done.state).toBe('failed');
+    expect(done.nodes.f.error).toMatch(/synthesis: the session denies tools/);
+  });
+
   it('a fan-out agent with no permission mode bypasses only where the session does', async () => {
     for (const [permissionLimits, mode] of [
       [undefined, 'bypassPermissions'],

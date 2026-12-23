@@ -273,7 +273,10 @@ credentials — so custom engines reach a run in memory, through `fanout_start` 
 A fan-out's synthesis pass always runs read-only — `permissionMode: "plan"` and
 `sandboxMode: "read-only"` (`plan` alone on `acp`, which cannot be held to a
 sandbox) — whatever `synthesisPermissionMode` says: it reads the agents' answers
-and writes one of its own, in the directory the agents shared.
+and writes one of its own, in the directory the agents shared. In a run started for
+a session that denies tools it is denied them too: a `synthesisEngine` that cannot be
+held to that fails the node before its agents start, and with none named an agent's
+engine that can stands in for the default.
 
 A council agent's `persona` is its role; one with no `persona` uses its `prompt`
 instead. Fan-out agents may also set `persona` for role instructions. When no non-empty
