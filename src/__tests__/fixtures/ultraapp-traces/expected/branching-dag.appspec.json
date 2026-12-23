@@ -30,11 +30,6 @@
       "type": "file",
       "format": "zip",
       "description": "ZIP containing deck.md (slide deck) + images/ folder (keyframe JPGs referenced by the markdown)."
-    },
-    {
-      "name": "deck",
-      "type": "file",
-      "description": "Markdown slide deck. Each slide = one keyframe image + the transcript chunk overlapping its timestamp."
     }
   ],
   "pipeline": {

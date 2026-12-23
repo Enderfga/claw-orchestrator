@@ -24,7 +24,7 @@ function applyOne(doc: unknown, op: PatchOp): unknown {
   const last = tokens[tokens.length - 1];
   const parent = walk(doc, tokens.slice(0, -1));
   if (op.op === 'add' || op.op === 'replace') {
-    setIn(parent, last, op.value);
+    setIn(parent, last, op.value, op.op);
     return doc;
   }
   if (op.op === 'remove') {
@@ -69,10 +69,19 @@ function walk(doc: unknown, tokens: string[]): unknown {
   return cur;
 }
 
-function setIn(parent: unknown, key: string, value: unknown): void {
+/** The element `key` names, up to `max`. Anything else would act on element 0 (`splice(NaN)`) or past the end. */
+function arrayIndex(key: string, max: number): number {
+  if (!/^(0|[1-9]\d*)$/.test(key) || Number(key) > max) {
+    throw new Error(`array index ${JSON.stringify(key)} is not an element of the array`);
+  }
+  return Number(key);
+}
+
+function setIn(parent: unknown, key: string, value: unknown, op: 'add' | 'replace'): void {
   if (Array.isArray(parent)) {
-    if (key === '-') parent.push(value);
-    else parent.splice(Number(key), 0, value);
+    if (op === 'replace') parent[arrayIndex(key, parent.length - 1)] = value;
+    else if (key === '-') parent.push(value);
+    else parent.splice(arrayIndex(key, parent.length), 0, value);
   } else if (parent && typeof parent === 'object') {
     (parent as Record<string, unknown>)[key] = value;
   } else {
@@ -82,7 +91,7 @@ function setIn(parent: unknown, key: string, value: unknown): void {
 
 function removeIn(parent: unknown, key: string): void {
   if (Array.isArray(parent)) {
-    parent.splice(Number(key), 1);
+    parent.splice(arrayIndex(key, parent.length - 1), 1);
   } else if (parent && typeof parent === 'object') {
     delete (parent as Record<string, unknown>)[key];
   }
