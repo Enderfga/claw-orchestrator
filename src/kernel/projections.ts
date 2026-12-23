@@ -13,7 +13,7 @@
  * starting anything.
  */
 
-import type { AgentResponse, CouncilSession, EngineType, UltraplanResult, UltrareviewResult } from '../types.js';
+import type { AgentResponse, CouncilSession, UltraplanResult, UltrareviewResult } from '../types.js';
 import type { FanoutAgentResult, FanoutSession } from '../fanout.js';
 import { authorLabel, postsInReply, type ForumPost } from './forum.js';
 import {
@@ -454,6 +454,3 @@ export function joinFindings(data: FanoutNodeData | undefined): string | undefin
   if (ok.length === 0) return undefined;
   return ok.map((r) => `## ${r.agent}\n\n${replyBlocksAsText(r.output)}`).join('\n\n---\n\n');
 }
-
-/** Engine label used when a legacy caller supplied none. */
-export const DEFAULT_ENGINE: EngineType = 'claude';

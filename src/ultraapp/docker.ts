@@ -117,25 +117,3 @@ export async function dockerRmi(tag: string, spawnFn: SpawnFn = realSpawn): Prom
   const r = await run(['rmi', '-f', tag], spawnFn);
   return r.ok ? { ok: true } : { ok: false, error: r.stderr };
 }
-
-export interface PsResult {
-  containers: Array<{ name: string; state: string; ports: string }>;
-}
-
-export async function dockerPs(spawnFn: SpawnFn = realSpawn): Promise<PsResult> {
-  const r = await run(['ps', '-a', '--format', '{{json .}}'], spawnFn);
-  if (!r.ok) return { containers: [] };
-  const containers = r.stdout
-    .split('\n')
-    .filter((l) => l.length > 0)
-    .map((l) => {
-      try {
-        const j = JSON.parse(l) as { Names: string; State: string; Ports: string };
-        return { name: j.Names, state: j.State, ports: j.Ports };
-      } catch {
-        return null;
-      }
-    })
-    .filter((x): x is { name: string; state: string; ports: string } => x !== null);
-  return { containers };
-}

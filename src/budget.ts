@@ -81,13 +81,6 @@ export function isBudgetExceeded(spentUsd: number, capUsd: number | undefined): 
   return spentUsd >= capUsd;
 }
 
-/** Throw BudgetExceededError when the cap is already reached; otherwise return. */
-export function checkBudget(spentUsd: number, capUsd: number | undefined, ctx: BudgetContext): void {
-  if (isBudgetExceeded(spentUsd, capUsd)) {
-    throw new BudgetExceededError(ctx, spentUsd, capUsd as number);
-  }
-}
-
 /** How often a turn in flight under a spend cap is measured. */
 export const LIVE_BUDGET_POLL_MS = 15_000;
 /**

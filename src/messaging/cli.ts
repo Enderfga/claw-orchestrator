@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pidAlive, readMembers, upsertMember } from '../kernel/forum/members.js';
 import { pendingFor, recordDelivered, tryClaimSync } from '../kernel/forum/ledger.js';
-import { forumLocation, viewOf } from '../kernel/forum/store.js';
+import { forumLocation } from '../kernel/forum/store.js';
 import { isReservedForumName } from '../kernel/forum/types.js';
 import { paneMember, ttyIdentity } from './adapters/tty.js';
 import { codexDaemonOf, psTable } from './tty.js';
@@ -417,9 +417,4 @@ export function formatMessage(m: MessageView): string {
   const head = `${m.id} from ${m.from} to ${m.to.join(', ')} at ${m.timestamp}${m.kind !== 'message' ? ` (${m.kind})` : ''}`;
   const re = m.re.length ? `\nre: ${m.re.join(' ')}` : '';
   return `${head}${re}${m.summary ? `\nsummary: ${m.summary}` : ''}\n\n${m.text}`;
-}
-
-/** Whether `id` names a post on the forum, for a clearer error. */
-export function postExists(id: string): boolean {
-  return viewOf(standingForumId()).posts.some((p) => p.id === id);
 }

@@ -18,7 +18,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { BuildResult, DockerRunResult, PsResult } from './docker.js';
+import type { BuildResult, DockerRunResult } from './docker.js';
 import { withoutServerCredential } from '../kernel/secrets.js';
 
 const STATE_FILE = path.join(os.homedir(), '.claw-orchestrator', 'host-procs.json');
@@ -221,16 +221,6 @@ export async function hostRm(name: string): Promise<{ ok: boolean; error?: strin
 /** Stub matching dockerRmi — host mode has no images, so this is a no-op. */
 export async function hostRmi(_tag: string): Promise<{ ok: boolean; error?: string }> {
   return { ok: true };
-}
-
-export async function hostPs(): Promise<PsResult> {
-  const state = readState();
-  const containers = Object.entries(state).map(([name, entry]) => ({
-    name,
-    state: isAlive(entry.pid) ? 'running' : 'exited',
-    ports: `${entry.port}->${entry.port}`,
-  }));
-  return { containers };
 }
 
 interface CmdResult {

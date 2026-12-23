@@ -175,12 +175,6 @@ export function exec(cmd: string, args: string[] = [], opts: ExecOptions = {}): 
   });
 }
 
-/** Convenience for the common "did it exit 0" question. */
-export async function execOk(cmd: string, args: string[] = [], opts: ExecOptions = {}): Promise<boolean> {
-  const r = await exec(cmd, args, opts);
-  return r.code === 0;
-}
-
 /** Last N lines of a string — the shape every failure tail wants. */
 export function lastLines(s: string, n: number): string {
   const lines = s.split('\n');

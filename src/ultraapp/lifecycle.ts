@@ -1,26 +1,9 @@
 /**
- * Container lifecycle helpers — start / stop / delete with router (de)registration,
- * plus cold-eligibility logic for the periodic GC sweeper.
- *
- * The actual GC sweeper itself is wired in v0.4+ (it needs lastAccess
- * accounting from the router, which is not present in v0.3). This module
- * only exposes the pure predicate findColdContainers.
+ * Container lifecycle helpers — start / stop / delete with router (de)registration.
  */
 
 import { dockerStart, dockerStop, dockerRm } from './docker.js';
 import type { UltraappRouter } from './router.js';
-
-export interface ContainerLastAccess {
-  containerName: string;
-  lastAccess: number; // ms epoch
-  slug?: string;
-  port?: number;
-}
-
-export function findColdContainers(items: ContainerLastAccess[], now: number, days: number): ContainerLastAccess[] {
-  const cutoff = now - days * 86400000;
-  return items.filter((i) => i.lastAccess < cutoff);
-}
 
 export interface StartOpts {
   dockerStartFn?: typeof dockerStart;

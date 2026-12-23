@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { dockerBuild, dockerRun, dockerStop, dockerRm, dockerStart, dockerPs } from '../../ultraapp/docker.js';
+import { dockerBuild, dockerRun, dockerStop, dockerRm, dockerStart } from '../../ultraapp/docker.js';
 
 function fakeChild(code: number, stdout: string, stderr: string = '') {
   const stream = (data: string) => ({
@@ -88,22 +88,6 @@ describe('docker wrapper', () => {
     expect((await dockerStop('foo', spawn)).ok).toBe(true);
     expect((await dockerRm('foo', spawn)).ok).toBe(true);
     expect((await dockerStart('foo', spawn)).ok).toBe(true);
-  });
-
-  it('dockerPs returns parsed list', async () => {
-    const spawn = vi
-      .fn()
-      .mockReturnValue(
-        fakeChild(
-          0,
-          '{"Names":"a","State":"running","Ports":"19101->3000"}\n{"Names":"b","State":"exited","Ports":""}\n',
-        ),
-      );
-    const r = await dockerPs(spawn);
-    expect(r.containers.length).toBe(2);
-    expect(r.containers[0].name).toBe('a');
-    expect(r.containers[0].state).toBe('running');
-    expect(r.containers[1].state).toBe('exited');
   });
 
   it('reports failure on non-zero exit', async () => {

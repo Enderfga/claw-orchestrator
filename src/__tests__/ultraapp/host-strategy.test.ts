@@ -11,7 +11,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as net from 'node:net';
 import * as http from 'node:http';
-import { hostBuild, hostRun, hostStop, hostStart, hostRm, hostPs } from '../../ultraapp/host-strategy.js';
+import { hostBuild, hostRun, hostStop, hostStart, hostRm } from '../../ultraapp/host-strategy.js';
 
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -201,18 +201,5 @@ http.createServer((req, res) => {
     const restart = await hostStart(testName);
     expect(restart.ok).toBe(true);
     expect(await waitForUp(port)).toBe(true);
-  });
-
-  it('hostPs reports running and exited state', async () => {
-    await hostRun({ image: cwd, name: testName, hostPort: port, env: { HOST_CWD: cwd } });
-    await waitForUp(port);
-    const ps1 = await hostPs();
-    const me1 = ps1.containers.find((c) => c.name === testName);
-    expect(me1?.state).toBe('running');
-    await hostStop(testName);
-    await new Promise((r) => setTimeout(r, 200));
-    const ps2 = await hostPs();
-    const me2 = ps2.containers.find((c) => c.name === testName);
-    expect(me2?.state).toBe('exited');
   });
 });

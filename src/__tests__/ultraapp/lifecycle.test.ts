@@ -1,35 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
-  findColdContainers,
   startContainerAndRegister,
   stopContainerAndDeregister,
   deleteContainerAndDeregister,
-  type ContainerLastAccess,
 } from '../../ultraapp/lifecycle.js';
-
-const NOW = new Date('2026-05-12T00:00:00Z').getTime();
-
-describe('findColdContainers', () => {
-  it('returns containers untouched for >threshold days', () => {
-    const data: ContainerLastAccess[] = [
-      { containerName: 'a', lastAccess: NOW - 31 * 86400000 },
-      { containerName: 'b', lastAccess: NOW - 5 * 86400000 },
-      { containerName: 'c', lastAccess: NOW - 100 * 86400000 },
-    ];
-    const cold = findColdContainers(data, NOW, 30);
-    expect(cold.map((c) => c.containerName).sort()).toEqual(['a', 'c']);
-  });
-
-  it('returns [] when nothing is cold', () => {
-    const data: ContainerLastAccess[] = [{ containerName: 'a', lastAccess: NOW - 5 * 86400000 }];
-    expect(findColdContainers(data, NOW, 30)).toEqual([]);
-  });
-
-  it('boundary: exactly threshold days is NOT cold', () => {
-    const data: ContainerLastAccess[] = [{ containerName: 'edge', lastAccess: NOW - 30 * 86400000 }];
-    expect(findColdContainers(data, NOW, 30)).toEqual([]);
-  });
-});
 
 function fakeRouter() {
   const calls: Array<['register' | 'deregister', string, number?]> = [];

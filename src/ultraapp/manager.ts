@@ -356,10 +356,6 @@ export class UltraappManager {
     this.kernel.cancel(ultraappKernelRunId(runId));
   }
 
-  buildPosition(runId: string): number {
-    return this.buildQueue.position(runId);
-  }
-
   /**
    * Run the build pipeline as a kernel workflow.
    *

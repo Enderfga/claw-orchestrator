@@ -8,7 +8,7 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { exec, execOk, lastLines, MAX_CAPTURE_BYTES } from '../../kernel/exec.js';
+import { exec, lastLines, MAX_CAPTURE_BYTES } from '../../kernel/exec.js';
 
 describe('kernel exec', () => {
   it('returns the exit code as data rather than throwing', async () => {
@@ -66,11 +66,6 @@ describe('kernel exec', () => {
   it('feeds stdin when input is supplied', async () => {
     const r = await exec('cat', [], { input: 'hello-stdin' });
     expect(r.out).toBe('hello-stdin');
-  });
-
-  it('execOk collapses to a boolean', async () => {
-    expect(await execOk('true')).toBe(true);
-    expect(await execOk('false')).toBe(false);
   });
 
   it('lastLines keeps the end of the output', () => {
