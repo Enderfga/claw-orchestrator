@@ -1170,6 +1170,11 @@ export interface SendResult {
    */
   failovers?: FailoverRecord[];
   /**
+   * Background work that ended unreported because the send moved the session off the engine process it
+   * ran in, to another account or engine, at a usage limit. Not an `error`: the turn sent again was answered.
+   */
+  backgroundLost?: string;
+  /**
    * The turn was stopped while it ran because its session tree passed a
    * `maxBudgetUsd` (`LiveBudgetWatch`): `output` is what it had written,
    * `error` the cap's message, and its run-ledger row has `limited: 'budget'`.

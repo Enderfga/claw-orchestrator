@@ -240,7 +240,7 @@ resumed after the user switched logins. Accounts are listed in
   same conversation, at most once per account. It also moves before a turn once any of the account's
   usage windows has reached `switchAt`, as reported by the CLI after every turn, but not while background work its
   turns launched is running, which would end with the process; when a refused turn moves such a session, the
-  result's `error` says how much work ended. A refused account is
+  result's `backgroundLost` says how much work ended. A refused account is
   skipped until its window resets, and the server shares this across its sessions. An account outside
   `rotation` never moves. A Claude Code goal (`clawo goal --claude-account auto`, `claudeAccount` on a goal
   node) moves the same way when the account refuses one of its turns, and goes on at once instead of waiting

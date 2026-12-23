@@ -3426,20 +3426,17 @@ export class SessionManager {
           );
         }
       }
-      const lost = [
-        ...(leftBackground
-          ? [
-              'background work launched earlier was stopped as the session left the engine process it ran in, at a usage ' +
-                `limit (${leftBackground} not reported back)`,
-            ]
-          : []),
-        ...(stoppedBackground
-          ? [
-              `the background work its turn launched was stopped with the engine process (${stoppedBackground} not reported back)`,
-            ]
-          : []),
-      ];
-      if (lost.length) launched = { ...launched, error: [launched.error, ...lost].filter(Boolean).join('; ') };
+      if (leftBackground) {
+        const backgroundLost =
+          'background work was stopped as the session left the engine process it ran in, at a usage ' +
+          `limit (${leftBackground} not reported back)`;
+        this.logger.warn(`[SessionManager] ${name}: ${backgroundLost}`);
+        launched = { ...launched, backgroundLost };
+      }
+      if (stoppedBackground) {
+        const note = `the background work its turn launched was stopped with the engine process (${stoppedBackground} not reported back)`;
+        launched = { ...launched, error: [launched.error, note].filter(Boolean).join('; ') };
+      }
       // The launch turn has its ledger row; the engine turns that report its work have theirs.
       return background && !budgetWatch?.tripped
         ? await this._awaitBackground(name, managed, background, launched, backgroundDeadline)

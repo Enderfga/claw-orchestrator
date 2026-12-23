@@ -326,7 +326,8 @@ describe('Claude accounts', () => {
       session.pendingBackground = () => (session.pid === launcher ? 1 : 0);
       const r = await mgr.sendMessage(refused, 'how is it going?', { timeout: 10_000 });
       expect(r.output).toBe('reply from tok-fresh');
-      expect(r.error).toMatch(/background work.*\(1 not reported back\)/);
+      expect(r.error).toBeUndefined();
+      expect(r.backgroundLost).toMatch(/background work.*\(1 not reported back\)/);
     } finally {
       await mgr.stopSession(refused);
     }
