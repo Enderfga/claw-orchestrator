@@ -681,6 +681,8 @@ import {
 import { isAgyConversationId } from './agy-conversation.js';
 import { classifyUsageLimit, type UsageLimit } from './usage-limit.js';
 import {
+  builtinToolLimit,
+  claudeToolLimits,
   failoverConfig,
   fallbackLabel,
   fallbackEnginesToolsProblem,
@@ -691,6 +693,7 @@ import {
   readOnlyOn,
   pushRecord,
   retire,
+  returnConfig,
   setAside,
   sumRetired,
   withRetired,
@@ -1289,10 +1292,6 @@ function processCommand(pid: number): string | undefined {
   }
 }
 
-function validateSendTimeoutIncrease(value: unknown, current: number): asserts value is number {
-  validateAutoloopTimeoutConfig({ sendTimeoutMs: value as number });
-  if ((value as number) <= current) {
-    throw new Error(`sendTimeoutMs must be strictly greater than the current effective value ${current}`);
 /** When a process started, epoch ms, or undefined when `ps` cannot say. */
 function processStarted(pid: number): number | undefined {
   try {
@@ -2418,17 +2417,20 @@ export class SessionManager {
       // after a usage limit. A list the caller gave is refused; one from the registry or the defaults file
       // keeps only the engines that can hold them.
       const denied = fullConfig.disallowedTools;
-      if (fallbackEnginesToolsProblem(fullConfig.fallbackEngines, denied)) {
+      // The same for a Claude Code session with a built-in tool set of its own. A session that moves here at a
+      // limit had its list checked when it started, and defaults this engine adds do not take the list away.
+      const own = replaces?.newConversation ? undefined : builtinToolLimit(fullConfig);
+      const problemOf = (list: unknown): string | undefined => fallbackEnginesToolsProblem(list, denied, own);
+      if (problemOf(fullConfig.fallbackEngines)) {
         if (config.fallbackEngines !== undefined) {
-          throw new CapabilityUnsupportedError(fallbackEnginesToolsProblem(config.fallbackEngines, denied)!);
+          throw new CapabilityUnsupportedError(problemOf(config.fallbackEngines)!);
         }
-        const holds = (e: unknown): boolean => !fallbackEnginesToolsProblem([e], denied);
+        const holds = (e: unknown): boolean => !problemOf([e]);
         const list = Array.isArray(fullConfig.fallbackEngines)
           ? fullConfig.fallbackEngines
           : normalizeFallbackEngines(fullConfig.fallbackEngines).map(fallbackLabel);
         this.logger.warn(
-          `[SessionManager] ${name}: fallbackEngines ${list.filter((e) => !holds(e)).join(', ')} left out: ` +
-            `the session denies tools (${denied!.join(', ')}), which they cannot hold`,
+          `[SessionManager] ${name}: ${list.filter((e) => !holds(e)).join(', ')} left out: ${problemOf(list)}`,
         );
         fullConfig.fallbackEngines = list.filter(holds);
       }
@@ -6211,6 +6213,11 @@ export class SessionManager {
     // engine had; skipping permission checks is a writer's setting and stays behind.
     if (readsOnly(source.config)) {
       delete inherited.sandboxMode;
+    const ownTools = builtinToolLimit(source.config);
+    if (opts.engine === 'claude') Object.assign(inherited, claudeToolLimits(source.config));
+    else if (ownTools) {
+      this.logger.warn(`[SessionManager] ${targetName}: ${opts.engine} does not hold ${ownTools}, which '${name}' has`);
+    }
       delete inherited.dangerouslySkipPermissions;
       Object.assign(inherited, readOnlyOn(opts.engine));
     }
@@ -7287,7 +7294,13 @@ export class SessionManager {
   }
 
   /**
+    this._keepEffort(managed, level);
+  }
+
+  /** The effort is the session's on whatever engine it runs, those it may come back to included. */
+  private _keepEffort(managed: ManagedSession, level: EffortLevel): void {
    * Switch the session's effort: in place when the engine can (`live: true`),
+    for (const config of managed.failover?.configs.values() ?? []) config.effort = level;
    * else from its next turn on.
    */
   async switchEffort(name: string, level: EffortLevel): Promise<{ effort: EffortLevel; live: boolean }> {
@@ -7297,7 +7310,7 @@ export class SessionManager {
     }
     const live = managed.session.setEffortLive ? await managed.session.setEffortLive(level) : false;
     managed.session.setEffort(level);
-    managed.config.effort = level;
+    this._keepEffort(managed, level);
     return { effort: level, live };
   }
 
@@ -8153,7 +8166,8 @@ export class SessionManager {
         if (ctx.images && !IMAGE_ENGINES.has(target.engine)) {
           throw new Error(`the message has images, which ${target.engine} cannot take`);
         }
-        const config = failoverStartConfig(managed.config, target, fromEngine);
+        const left = state.configs.get(next);
+        const config = left ? returnConfig(left, target) : failoverStartConfig(managed.config, target, fromEngine);
         // An orchestrated session's executor runs before its planner moves, so a
         // failed executor start fails this move and not the session.
         if (managed.config.executor) await this._executorSession(name, managed);
@@ -8194,6 +8208,7 @@ export class SessionManager {
             managed.entryOfLeft = keepEntry;
             managed.claudeSessionId = fresh.claudeSessionId;
             managed.lastActivity = fresh.lastActivity;
+            state.configs.set(leaving, managed.config);
             managed.cannotCompact = undefined;
             // The ledger's `engineVersion` is the new engine's.
             if (fresh.versionCommand) managed.versionCommand = fresh.versionCommand;
@@ -8282,32 +8297,25 @@ export class SessionManager {
     }
 
     const oldConfig = { ...managed.config };
-    let newAllowed = opts.allowedTools;
-    let newDisallowed = opts.disallowedTools;
-
-    if (opts.merge) {
-      newAllowed = opts.allowedTools
-        ? [...new Set([...(oldConfig.allowedTools || []), ...opts.allowedTools])]
-        : oldConfig.allowedTools;
-      newDisallowed = opts.disallowedTools
-        ? [...new Set([...(oldConfig.disallowedTools || []), ...opts.disallowedTools])]
-        : oldConfig.disallowedTools;
-    }
-
-    // Remove specific tools if requested
-    if (opts.removeTools?.length) {
-      const removeSet = new Set(opts.removeTools);
-      if (newAllowed) newAllowed = newAllowed.filter((t) => !removeSet.has(t));
-      if (newDisallowed) newDisallowed = newDisallowed.filter((t) => !removeSet.has(t));
-    }
+    const change = (config: SessionConfig): Pick<SessionConfig, 'allowedTools' | 'disallowedTools'> => {
+      const list = (current: string[] | undefined, given: string[] | undefined): string[] | undefined => {
+        const next = !opts.merge ? given : given ? [...new Set([...(current || []), ...given])] : current;
+        // Remove specific tools if requested
+        return opts.removeTools?.length ? next?.filter((t) => !opts.removeTools!.includes(t)) : next;
+      };
+      return {
+        allowedTools: list(config.allowedTools, opts.allowedTools),
+        disallowedTools: list(config.disallowedTools, opts.disallowedTools),
+      };
+    };
 
     const resume = sessionId ? { resumeSessionId: sessionId } : {};
     try {
-      return await this._withSendChain(name, managed, () =>
+      const info = await this._withSendChain(name, managed, () =>
         this._restartEngine(
           name,
           managed,
-          { ...oldConfig, name, allowedTools: newAllowed, disallowedTools: newDisallowed, ...resume },
+          { ...oldConfig, name, ...change(oldConfig), ...resume },
           { ...oldConfig, name, ...resume },
         ),
       );
@@ -8315,6 +8323,9 @@ export class SessionManager {
       this.logger.error(`updateTools failed for '${name}':`, err);
       throw new Error(`Failed to update tools for '${name}': ${(err as Error).message}`);
     }
+      // The same change on the engines a usage limit moved the session from, for when it comes back.
+      for (const config of managed.failover?.configs.values() ?? []) Object.assign(config, change(config));
+      return info;
   }
 
   /**

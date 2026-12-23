@@ -933,7 +933,8 @@ capped by event count, and on a long session the opening request is the first th
 new session inherits the source's working directory and its engine-neutral settings (permission and
 sandbox mode, effort, spend cap, turn limit, auto-compact threshold, system prompts, extra directories, `turnNote`)
 and the tools it denies (`disallowedTools`); a handoff of a session that denies tools to an engine that takes no
-tool list (any but Claude Code and Grok) is refused, since the new session would run with them. It does not
+tool list (any but Claude Code and Grok) is refused, since the new session would run with them. A Claude Code
+session's `tools`, `restricted` and `strictMcpConfig` go to another Claude Code session only. It does not
 inherit anything written for the source engine — its model, tool allowlists in that engine's
 tool names, resume ids, profiles.
 
@@ -990,7 +991,8 @@ limit:
    limit, system prompts, `launcher`, `mcpServers`, `jsonSchema`, `delegation`, `mode`, `awaitBackground`, `turnNote`, workspace turns, the
    run it belongs to, its executor and its fallback list), its `allowedTools` and `disallowedTools` when the new
    engine is Claude Code or Grok (which take Claude Code's tool names), and nothing written for the engine it
-   leaves (model, tool lists on any other engine, resume ids, profiles, `turnCommand`). A
+   leaves (model, tool lists on any other engine, resume ids, profiles, `turnCommand`). Another Claude Code entry
+   also keeps `tools`, `restricted` and `strictMcpConfig`. A
    session that reads only — read-only, or in a plan mode — runs read-only on the new engine
    (`sandboxMode: 'read-only'`), whatever way the engine it left had of holding it there; and a turn
    that writes on the new engine where it did not on the old (a plan send the new engine takes as an
@@ -1021,15 +1023,17 @@ After the move the session is the new engine's: `coding_session_status` shows it
 moves in `failovers`, its `stats` and `costUsd` add up every engine it ran on, and once the new engine
 has answered a turn the registry entry names it, so resuming the session by name resumes there, with
 the engine it started on still first in its list. Until then, as when every engine is at its limit, the
-entry stays with the engine that holds the conversation. An engine the session comes back to runs the
-model it was last switched to there.
+entry stays with the engine that holds the conversation. An engine the session comes back to, in the same clawo
+process, runs with the settings the session had there (its agents, `settings`, `instructionDirs`, `turnCommand`,
+allowed tools, …), on the model it was last switched to there, with an effort or a tool list changed since.
 
 The list is checked when the session starts: an engine that could never take the session — one that
 takes no MCP servers when the session has `mcpServers` — fails the start, and so does a list on a session with
 `worktree` (the worktree is its engine's own). A session that denies tools (`disallowedTools`) moves only to
 engines that take tool lists (Claude Code, Grok), or it would run with those tools after a limit: a list the caller
 gives with another engine fails the start, and a list from the registry or the defaults file loses those entries,
-with a warning. A delegating session's agent delegates on the next engine by the
+with a warning. The same holds for a Claude Code session with `tools` (other than `default`) or `restricted`, which
+moves only to other Claude Code entries. A delegating session's agent delegates on the next engine by the
 channels that engine has. On a session of your own (not
 one a run or an orchestrated session started) the session forum records each move with an `INFO`
 post. An executor takes a fallback list of its own (`executor.fallbackEngines`),

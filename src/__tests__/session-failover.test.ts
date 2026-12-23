@@ -804,6 +804,96 @@ describe('a session with fallbackEngines', () => {
     ]);
   });
 
+  it('comes back to an engine with the settings it had there, and what was changed since', async () => {
+    await start({
+      engine: 'claude',
+      model: 'opus',
+      permissionMode: 'plan',
+      agents: { reviewer: { description: 'reviews', prompt: 'review' } },
+      settings: '{"a":1}',
+      instructionDirs: ['docs/rules'],
+      mcpConfig: 'mcp.json',
+      allowedTools: ['Bash(git *)'],
+      resumeSessionId: 'an-earlier-conversation',
+      fallbackEngines: ['codex'],
+    });
+    behaviour.claude = () => ({ refuse: "You've hit your weekly limit" });
+    await mgr.sendMessage('s', 'one');
+    expect(on('s', 'codex').config.agents).toBeUndefined();
+    mgr.setEffort('s', 'high');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (mgr as any).sessions.get('s').failover.setAside.clear();
+    behaviour.claude = () => 'claude answers';
+    behaviour.codex = () => ({ throw: CODEX_LIMIT });
+    expect((await mgr.sendMessage('s', 'two')).output).toBe('claude answers');
+    const back = sessionsOf('s').at(-1)!.config;
+    expect(back).toMatchObject({
+      engine: 'claude',
+      model: 'opus',
+      permissionMode: 'plan',
+      agents: { reviewer: { description: 'reviews', prompt: 'review' } },
+      settings: '{"a":1}',
+      instructionDirs: ['docs/rules'],
+      mcpConfig: 'mcp.json',
+      allowedTools: ['Bash(git *)'],
+      effort: 'high',
+    });
+    expect(back.sandboxMode).toBeUndefined();
+    expect(back.resumeSessionId).toBeUndefined();
+  });
+
+  it('keeps the tool lists set on another engine when it comes back', async () => {
+    await start({ engine: 'claude', model: 'opus', allowedTools: ['Read'], fallbackEngines: ['grok'] });
+    behaviour.claude = () => ({ refuse: "You've hit your weekly limit" });
+    await mgr.sendMessage('s', 'one');
+    await mgr.updateTools('s', { disallowedTools: ['Bash'], merge: true });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (mgr as any).sessions.get('s').failover.setAside.clear();
+    behaviour.claude = () => 'claude answers';
+    behaviour.grok = () => ({ throw: GROK_LIMIT });
+    await mgr.sendMessage('s', 'two');
+    expect(sessionsOf('s').at(-1)!.config).toMatchObject({
+      engine: 'claude',
+      allowedTools: ['Read'],
+      disallowedTools: ['Bash'],
+    });
+  });
+
+  it('holds a session to its built-in tool set on every engine it may move to', async () => {
+    const claude = { engine: 'claude', model: 'opus' } as const;
+    await expect(
+      start({ ...claude, tools: ['Read', 'Grep'], fallbackEngines: ['grok', 'claude:haiku'] }),
+    ).rejects.toThrow(/fallbackEngines: grok cannot be held to the session's tools \(Read, Grep\)/);
+    await expect(start({ ...claude, tools: '', fallbackEngines: ['codex'] })).rejects.toThrow(
+      /session's tools \(none\)/,
+    );
+    await expect(start({ ...claude, restricted: true, fallbackEngines: ['codex'] })).rejects.toThrow(/restricted/);
+    // `default` is the whole set, and `tools` means nothing on an engine that is not Claude Code.
+    await expect(start({ ...claude, tools: 'default', fallbackEngines: ['codex'] })).resolves.toBeTruthy();
+    await mgr.stopSession('s');
+    await expect(start({ engine: 'grok', tools: 'Read', fallbackEngines: ['codex'] })).resolves.toBeTruthy();
+    await mgr.stopSession('s');
+
+    await start({
+      ...claude,
+      tools: ['Read'],
+      restricted: true,
+      strictMcpConfig: true,
+      fallbackEngines: ['claude:haiku'],
+    });
+    let calls = 0;
+    behaviour.claude = () => (calls++ === 0 ? { refuse: "You've hit your weekly limit" } : 'haiku answers');
+    expect((await mgr.sendMessage('s', 'q')).output).toBe('haiku answers');
+    expect(sessionsOf('s').at(-1)!.config).toMatchObject({
+      model: 'haiku',
+      tools: ['Read'],
+      restricted: true,
+      strictMcpConfig: true,
+    });
+    await mgr.handoffSession('s', { engine: 'claude', newName: 't' });
+    expect(sessionsOf('t').at(-1)!.config).toMatchObject({ tools: ['Read'], restricted: true, strictMcpConfig: true });
+  });
+
   // `agy` has no resume id before its first turn, `codex` here has one from its start.
   it.each([['codex'], ['agy']])(
     'keeps the conversation resumable by name until %s, which it moved to, has answered a turn',

@@ -101,13 +101,16 @@ export function normalizeFallbackEngines(raw: unknown): FallbackTarget[] {
  * Why a session or agent that denies `denied` tools cannot list these fallback
  * engines: one without tool lists would run with the tools after a usage limit
  * (`fallbackToolsProblem`). An entry that names no engine is left to
- * `normalizeFallbackEngines` to refuse. Undefined when every one can hold them.
+ * `normalizeFallbackEngines` to refuse. `own`: the built-in tool set of a Claude
+ * Code session (`builtinToolLimit`), which only Claude Code can hold it to.
+ * Undefined when every one can hold them.
  */
 export function fallbackEnginesToolsProblem(
   fallbacks: unknown,
   denied: readonly string[] | undefined,
+  own?: string,
 ): string | undefined {
-  if (!denied?.length || fallbacks === undefined || fallbacks === null) return undefined;
+  if ((!denied?.length && !own) || fallbacks === undefined || fallbacks === null) return undefined;
   const engines: string[] = [];
   const list = Array.isArray(fallbacks)
     ? fallbacks
@@ -122,7 +125,25 @@ export function fallbackEnginesToolsProblem(
       // Refused where the list is read.
     }
   }
+  const others = own ? [...new Set(engines.filter((e) => e !== 'claude'))] : [];
+  if (others.length) return `fallbackEngines: ${others.join(', ')} cannot be held to ${own} (engine claude only)`;
   return fallbackToolsProblem(engines, denied);
+}
+
+/** The limit a Claude Code session's `tools` or `restricted` puts on its built-in tools, in words; undefined without one. */
+export function builtinToolLimit(config: Partial<SessionConfig>): string | undefined {
+  if ((config.engine ?? 'claude') !== 'claude') return undefined;
+  const tools = (Array.isArray(config.tools) ? config.tools.join(', ') : config.tools)?.trim();
+  if (tools !== undefined && tools !== 'default') return `the session's tools (${tools || 'none'})`;
+  return config.restricted ? "the session's restricted mode" : undefined;
+}
+
+/** What limits the tools of a Claude Code session, for another one that takes its place. */
+export function claudeToolLimits(
+  config: Partial<SessionConfig>,
+): Pick<SessionConfig, 'tools' | 'restricted' | 'strictMcpConfig'> {
+  if ((config.engine ?? 'claude') !== 'claude') return {};
+  return { tools: config.tools, restricted: config.restricted, strictMcpConfig: config.strictMcpConfig };
 }
 
 /** How a target is named in a record: `codex`, `codex:gpt-5.5`, `acp:kimi-code`. */
@@ -223,6 +244,11 @@ export interface FailoverState {
   setAside: Map<number, number>;
   records: FailoverRecord[];
   retired: RetiredTotals;
+  /**
+   * What the session ran with on each ring entry it left: a move drops what the next engine cannot
+   * take, and coming back brings it back (`returnConfig`).
+   */
+  configs: Map<number, SessionConfig>;
 }
 
 /** Records kept on a session. */
@@ -265,6 +291,7 @@ export function newFailoverState(config: Partial<SessionConfig>, primary = prima
     setAside: new Map(),
     records: [],
     retired: emptyRetired(),
+    configs: new Map(),
   };
 }
 
@@ -358,6 +385,7 @@ export function failoverConfig(config: SessionConfig, target: FallbackTarget): P
     if (config.disallowedTools?.length) kept.disallowedTools = [...config.disallowedTools];
     if (config.allowedTools?.length) kept.allowedTools = [...config.allowedTools];
   }
+  if (target.engine === 'claude') Object.assign(kept, claudeToolLimits(config));
   for (const k of Object.keys(kept) as (keyof SessionConfig)[]) {
     if (kept[k] === undefined) delete kept[k];
   }
@@ -369,6 +397,15 @@ export function failoverConfig(config: SessionConfig, target: FallbackTarget): P
     ...(target.customEngine ? { customEngine: target.customEngine } : {}),
     ...(target.a2aAgent ? { a2aAgent: target.a2aAgent } : {}),
   };
+}
+
+/** The configuration a session starts with on an engine it ran on before: what it had there, on a new conversation. */
+export function returnConfig(left: SessionConfig, target: FallbackTarget): Partial<SessionConfig> {
+  const back: Partial<SessionConfig> = { ...left, ...target };
+  for (const k of ['resumeSessionId', 'claudeResumeId', 'forkSession', 'customSessionId', 'resolvedModel'] as const) {
+    delete back[k];
+  }
+  return back;
 }
 
 /**
