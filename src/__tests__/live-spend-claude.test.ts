@@ -313,4 +313,39 @@ describe('PersistentClaudeSession.liveSpend', () => {
     session.stop();
     expect(session.stats.costUsd).toBeCloseTo(5 + usd('claude-sonnet-4-6', { in: 1_000 }), 10);
   });
+
+  it("bills a proxied turn's request once when its send timed out before the request ended", async () => {
+    vi.stubEnv('CLAWO_CLAUDE_GATEWAY', '1');
+    try {
+      session.stop();
+      session = new PersistentClaudeSession(config({ model: 'gpt-5.5' }));
+      const started = session.start();
+      emit({ type: 'system', subtype: 'init', session_id: 'sess_gw' });
+      await started;
+      const sub = usd('gpt-5.5', { in: 50_000 });
+      const waiting = expect(session.send('go', { waitForComplete: true, timeout: 1_000 })).rejects.toThrow(/Timeout/);
+      emit({
+        type: 'stream_event',
+        event: { type: 'message_start', message: { id: 'msg_1', model: 'gpt-5.5', usage: { input_tokens: 200_000 } } },
+      });
+      emit({
+        type: 'assistant',
+        parent_tool_use_id: 'toolu_task',
+        message: { id: 'msg_sub', model: 'gpt-5.5', content: [], usage: { input_tokens: 50_000 } },
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await waiting;
+      expect(session.stats.costUsd).toBeCloseTo(usd('gpt-5.5', { in: 200_000 }) + sub, 10);
+      emit({
+        type: 'stream_event',
+        event: { type: 'message_delta', usage: { input_tokens: 200_000, output_tokens: 1_000 } },
+      });
+      const whole = usd('gpt-5.5', { in: 200_000, out: 1_000 }) + sub;
+      expect(session.stats.costUsd).toBeCloseTo(whole, 10);
+      result(200_000, 1_000, 9);
+      expect(session.stats.costUsd).toBeCloseTo(whole, 10);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

@@ -116,6 +116,8 @@ interface ClaudeTokens {
 interface LiveRequest extends ClaudeTokens {
   /** The model the stream says the request ran on. */
   model?: string;
+  /** A subagent's: the session's token counters never hold it. */
+  sub: boolean;
 }
 
 /**
@@ -382,8 +384,11 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _pricedTokens = { in: 0, out: 0, cacheRead: 0, cacheCreate: 0, cacheCreate1h: 0 };
   /** Spend of requests in no token counter (subagents'), of turns given up before their total came. */
   private _unreportedUsd = 0;
-  /** What of `_liveRequests` is in the session's spend already: all of it, and the part in `_unreportedUsd`. */
-  private _liveKept = { usd: 0, unreported: 0 };
+  /**
+   * What of `_liveRequests` is in the session's spend already: all of it, the part in `_unreportedUsd`, and
+   * what of that part is the conversation's own, there only until the token counters take it in.
+   */
+  private _liveKept = { usd: 0, unreported: 0, own: 0 };
   /** The session's spend when this process, or its conversation (`/clear`), began: the CLI's cap counts from there. */
   private _costAtStart = 0;
   /** `_lastReportedCost` comes from a figure rounded to cents: the next total may be a little below it. */
@@ -577,9 +582,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     return Math.max(0, this._liveUsd() - this._liveKept.usd);
   }
 
-  private _liveUsd(): number {
+  private _liveUsd(ownOnly = false): number {
     let usd = 0;
     for (const request of this._liveRequests.values()) {
+      if (ownOnly && request.sub) continue;
       usd += claudeTokensUsd(request, this._pricing(this._livePricedModel(request.model)));
     }
     return usd;
@@ -1321,7 +1327,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         if (this._ownModelMessage(event as Record<string, unknown>)) this._modelRanSinceResult = true;
         this.emit(SESSION_EVENT.ASSISTANT, event);
         this._noteRequestPrompt(event as Record<string, unknown>);
-        this._noteLiveUsage(event.message as Record<string, unknown> | undefined);
+        this._noteLiveUsage(
+          event.message as Record<string, unknown> | undefined,
+          !!(event as Record<string, unknown>).parent_tool_use_id,
+        );
         if (event.message?.content && Array.isArray(event.message.content)) {
           for (const block of event.message.content) {
             if (block.type === 'tool_use') {
@@ -1423,6 +1432,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         const endsEngineTurn = this._engineTurnOpen;
         this._engineTurnOpen = false;
         // The turn's spend is the result's to say now.
+        if (e.usage) this._keepOwnUnreported(0);
         this._clearLive();
         // A command the CLI answered itself (`local_command`, `num_turns: 0`, all-zero
         // usage) is not a model turn, and neither is a compaction: the context keeps
@@ -2801,6 +2811,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         cacheCreate: this._turnApplied.cacheCreate + delta.cacheCreate,
         cacheCreate1h: this._turnApplied.cacheCreate1h + delta.cacheCreate1h,
       };
+      this._keepOwnUnreported(Math.max(0, this._liveUsd(true) - this._streamedUsd()));
     }
     this._updateCost();
   }
@@ -2833,10 +2844,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     if (inner.type === 'message_start') {
       const message = inner.message as Record<string, unknown> | undefined;
       if (typeof message?.id === 'string') this._liveStreaming.set(agent, message.id);
-      this._noteLiveUsage(message);
+      this._noteLiveUsage(message, agent !== '');
     } else if (inner.type === 'message_delta') {
       const id = this._liveStreaming.get(agent);
-      if (id !== undefined) this._noteLiveUsage({ id, usage: inner.usage });
+      if (id !== undefined) this._noteLiveUsage({ id, usage: inner.usage }, agent !== '');
     }
   }
 
@@ -2845,7 +2856,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    * names it (`id`, `model`, `usage`). One request's events repeat what came
    * before them, and each figure only grows, so the largest seen stands.
    */
-  private _noteLiveUsage(message: Record<string, unknown> | undefined): void {
+  private _noteLiveUsage(message: Record<string, unknown> | undefined, sub: boolean): void {
     const id = message?.id;
     const usage = message?.usage as Record<string, unknown> | undefined;
     if (typeof id !== 'string' || !id || !usage || typeof usage !== 'object') return;
@@ -2855,6 +2866,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     const model = typeof message?.model === 'string' && message.model ? message.model : was?.model;
     this._liveRequests.set(id, {
       ...(model ? { model } : {}),
+      sub,
       in: Math.max(was?.in ?? 0, num(usage.input_tokens)),
       out: Math.max(was?.out ?? 0, num(usage.output_tokens)),
       cacheRead: Math.max(was?.cacheRead ?? 0, num(usage.cache_read_input_tokens)),
@@ -2866,7 +2878,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _clearLive(): void {
     this._liveRequests.clear();
     this._liveStreaming.clear();
-    this._liveKept = { usd: 0, unreported: 0 };
+    this._liveKept = { usd: 0, unreported: 0, own: 0 };
   }
 
   /**
@@ -2877,8 +2889,18 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     const usd = this._liveUsd();
     const unreported = Math.max(this._liveKept.unreported, usd - this._streamedUsd());
     this._unreportedUsd += unreported - this._liveKept.unreported;
-    this._liveKept = { usd, unreported };
+    const own = Math.min(unreported, Math.max(0, this._liveUsd(true) - this._streamedUsd()));
+    this._liveKept = { usd, unreported, own };
     this._updateCost();
+  }
+
+  /** The conversation's own spend in `_unreportedUsd` is `usd` at most: the token counters hold the rest now. */
+  private _keepOwnUnreported(usd: number): void {
+    const counted = this._liveKept.own - usd;
+    if (counted <= 0) return;
+    this._unreportedUsd -= counted;
+    this._liveKept.unreported -= counted;
+    this._liveKept.own = usd;
   }
 
   /** The part of the turn in flight that the session's token counters hold. */
