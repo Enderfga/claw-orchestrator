@@ -87,8 +87,8 @@ Spend: about $1.84 is left under this session's spend cap.
 - The spend line is there only under a `maxBudgetUsd`: the least of what is left under the session's own cap and
   those of the sessions it works for (a delegating session, an orchestrated session, the session a run was started
   for).
-- The note says when the limit ends, not what happens then. The limits are enforced as before: on Claude Code and
-  `codex-app` a timeout ends the send's wait while the engine's turn goes on, and on an engine that reports no spend
+- The note says when the limit ends, not what happens then. The limits are enforced as before: on Claude Code,
+  `codex-app` and a persistent `custom` engine a timeout ends the send's wait while the engine's turn goes on, and on an engine that reports no spend
   mid-turn a cap refuses the next turn rather than stopping this one.
 
 The note follows the message and a `plan` instruction, and comes before the `jsonSchema` instruction, so "reply with
@@ -840,7 +840,7 @@ waiting. See [inbox.md](./inbox.md).
 
 Sessions that can write to the same workspace take turns, so two agents never edit the same files at once. A workspace is one git work tree — the top level of the session's directory, symlinks resolved — or, outside git, the directory itself. Separate worktrees of one repository are separate workspaces, so a council's members and a run with `isolation: "worktree"` never wait for each other.
 
-A writing turn holds its workspace from just before it is dispatched until it ends, failed or not. On Claude Code and `codex-app`, where a send's timeout ends only its wait, that is when the engine's turn ends. Another writing turn in that workspace waits for it, first come first served, and the waits are shared by every clawo process on the machine: the holds and the queue are a small file per workspace under `~/.claw-orchestrator/workspaces` (`CLAWO_WORKSPACES_DIR` to move it), changed under a file lock. A hold whose process is gone — not running, started under another boot, or a pid now running a process started at another time — is dropped by the next process that looks; a stopped session lets go of its holds and its waits at once. Where that directory cannot be written, the turns of one process still take turns among themselves.
+A writing turn holds its workspace from just before it is dispatched until it ends, failed or not. On Claude Code, `codex-app` and a persistent `custom` engine, where a send's timeout ends only its wait, that is when the engine's turn ends. Another writing turn in that workspace waits for it, first come first served, and the waits are shared by every clawo process on the machine: the holds and the queue are a small file per workspace under `~/.claw-orchestrator/workspaces` (`CLAWO_WORKSPACES_DIR` to move it), changed under a file lock. A hold whose process is gone — not running, started under another boot, or a pid now running a process started at another time — is dropped by the next process that looks; a stopped session lets go of its holds and its waits at once. Where that directory cannot be written, the turns of one process still take turns among themselves.
 
 What waits and what does not:
 

@@ -150,6 +150,8 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   private _isReady = false;
   private _isPaused = false;
   private _isBusy = false;
+  /** Persistent mode: a message was written and its `result` has not come, whether or not anyone still waits. */
+  private _turnOpen = false;
   private currentRequestId = 0;
   private _startTime: string | null = null;
   private _history: Array<{ time: string; type: string; event: unknown }> = [];
@@ -230,6 +232,13 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     // A timed-out one-shot turn has returned, but its process may still be running.
     return this._isBusy || this.oneShotProcs.stopping;
   }
+  /**
+   * Persistent mode: a turn is running. A send that timed out only stopped waiting for it. Undefined for a
+   * one-shot engine, whose turn is its process (`isBusy`).
+   */
+  get turnRunning(): boolean | undefined {
+    return this.engineConfig.persistent ? this._isBusy || this._turnOpen : undefined;
+  }
   /** The engine's executable, as `binEnv` / `bin` name it. */
   get engineBinary(): string {
     return this.engineBin;
@@ -260,6 +269,8 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
    * OpenClaw plugin is the gateway's.
    */
   private _emitError(err: Error): void {
+    // It fails the send waiting, and the CLI may give no `result` after it.
+    this._turnOpen = false;
     if (this.listenerCount(SESSION_EVENT.ERROR) > 0) this.emit(SESSION_EVENT.ERROR, err);
     else this.emit(SESSION_EVENT.LOG, `[custom] ${err.message}`);
   }
@@ -384,6 +395,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
     this.proc.on('close', (code) => {
       this._isReady = false;
+      this._turnOpen = false;
       this.emit(SESSION_EVENT.CLOSE, code);
     });
 
@@ -525,6 +537,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     if (!stdin || stdin.writable === false) {
       throw new Error('Session stdin is not writable (process may have exited). Call start() first.');
     }
+    this._turnOpen = true;
     stdin.write(JSON.stringify(payload) + '\n', (err) => {
       if (err) this._emitError(new Error(`Failed to write to stdin: ${err.message}`));
     });
@@ -857,6 +870,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         break;
 
       case 'result': {
+        this._turnOpen = false;
         const usage = (event as Record<string, unknown>).usage as Record<string, number> | undefined;
         if (usage) {
           this._stats.tokensIn += usage.input_tokens || 0;
@@ -1333,6 +1347,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     this.oneShotProcs.killAll();
 
     this._isReady = false;
+    this._turnOpen = false;
     this._isPaused = false;
     this.emit(SESSION_EVENT.CLOSE, 143);
   }

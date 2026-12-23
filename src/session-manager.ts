@@ -5842,7 +5842,7 @@ export class SessionManager {
    * Let the workspace go once the session's engine is idle: a turn that timed
    * out leaves its process stopping, and it can still write until it exits
    * (at most the stop grace and the kill wait). On an engine whose one process
-   * runs every turn (claude, codex-app), a send that timed out only stopped
+   * runs every turn (claude, codex-app, a persistent custom engine), a send that timed out only stopped
    * waiting: the turn goes on, and so does the hold until it ends. Work a turn
    * left running in the background writes as the turn did, so the hold stays
    * until it has reported back or the engine process has ended. A stopped session's holds are
