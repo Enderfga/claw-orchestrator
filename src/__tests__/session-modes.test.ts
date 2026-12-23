@@ -610,6 +610,26 @@ describe("a native mode that runs in the background, beside the session's own ba
   });
 });
 
+describe('a mode on a session whose engine made itself a worktree', () => {
+  it('runs natively only: a child, a run and a contract would work in the checkout it stays off', async () => {
+    await start('w', 'agy', { worktree: true });
+    expect((await mgr.sendMessage('w', 'x', { mode: 'boost' })).mode!.route.kind).toBe('native');
+    const refused = /worktree cannot be combined/;
+    await expect(mgr.sendMessage('w', 'x', { mode: 'workflow@claude' })).rejects.toThrow(refused);
+    await expect(mgr.sendMessage('w', 'x', { mode: 'review' })).rejects.toThrow(refused);
+    await expect(mgr.sendMessage('w', 'x', { mode: 'goal' })).rejects.toThrow(refused);
+    await expect(
+      mgr.sendMessage('w', 'x', { mode: { verb: 'boost', contract: { checks: [{ type: 'command', cmd: 'true' }] } } }),
+    ).rejects.toThrow(refused);
+    // Claude Code's workflow runs in a child when the session has no ultracode.
+    await start('c', 'claude', { worktree: true }, { nativeModes: CLAUDE_NATIVE_MODES });
+    await expect(mgr.sendMessage('c', 'x', { mode: 'workflow' })).rejects.toThrow(refused);
+    expect([...made.keys()]).toEqual(['w', 'c']);
+    const [caps] = await mgr.engineCapabilities({ name: 'w' });
+    expect(Object.values(caps.modes).every((m) => m.route === 'native')).toBe(true);
+  });
+});
+
 describe("the checks of a native route's contract", () => {
   const SECRET = 'CLAWO_PROBE_SECRET_TOKEN';
   const probe = {

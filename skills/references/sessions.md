@@ -394,6 +394,10 @@ works in a git worktree of the repository's HEAD and commits what it leaves to a
 is refused, since those work in the session's directory. `review`, `deep-research` and a session that only reads
 ignore it.
 
+A session started with `worktree` (its engine works in a worktree it made for itself) takes only a native route, and
+no `contract`: a child, a run, a goal and a contract's checks work in the session's directory, not in that worktree.
+Any other route is refused.
+
 **How the agents are held to the session.** No agent a mode starts goes further than the session may itself. The
 same rule holds every agent a session's work starts: a mode's child or run, a delegate, a goal's agent and its
 judges, a swarm's coordinator and through it its workers, a verifier's fixer, and every agent of a run started for

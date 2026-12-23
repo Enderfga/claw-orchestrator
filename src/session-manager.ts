@@ -7431,6 +7431,7 @@ export class SessionManager {
             ...(view.allowedEngines ? { allowedEngines: view.allowedEngines } : {}),
             ...(modeSessionFacts(view).deniesTools ? { deniesTools: true } : {}),
             ...(modeSessionFacts(view).capped ? { capped: true } : {}),
+            ...(modeSessionFacts(view).ownWorktree ? { ownWorktree: true } : {}),
             ultracode: view.config.ultracode === true,
           },
           delegationChannels: channelsOf(engine, managed.config),
