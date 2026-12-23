@@ -39,7 +39,7 @@ import { startContainerAndRegister, stopContainerAndDeregister, deleteContainerA
 import type { UltraappRouter } from './router.js';
 import { Narrator } from './narrator.js';
 import { classifyFeedback, type ClassifyResult, type FeedbackClass } from './feedback-classifier.js';
-import { runPatcher } from './patcher.js';
+import { runPatcher, type PatcherResult } from './patcher.js';
 import { startSpecDeltaInterview } from './spec-delta.js';
 import { forkVersion, listVersions, nextVersion, snapshotVersion, swapVersion } from './versions.js';
 
@@ -64,7 +64,8 @@ interface SessionManagerLike {
     /** Off for the interview and the classifier: their turns are a conversation and a label, not agent work. */
     turnNote?: boolean;
   }): Promise<{ name: string }>;
-  sendMessage(name: string, message: string): Promise<{ output: string }>;
+  /** A turn the engine failed resolves too: `error` says why, and `output` is no reply. */
+  sendMessage(name: string, message: string): Promise<{ output: string; error?: string }>;
   stopSession(name: string): Promise<void>;
 }
 
@@ -1063,7 +1064,7 @@ export class UltraappManager {
         const v = await runFixOnFailure({ ...a, maxRounds: 0, contract: this.buildContract() });
         return { ...v, reason: [v.failingCommand, v.lastError].filter(Boolean).join(': ') };
       },
-    });
+    }).catch((e: unknown): PatcherResult => ({ ok: false, reason: (e as Error).message }));
     if (!patch.ok) {
       fs.rmSync(path.dirname(fork.worktreePath), { recursive: true, force: true });
       const msg = `Patcher failed: ${patch.reason ?? 'unknown'}`;
@@ -1091,7 +1092,9 @@ export class UltraappManager {
       ...config,
     });
     try {
-      return await this.opts.sessionManager.sendMessage(sessionName, prompt);
+      const r = await this.opts.sessionManager.sendMessage(sessionName, prompt);
+      if (r.error) throw new Error(r.error);
+      return r;
     } finally {
       await this.opts.sessionManager.stopSession(sessionName).catch(() => {});
     }
@@ -1123,8 +1126,8 @@ export class UltraappManager {
     }
   }
 
-  private fireDriveTurn(run: ActiveRun, message: string): void {
-    this.trackBackground(this.driveTurn(run, message));
+  private fireDriveTurn(run: ActiveRun, message: string, onSendFailed?: () => Promise<void>): void {
+    this.trackBackground(this.driveTurn(run, message, onSendFailed));
   }
 
   private trackBackground<T>(p: Promise<T>): void {
@@ -1135,9 +1138,17 @@ export class UltraappManager {
     this.inflightWork.add(tracked);
   }
 
-  private async driveTurn(run: ActiveRun, message: string): Promise<void> {
+  private async driveTurn(run: ActiveRun, message: string, onSendFailed?: () => Promise<void>): Promise<void> {
     try {
-      const { output } = await this.sendInterview(run, message);
+      let output: string;
+      try {
+        const r = await this.sendInterview(run, message);
+        if (r.error) throw new Error(r.error);
+        output = r.output;
+      } catch (e) {
+        await onSendFailed?.();
+        throw e;
+      }
       // Debug capture for trace authoring: when UA_DEBUG_TURNS=<dir> is set,
       // append every turn's (in, out) pair to <dir>/<runId>.turns.jsonl. No
       // effect when unset. Used by scripts/ua-capture-trace.mjs to rebuild a
@@ -1272,7 +1283,7 @@ export class UltraappManager {
    * starting it by name resumes that. Only its "not found" is retried: the
    * message was not delivered then, so no turn is run twice.
    */
-  private async sendInterview(run: ActiveRun, message: string): Promise<{ output: string }> {
+  private async sendInterview(run: ActiveRun, message: string): Promise<{ output: string; error?: string }> {
     const session = this.ensureSession(run);
     await session;
     try {

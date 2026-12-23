@@ -107,6 +107,17 @@ describe('Narrator', () => {
     await n.stop();
   });
 
+  it('falls back to raw event lines when the engine fails the turn', async () => {
+    const sm = fakeSessionManager([]);
+    sm.sendMessage.mockResolvedValue({ output: 'weekly limit reached', error: 'weekly limit reached' });
+    const out: string[] = [];
+    const n = new Narrator({ runId: 'r1', sessionManager: sm as never, language: 'en', onChat: (t) => out.push(t) });
+    await n.start();
+    n.push({ type: 'build-start', runId: 'r1' });
+    await n.stop();
+    expect(out).toEqual([expect.stringContaining('[build-start]')]);
+  });
+
   it('stop() flushes any remaining buffered events', async () => {
     const sm = fakeSessionManager(['final']);
     const out: string[] = [];

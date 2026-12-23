@@ -564,6 +564,83 @@ describe('UltraappManager', () => {
     expect([...sm.live].filter((n) => n.startsWith('classifier-'))).toEqual([]);
   });
 
+  /** How the session manager reports a turn the engine failed: a resolved send with `error`. */
+  const engineFailure = { output: "You've hit your weekly limit", error: "You've hit your weekly limit" };
+
+  it('a classifier or patcher turn the engine failed changes nothing and says why', async () => {
+    let failing = 'classifier-';
+    const sm = liveSessions((name) => (name.startsWith('classifier-') ? classified('cosmetic') : questionReply()));
+    const send = sm.sendMessage.getMockImplementation()!;
+    sm.sendMessage.mockImplementation(async (name: string, msg: string) =>
+      name.startsWith(failing) ? engineFailure : send(name, msg),
+    );
+    const mgr = new UltraappManager({ store, sessionManager: sm as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    await mgr.waitForIdle();
+    await store.setMode(id, 'done');
+    writeVersion(store, id, 'v1', { deployedAt: '2026-10-01T00:00:00.000Z' });
+    for (const [name, text] of [
+      ['classifier-', /nothing was changed: You've hit/],
+      ['patcher-', /^Patcher failed: You've hit/],
+    ] as const) {
+      failing = name;
+      await mgr.submitDoneModeMessage(id, 'make it blue');
+      expect((await store.readChat(id)).at(-1)).toMatchObject({ kind: 'error', text: expect.stringMatching(text) });
+      expect((await store.readState(id)).mode).toBe('done');
+      expect(fs.readdirSync(store.versionsDir(id))).toEqual(['v1']);
+    }
+  });
+
+  it('spec-delta feedback whose interview turn fails leaves the run done, and can be sent again', async () => {
+    let fail: (() => { output: string; error?: string }) | undefined;
+    const sm = liveSessions((name) => (name.startsWith('classifier-') ? classified('spec-delta') : questionReply()));
+    const send = sm.sendMessage.getMockImplementation()!;
+    sm.sendMessage.mockImplementation(async (name: string, msg: string) =>
+      fail && name.startsWith('ultraapp-') ? fail() : send(name, msg),
+    );
+    const mgr = new UltraappManager({ store, sessionManager: sm as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    await mgr.waitForIdle();
+    await store.setMode(id, 'done');
+    for (const [how, text] of [
+      [
+        () => {
+          throw new Error('engine crashed');
+        },
+        '[error] engine crashed',
+      ],
+      [() => engineFailure, "[error] You've hit your weekly limit"],
+    ] as const) {
+      fail = how;
+      await mgr.submitDoneModeMessage(id, 'also output a thumbnail');
+      await mgr.waitForIdle();
+      expect((await store.readState(id)).mode).toBe('done');
+      expect((await store.readChat(id)).at(-1)).toMatchObject({ kind: 'error', text });
+    }
+    fail = undefined;
+    await mgr.submitDoneModeMessage(id, 'also output a thumbnail');
+    await mgr.waitForIdle();
+    expect(sm.sendMessage.mock.calls.at(-1)![1]).toMatch(/previously-deployed[\s\S]*also output a thumbnail/);
+    expect((await store.readState(id)).mode).toBe('interview');
+  });
+
+  it("an interview turn the engine failed is an error, not the interviewer's reply", async () => {
+    const sm = liveSessions(() => questionReply());
+    const mgr = new UltraappManager({ store, sessionManager: sm as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    await mgr.waitForIdle();
+    sm.sendMessage.mockResolvedValue(engineFailure);
+    await mgr.submitAnswer(id, { value: 'a' });
+    await mgr.waitForIdle();
+    expect((await store.readChat(id)).slice(-2)).toMatchObject([
+      { role: 'user' },
+      { role: 'system', kind: 'error', text: "[error] You've hit your weekly limit" },
+    ]);
+  });
+
   it('an interview session unloaded while idle is started again, once, and the answer reaches it', async () => {
     const sm = liveSessions(() => questionReply());
     const mgr = new UltraappManager({ store, sessionManager: sm as never });

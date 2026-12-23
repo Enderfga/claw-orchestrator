@@ -22,7 +22,7 @@ interface SessionManagerLike {
     permissionMode?: string;
     turnNote?: boolean;
   }): Promise<{ name: string }>;
-  sendMessage(name: string, msg: string): Promise<{ output: string }>;
+  sendMessage(name: string, msg: string): Promise<{ output: string; error?: string }>;
   stopSession(name: string): Promise<void>;
 }
 
@@ -111,6 +111,8 @@ export class Narrator {
       const userPrompt = composeNarratorBatch(batch, this.opts.language);
       const r = await this.opts.sessionManager.sendMessage(this.sessionName, userPrompt);
       const text = (r.output ?? '').trim();
+      // A failed engine turn resolves, with the engine's error text as its output.
+      if (r.error) throw new Error(r.error);
       if (text) this.opts.onChat(text);
     } catch {
       for (const ev of batch) this.opts.onChat(rawDescribe(ev));

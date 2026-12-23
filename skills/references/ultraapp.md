@@ -230,7 +230,8 @@ ultraapp_start_container ultraapp_stop_container ultraapp_delete
 
 After the run reaches `done`, each chat message goes to a Haiku classifier
 session of its own. When that session fails, the chat says so and nothing is
-changed. Three classes:
+changed. When the turn that opens a focused interview fails, the run goes back to
+`done`; send the feedback again. Three classes:
 
 | Class        | Routes to         | Behaviour                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | ------------ | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
