@@ -7,7 +7,7 @@
 
 /** Remove all [CONSENSUS: YES/NO] tags from text */
 export function stripConsensusTags(text: string): string {
-  return text.replace(/\[\s*CONSENSUS\s*[:：]\s*(?:YES|NO)\s*\]/gi, '').trim();
+  return text.replace(/\[\s*CONSENSUS\s*[:：]\s*(?:\*\*)?(?:YES|NO)(?:\*\*)?\s*\]/gi, '').trim();
 }
 
 /**
@@ -22,8 +22,8 @@ export function stripConsensusTags(text: string): string {
  */
 const CONSENSUS_STRICT = /\[\s*CONSENSUS\s*[:：]\s*(YES|NO)\s*\]/gi;
 const CONSENSUS_VARIANTS = [
-  /consensus[:\s]+(yes|no)/gi,
-  /\*\*consensus\*\*[:\s]+(yes|no)/gi,
+  // Bold may close before the colon, after it, or be on the vote alone.
+  /consensus(?:\*\*)?(?:\s*[:：]\s*|\s+)(?:\*\*)?\s*(?:\*\*)?(yes|no)/gi,
   /CONSENSUS=(YES|NO)/gi,
   /共识投票[:：\s]+(YES|NO)/gi,
   /\[CONSENSUS\][:\s]+(YES|NO)/gi,
