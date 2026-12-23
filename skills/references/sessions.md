@@ -10,7 +10,7 @@ startSession() → sendMessage() → sendMessage() → ... → stopSession()
 
 A session that sits idle past the memory TTL is unloaded, and one whose server restarts is gone from memory. Both stay in the resume registry for 7 days, and `startSession()` with the same name resumes the conversation. `stopSession()` ends a session for good: it removes the registry entry too, so the same name later starts a new conversation. See [Session Persistence](#session-persistence).
 
-When an engine's process exits between turns (a crash, a kill, out of memory), the next send, engine command or `startSession()` under that name starts it again on the same conversation; the session's spend and counts carry on. A conversation that cannot be resumed goes on in a new one, with clawo's record of it in front of the next message. When the engine cannot be started again, the send fails and says so, and the next one tries again.
+When an engine's process exits between turns (a crash, a kill, out of memory), the next send, engine command or `startSession()` under that name starts it again on the same conversation; the session's spend and counts carry on. A session whose process exits before its first turn starts again on the conversation it was to resume or fork. A conversation that cannot be resumed goes on in a new one, with clawo's record of it in front of the next message. When the engine cannot be started again, the send fails and says so, and the next one tries again.
 
 ### Starting a Session
 

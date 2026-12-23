@@ -9797,7 +9797,9 @@ export class SessionManager {
     const interrupts = managed.interrupts ?? 0;
     const engine = this._engineOf(managed);
     // A session that keeps no transcript (noSessionPersistence) cannot be resumed.
-    const resumeSessionId = managed.config.noSessionPersistence ? undefined : this._managedResumeId(managed);
+    const own = managed.config.noSessionPersistence ? undefined : this._managedResumeId(managed);
+    // Before its first turn the session still is what it was started on: a conversation to resume or fork.
+    const resumeSessionId = own ?? (managed.transcript?.entries.length ? undefined : managed.config.resumeSessionId);
     const carried =
       !resumeSessionId && managed.transcript?.entries.length
         ? renderHandoff(managed.transcript, {
@@ -9813,7 +9815,7 @@ export class SessionManager {
         name,
         resumeSessionId,
         // The conversation is the session's own by now: not forked or given an id a second time.
-        ...(resumeSessionId ? { forkSession: false, customSessionId: undefined } : {}),
+        ...(own ? { forkSession: false, customSessionId: undefined } : {}),
       });
     } catch (err) {
       if (err instanceof SessionStoppedError) throw err;

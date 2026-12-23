@@ -1673,6 +1673,19 @@ describe('SessionManager', () => {
       expect(String(lastMock().sendCalls[0].message)).toMatch(/first[\s\S]*second/);
     });
 
+    it('starts it again on the conversation it was to fork, when it exits before its first turn', async () => {
+      const source = '11111111-1111-4111-8111-111111111111';
+      await mgr.startSession({ name: 'x', cwd: '/tmp', resumeSessionId: source, forkSession: true });
+      // A fork has no id of its own before its first turn.
+      lastMock().sessionId = undefined as never;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any).sessions.get('x').claudeSessionId = undefined;
+      lastMock().setReady(false);
+      await mgr.sendMessage('x', 'first');
+      expect(createdConfigs).toHaveLength(2);
+      expect(createdConfigs[1]).toMatchObject({ resumeSessionId: source, forkSession: true });
+    });
+
     it('says so when it cannot be started again, and tries once more on the next send', async () => {
       await dead();
       const spent = mgr.getCost('x').totalUsd;
