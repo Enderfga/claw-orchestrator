@@ -336,13 +336,14 @@ export const MAX_RPC_MESSAGE_BYTES = 64 * 1024 * 1024;
 /**
  * The events of a `text/event-stream` body, one `data` payload each. Comment
  * lines (the keepalives) and `id:`/`retry:` lines are skipped; an `event:` name
- * is returned with its data. An event whose data lines, and the line being read,
- * come to more than `maxEventChars` characters throws.
+ * is returned with its data. An event the body ended in, before the blank line
+ * that closes it, is `unfinished`: the whole of it or a part. An event whose data
+ * lines, and the line being read, come to more than `maxEventChars` characters throws.
  */
 export async function* readSse(
   body: AsyncIterable<Uint8Array>,
   maxEventChars = MAX_RPC_MESSAGE_BYTES,
-): AsyncGenerator<{ event: string; data: string }> {
+): AsyncGenerator<{ event: string; data: string; unfinished?: true }> {
   const decoder = new TextDecoder();
   let buffer = '';
   let event = 'message';
@@ -379,5 +380,5 @@ export async function* readSse(
   }
   buffer += decoder.decode();
   if (buffer) yield* flushLine(buffer);
-  if (data.length) yield { event, data: data.join('\n') };
+  if (data.length) yield { event, data: data.join('\n'), unfinished: true };
 }

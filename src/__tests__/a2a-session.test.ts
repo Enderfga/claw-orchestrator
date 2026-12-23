@@ -646,6 +646,48 @@ describe('a2a engine when a turn goes wrong', () => {
     expect(methods(agent)).toEqual(['SendStreamingMessage', 'GetTask', 'GetTask', 'GetTask']);
   });
 
+  it("tries a poll again when a gateway answers it with a 5xx in JSON of its own, not when the agent's own error comes with one", async () => {
+    const run = async (body: Wire) => {
+      let polls = 0;
+      const agent = await scriptedAgent({ capabilities: { streaming: true } }, (rpc, res) => {
+        if (rpc.method === 'SendStreamingMessage') return sse(res, rpc.id, [working]);
+        if (rpc.method === 'GetTask' && ++polls === 1) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(body));
+          return;
+        }
+        answer(res, rpc.id, { id: 't1', contextId: 'c1', status: { state: 'TASK_STATE_COMPLETED' } });
+      });
+      const s = await open(agent.url);
+      const { event } = await turn(s, 'go');
+      await a2aCancelsSent(2_000);
+      return { event, methods: methods(agent) };
+    };
+    for (const body of [{ message: 'Service Unavailable' }, { error: { code: 503, message: 'overloaded' } }]) {
+      const r = await run(body);
+      expect(r.event).toMatchObject({ is_error: false });
+      expect(r.methods).toEqual(['SendStreamingMessage', 'GetTask', 'GetTask']);
+    }
+    const own = await run({ jsonrpc: '2.0', id: null, error: { code: -32603, message: 'broken' } });
+    expect(own.event).toMatchObject({ is_error: true, result: expect.stringMatching(/broken/) });
+    expect(own.methods).toEqual(['SendStreamingMessage', 'GetTask', 'CancelTask']);
+  });
+
+  it('follows a task whose stream ends in the middle of an event', async () => {
+    const agent = await scriptedAgent({ capabilities: { streaming: true } }, (rpc, res) => {
+      if (rpc.method === 'SendStreamingMessage') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: working })}\n\n`);
+        res.end('data: {"jsonrpc":"2.0","id":1,"resu');
+      } else {
+        answer(res, rpc.id, { id: 't1', contextId: 'c1', status: { state: 'TASK_STATE_COMPLETED' } });
+      }
+    });
+    const s = await open(agent.url);
+    expect((await turn(s, 'go')).event).toMatchObject({ is_error: false });
+    expect(methods(agent)).toEqual(['SendStreamingMessage', 'GetTask']);
+  });
+
   it('cancels a task it can no longer follow', async () => {
     const agent = await scriptedAgent({ capabilities: { streaming: true } }, (rpc, res) => {
       if (rpc.method === 'SendStreamingMessage') sse(res, rpc.id, [working]);

@@ -328,7 +328,7 @@ agent keeps the conversation:
   as the agent sends artifact chunks. Otherwise it goes by `SendMessage` with `returnImmediately`, and the task
   is polled with `GetTask` (after 250 ms, 500 ms, then every second) until it ends. A stream that closes or is
   cut before its task ends is followed the same way, by `GetTask`, until the task ends or the turn times out.
-  A poll that gets no answer is tried again, for up to five minutes. A turn whose task cannot be followed
+  A poll that gets no answer, or a gateway's 5xx, is tried again, for up to five minutes. A turn whose task cannot be followed
   (`GetTask` refused, or no task named) fails, naming the state it was left in, and its task is cancelled.
 - The reply is the text of the task's artifacts; with none, a direct `Message` reply or the last status
   message.
