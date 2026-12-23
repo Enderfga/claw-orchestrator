@@ -772,6 +772,8 @@ export class Council extends EventEmitter {
     this._activeSessions.add(sessionName);
 
     let content = '';
+    /** Why the turn that wrote `content` failed, when it did. */
+    let failure: string | undefined;
     // The message the seat is sent: its round prompt, after the preface (its forum brief).
     let message: string | undefined;
     let leave: (() => void) | undefined;
@@ -860,6 +862,7 @@ export class Council extends EventEmitter {
         if (result.output) relay(result.output);
 
         content = result.output;
+        failure = result.error;
 
         // Check if response is substantive
         const stripped = content.replace(/^\[Agent completed[^\]]*\]\s*/i, '').trim();
@@ -885,6 +888,7 @@ export class Council extends EventEmitter {
             if (followup.output) relay(followup.output);
             if (followup.output.trim().length > 0) {
               content = followup.output;
+              failure = followup.error;
               if (hasConsensusMarker(content) || content.length >= MIN_COMPLETE_RESPONSE_LENGTH) break;
             }
           } catch {
@@ -910,12 +914,14 @@ export class Council extends EventEmitter {
       }
     }
 
-    const { vote: consensus, source: consensusSource } = parseConsensusWithSource(content);
+    const { vote, source: consensusSource } = parseConsensusWithSource(content);
+    // A turn cut short did not finish what its text may already vote for.
+    const consensus = vote && !failure;
     if (consensusSource !== 'strict') {
       // Loose-variant or absent vote — surface it so degraded consensus
       // detection is visible (e.g. an agent that forgot the [CONSENSUS: …] tag).
       this.logger.warn?.(
-        `[council] ${agent.name} round ${round}: consensus from '${consensusSource}' (not the strict [CONSENSUS: YES/NO] tag) → ${consensus ? 'YES' : 'NO'}`,
+        `[council] ${agent.name} round ${round}: consensus from '${consensusSource}' (not the strict [CONSENSUS: YES/NO] tag) → ${vote ? 'YES' : 'NO'}`,
       );
     }
     const response: AgentResponse = {
@@ -925,6 +931,7 @@ export class Council extends EventEmitter {
       consensus,
       sessionKey: sessionName,
       timestamp: new Date().toISOString(),
+      ...(failure ? { error: failure } : {}),
     };
 
     this.emitEvent({ type: 'agent-complete', sessionId, round, agent: agent.name, content, consensus });
@@ -1064,6 +1071,11 @@ export class Council extends EventEmitter {
           const result = results[i];
           const agent = this.config.agents[i];
           if (result.status === 'fulfilled') {
+            const { error } = result.value;
+            if (error) {
+              this.logger.error(`${agent.name} failed: ${error}`);
+              this.emitEvent({ type: 'error', sessionId: session.id, round, agent: agent.name, error });
+            }
             roundVotes.push(result.value.consensus);
             session.responses.push(result.value);
             roundResults.push({ agent: agent.name, response: result.value });

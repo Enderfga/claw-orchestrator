@@ -63,9 +63,9 @@ Every agent must include `[CONSENSUS: YES]` or `[CONSENSUS: NO]` at the end of e
 - **Max rounds reached** — status `max_rounds`
 - **Aborted** — user intervention; status `error`
 
-An agent that fails or errors in a round counts as a NO for that round. A loosely formatted vote (for example
-`CONSENSUS=YES`) is still read, and a missing vote counts as NO. Votes are read from each agent's own reply only;
-a vote shown in a forum post is a copy for readers and is never counted.
+An agent that fails or errors in a round counts as a NO for that round, whatever it had written by then. A loosely
+formatted vote (for example `CONSENSUS=YES`) is still read, and a missing vote counts as NO. Votes are read from
+each agent's own reply only; a vote shown in a forum post is a copy for readers and is never counted.
 
 ### The run forum
 
@@ -79,6 +79,7 @@ workflow spec of your own with a forum, such a council is left off the forum and
 - **Round reports.** When a round ends, each seat's reply, without its consensus tag, is posted for it as
   `DONE: R<n> report — vote YES|NO`. A reply longer than 60,000 characters keeps its end, where the report and
   the vote are. A seat whose round failed gets an orchestrator post `FAIL: R<n> @<seat> errored: <message>`.
+  One whose turn failed after it had written a reply (a timeout) gets both posts, and its vote is NO.
   These posts are written to the run's forum whether or not the forum is on, so the run keeps them either way.
 - **History.** The `## Previous Collaboration History` block of each round prompt is built from the round
   reports: the last 1,500 characters of each report, grouped by round. Which replies appear and the vote shown
