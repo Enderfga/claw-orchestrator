@@ -272,7 +272,8 @@ no separate token or turn ceiling behind it.
 
 - `engine: 'claude'` is outside this: its cost is the CLI's own `total_cost_usd`, so an
   override neither zeroes a Claude row nor disables its cap. The registry rate is used only
-  for the first turn of a resumed process and for proxy sessions (see below), and the CLI's
+  for the first turn of a resumed process, a turn with no `result` yet and proxy sessions (see
+  below), and the CLI's
   own `--max-budget-usd` applies as well. `engine: 'grok'` is outside it for the same
   reason: it writes the engine's own `total_cost_usd` into `_stats.costUsd` and never
   consults the registry, so zeroing a model's pricing does not disable its cap.
@@ -332,6 +333,9 @@ How a `claude` row's cost is taken:
   restart) reports a total that includes the resumed history. Its first report is
   taken as a baseline, and that one turn is priced from the registry instead, so
   the history is not billed twice (`maxBudgetUsd` gates against this number).
+- What a turn spends before its `result` comes is priced from the registry until the
+  next report replaces it, so a turn that timed out is in its row and counts toward the
+  cap, also when the session is stopped before the CLI reports it.
 - Proxy sessions (a non-Claude `model` with `baseUrl` set) use the registry
   estimate instead: the CLI believes it is running `opus` while another provider
   serves the tokens, so its own figure would be Opus list price.

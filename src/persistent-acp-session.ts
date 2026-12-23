@@ -780,7 +780,10 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       // that history is not this session's work.
       this.acpSessionId = resumeId;
     } else {
-      const created = await answered('session/new', agent.request(acp.methods.agent.session.new, { cwd, mcpServers }));
+      const created = await answered<acp.NewSessionResponse>(
+        'session/new',
+        agent.request(acp.methods.agent.session.new, { cwd, mcpServers }),
+      );
       this.acpSessionId = created.sessionId;
       this.state.absorbSession(created);
       this.pendingInstructions = this._newSessionInstructions();

@@ -182,6 +182,13 @@ const BACKGROUND_UNREPORTED_GRACE_MS = 60_000;
  */
 const BACKGROUND_BUDGET_STOP_RE = /Budget limit reached \(\$(\d+(?:\.\d+)?) of \$\d+(?:\.\d+)?\)/i;
 
+const ONE_M = /\[1m\]$/i;
+
+/** A model id as reported windows are looked up by: without a release date. */
+function modelKey(model: string): string {
+  return model.toLowerCase().replace(/-\d{8}(?=\[1m\]$|$)/, '');
+}
+
 /** Task ids from `task_started` kept for calls whose result has not come yet. */
 const STARTED_TASKS_KEPT = 32;
 
@@ -371,12 +378,30 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _lastReportedCost: number | null = null;
   /** Spend accumulated from the engine's own per-process running totals. */
   private _engineCostUsd = 0;
+  /** The session's token counters when `_engineCostUsd` was last set: what came since is priced from the registry. */
+  private _pricedTokens = { in: 0, out: 0, cacheRead: 0, cacheCreate: 0, cacheCreate1h: 0 };
+  /** Spend of requests in no token counter (subagents'), of turns given up before their total came. */
+  private _unreportedUsd = 0;
+  /** What of `_liveRequests` is in the session's spend already: all of it, and the part in `_unreportedUsd`. */
+  private _liveKept = { usd: 0, unreported: 0 };
+  /** The session's spend when this process, or its conversation (`/clear`), began: the CLI's cap counts from there. */
+  private _costAtStart = 0;
+  /** `_lastReportedCost` comes from a figure rounded to cents: the next total may be a little below it. */
+  private _reportRounded = false;
+  /** The CLI reported an error: the turn in flight may never have a result. */
+  private _turnErrored = false;
   /** Set when the process was spawned with `--resume`: its first total is inherited, not ours. */
   private _costBaselinePending = false;
   private _refusalFallbacks = 0;
   private _lastRefusalFallback: { from: string; to: string; category?: string } | undefined;
-  /** Context window the engine reported for the model it actually used. */
-  private _engineContextWindow: number | null = null;
+  /** Context windows the engine reported, by model id (`modelKey`). */
+  private readonly _engineWindows = new Map<string, number>();
+  /** The window of the one model the last result named, for a session whose model goes by another name there. */
+  private _soleWindow: number | undefined;
+  /** The model the CLI reported for the session itself, not for a turn sent on another one. */
+  private _sessionModel: string | undefined;
+  /** The turn in flight runs on a model of its own (`SessionSendOptions.model`). */
+  private _onTurnModel = false;
   /** Model id the CLI reported in its init event — what answers when no `model` was set. */
   private _engineModel: string | undefined;
   /** Ids of messages this session wrote whose result has not arrived yet. */
@@ -549,6 +574,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    */
   liveSpend(): number | undefined {
     if (!this.turnRunning && this.pendingBackground() === 0) return undefined;
+    return Math.max(0, this._liveUsd() - this._liveKept.usd);
+  }
+
+  private _liveUsd(): number {
     let usd = 0;
     for (const request of this._liveRequests.values()) {
       usd += claudeTokensUsd(request, this._pricing(this._livePricedModel(request.model)));
@@ -754,6 +783,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     // first `total_cost_usd` it reports is not this process's own. See
     // `_applyReportedCost`.
     this._costBaselinePending = !!resumeId;
+    this._costAtStart = this.stats.costUsd;
+    this._reportRounded = false;
     if (resumeId) {
       args.push('--resume', resumeId);
       if (this.options.forkSession) args.push('--fork-session');
@@ -1066,6 +1097,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       this._turnOpen = false;
       this._engineCommand = undefined;
       this._engineTurnOpen = false;
+      this._forgetTurn();
       this._endBackground();
       this._failControls(`the Claude process exited (code ${code})`);
       this.removeAccountSettings();
@@ -1173,7 +1205,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
           // only the first one is the session's start.
           if (!this.stats.startTime) this.stats.startTime = new Date().toISOString();
           const initModel = (event as Record<string, unknown>).model;
-          if (typeof initModel === 'string' && initModel) this._engineModel = initModel;
+          if (typeof initModel === 'string' && initModel) {
+            this._engineModel = initModel;
+            if (!this._onTurnModel) this._sessionModel = initModel;
+          }
           const pluginErrors = (event as Record<string, unknown>).plugin_errors;
           if (Array.isArray(pluginErrors) && pluginErrors.length > 0) {
             this.stats.pluginErrors = pluginErrors as Array<{ plugin: string; reason: string }>;
@@ -1281,7 +1316,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         break;
 
       case 'assistant':
-        if (this._startsEngineTurn()) this._openEngineTurn();
+        // A background agent's message is no turn of the conversation's.
+        if (this._inConversation(event as Record<string, unknown>) && this._startsEngineTurn()) this._openEngineTurn();
         if (this._ownModelMessage(event as Record<string, unknown>)) this._modelRanSinceResult = true;
         this.emit(SESSION_EVENT.ASSISTANT, event);
         this._noteRequestPrompt(event as Record<string, unknown>);
@@ -1372,10 +1408,12 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         this._lastTurnPromptTokens = 0;
         this._contextHighFired = false;
         this._context = undefined;
+        this._costAtStart = this.stats.costUsd;
         this.emit(SESSION_EVENT.EVENT, event);
         break;
 
       case 'error':
+        this._turnErrored = true;
         this._emitError(new Error(String((event as Record<string, unknown>).error) || JSON.stringify(event)));
         break;
 
@@ -1481,14 +1519,16 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
 
     const requestId = ++this.currentRequestId;
 
-    // A turn that died before its `result` leaves a partial baseline behind.
-    // Clearing both here means the next turn measures from zero rather than
-    // discounting itself by the abandoned turn's tokens.
-    this._msgProvisional = { in: 0, out: 0, cacheRead: 0, cacheCreate: 0, cacheCreate1h: 0 };
-    this._turnApplied = { in: 0, out: 0, cacheRead: 0, cacheCreate: 0, cacheCreate1h: 0 };
-    this._turnRequestPromptTokens = 0;
+    // A turn still running on the process, one the CLI started or one whose send timed out, will
+    // report the tokens it has streamed once more in its `result`: they stay to be taken back out.
+    // A turn that died before its `result` must leave the next one nothing to be discounted by.
+    if (this._turnOpen && !this._turnErrored) this._keepLiveSpend();
+    else if (this._engineTurnOpen || this._engineCommand !== undefined) {
+      // Its spend goes on counting; the part its tokens put in the session's spend is there already.
+      this._liveKept.usd = Math.max(this._liveKept.usd, this._streamedUsd());
+    } else this._forgetTurn(this.pendingBackground() > 0);
+    this._turnErrored = false;
     this._turnUsage = undefined;
-    this._clearLive();
 
     let finalMessage = typeof message === 'string' ? message : message;
     if (typeof finalMessage === 'string' && options.plan) {
@@ -1732,11 +1772,13 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         if (!this.options.model || model !== this._cliModel(this.options.model)) {
           // No fallback: the answer of the session's own model would read as this one's.
           await this._control('set_model', { model });
-          restores.push(() =>
+          this._onTurnModel = true;
+          restores.push(() => {
+            this._onTurnModel = false;
             this._controlInBackground('set_model', {
               model: this.options.model ? this._cliModel(this.options.model) : 'default',
-            }),
-          );
+            });
+          });
         }
       }
       if (options.plan && this._permissionMode !== 'plan') {
@@ -1845,7 +1887,11 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    */
   private _ownModelMessage(e: Record<string, unknown>): boolean {
     const model = (e.message as Record<string, unknown> | undefined)?.model;
-    if (model === '<synthetic>') return false;
+    return model !== '<synthetic>' && this._inConversation(e);
+  }
+
+  /** Whether a message is this conversation's, or its forked command's, rather than an agent's. */
+  private _inConversation(e: Record<string, unknown>): boolean {
     const parent = e.parent_tool_use_id;
     return !parent || (typeof parent === 'string' && parent.startsWith('forked-command'));
   }
@@ -2075,7 +2121,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     this.options.resolvedModel = this.resolveModel(model);
     const reported = r && typeof r === 'object' ? (r as Record<string, unknown>).model : undefined;
     if (typeof reported === 'string' && reported) this._engineModel = reported;
-    this._engineContextWindow = null;
+    this._sessionModel = typeof reported === 'string' && reported ? reported : undefined;
+    this._soleWindow = undefined;
     return true;
   }
 
@@ -2213,7 +2260,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _noteBudgetStop(text: string): void {
     const m = BACKGROUND_BUDGET_STOP_RE.exec(text);
     if (!m) return;
-    this._applyReportedCost(Number(m[1]));
+    this._takeBudgetStop(Number(m[1]));
     if (this._reportGrace) clearTimeout(this._reportGrace);
     this._reportGrace = undefined;
     const before = this._background.size;
@@ -2394,6 +2441,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       const abandon = () => {
         this._unanswered.delete(uuid);
         this._afterTurnFor([uuid]);
+        this._keepLiveSpend();
       };
       this.on(SESSION_EVENT.UNSOLICITED_RESULT, onUnsolicited);
 
@@ -2675,6 +2723,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     this._turnOpen = false;
     this._engineCommand = undefined;
     this._engineTurnOpen = false;
+    this._forgetTurn();
     // Background work runs inside the CLI process and ends with it.
     this._endBackground();
     this._failControls('the Claude process was stopped');
@@ -2817,6 +2866,35 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _clearLive(): void {
     this._liveRequests.clear();
     this._liveStreaming.clear();
+    this._liveKept = { usd: 0, unreported: 0 };
+  }
+
+  /**
+   * Take what the live requests have spent so far into the session's spend: nobody waits any more
+   * for the result that would say it. The conversation's own is there already, by its tokens.
+   */
+  private _keepLiveSpend(): void {
+    const usd = this._liveUsd();
+    const unreported = Math.max(this._liveKept.unreported, usd - this._streamedUsd());
+    this._unreportedUsd += unreported - this._liveKept.unreported;
+    this._liveKept = { usd, unreported };
+    this._updateCost();
+  }
+
+  /** The part of the turn in flight that the session's token counters hold. */
+  private _streamedUsd(): number {
+    return claudeTokensUsd(this._turnApplied, this._pricing(this.options.model));
+  }
+
+  /** No turn is running: the next one is measured from nothing. Background work's requests stay live. */
+  private _forgetTurn(background = false): void {
+    if (!background) {
+      this._keepLiveSpend();
+      this._clearLive();
+    }
+    this._msgProvisional = { in: 0, out: 0, cacheRead: 0, cacheCreate: 0, cacheCreate1h: 0 };
+    this._turnApplied = { in: 0, out: 0, cacheRead: 0, cacheCreate: 0, cacheCreate1h: 0 };
+    this._turnRequestPromptTokens = 0;
   }
 
   /**
@@ -2893,18 +2971,51 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       // turn's cost and needs no special case.
       if (previous === null) {
         this._lastReportedCost = reported;
-        this._engineCostUsd = this.stats.costUsd;
+        this._setEngineCost(this.stats.costUsd);
         return;
       }
     }
-    const delta = previous === null || reported < previous ? reported : reported - previous;
+    const restarted = previous === null || (reported < previous && !this._reportRounded);
+    this._reportRounded = false;
     this._lastReportedCost = reported;
-    this._engineCostUsd += delta;
-    this.stats.costUsd = this._engineCostUsd;
+    this._setEngineCost(this._engineCostUsd + (restarted ? reported : Math.max(0, reported - previous)));
+  }
+
+  /** The session's spend up to now, in place of what was estimated since the last such figure. */
+  private _setEngineCost(usd: number): void {
+    this._engineCostUsd = usd;
+    this._pricedTokens = this._tokenCounts();
+    this._unreportedUsd = 0;
+    this.stats.costUsd = usd;
+  }
+
+  private _tokenCounts(): typeof this._pricedTokens {
+    return {
+      in: this.stats.tokensIn,
+      out: this.stats.tokensOut,
+      cacheRead: this.stats.cachedTokens,
+      cacheCreate: this.stats.cacheCreationTokens,
+      cacheCreate1h: this.stats.cacheCreation1hTokens,
+    };
   }
 
   /**
-   * Record the context window the engine reports for the model it actually ran.
+   * The spend the CLI named as it stopped at its cap. It counts from the start of the process, where
+   * `total_cost_usd` of a resumed one takes in the turns before it, and it is rounded to cents: only
+   * a figure above what is known already says anything.
+   */
+  private _takeBudgetStop(figure: number): void {
+    if (!Number.isFinite(figure) || this._realModel || this._onGatewayModel()) return;
+    const usd = this._costAtStart + figure;
+    if (usd <= this.stats.costUsd) return;
+    if (this._lastReportedCost !== null) this._lastReportedCost += usd - this._engineCostUsd;
+    else if (!this._costBaselinePending) this._lastReportedCost = figure;
+    this._reportRounded = true;
+    this._setEngineCost(usd);
+  }
+
+  /**
+   * Record the context windows the engine reports for the models it ran.
    *
    * Preferring it over the registry closes the gap the registry keeps drifting
    * into, and matches what the codex-app session already does with
@@ -2917,13 +3028,32 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _captureContextWindow(modelUsage: unknown): void {
     if (this._realModel) return;
     if (!modelUsage || typeof modelUsage !== 'object') return;
-    for (const entry of Object.values(modelUsage as Record<string, unknown>)) {
-      const w = (entry as Record<string, unknown> | null)?.contextWindow;
-      if (typeof w === 'number' && w > 0) {
-        this._engineContextWindow = w;
-        return;
-      }
+    const seen: number[] = [];
+    for (const [model, entry] of Object.entries(modelUsage as Record<string, unknown>)) {
+      const { contextWindow, canonicalModel } = (entry ?? {}) as { contextWindow?: unknown; canonicalModel?: unknown };
+      if (typeof contextWindow !== 'number' || contextWindow <= 0) continue;
+      seen.push(contextWindow);
+      this._engineWindows.set(modelKey(model), contextWindow);
+      if (typeof canonicalModel === 'string') this._engineWindows.set(modelKey(canonicalModel), contextWindow);
     }
+    this._soleWindow = seen.length === 1 && !this._onTurnModel ? seen[0] : undefined;
+  }
+
+  /**
+   * The window the engine reported for the model the session's next turn runs on. `modelUsage`
+   * adds up over the process: models the session has left and its subagents' are in it too.
+   */
+  private _engineContextWindow(): number | undefined {
+    if (this._realModel) return undefined;
+    const names = [this._sessionModel, this.options.resolvedModel, this.options.model].filter((m) => !!m) as string[];
+    for (const name of names) {
+      const key = modelKey(this.resolveModel(name));
+      const window =
+        this._engineWindows.get(key) ??
+        [...this._engineWindows].find(([k]) => k.replace(ONE_M, '') === key.replace(ONE_M, ''))?.[1];
+      if (window !== undefined) return window;
+    }
+    return this._soleWindow;
   }
 
   /**
@@ -2941,7 +3071,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _contextPercent(): number {
     if (this._lastTurnPromptTokens <= 0) return 0;
     const window =
-      this._engineContextWindow ?? getContextWindow(this.options.resolvedModel || this.options.model || FALLBACK_MODEL);
+      this._engineContextWindow() ??
+      getContextWindow(this.options.resolvedModel || this.options.model || FALLBACK_MODEL);
     if (!window) return 0;
     return Math.min(100, Math.round((this._lastTurnPromptTokens / window) * 100));
   }
@@ -2953,7 +3084,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    */
   private _contextHighThreshold(): number {
     const model = this.options.resolvedModel || this.options.model;
-    const window = this._engineContextWindow ?? (model ? knownContextWindow(model) : undefined);
+    const window = this._engineContextWindow() ?? (model ? knownContextWindow(model) : undefined);
     return window ? Math.round(window * CONTEXT_HIGH_RATIO) : CONTEXT_HIGH_THRESHOLD;
   }
 
@@ -2966,23 +3097,25 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     return model && this._onGatewayModel(model) ? gatewayModelPricing(model) : getModelPricing(model);
   }
 
+  /**
+   * The engine's own figure, and an estimate of what came after it: a turn still running or given
+   * up before its `result`, or all of it for a CLI that reports no spend.
+   */
   private _updateCost(): void {
-    // Only reached when the engine did not report its own spend — a custom CLI
-    // driven through this class, or a turn that ended before `result`.
-    if (this._lastReportedCost !== null) return;
     // Cache writes priced too (`claudeTokensUsd`): leaving them out entirely is what
     // made the old estimate collapse on cached sessions, where the writes are most
     // of what a turn pays for.
-    this.stats.costUsd = claudeTokensUsd(
-      {
-        in: this.stats.tokensIn,
-        out: this.stats.tokensOut,
-        cacheRead: this.stats.cachedTokens,
-        cacheCreate: this.stats.cacheCreationTokens,
-        cacheCreate1h: this.stats.cacheCreation1hTokens,
-      },
-      this._pricing(this.options.model),
-    );
+    const now = this._tokenCounts();
+    const was = this._pricedTokens;
+    const since = {
+      in: Math.max(0, now.in - was.in),
+      out: Math.max(0, now.out - was.out),
+      cacheRead: Math.max(0, now.cacheRead - was.cacheRead),
+      cacheCreate: Math.max(0, now.cacheCreate - was.cacheCreate),
+      cacheCreate1h: Math.max(0, now.cacheCreate1h - was.cacheCreate1h),
+    };
+    this.stats.costUsd =
+      this._engineCostUsd + claudeTokensUsd(since, this._pricing(this.options.model)) + this._unreportedUsd;
   }
 
   private _fireHook(hookName: string, data: unknown): void {
