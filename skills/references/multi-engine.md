@@ -219,7 +219,8 @@ resumed after the user switched logins. Accounts are listed in
 - **The file is trusted like your Claude Code settings.** It names commands the server runs and
   endpoints it sends credentials to, so the server reads it only when it belongs to the server's user
   and neither group nor others can write it (`chmod 600`); otherwise sessions that need it fail to
-  start, naming the file.
+  start, naming the file. While a file the server has read before cannot be read (an edit half saved), it goes on
+  with the accounts it last read and logs a warning.
 - **Credentials** come from the server's own environment, `tokenEnv` (default
   `CLAWO_CLAUDE_TOKEN_<NAME>`), or from the stdout of `tokenCommand`, an argv run without a shell. A
   session is never started on another login when an account's credential is missing; the start fails
@@ -237,7 +238,9 @@ resumed after the user switched logins. Accounts are listed in
 - **Rotation.** A session on an account in `rotation` moves to the next available one, in rotation
   order, when the account refuses a turn (`usage_limit_reached`), and the turn is sent again on the
   same conversation, at most once per account. It also moves before a turn once any of the account's
-  usage windows has reached `switchAt`, as reported by the CLI after every turn. A refused account is
+  usage windows has reached `switchAt`, as reported by the CLI after every turn, but not while background work its
+  turns launched is running, which would end with the process; when a refused turn moves such a session, the
+  result's `error` says how much work ended. A refused account is
   skipped until its window resets, and the server shares this across its sessions. An account outside
   `rotation` never moves. A Claude Code goal (`clawo goal --claude-account auto`, `claudeAccount` on a goal
   node) moves the same way when the account refuses one of its turns, and goes on at once instead of waiting

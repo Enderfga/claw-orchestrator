@@ -3041,6 +3041,9 @@ export class SessionManager {
       let launched: SendResult;
       // The pieces of background work a turn stopped at its spend cap had left running, stopped with it.
       let stoppedBackground = 0;
+      // Those that ended with the engine process this send left for another account or engine.
+      let leftBackground = 0;
+      const pendingWork = (): number => managed.session.pendingBackground?.() ?? 0;
 
       try {
         // A session handed off from another engine carries that conversation in
@@ -3115,7 +3118,10 @@ export class SessionManager {
             // account in the rotation and send the turn again, at most once per account,
             // composed again so its limits note reads the clock of that send.
             for (let tries = this._rotationSize(); tries > 0 && !budgetWatch?.tripped; tries--) {
-              if (!(await this._rotateAfterTurn(name, managed))) break;
+              const pending = pendingWork();
+              const rotated = await this._rotateAfterTurn(name, managed);
+              leftBackground += Math.max(0, pending - pendingWork());
+              if (!rotated) break;
               result = await sendNow(compose());
             }
             limit = this._turnLimit(managed, { result }, startedAt);
@@ -3126,6 +3132,7 @@ export class SessionManager {
             if (!limit) throw err;
             refusal = { error: err };
           }
+          const pending = pendingWork();
           const moved =
             !!limit &&
             !budgetWatch?.tripped &&
@@ -3141,6 +3148,7 @@ export class SessionManager {
             if (refusal) throw refusal.error;
             break;
           }
+          leftBackground += pending;
           // A model named for this send is the old engine's; the engine moved to runs its own.
           delete sendOpts.model;
           // The engine moved to may write where the one left did not (a plan send it takes
@@ -3324,17 +3332,20 @@ export class SessionManager {
           );
         }
       }
-      if (stoppedBackground) {
-        launched = {
-          ...launched,
-          error: [
-            launched.error,
-            `the background work its turn launched was stopped with the engine process (${stoppedBackground} not reported back)`,
-          ]
-            .filter(Boolean)
-            .join('; '),
-        };
-      }
+      const lost = [
+        ...(leftBackground
+          ? [
+              'background work launched earlier was stopped as the session left the engine process it ran in, at a usage ' +
+                `limit (${leftBackground} not reported back)`,
+            ]
+          : []),
+        ...(stoppedBackground
+          ? [
+              `the background work its turn launched was stopped with the engine process (${stoppedBackground} not reported back)`,
+            ]
+          : []),
+      ];
+      if (lost.length) launched = { ...launched, error: [launched.error, ...lost].filter(Boolean).join('; ') };
       // The launch turn has its ledger row; the engine turns that report its work have theirs.
       return background && !budgetWatch?.tripped
         ? await this._awaitBackground(name, managed, background, launched, backgroundDeadline)
@@ -7755,11 +7766,16 @@ export class SessionManager {
   // ─── Claude accounts ─────────────────────────────────────────────────────
 
   /** The accounts file as last read, keyed by path and mtime so an edit is picked up. */
-  private _accounts: { file: string; mtimeMs: number; pool: ClaudeAccountPool | null } | undefined;
+  private _accounts:
+    | { file: string; mtimeMs: number; pool: ClaudeAccountPool | null; brokenMtimeMs?: number }
+    | undefined;
   /** Per-account usage, kept across reloads of the accounts file. */
   private readonly _accountState = new Map<string, AccountState>();
 
-  /** The account pool from `claude-accounts.json`, or null without one. Throws on an invalid file. */
+  /**
+   * The account pool from `claude-accounts.json`, or null without one. While the file cannot be read (an
+   * edit half saved), the pool it last held, so a session is not moved off its account; with none, it throws.
+   */
   private _accountPool(): ClaudeAccountPool | null {
     const file = claudeAccountsFile();
     let mtimeMs = -1;
@@ -7769,7 +7785,18 @@ export class SessionManager {
       /* no file: no accounts */
     }
     if (this._accounts?.file === file && this._accounts.mtimeMs === mtimeMs) return this._accounts.pool;
-    const config = mtimeMs < 0 ? null : loadClaudeAccounts(file);
+    let config: ReturnType<typeof loadClaudeAccounts> | null = null;
+    try {
+      if (mtimeMs >= 0) config = loadClaudeAccounts(file);
+    } catch (err) {
+      const last = this._accounts;
+      if (last?.file !== file || !last.pool) throw err;
+      if (last.brokenMtimeMs !== mtimeMs) {
+        last.brokenMtimeMs = mtimeMs;
+        this.logger.warn(`[SessionManager] going on with the Claude accounts last read: ${(err as Error).message}`);
+      }
+      return last.pool;
+    }
     const pool = config ? new ClaudeAccountPool(config, Date.now, this._accountState) : null;
     this._accounts = { file, mtimeMs, pool };
     return pool;
@@ -7842,6 +7869,9 @@ export class SessionManager {
   private _rotateBeforeTurn(name: string, managed: ManagedSession): Promise<void> | undefined {
     const pool = this._rotationPool(managed);
     if (!pool || pool.available(managed.account!)) return undefined;
+    // The move is a precaution, and would end the background work running in the process: if the
+    // account does refuse the turn, `_rotateAfterTurn` moves the session.
+    if ((managed.session.pendingBackground?.() ?? 0) > 0) return undefined;
     return (async () => {
       for (let next = pool.pick(managed.account); next; next = pool.pick(managed.account)) {
         if (await this._switchAccount(name, managed, pool, next)) return;
@@ -7893,7 +7923,8 @@ export class SessionManager {
    * Restart the session's CLI under `next`, resuming the same conversation. An
    * account whose credential cannot be read, or whose process does not start,
    * is set aside for an hour; a failed start puts the session back on the account
-   * it had, so a session is never left without a process.
+   * it had, so a session is never left without a process. Throws `SessionStoppedError`,
+   * with no process left running, when the session was stopped meanwhile.
    */
   private async _switchAccount(
     name: string,
@@ -7905,27 +7936,43 @@ export class SessionManager {
     const from = managed.account;
     const target = pool.account(next);
     if (!target) return false;
+    const refuseStopped = (): void => {
+      if (this.sessions.get(name) === managed) return;
+      session.stop();
+      throw new SessionStoppedError(stoppedReason(name));
+    };
     let env: Record<string, string>;
     try {
       env = accountEnv(target, await readAccountSecret(target));
     } catch (err) {
+      refuseStopped();
       this.logger.warn(`[SessionManager] ${name}: Claude account '${next}' unusable: ${(err as Error).message}`);
       pool.record(next, { limited: true });
       return false;
     }
+    refuseStopped();
     try {
       await session.switchAccount(env);
     } catch (err) {
+      // The stop ended the process that was starting: the account is not at fault.
+      refuseStopped();
       this.logger.warn(
         `[SessionManager] ${name}: moving to Claude account '${next}' failed: ${(err as Error).message}`,
       );
       pool.record(next, { limited: true });
       const back = from ? pool.account(from) : undefined;
       if (!back) throw err;
-      await session.switchAccount(accountEnv(back, await readAccountSecret(back)));
+      const backEnv = accountEnv(back, await readAccountSecret(back));
+      refuseStopped();
+      try {
+        await session.switchAccount(backEnv);
+      } finally {
+        refuseStopped();
+      }
       this._trackPid(name, session);
       return false;
     }
+    refuseStopped();
     managed.account = next;
     this._trackPid(name, session);
     this.logger.info(`[SessionManager] ${name}: Claude account '${from}' -> '${next}'`);

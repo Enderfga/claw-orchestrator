@@ -39,6 +39,7 @@ const token = env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY || env.ANTHRO
 const resume = at('--resume') ?? null;
 const id = resume || randomUUID();
 appendFileSync(process.env.ACCOUNT_PROBE_OUT, JSON.stringify({ argv, token, resume, mode, settings: argv[argv.indexOf('--settings') + 1] ?? null }) + '\\n');
+if (resume && process.env.ACCOUNT_RESUME_DELAY) await new Promise((r) => setTimeout(r, Number(process.env.ACCOUNT_RESUME_DELAY)));
 const emit = (v) => process.stdout.write(JSON.stringify(v) + '\\n');
 emit({ type: 'system', subtype: 'init', session_id: id });
 const util = Number(process.env['ACCOUNT_UTIL_' + token] || '0.1');
@@ -64,7 +65,14 @@ type Manager = {
   stopSession(n: string): Promise<void>;
   sendMessage(n: string, m: string, o?: Record<string, unknown>): Promise<{ output: string; error?: string }>;
   getStatus(n: string): Info;
+  updateTools(n: string, o: Record<string, unknown>): Promise<unknown>;
+  hasSession(n: string): boolean;
+  shutdown(): Promise<void>;
 };
+
+type Live = { pid?: number; pendingBackground(): number };
+const liveSession = (mgr: Manager, name: string): Live =>
+  (mgr as unknown as { sessions: Map<string, { session: Live }> }).sessions.get(name)!.session;
 let SessionManager: new (o: unknown) => Manager;
 const fixture = path.join(tmp, 'fake-claude.mjs');
 let n = 0;
@@ -114,8 +122,11 @@ function setup(doc: Record<string, unknown>, tokens: Record<string, string>): ()
       : [];
 }
 
-function manager(): Manager {
-  return new SessionManager({ logger: { info() {}, warn() {}, error() {}, debug() {} } });
+function manager(warnings: string[] = []): Manager {
+  return new (SessionManager as unknown as new (o: unknown, l: unknown) => Manager)(
+    {},
+    { info() {}, warn: (m: string) => warnings.push(m), error() {}, debug() {} },
+  );
 }
 
 async function start(mgr: Manager, config: Record<string, unknown>): Promise<string> {
@@ -278,5 +289,96 @@ describe('Claude accounts', () => {
     );
     await expect(start(mgr, { claudeAccount: 'gone' })).rejects.toThrow(/CLAWO_CLAUDE_TOKEN_GONE is not set/);
     await expect(start(mgr, { claudeAccount: 'nobody' })).rejects.toThrow(/Unknown Claude account 'nobody'/);
+  }, 30_000);
+
+  it('keeps a session on its account while the background work it launched runs, and says so when a refusal ends it', async () => {
+    const spawns = setup(
+      { accounts: { busy: {}, idle: {} }, rotation: ['busy', 'idle'], switchAt: 0.9 },
+      { busy: 'tok-busy', idle: 'tok-idle' },
+    );
+    process.env['ACCOUNT_UTIL_tok-busy'] = '0.93';
+    const mgr = manager();
+    const name = await start(mgr, { claudeAccount: 'busy' });
+    try {
+      await mgr.sendMessage(name, 'launch a workflow', { timeout: 10_000 });
+      const session = liveSession(mgr, name);
+      const launcher = session.pid;
+      session.pendingBackground = () => (session.pid === launcher ? 1 : 0);
+      const r = await mgr.sendMessage(name, 'how is it going?', { timeout: 10_000 });
+      expect(r).toMatchObject({ output: 'reply from tok-busy' });
+      expect(r.error).toBeUndefined();
+      await expect(mgr.updateTools(name, { allowedTools: ['Read'] })).rejects.toThrow(/1 piece of background work/);
+      expect(spawns()).toHaveLength(1);
+      session.pendingBackground = () => 0;
+      expect((await mgr.sendMessage(name, 'and now?', { timeout: 10_000 })).output).toBe('reply from tok-idle');
+    } finally {
+      await mgr.stopSession(name);
+    }
+
+    setup(
+      { accounts: { spent: {}, fresh: {} }, rotation: ['spent', 'fresh'] },
+      { spent: 'tok-spent', fresh: 'tok-fresh' },
+    );
+    const refused = await start(mgr, { claudeAccount: 'spent' });
+    try {
+      const session = liveSession(mgr, refused);
+      const launcher = session.pid;
+      session.pendingBackground = () => (session.pid === launcher ? 1 : 0);
+      const r = await mgr.sendMessage(refused, 'how is it going?', { timeout: 10_000 });
+      expect(r.output).toBe('reply from tok-fresh');
+      expect(r.error).toMatch(/background work.*\(1 not reported back\)/);
+    } finally {
+      await mgr.stopSession(refused);
+    }
+  }, 30_000);
+
+  it('starts no CLI again for a session stopped while it changes account, and leaves the next account available', async () => {
+    const spawns = setup(
+      { accounts: { spent: {}, next: {} }, rotation: ['spent', 'next'] },
+      { spent: 'tok-spent', next: 'tok-next' },
+    );
+    process.env.ACCOUNT_RESUME_DELAY = '1000';
+    const mgr = manager();
+    const name = await start(mgr, { claudeAccount: 'spent' });
+    const session = liveSession(mgr, name);
+    const sent = mgr.sendMessage(name, 'hi', { timeout: 10_000 }).then(
+      () => 'answered',
+      (e: Error) => e.message,
+    );
+    for (let i = 0; i < 200 && spawns().length < 2; i++) await new Promise((r) => setTimeout(r, 20));
+    await mgr.stopSession(name);
+    expect(await sent).toMatch(/was stopped/);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(spawns().map((s) => s.token)).toEqual(['tok-spent', 'tok-next']);
+    expect(session.pid).toBeUndefined();
+    const other = await start(mgr, { claudeAccount: 'auto' });
+    expect(mgr.getStatus(other).claudeAccount).toBe('next');
+    await mgr.stopSession(other);
+  }, 30_000);
+
+  it('goes on with the accounts it last read while the file is half saved, and says so once', async () => {
+    const spawns = setup(
+      { accounts: { a: {}, b: {} }, rotation: ['a', 'b'], default: 'auto' },
+      { a: 'tok-a', b: 'tok-b' },
+    );
+    const warnings: string[] = [];
+    const mgr = manager(warnings);
+    const name = await start(mgr, {});
+    const file = process.env.CLAWO_CLAUDE_ACCOUNTS!;
+    const whole = fs.readFileSync(file, 'utf8');
+    try {
+      await mgr.sendMessage(name, 'hi', { timeout: 10_000 });
+      fs.writeFileSync(file, whole.slice(0, 20));
+      await mgr.updateTools(name, { allowedTools: ['Read'] });
+      expect(mgr.getStatus(name).claudeAccount).toBe('a');
+      expect((await mgr.sendMessage(name, 'again', { timeout: 10_000 })).output).toBe('reply from tok-a');
+      expect(spawns().map((s) => s.token)).toEqual(['tok-a', 'tok-a']);
+      expect(warnings.filter((w) => w.includes(file))).toHaveLength(1);
+      // Removed, not broken: no accounts.
+      fs.rmSync(file);
+      await expect(start(mgr, { claudeAccount: 'a' })).rejects.toThrow(/does not exist/);
+    } finally {
+      await mgr.stopSession(name);
+    }
   }, 30_000);
 });
