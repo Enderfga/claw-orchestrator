@@ -1523,7 +1523,12 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
    */
   private async _followOnServer(
     start: (server: OpencodeServer, id: string) => Promise<void>,
-    opts: { timeout: number; callbacks?: StreamCallbacks; model?: boolean },
+    opts: {
+      timeout: number;
+      callbacks?: StreamCallbacks;
+      model?: boolean;
+      waiting?: (server: OpencodeServer, id: string) => Promise<boolean>;
+    },
   ): Promise<{ id: string; result: Awaited<ReturnType<typeof followSessionWork>> }> {
     const lease = await this._lease();
     this._serverWork++;
@@ -1539,6 +1544,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
         onMessage: (m) => this._absorbMessage(m, opts.callbacks, counts),
         log: (msg) => this.emit(SESSION_EVENT.LOG, msg),
         cancelled: () => !this.isReady,
+        ...(opts.waiting ? { waiting: () => opts.waiting!(server, id) } : {}),
       });
       return { id, result };
     } finally {
@@ -1654,9 +1660,18 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
     }
     let followed: Awaited<ReturnType<PersistentOpencodeSession['_followOnServer']>>;
     try {
-      followed = await this._followOnServer(async (server, id) => {
-        await server.call('POST', `/api/session/${id}/command`, { name, text });
-      }, opts);
+      followed = await this._followOnServer(
+        async (server, id) => {
+          await server.call('POST', `/api/session/${id}/command`, { name, text });
+        },
+        {
+          ...opts,
+          // Idle and still active: the goal waits for background work of its own, which would end with the server.
+          ...(name === 'goal'
+            ? { waiting: async (server, id) => (await this._goalStateOn(server, id))?.status === 'active' }
+            : {}),
+        },
+      );
     } catch (err) {
       // Refused before it ran (no such command, bad arguments): not a turn.
       if (err instanceof OpencodeApiError) {
@@ -2016,7 +2031,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
 
   /**
    * `/goal <args>`: an objective or `resume` is followed until the goal stops
-   * (it runs its rounds with no idle between them); `pause` and `clear` return
+   * (a goal idle while it waits for background work is still followed); `pause` and `clear` return
    * at once.
    */
   goalCommand(args: string, opts: { timeout: number; callbacks?: StreamCallbacks }): Promise<CommandOutcome> {

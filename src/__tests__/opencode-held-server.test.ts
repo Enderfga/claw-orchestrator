@@ -602,6 +602,30 @@ describe('OpenCode 2 held server', () => {
       expect(out).toMatchObject({ ok: true, startedTurn: false, data: { status: 'paused' } });
     });
 
+    it('keeps following a goal that is idle while it waits for background work, and holds the server', async () => {
+      const s = await oc();
+      (s as unknown as { serverIdleMs: number }).serverIdleMs = 5;
+      let status = 'active';
+      const base = srv.handler;
+      srv.handler = (c) =>
+        c.path === '/api/rpc/opencode.goal/get' ? { output: { objective: 'build it', status } } : base(c);
+      let done = false;
+      const run = s.goalCommand('build it', { timeout: 60_000 }).then((o) => ((done = true), o));
+      await new Promise((r) => setTimeout(r, 60));
+      expect(done).toBe(false);
+      expect(srv.stopped).toBe(0);
+      // The shell reported: the plugin runs another round, and its judge says the goal is met.
+      const tokens = s.getStats().tokensIn;
+      api.messages.push(...api.onWork({ method: 'POST', path: '', body: { name: 'goal' } } as never));
+      status = 'complete';
+      expect(await run).toMatchObject({ ok: true });
+      expect(s.getStats().tokensIn).toBeGreaterThan(tokens);
+      // A round that was interrupted is not waited on.
+      status = 'active';
+      api.onWork = () => [{ id: `m${api.seq++}`, type: 'idle', outcome: 'interrupted' }];
+      expect(await s.goalCommand('resume', { timeout: 60_000 })).toMatchObject({ ok: false });
+    });
+
     it('routes a turn under the turn command through the command', async () => {
       const s = await oc();
       const sent = s.applyTurnCommand('pineapple', 'papaya');

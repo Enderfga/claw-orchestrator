@@ -224,6 +224,52 @@ describe('OpencodeGoalSession', () => {
     expect(updates).toEqual([]);
   });
 
+  it("resumes a pause of the judge's once, then is blocked with its reason", async () => {
+    const host = new FakeHost();
+    const g = new OpencodeGoalSession(host);
+    const stopWith = async (reason: string) => {
+      host.state = { ...host.state!, status: 'paused', reason };
+      host.follow!({ name: 'goal', ok: true, text: '', startedTurn: true });
+      await vi.waitFor(() => expect(g.goal?.status).not.toBe('active'));
+      return g.goal?.status;
+    };
+    await g.setGoal({ objective: 'deploy to staging' });
+    expect(await stopWith('needs the STAGING credential')).toBe('paused');
+    expect(g.lastError).toMatchObject({ message: 'needs the STAGING credential', code: null });
+    await g.setGoal({ status: 'active' });
+    expect(await stopWith('still needs the STAGING credential')).toBe('blocked');
+    expect(g.lastError?.message).toBe('still needs the STAGING credential');
+    // The plugin's own pauses stay resumable, with the reason as the error.
+    await g.setGoal({ objective: 'another' });
+    for (let i = 0; i < 4; i++) {
+      expect(await stopWith('Reached the limit of 50 rounds')).toBe('paused');
+      expect(g.lastError?.message).toBe('Reached the limit of 50 rounds');
+      await g.setGoal({ status: 'active' });
+    }
+  });
+
+  it('clears a conversation that has no goal, which the plugin refuses, and reports any other refusal', async () => {
+    const host = new FakeHost();
+    const refuse = (error: string) =>
+      vi.spyOn(host, 'goalCommand').mockResolvedValue({ name: 'goal', ok: false, text: '', startedTurn: false, error });
+    const g = new OpencodeGoalSession(host, { threadId: 'ses_goal', resumed: true });
+    refuse('No goal is set.');
+    await g.clearGoal();
+    host.state = { objective: 'x', status: 'active' };
+    refuse('server error');
+    await expect(g.clearGoal()).rejects.toThrow('server error');
+  });
+
+  it('pauses a goal the plugin still has active before resuming it', async () => {
+    const host = new FakeHost();
+    const g = new OpencodeGoalSession(host);
+    await g.setGoal({ objective: 'x' });
+    host.follow!({ name: 'goal', ok: true, text: '', startedTurn: true });
+    await vi.waitFor(() => expect(g.goal?.status).toBe('paused'));
+    await g.setGoal({ status: 'active' });
+    expect(host.commands).toEqual(['x', 'pause', 'resume']);
+  });
+
   it('closes with the host and stops listening when detached', async () => {
     const host = new FakeHost();
     const g = new OpencodeGoalSession(host);
