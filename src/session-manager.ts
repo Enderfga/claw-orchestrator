@@ -11324,39 +11324,42 @@ export class SessionManager {
     const { plannerCustomEngine, coderCustomEngine, reviewerCustomEngine, ...persistable } = opts;
     // The forum is the run's, on the spec; the node's config does not repeat it.
     delete persistable.forum;
-    await this.kernel.start(
-      {
-        name: 'autoloop',
-        cwd: opts.workspace,
-        ...(forum ? { forum } : {}),
-        nodes: [
-          {
-            id: LEGACY_NODE,
-            kind: 'autoloop',
-            workspace: opts.workspace,
-            config: persistable as Record<string, unknown>,
-          },
-        ],
-      },
-      {
-        runId: opts.runId,
-        cwd: opts.workspace,
-        tag,
-        secrets: { plannerCustomEngine, coderCustomEngine, reviewerCustomEngine },
-      },
-    );
     try {
-      const { plannerSession, state } = await ready;
-      return { runId: opts.runId, plannerSession, state };
-    } catch (err) {
-      // A start that never came up must not leave the id claimed. The store
-      // refuses to reuse a run id, so without this a failed Planner startup
-      // would make that id permanently unusable.
-      //
-      // Tag-guarded: by the time this runs, a retry may already hold the id, and
-      // deleting it would take out the run that replaced us.
-      this.kernel.delete(opts.runId, { expectTag: tag });
-      throw err;
+      await this.kernel.start(
+        {
+          name: 'autoloop',
+          cwd: opts.workspace,
+          ...(forum ? { forum } : {}),
+          nodes: [
+            {
+              id: LEGACY_NODE,
+              kind: 'autoloop',
+              workspace: opts.workspace,
+              config: persistable as Record<string, unknown>,
+            },
+          ],
+        },
+        {
+          runId: opts.runId,
+          cwd: opts.workspace,
+          tag,
+          secrets: { plannerCustomEngine, coderCustomEngine, reviewerCustomEngine },
+        },
+      );
+      try {
+        const { plannerSession, state } = await ready;
+        return { runId: opts.runId, plannerSession, state };
+      } catch (err) {
+        // A start that never came up must not leave the id claimed. The store
+        // refuses to reuse a run id, so without this a failed Planner startup
+        // would make that id permanently unusable.
+        //
+        // Tag-guarded: by the time this runs, a retry may already hold the id, and
+        // deleting it would take out the run that replaced us. Not for a start the
+        // kernel refused: the run that has the id is then another one.
+        this.kernel.delete(opts.runId, { expectTag: tag });
+        throw err;
+      }
     } finally {
       this._autoloopReady.delete(tag);
       this._autoloopStarting.delete(tag);
