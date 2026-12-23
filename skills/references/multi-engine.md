@@ -1777,10 +1777,12 @@ with `stopReason` `error` or `aborted`, a `result` with `is_error`), whatever th
 code. An `error` event alone is the turn's failure only when the turn gave no answer or
 the CLI exited non-zero.
 
-A persistent engine's `result` lines name no message, so after a send that timed out
-the next one waits for the late result before it writes its message; if that does not
-come within the send's timeout, the send fails with "the previous turn is still
-running" and nothing was sent.
+A persistent engine's `result` lines name no message, so after a send that timed out,
+or that an `error` event ended, the next one waits for the late result before it writes
+its message; if that does not come within the send's timeout, the send fails with "the
+previous turn is still running" and nothing was sent. A turn may also end on its `error`
+with no result: when neither a result nor more work of the turn follows within 30
+seconds, the wait is over.
 
 ### args field
 

@@ -119,9 +119,16 @@ function errorEventText(event: Record<string, unknown>): string {
   return (said as string | undefined) ?? JSON.stringify(event);
 }
 
+/** How long after an `error` event a turn's `result` may still come, when nothing else shows the turn going on. */
+const RESULT_AFTER_ERROR_MS = 30_000;
+
 /** What a one-shot turn's events have said so far. */
 interface OneShotTurn {
   text: string;
+  /** Text streamed ahead of an answer that comes whole in the result (ZCode): all there is of a turn cut off. */
+  streamed: string;
+  /** Usage of the requests that ended, which the turn's result reports again: all there is of a turn cut off. */
+  requests: TokenCounts;
   gotUsage: boolean;
   /** The turn's last answer ended in this error; an answer after it (the CLI retried) clears it. */
   failure?: string;
@@ -185,11 +192,12 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   /** The turn in flight is a `/compact`: its prompt is the conversation it replaces. */
   private _turnCompacts = false;
   /**
-   * A message was written whose result no send waits for (its send timed out, or
-   * did not wait). Results name no message, so the next send lets that one
-   * arrive before it writes: it would take it for its own answer.
+   * A message was written whose result no send waits for (its send timed out,
+   * ended on an `error` event, or did not wait). Results name no message, so the
+   * next send lets that one arrive before it writes: it would take it for its own
+   * answer. `giveUp` runs after an `error` event, which some CLIs end a turn with.
    */
-  private _owedResult?: { arrived: Promise<void>; settle: () => void };
+  private _owedResult?: { arrived: Promise<void>; settle: () => void; giveUp?: ReturnType<typeof setTimeout> };
   /** Set when `appendSystemPrompt` has no flag and must lead the first message. */
   private _instructionsPending = false;
 
@@ -573,10 +581,25 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     this._owedResult = { arrived, settle };
   }
 
-  /** The result owed arrived, or its process ended and it never will. */
+  /** The result owed arrived, or it never will. */
   private _settleOwedResult(): void {
+    clearTimeout(this._owedResult?.giveUp);
     this._owedResult?.settle();
     this._owedResult = undefined;
+  }
+
+  /**
+   * The turn reported an error: a notice it goes on after (a retry) and a result
+   * to come, or its end with no result at all. Nothing tells them apart but what
+   * follows, so the result is owed for a while only.
+   */
+  private _oweResultAfterError(): void {
+    if (this._isBusy) this._oweResult();
+    const owed = this._owedResult;
+    if (!owed) return;
+    clearTimeout(owed.giveUp);
+    owed.giveUp = setTimeout(() => this._settleOwedResult(), RESULT_AFTER_ERROR_MS);
+    owed.giveUp.unref?.();
   }
 
   private async _awaitOwedResult(timeoutMs: number): Promise<void> {
@@ -733,7 +756,12 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     };
 
     return new Promise<TurnResult>((resolve, reject) => {
-      const turn: OneShotTurn = { text: '', gotUsage: false };
+      const turn: OneShotTurn = {
+        text: '',
+        streamed: '',
+        requests: { in: 0, out: 0, cached: 0 },
+        gotUsage: false,
+      };
       let stderr = '';
       let settled = false;
 
@@ -746,19 +774,21 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       this.currentProc = proc;
       this.oneShotProcs.track(proc);
 
-      /** Count the turn by its text when the CLI reported no usage for it. */
+      /** Count the turn by its requests, or else by its text, when the CLI reported no usage for the whole of it. */
       const estimateUsage = () => {
-        if (turn.gotUsage || !turn.text) return;
-        const tokensIn = estimateTokens(prompt);
-        const tokensOut = estimateTokens(turn.text);
-        const add = (sign: 1 | -1) => {
-          this._stats.tokensIn += sign * tokensIn;
-          this._stats.tokensOut += sign * tokensOut;
-          this._stats.tokensEstimated = sign > 0;
-          this._updateCost();
+        const text = turn.text || turn.streamed;
+        const { requests } = turn;
+        const measured = requests.in + requests.out > 0;
+        if (turn.gotUsage || !(measured || text)) return;
+        const counts = measured
+          ? { ...requests }
+          : { in: estimateTokens(prompt), out: estimateTokens(text), cached: 0 };
+        this._addTokens(counts);
+        this._stats.tokensEstimated = true;
+        turn.dropEstimate = () => {
+          this._addTokens({ in: -counts.in, out: -counts.out, cached: -counts.cached });
+          this._stats.tokensEstimated = false;
         };
-        add(1);
-        turn.dropEstimate = () => add(-1);
       };
 
       const timer = setTimeout(() => {
@@ -855,6 +885,11 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
     this._history.push({ time: this._stats.lastActivity, type, event });
     if (this._history.length > MAX_HISTORY_ITEMS) this._history.shift();
+
+    // The turn works on after its error, so its result will come.
+    if (type === 'stream_event' || type === 'assistant' || type === 'tool_use' || type === 'tool_result') {
+      clearTimeout(this._owedResult?.giveUp);
+    }
 
     switch (type) {
       case 'system':
@@ -955,7 +990,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         break;
 
       case 'error':
-        this._settleOwedResult();
+        this._oweResultAfterError();
         this._emitError(new Error(this.sanitize(errorEventText(event as Record<string, unknown>))));
         break;
 
@@ -1161,6 +1196,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       case 'model.streaming': {
         const payload = event.payload as { kind?: string; delta?: string } | undefined;
         if (payload?.kind === 'text_delta' && payload.delta) {
+          turn.streamed += payload.delta;
           try {
             options.callbacks?.onText?.(payload.delta);
           } catch {
@@ -1173,10 +1209,11 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
       case 'session.updated': {
         // Each model request's usage, as it ends: its prompt (cached reads and writes included) is the context.
-        const usage = (event.payload as { usage?: Record<string, number> } | undefined)?.usage;
-        if (usage && typeof usage.inputTokens === 'number' && usage.inputTokens > 0) {
-          this._lastPromptTokens = usage.inputTokens;
-        }
+        const usage = readUsage((event.payload as { usage?: Record<string, unknown> } | undefined)?.usage);
+        if (usage.in > 0) this._lastPromptTokens = usage.in;
+        turn.requests.in += usage.in;
+        turn.requests.out += usage.out;
+        turn.requests.cached += usage.cached;
         break;
       }
 
