@@ -53,6 +53,8 @@ const PREFIX = 'a2a-';
 const DEFAULT_WAIT_MS = 1_800_000;
 /** How often a peer's open waits look at its link again: one closed since ends them. */
 const LINK_CHECK_MS = 2_000;
+/** How often a door with contexts looks for idle ones to let go. */
+const IDLE_CHECK_MS = 60_000;
 /** Contexts whose delivery endpoint the door keeps at most. One let go is registered again on its next message. */
 const MAX_LIVE_CONTEXTS = 200;
 
@@ -333,6 +335,8 @@ export class ForumA2aManager implements A2aManager {
   private readonly contexts = new Map<string, DoorContext>();
   /** Endpoints by remote member name. */
   private readonly endpoints = new Map<string, DoorEndpoint>();
+  /** Lets idle contexts go while no new one starts; runs only while there are contexts. */
+  private idleTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly messaging: Messaging,
@@ -397,12 +401,20 @@ export class ForumA2aManager implements A2aManager {
     }
     ep.contexts.set(session, ctx);
     this.letIdleGo(ctx);
+    if (!this.idleTimer) {
+      this.idleTimer = setInterval(() => this.letIdleGo(), Math.min(this.messaging.expireMs, IDLE_CHECK_MS));
+      this.idleTimer.unref();
+    }
     return { name: session };
   }
 
   /** Let a context go from its endpoint; the endpoint goes when it holds none. */
   private drop(ctx: DoorContext): void {
     this.contexts.delete(ctx.session);
+    if (this.contexts.size === 0) {
+      clearInterval(this.idleTimer);
+      this.idleTimer = undefined;
+    }
     const ep = this.endpoints.get(ctx.name);
     if (!ep) return;
     ep.contexts.delete(ctx.session);
@@ -425,7 +437,7 @@ export class ForumA2aManager implements A2aManager {
   }
 
   /** Let the contexts go that were not used for as long as a message waits, and past MAX_LIVE_CONTEXTS the longest idle (never `keep`, the one starting now). */
-  private letIdleGo(keep: DoorContext): void {
+  private letIdleGo(keep?: DoorContext): void {
     const old = Date.now() - this.messaging.expireMs;
     const idle = [...this.contexts.values()].filter((c) => !c.wait && c !== keep).sort((a, b) => a.used - b.used);
     for (const c of idle) {

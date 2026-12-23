@@ -342,12 +342,13 @@ describe('a forum door', () => {
       const say = async (skill: string | undefined, contextId: string) =>
         (await rpc('SendMessage', toMember(skill, 'hi', { contextId }))).body.result.task.status.state;
       expect(await say('reviewer', 'once')).toBe('TASK_STATE_COMPLETED');
+      // No other context starts meanwhile: the door lets it go by itself.
+      await until(() => !readMembers(forumId())['a2a-once']?.host);
       await settle(800);
-      expect(await say('reviewer', 'later')).toBe('TASK_STATE_COMPLETED');
       const beat = new Messaging({ forumId: forumId() });
       beat.startTtyDelivery();
       beat.close();
-      expect(Object.keys(readMembers(forumId())).sort()).toEqual(['a2a-later', 'reviewer']);
+      expect(Object.keys(readMembers(forumId())).sort()).toEqual(['reviewer']);
       expect(await say(undefined, 'once')).toBe('TASK_STATE_COMPLETED');
       expect(readMembers(forumId())['a2a-once']).toBeDefined();
     } finally {
