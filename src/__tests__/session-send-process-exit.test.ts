@@ -30,6 +30,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     emit({ type: 'result', subtype: 'success', is_error: false, result: 'Complete reply', session_id: id });
     return;
   }
+  if (mode === 'once') {
+    const at = process.argv.indexOf('--resume');
+    const result = at === -1 ? 'new ' + id : 'resumed ' + process.argv[at + 1];
+    process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result, session_id: id }) + '\\n', () => process.exit(1));
+    return;
+  }
   if (mode === 'partial') {
     const msg = { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Partial reply before crash' }] } };
     process.stdout.write(JSON.stringify(msg) + '\\n', () => process.exit(1));
@@ -103,6 +109,24 @@ describe('session_send when the engine process exits mid-turn', () => {
     expect(r.ok).toBe(false);
     expect(r.error).toMatch(/exited with code 1 before the turn finished/);
     expect(r.output).toBe('Partial reply before crash');
+  }, 30_000);
+
+  it('goes on with the same conversation on a new process when it exits between turns', async () => {
+    const send = async () => (await tool('session_send').execute('send', { name: 'once', message: 'hi' })).details;
+    await tool('session_start').execute('start', {
+      name: 'once',
+      engine: 'claude',
+      cwd: tmp,
+      launcher: [process.execPath, fixture, 'once'],
+    });
+    try {
+      const first = String((await send()).output);
+      expect(first).toMatch(/^new /);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(await send()).toMatchObject({ ok: true, output: first.replace('new', 'resumed') });
+    } finally {
+      await tool('session_stop').execute('stop', { name: 'once' });
+    }
   }, 30_000);
 
   it('still reports a completed turn as ok', async () => {

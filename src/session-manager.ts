@@ -92,6 +92,16 @@ function loadPersistedSessions(): Map<string, PersistedSession> {
   }
 }
 
+/** What tells one version of the session file from the next (it is replaced by rename); undefined without one. */
+function persistStamp(): string | undefined {
+  try {
+    const st = fs.statSync(PERSIST_FILE);
+    return `${st.ino}:${st.mtimeMs}:${st.size}`;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Write this process's changes into the shared session file.
  *
@@ -331,6 +341,11 @@ function clipLog(args: unknown[]): unknown[] {
 /** What a turn running when its session is stopped fails with. */
 function stoppedReason(name: string): string {
   return `Session '${name}' was stopped`;
+}
+
+/** The session was stopped while an engine started to take its place: no other start is tried for it. */
+class SessionStoppedError extends Error {
+  override name = 'SessionStoppedError';
 }
 
 /** The defaults-file fields that widen what a session may do or where it may write. */
@@ -1907,6 +1922,7 @@ export class SessionManager {
     }
 
     // Load persisted session registry from disk
+    this._persistStamp = persistStamp();
     this.persistedSessions = loadPersistedSessions();
     // Clean up orphaned child processes from a previous unclean exit
     this._cleanupOrphanedPids();
@@ -1987,6 +2003,9 @@ export class SessionManager {
 
     if (this.sessions.has(name)) {
       const existing = this.sessions.get(name)!;
+      if (!existing.session.isReady) {
+        await this._withSendChain(name, existing, () => this._reviveEngine(name, existing));
+      }
       return this._toSessionInfo(name, existing);
     }
 
@@ -2031,14 +2050,16 @@ export class SessionManager {
   }
 
   /**
-   * `adopt`: the started session goes into an existing managed session instead
-   * of a new one (`_failOver`), which keeps its send chain, record and ledger.
+   * `replaces`: the started session goes into an existing managed session instead of a new one
+   * (`_failOver`, `_restartEngine`), which keeps its send chain, record and ledger. Throws
+   * `SessionStoppedError`, with the new engine stopped, when that session was stopped meanwhile.
+   * `newConversation`: the registry's entry is another engine's, and nothing is taken from it.
    */
   private async _startReservedSession(
     name: string,
     config: Partial<SessionConfig> & { name?: string },
     release: () => void,
-    adopt?: (fresh: ManagedSession) => ManagedSession,
+    replaces?: { managed: ManagedSession; adopt: (fresh: ManagedSession) => void; newConversation?: boolean },
   ): Promise<SessionInfo> {
     // Auto-resume: if we have a persisted claudeSessionId for this name, inject it.
     // Skip when the caller asked for no persistence — either spelling. This read
@@ -2048,7 +2069,9 @@ export class SessionManager {
     // `noSessionPersistence`, so those sessions were written to the registry and
     // auto-resumed on the next start under the same name.
     const skipPersist = !!(config.skipPersistence || config.noSessionPersistence);
-    const persisted = skipPersist ? undefined : this.persistedSessions.get(name);
+    // Another process may have used the name since. A session of this one's goes on from what it holds.
+    if (!skipPersist && !replaces) this._refreshPersisted();
+    const persisted = skipPersist || replaces?.newConversation ? undefined : this.persistedSessions.get(name);
     // Unified: only use resumeSessionId (claudeResumeId is an internal alias, not exposed)
     // The defaults file (src/clawo-config.ts) decides what a caller leaves out:
     // the engine, then that engine's other fields.
@@ -2358,6 +2381,8 @@ export class SessionManager {
     // A plain session is on the standing forum from start to stop (a run's session is on its run's,
     // a swarm's worker on its swarm's board), and its engine processes know it: they act as it.
     const plain = !fullConfig.ownerRunId && !fullConfig.swarmOf && fullConfig.messaging !== false;
+    // An engine that takes an existing session's place finds it a member already.
+    const joins = plain && !this._messaging.isMember(name);
     let memberEnv: Record<string, string> | undefined;
     if (plain) {
       try {
@@ -2370,13 +2395,25 @@ export class SessionManager {
     }
     // `clawo delegate` in its shell acts for the session with its endpoint and token, on the forum or not.
     if (!memberEnv && channels.includes('shell')) memberEnv = await this._delegateEnv(name);
+    const refuseStopped = (): void => {
+      if (!replaces || this.sessions.get(name) === replaces.managed) return;
+      session.stop();
+      // Unless another session has the name by now, or is starting under it.
+      if (!this.sessions.has(name) && !this._pendingSessions.has(name)) {
+        this._messaging.leave(name);
+        this._delegation?.revoke(name);
+      }
+      throw new SessionStoppedError(stoppedReason(name));
+    };
     try {
       await runInLineage(this._lineage(name, fullConfig), () => runWithSessionEnv(memberEnv, () => session.start()));
     } catch (err) {
+      refuseStopped();
       this._circuitBreaker.recordFailure(engine);
-      if (plain) this._messaging.leave(name);
+      if (joins) this._messaging.leave(name);
       throw err;
     }
+    refuseStopped();
 
     // Engine started successfully — reset circuit breaker
     this._circuitBreaker.reset(engine);
@@ -2402,7 +2439,8 @@ export class SessionManager {
       ...(versionCommand ? { versionCommand } : {}),
       ...(fullConfig.fallbackEngines?.length ? { failover: this._failoverStateOf(fullConfig, persisted) } : {}),
     };
-    const managed = adopt ? adopt(fresh) : fresh;
+    replaces?.adopt(fresh);
+    const managed = replaces?.managed ?? fresh;
 
     release();
     this.sessions.set(name, managed);
@@ -2584,6 +2622,9 @@ export class SessionManager {
     const word = commandWord(command);
     if (!word) throw new Error('command must name an engine command, e.g. /boost');
     const engine = this._engineOf(managed);
+    if (!managed.session.isReady) {
+      await this._withSendChain(name, managed, () => this._reviveEngine(name, managed));
+    }
     const session = managed.session;
     const rpc = session.commandStyle === 'rpc' && !!session.runCommand;
     if (!rpc && session.commandStyle !== 'text' && !session.applyTurnCommand) {
@@ -2685,6 +2726,7 @@ export class SessionManager {
 
     try {
       managed.lastActivity = Date.now();
+      if (!managed.session.isReady) await this._reviveEngine(name, managed);
       // A swarm's member: the posts for it go in front of its message. The user sending to a
       // coordinator lets a paused swarm go on, or, after one ended, starts the next.
       if (managed.config.swarm && options.nodeKind !== 'swarm') {
@@ -6767,6 +6809,7 @@ export class SessionManager {
   }
 
   listPersistedSessions(): PersistedSession[] {
+    this._refreshPersisted();
     return Array.from(this.persistedSessions.values());
   }
 
@@ -7033,6 +7076,10 @@ export class SessionManager {
   ): Promise<CommandOutcome> {
     const managed = this._getSession(name);
     const cmd = commandName(command);
+    // Before the listing is read: it, and what runs the command, are the engine process's.
+    if (!managed.session.isReady) {
+      await this._withSendChain(name, managed, () => this._reviveEngine(name, managed));
+    }
     const session = managed.session;
     if (!session.runCommand && session.commandStyle !== 'text') {
       throw this._unsupported(name, managed, 'running engine commands');
@@ -7458,11 +7505,8 @@ export class SessionManager {
     const oldConfig = { ...managed.config };
     const resume = sessionId ? { resumeSessionId: sessionId } : {};
     try {
-      const info = await this._restartEngine(
-        name,
-        managed,
-        { ...oldConfig, name, model, ...resume },
-        { ...oldConfig, name, ...resume },
+      const info = await this._withSendChain(name, managed, () =>
+        this._restartEngine(name, managed, { ...oldConfig, name, model, ...resume }, { ...oldConfig, name, ...resume }),
       );
       return { ...info, live: false };
     } catch (err) {
@@ -7737,57 +7781,48 @@ export class SessionManager {
         // An orchestrated session's executor runs before its planner moves, so a
         // failed executor start fails this move and not the session.
         if (managed.config.executor) await this._executorSession(name, managed);
+        const oldPid = managed.session.pid;
         // The registry entry is the old engine's: its model and resume id must not
         // reach the new one. The new engine's entry replaces it.
-        const saved = this.persistedSessions.get(name);
-        if (saved) this.persistedSessions.delete(name);
-        const oldPid = managed.session.pid;
-        try {
-          await this._startReservedSession(
-            name,
-            config,
-            () => undefined,
-            (fresh) => {
-              const old = managed.session;
-              // The refused turn's own row, on the engine that refused it, and its spend in the send's usage.
-              const before = managed.ledgerMark ?? this._statsSnapshot(managed);
-              const at = this._statsSnapshot(managed);
-              ctx.moves.tokensIn += Math.max(0, at.tokensIn - before.tokensIn);
-              ctx.moves.tokensOut += Math.max(0, at.tokensOut - before.tokensOut);
-              ctx.moves.costUsd += Math.max(0, at.costUsd - before.costUsd);
-              this._recordRunTurn(name, managed, before, ctx.startedAt, limit.message, ctx.parent, {
-                ...ctx.dims,
-                limited: limit.kind,
-              });
-              let spent = 0;
-              try {
-                const total = old.getCost()?.totalUsd;
-                spent = Number.isFinite(total) ? total : 0;
-              } catch {
-                // An engine that cannot price its turns has spent nothing we can count.
-              }
-              retire(state.retired, old.getStats(), spent);
-              old.stop();
-              managed.session = fresh.session;
-              managed.config = fresh.config;
-              managed.claudeSessionId = fresh.claudeSessionId;
-              managed.lastActivity = fresh.lastActivity;
-              managed.cannotCompact = undefined;
-              // The ledger's `engineVersion` is the new engine's.
-              if (fresh.versionCommand) managed.versionCommand = fresh.versionCommand;
-              else delete managed.versionCommand;
-              if (fresh.account) managed.account = fresh.account;
-              else delete managed.account;
-              return managed;
-            },
-          );
-        } catch (err) {
-          if (saved && !this.persistedSessions.has(name)) this.persistedSessions.set(name, saved);
-          throw err;
-        }
-        if (saved && !this.persistedSessions.has(name)) {
+        await this._startReservedSession(name, config, () => undefined, {
+          managed,
+          newConversation: true,
+          adopt: (fresh) => {
+            const old = managed.session;
+            // The refused turn's own row, on the engine that refused it, and its spend in the send's usage.
+            const before = managed.ledgerMark ?? this._statsSnapshot(managed);
+            const at = this._statsSnapshot(managed);
+            ctx.moves.tokensIn += Math.max(0, at.tokensIn - before.tokensIn);
+            ctx.moves.tokensOut += Math.max(0, at.tokensOut - before.tokensOut);
+            ctx.moves.costUsd += Math.max(0, at.costUsd - before.costUsd);
+            this._recordRunTurn(name, managed, before, ctx.startedAt, limit.message, ctx.parent, {
+              ...ctx.dims,
+              limited: limit.kind,
+            });
+            let spent = 0;
+            try {
+              const total = old.getCost()?.totalUsd;
+              spent = Number.isFinite(total) ? total : 0;
+            } catch {
+              // An engine that cannot price its turns has spent nothing we can count.
+            }
+            retire(state.retired, old.getStats(), spent);
+            old.stop();
+            managed.session = fresh.session;
+            managed.config = fresh.config;
+            managed.claudeSessionId = fresh.claudeSessionId;
+            managed.lastActivity = fresh.lastActivity;
+            managed.cannotCompact = undefined;
+            // The ledger's `engineVersion` is the new engine's.
+            if (fresh.versionCommand) managed.versionCommand = fresh.versionCommand;
+            else delete managed.versionCommand;
+            if (fresh.account) managed.account = fresh.account;
+            else delete managed.account;
+          },
+        });
+        if (!managed.skipPersistence && !this._managedResumeId(managed) && this.persistedSessions.has(name)) {
           // No entry for the new engine yet (it has no id before its first turn): the old one goes.
-          this._persistDirty.add(name);
+          this._forgetPersisted(name);
           this._debouncedSave();
         }
         if (oldPid !== undefined && oldPid !== managed.session.pid) this._pidCommands.delete(oldPid);
@@ -7822,6 +7857,7 @@ export class SessionManager {
         }
         return record;
       } catch (err) {
+        if (err instanceof SessionStoppedError) throw err;
         setAside(state, next, undefined);
         this.logger.warn(`[SessionManager] ${name}: could not move to ${label}: ${(err as Error).message}`);
         next = nextTarget(state, ctx.moves.tried, Date.now());
@@ -7889,11 +7925,13 @@ export class SessionManager {
 
     const resume = sessionId ? { resumeSessionId: sessionId } : {};
     try {
-      return await this._restartEngine(
-        name,
-        managed,
-        { ...oldConfig, name, allowedTools: newAllowed, disallowedTools: newDisallowed, ...resume },
-        { ...oldConfig, name, ...resume },
+      return await this._withSendChain(name, managed, () =>
+        this._restartEngine(
+          name,
+          managed,
+          { ...oldConfig, name, allowedTools: newAllowed, disallowedTools: newDisallowed, ...resume },
+          { ...oldConfig, name, ...resume },
+        ),
       );
     } catch (err) {
       this.logger.error(`updateTools failed for '${name}':`, err);
@@ -9113,6 +9151,23 @@ export class SessionManager {
   /** Names this process has set or deleted since its last save; see savePersistedSessions. */
   private readonly _persistDirty = new Set<string>();
 
+  /** The version of the shared file `persistedSessions` was last read from. */
+  private _persistStamp: string | undefined;
+
+  /** Read the shared file again when another process has written it, under this process's unsaved changes. */
+  private _refreshPersisted(): void {
+    const stamp = persistStamp();
+    if (stamp === undefined || stamp === this._persistStamp) return;
+    const onDisk = loadPersistedSessions();
+    for (const name of this._persistDirty) {
+      const entry = this.persistedSessions.get(name);
+      if (entry) onDisk.set(name, entry);
+      else onDisk.delete(name);
+    }
+    this.persistedSessions = onDisk;
+    this._persistStamp = stamp;
+  }
+
   private _forgetPersisted(name: string): void {
     this.persistedSessions.delete(name);
     this._persistDirty.add(name);
@@ -9190,13 +9245,15 @@ export class SessionManager {
    * and the new one resumes its conversation. What the old one counted stays the
    * session's (the spend its cap reads, its turns and tokens), as do its
    * conversation record, its executor and delegates, and its failover state. When
-   * the new start fails, the old configuration is started again the same way.
+   * the new start fails, the old configuration (`rollback`) is started again the
+   * same way; without one the session stays, its engine stopped. The caller holds
+   * the send chain, so no turn goes to the engine that is being replaced.
    */
   private async _restartEngine(
     name: string,
     managed: ManagedSession,
     config: Partial<SessionConfig> & { name?: string },
-    rollback: Partial<SessionConfig> & { name?: string },
+    rollback?: Partial<SessionConfig> & { name?: string },
   ): Promise<SessionInfo> {
     const old = managed.session;
     const oldPid = old.pid;
@@ -9207,11 +9264,12 @@ export class SessionManager {
     } catch {
       // An engine that cannot price its turns has spent nothing we can count.
     }
-    managed.restarted ??= emptyRetired();
-    retire(managed.restarted, old.getStats(), spent);
+    const counted = old.getStats();
     this._detachEngine(name);
     old.stop();
-    const adopt = (fresh: ManagedSession): ManagedSession => {
+    const adopt = (fresh: ManagedSession): void => {
+      // Once the engine is replaced, not before: until then the session's totals still read the old one.
+      if (managed.session === old) retire((managed.restarted ??= emptyRetired()), counted, spent);
       managed.session = fresh.session;
       managed.config = fresh.config;
       managed.claudeSessionId = fresh.claudeSessionId;
@@ -9221,13 +9279,14 @@ export class SessionManager {
       else delete managed.versionCommand;
       if (fresh.account) managed.account = fresh.account;
       else delete managed.account;
-      return managed;
     };
+    const replaces = { managed, adopt };
     try {
-      return await this._startReservedSession(name, config, () => undefined, adopt);
+      return await this._startReservedSession(name, config, () => undefined, replaces);
     } catch (err) {
+      if (!rollback || err instanceof SessionStoppedError) throw err;
       try {
-        await this._startReservedSession(name, rollback, () => undefined, adopt);
+        await this._startReservedSession(name, rollback, () => undefined, replaces);
       } catch (rollbackErr) {
         this.logger.error(`Rollback also failed for '${name}':`, rollbackErr);
         this._removeSession(name);
@@ -9236,6 +9295,48 @@ export class SessionManager {
     } finally {
       if (oldPid !== undefined && oldPid !== managed.session.pid) this._pidCommands.delete(oldPid);
     }
+  }
+
+  /**
+   * Start the session's engine again when its process has exited (a crash, a kill, out of memory), before
+   * work that needs it: on the same conversation, or, where that cannot be resumed, on a new one that gets
+   * the session's record of it with its next message. The caller holds the send chain. A start that fails
+   * leaves the session as it was, for the next call to try again; the circuit breaker bounds that.
+   */
+  private async _reviveEngine(name: string, managed: ManagedSession): Promise<void> {
+    if (managed.session.isReady) return;
+    this._checkBudgets(name, managed);
+    const interrupts = managed.interrupts ?? 0;
+    const engine = this._engineOf(managed);
+    // A session that keeps no transcript (noSessionPersistence) cannot be resumed.
+    const resumeSessionId = managed.config.noSessionPersistence ? undefined : this._managedResumeId(managed);
+    const carried =
+      !resumeSessionId && managed.transcript?.entries.length
+        ? renderHandoff(managed.transcript, {
+            engine,
+            model: managed.config.resolvedModel || managed.config.model,
+            cwd: managed.cwd,
+          }).text
+        : undefined;
+    this.logger.warn(`[SessionManager] ${name}: its ${engine} process has exited; starting it again`);
+    try {
+      await this._restartEngine(name, managed, {
+        ...managed.config,
+        name,
+        resumeSessionId,
+        // The conversation is the session's own by now: not forked or given an id a second time.
+        ...(resumeSessionId ? { forkSession: false, customSessionId: undefined } : {}),
+      });
+    } catch (err) {
+      if (err instanceof SessionStoppedError) throw err;
+      throw new Error(
+        `the ${engine} process of session '${name}' has exited and could not be started again: ${(err as Error).message}`,
+        { cause: err },
+      );
+    }
+    managed.pendingHandoff ??= carried;
+    // Interrupted while the engine started: what was to run on it does not.
+    if ((managed.interrupts ?? 0) !== interrupts) throw new Error(managed.halted ?? interruptedReason(name));
   }
 
   private _forgetPid(name: string): void {
@@ -11314,6 +11415,7 @@ export class SessionManager {
     }
     if (pidsChanged) this._savePids();
     // Prune disk entries that exceeded the longer disk TTL
+    this._refreshPersisted();
     let pruned = false;
     for (const [name, entry] of this.persistedSessions) {
       if (now - entry.lastActivity > PERSIST_DISK_TTL_MS) {

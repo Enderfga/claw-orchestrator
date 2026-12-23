@@ -10,6 +10,8 @@ startSession() → sendMessage() → sendMessage() → ... → stopSession()
 
 A session that sits idle past the memory TTL is unloaded, and one whose server restarts is gone from memory. Both stay in the resume registry for 7 days, and `startSession()` with the same name resumes the conversation. `stopSession()` ends a session for good: it removes the registry entry too, so the same name later starts a new conversation. See [Session Persistence](#session-persistence).
 
+When an engine's process exits between turns (a crash, a kill, out of memory), the next send, engine command or `startSession()` under that name starts it again on the same conversation; the session's spend and counts carry on. A conversation that cannot be resumed goes on in a new one, with clawo's record of it in front of the next message. When the engine cannot be started again, the send fails and says so, and the next one tries again.
+
 ### Starting a Session
 
 ```typescript
@@ -870,7 +872,7 @@ A session is recorded in the resume registry, `~/.openclaw/claude-sessions.json`
 
 - **Memory TTL**: an idle session is unloaded after `sessionTtlMinutes` (default 120; 60 under `clawo serve`). Its registry entry stays.
 - **Disk TTL**: 7 days since the last activity.
-- **Auto-resume**: `startSession` with a registered name resumes that conversation, restoring its engine, model, working directory, `sandboxMode`, `autoCompactPercent` and `chrome`. Other options — permission mode, tool lists, system prompts — are not stored; pass them again.
+- **Auto-resume**: `startSession` with a registered name resumes that conversation, restoring its engine, model, working directory, `sandboxMode`, `autoCompactPercent` and `chrome`. Other options — permission mode, tool lists, system prompts — are not stored; pass them again. Every clawo process reads the registry as it stands, so a session used through one is resumed by another.
 - **Not recorded**: sessions started with `noSessionPersistence`, and sessions whose engine has not reported a resume id yet.
 
 ### Session Resume & Fork

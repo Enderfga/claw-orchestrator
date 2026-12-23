@@ -57,6 +57,8 @@ type Behaviour = (message: string) => string | { throw: string } | { refuse: str
 
 let behaviour: Record<string, Behaviour>;
 let failStart: Set<string>;
+/** A start on the engine waits for this first. */
+const holdStart = new Map<string, Promise<void>>();
 
 class FakeSession extends EventEmitter implements ISession {
   sends: Array<{ message: string; options?: SessionSendOptions }> = [];
@@ -92,6 +94,7 @@ class FakeSession extends EventEmitter implements ISession {
     return undefined;
   }
   async start(): Promise<this> {
+    await holdStart.get(this.engine);
     if (failStart.has(this.engine)) throw new Error(`${this.engine}: command not found`);
     return this;
   }
@@ -639,6 +642,39 @@ describe('a session with fallbackEngines', () => {
     const r = await mgr.sendMessage('s', 'q');
     expect(r.output).toBe('agy answers');
     expect(r.failovers?.map((m) => m.to)).toEqual(['agy']);
+  });
+
+  it('stays on the messaging forum when no other engine starts', async () => {
+    await start({ fallbackEngines: ['codex'] });
+    failStart.add('codex');
+    behaviour.grok = () => ({ throw: GROK_LIMIT });
+    await expect(mgr.sendMessage('s', 'q')).rejects.toThrow(/usage limit/);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect((mgr as any)._messaging.isMember('s')).toBe(true);
+    // A start that fails for a session of its own leaves nothing behind.
+    await expect(mgr.startSession({ name: 'n', cwd: tmpDir, engine: 'codex' })).rejects.toThrow(/not found/);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect((mgr as any)._messaging.isMember('n')).toBe(false);
+  });
+
+  it('stays stopped when it is stopped while the next engine starts, and tries no other', async () => {
+    await start();
+    behaviour.grok = () => ({ throw: GROK_LIMIT });
+    let up!: () => void;
+    holdStart.set('codex', new Promise<void>((r) => (up = r)));
+    try {
+      const failed = expect(mgr.sendMessage('s', 'q')).rejects.toThrow("Session 's' was stopped");
+      while (!on('s', 'codex')) await new Promise((r) => setTimeout(r, 5));
+      await mgr.stopSession('s');
+      up();
+      await failed;
+    } finally {
+      holdStart.clear();
+    }
+    expect(mgr.hasSession('s')).toBe(false);
+    expect(on('s', 'codex').stopped).toBe(true);
+    expect(sessionsOf('s').map((x) => x.engine)).toEqual(['grok', 'codex']);
+    expect(mgr.listPersistedSessions().map((p) => p.name)).not.toContain('s');
   });
 
   it('drops a model named for the send, and skips an engine that cannot take the images', async () => {

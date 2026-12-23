@@ -19,10 +19,17 @@ const file = path.join(dir, 'claude-sessions.json');
 
 const { SessionManager } = await import('../session-manager.js');
 
+/** The conversation each start resumed, oldest first. */
+const resumed: Array<string | undefined> = [];
+
 /** A manager whose sessions report a resume id, so starting one persists it. */
 function manager() {
   const mgr = new SessionManager({ claudeBin: 'mock-claude', maxConcurrentSessions: 5 });
-  (mgr as unknown as { _createSession: () => unknown })._createSession = () => {
+  (mgr as unknown as { _createSession: (e: string, c: { resumeSessionId?: string }) => unknown })._createSession = (
+    _engine,
+    config,
+  ) => {
+    resumed.push(config.resumeSessionId);
     const s = new EventEmitter() as EventEmitter & Record<string, unknown>;
     Object.assign(s, {
       sessionId: `sid-${Math.random().toString(36).slice(2)}`,
@@ -82,6 +89,23 @@ describe('shared persisted-session file', () => {
     await plugin.startSession({ name: 'short', cwd: '/tmp' });
     await plugin.shutdown();
     expect(names()).toEqual(['long-lived', 'short']);
+  });
+
+  it('resumes a session another process used since this one last read the file, and none it ended', async () => {
+    const server = manager();
+    const mcp = manager();
+    const info = await mcp.startSession({ name: 'foo', cwd: '/tmp' });
+    await mcp.shutdown();
+    expect(server.listPersistedSessions().map((s) => s.name)).toContain('foo');
+    await server.startSession({ name: 'foo', cwd: '/tmp' });
+    expect(resumed.at(-1)).toBe(info.claudeSessionId);
+
+    const other = manager();
+    await server.stopSession('foo');
+    await other.startSession({ name: 'foo', cwd: '/tmp' });
+    expect(resumed.at(-1)).toBeUndefined();
+    await other.shutdown();
+    await server.shutdown();
   });
 
   it('removes only the session a process stopped', async () => {

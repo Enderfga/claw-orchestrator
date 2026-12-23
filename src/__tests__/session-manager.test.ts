@@ -1513,6 +1513,80 @@ describe('SessionManager', () => {
     });
   });
 
+  describe('a session whose engine process has exited', () => {
+    const dead = async (extra: Partial<SessionConfig> = {}) => {
+      await mgr.startSession({ name: 'x', cwd: '/tmp', ...extra });
+      await mgr.sendMessage('x', 'first');
+      const old = lastMock();
+      old.setReady(false);
+      return old;
+    };
+
+    it('starts it again on its conversation for the next send, keeping what it counted', async () => {
+      const old = await dead();
+      const spent = mgr.getCost('x').totalUsd;
+      const r = await mgr.sendMessage('x', 'second');
+      expect(r.output).toBe('response to: second');
+      expect(lastMock()).not.toBe(old);
+      expect(createdConfigs.at(-1)!.resumeSessionId).toBe(old.sessionId);
+      expect(lastMock().sendCalls.map((c) => c.message)).toEqual(['second']);
+      expect(mgr.getStatus('x').stats.turns).toBe(2);
+      expect(mgr.getCost('x').totalUsd).toBeCloseTo(spent * 2);
+    });
+
+    it('starts it again when session_start names it, and for a command', async () => {
+      await dead();
+      await mgr.startSession({ name: 'x', cwd: '/tmp' });
+      expect(mockSessions).toHaveLength(2);
+      expect(mgr.getStatus('x').stats.isReady).toBe(true);
+      const ran: string[] = [];
+      const withCommands = (m: MockSession) =>
+        Object.assign(m, {
+          runCommand: async (name: string) => {
+            if (!m.isReady) throw new Error('Session not ready');
+            ran.push(name);
+            return { name, ok: true, text: '', startedTurn: false };
+          },
+        });
+      withCommands(lastMock()).setReady(false);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const create = (mgr as any)._createSession;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any)._createSession = (...a: unknown[]) => withCommands(create(...a));
+      expect((await mgr.runSessionCommand('x', 'usage')).ok).toBe(true);
+      expect(ran).toEqual(['usage']);
+      expect(mockSessions).toHaveLength(3);
+    });
+
+    it('goes on with the record of a conversation that cannot be resumed', async () => {
+      await dead({ noSessionPersistence: true });
+      await mgr.sendMessage('x', 'second');
+      expect(createdConfigs.at(-1)!.resumeSessionId).toBeUndefined();
+      expect(String(lastMock().sendCalls[0].message)).toMatch(/first[\s\S]*second/);
+    });
+
+    it('says so when it cannot be started again, and tries once more on the next send', async () => {
+      await dead();
+      const spent = mgr.getCost('x').totalUsd;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const create = (mgr as any)._createSession;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any)._createSession = (...a: unknown[]) => {
+        const m = create(...a);
+        m.start = () => Promise.reject(new Error('no memory'));
+        return m;
+      };
+      await expect(mgr.sendMessage('x', 'second')).rejects.toThrow(
+        "the claude process of session 'x' has exited and could not be started again: no memory",
+      );
+      expect(mgr.getCost('x').totalUsd).toBeCloseTo(spent);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any)._createSession = create;
+      expect((await mgr.sendMessage('x', 'third')).output).toBe('response to: third');
+      expect(mgr.getCost('x').totalUsd).toBeCloseTo(spent * 2);
+    });
+  });
+
   // ─── Constructor Config ─────────────────────────────────────────────
 
   describe('constructor config', () => {
@@ -1563,6 +1637,32 @@ describe('SessionManager', () => {
       managed.claudeSessionId = undefined;
 
       await expect(mgr.switchModel('no-id', 'sonnet')).rejects.toThrow('has no claude session ID');
+    });
+
+    it('leaves a session stopped while its engine restarts stopped', async () => {
+      await mgr.startSession({ name: 'sw', cwd: '/tmp' });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const create = (mgr as any)._createSession;
+      let up: (() => void) | undefined;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any)._createSession = (...a: unknown[]) => {
+        const m = create(...a) as MockSession;
+        const start = m.start.bind(m);
+        m.start = async () => {
+          await new Promise<void>((r) => (up = r));
+          return start();
+        };
+        return m;
+      };
+      const failed = expect(mgr.switchModel('sw', 'sonnet')).rejects.toThrow("Session 'sw' was stopped");
+      await vi.waitFor(() => expect(up).toBeDefined());
+      await mgr.stopSession('sw');
+      up!();
+      await failed;
+      expect(mgr.hasSession('sw')).toBe(false);
+      expect(mockSessions).toHaveLength(2);
+      expect(lastMock().stopCalled).toBe(1);
+      expect(mgr.listPersistedSessions().map((s) => s.name)).not.toContain('sw');
     });
 
     // ── The guard checks the registry, not a frozen prefix list.
