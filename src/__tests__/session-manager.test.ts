@@ -3616,6 +3616,7 @@ describe('SessionManager', () => {
       fs.writeFileSync(path.join(elsewhere, 'SKILL.md'), '---\ndescription: shared\n---\n');
       fs.symlinkSync(elsewhere, path.join(skills, 'linked'));
       fs.symlinkSync(path.join(dir, 'gone'), path.join(skills, 'gone'));
+      fs.symlinkSync('loop', path.join(skills, 'loop'));
       expect(mgr.listSkills(dir)).toEqual([{ name: 'linked', hasSkillMd: true, description: 'shared' }]);
     });
   });

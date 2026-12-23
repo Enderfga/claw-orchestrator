@@ -379,6 +379,15 @@ function frontmatterValue(content: string, key: string): string {
   }
 }
 
+/** Whether `target`, links followed, is a directory; false for one that cannot be reached. */
+function isDirectory(target: string): boolean {
+  try {
+    return fs.statSync(target).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /** `text` as a YAML value, whatever it holds. */
 const yamlText = (text: string): string => JSON.stringify(text);
 
@@ -8391,9 +8400,7 @@ export class SessionManager {
       if (!fs.existsSync(dir)) continue;
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (seen.has(entry.name)) continue;
-        const target = path.join(dir, entry.name);
-        const linked = entry.isSymbolicLink() && fs.statSync(target, { throwIfNoEntry: false })?.isDirectory();
-        if (!entry.isDirectory() && !linked) continue;
+        if (!entry.isDirectory() && !(entry.isSymbolicLink() && isDirectory(path.join(dir, entry.name)))) continue;
         seen.add(entry.name);
         const skillMd = path.join(dir, entry.name, 'SKILL.md');
         let description = '';
