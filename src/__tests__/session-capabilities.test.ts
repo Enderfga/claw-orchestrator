@@ -574,6 +574,33 @@ describe('turns the engine starts itself', () => {
   });
 });
 
+describe('stopping a session', () => {
+  it('runs one stop for two calls, so the name is free only once the session is gone', async () => {
+    await start(() => new PlainSession(), 'slow');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const m = mgr as any;
+    let finish!: () => void;
+    m.sessions.get('slow').modeInterrupt = () => new Promise<void>((r) => (finish = r));
+    await mgr.sendMessage('slow', 'hi');
+    const first = mgr.stopSession('slow', { keepPersisted: true });
+    let second = false;
+    const again = mgr.stopSession('slow').then(() => (second = true));
+    // Nor does the idle cleanup take it from under the stop.
+    m.sessions.get('slow').lastActivity = 0;
+    m._cleanupIdleSessions();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(second).toBe(false);
+    expect(mgr.hasSession('slow')).toBe(true);
+    finish();
+    await Promise.all([first, again]);
+    expect(mgr.hasSession('slow')).toBe(false);
+    // The second stop did not ask to keep the registry's entry.
+    expect(mgr.listPersistedSessions().some((p) => p.name === 'slow')).toBe(false);
+    await start(() => new PlainSession(), 'slow');
+    expect(mgr.hasSession('slow')).toBe(true);
+  });
+});
+
 describe('quota', () => {
   // The engines' own readers would run their CLIs; these tests register their own.
   beforeEach(() => {

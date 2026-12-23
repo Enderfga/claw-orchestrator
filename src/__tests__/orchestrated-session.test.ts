@@ -560,4 +560,43 @@ describe('an orchestrated session', () => {
     m._cleanupIdleSessions();
     expect(mgr.hasSession('o')).toBe(false);
   });
+
+  it('hands out no further task once it is stopped, and starts no executor again', async () => {
+    await start();
+    let release!: () => void;
+    live('o').replies.push('<executor-task>one</executor-task><executor-task>two</executor-task>');
+    live('o-executor').replies.push(() => new Promise<string>((r) => (release = () => r('half'))));
+    const sent = mgr.sendMessage('o', 'go').then(
+      (r) => r.error,
+      (e: Error) => e.message,
+    );
+    for (let i = 0; i < 100 && !release; i++) await new Promise((r) => setTimeout(r, 5));
+    const stop = mgr.stopSession('o');
+    release();
+    await stop;
+    expect(await sent).toMatch(/Session 'o' was stopped/);
+    expect(byName.get('o-executor')).toHaveLength(1);
+    expect(live('o-executor').sends).toHaveLength(1);
+    expect(mgr.listSessions()).toEqual([]);
+  });
+
+  it('stops an executor that was still starting when the session was stopped', async () => {
+    await start();
+    await mgr.stopSession('o-executor');
+    let open!: () => void;
+    startHolds.set('o-executor', new Promise<void>((r) => (open = r)));
+    live('o').replies.push('<executor-task>long task</executor-task>');
+    const sent = mgr.sendMessage('o', 'go').then(
+      (r) => r.error,
+      (e: Error) => e.message,
+    );
+    for (let i = 0; i < 100 && !byName.get('o-executor')?.[1]; i++) await new Promise((r) => setTimeout(r, 5));
+    await mgr.stopSession('o');
+    open();
+    startHolds.delete('o-executor');
+    expect(await sent).toMatch(/Session 'o' was stopped/);
+    expect(live('o-executor').stopped).toBe(true);
+    expect(live('o-executor').sends).toEqual([]);
+    expect(mgr.listSessions()).toEqual([]);
+  });
 });

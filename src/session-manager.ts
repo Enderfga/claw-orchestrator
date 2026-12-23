@@ -3458,6 +3458,10 @@ export class SessionManager {
       }
       return child;
     }
+    const refuseStopped = (): void => {
+      if (managed.stopping || this.sessions.get(name) !== managed) throw new SessionStoppedError(stoppedReason(name));
+    };
+    refuseStopped();
     // The executor's engine, or the task's: its model, effort and agent are the target's, and the
     // executor's command, one engine's, goes only to an executor on that engine.
     const on = target ?? spec;
@@ -3487,6 +3491,13 @@ export class SessionManager {
         : {}),
       executorOf: name,
     });
+    try {
+      refuseStopped();
+    } catch (err) {
+      // Stopped while its executor started: the stop did not find this one.
+      if (this.sessions.has(child)) await this.stopSession(child).catch(() => undefined);
+      throw err;
+    }
     return child;
   }
 
@@ -5819,7 +5830,11 @@ export class SessionManager {
           tokensOut: total.tokensOut,
           costUsd: Math.round(total.costUsd * 1e6) / 1e6,
         },
-        ...(state.aborted && !reply.error ? { error: 'interrupted' } : {}),
+        ...(state.aborted && !reply.error
+          ? {
+              error: managed.stopping || this.sessions.get(name) !== managed ? stoppedReason(name) : 'interrupted',
+            }
+          : {}),
         ...(spec
           ? {
               orchestration: {
@@ -6842,12 +6857,30 @@ export class SessionManager {
 
   async stopSession(name: string, opts: { keepPersisted?: boolean } = {}): Promise<void> {
     const managed = this._getSession(name);
+    if (managed.stopping) {
+      if (!opts.keepPersisted) managed.stopping.keepPersisted = false;
+      return managed.stopping.done;
+    }
+    const stopping = { done: Promise.resolve(), keepPersisted: !!opts.keepPersisted };
+    managed.stopping = stopping;
+    // An orchestrated send hands out no further task while the rest of the session stops.
+    if (managed.orchestration) managed.orchestration.aborted = true;
+    stopping.done = this._stopManaged(name, managed, stopping);
+    try {
+      await stopping.done;
+    } catch (err) {
+      managed.stopping = undefined;
+      throw err;
+    }
+  }
+
+  private async _stopManaged(name: string, managed: ManagedSession, opts: { keepPersisted: boolean }): Promise<void> {
     // A coordinator's swarm: ended by a stop, or put to sleep by one that keeps the session resumable.
     const swarm = this._swarms.get(name);
     if (swarm) {
       this._swarms.delete(name);
       await swarm
-        .detach(!!opts.keepPersisted)
+        .detach(opts.keepPersisted)
         .catch((err: Error) =>
           this.logger.warn(`[SessionManager] ${name}: its swarm did not stop cleanly: ${err.message}`),
         );
@@ -6874,13 +6907,15 @@ export class SessionManager {
     // An orchestrated session's executors stop with it: its executor, and those beside it on other engines.
     const executors = [...this.sessions].filter(([, m]) => m.config.executorOf === name).map(([child]) => child);
     for (const executor of managed.config.executor ? executors : []) {
-      await this.stopSession(executor, opts).catch((err: Error) =>
+      await this.stopSession(executor, { keepPersisted: opts.keepPersisted }).catch((err: Error) =>
         this.logger.warn(`[SessionManager] ${name}: its executor ${executor} did not stop cleanly: ${err.message}`),
       );
     }
     // A turn still running ends with it: that is why it failed, not what the engine printed as its process ended.
     managed.halted ??= stoppedReason(name);
     managed.session.stop();
+    // What follows is by name: not when another session has it by now.
+    if (this.sessions.has(name) && this.sessions.get(name) !== managed) return;
     // Off the session forum. Its unread mail was for this conversation: a stop that ends it ends
     // the mail too, so a later session that takes the name does not receive it; a stop that keeps
     // the session resumable leaves the mail waiting for it.
@@ -11478,6 +11513,7 @@ export class SessionManager {
     // Not idle while it, or a session working for it, is doing something, nor while its swarm has work in
     // flight, coordinator and workers alike: its idle time counts from the end of that.
     for (const [name, managed] of this.sessions) {
+      if (managed.stopping) continue;
       if (this._busy(name, managed) || this._swarms.get(managed.config.swarmOf ?? name)?.active) {
         managed.lastActivity = now;
         continue;
