@@ -607,7 +607,102 @@ describe('ClaudeAgentDispatcher — frozen reviewer memory', () => {
   });
 });
 
+describe('ClaudeAgentDispatcher — a Planner turn that fails', () => {
+  const iterDone = () => Msg.iterDone(0, { iter: 0, verdict: 'advance', metric: null });
+
+  it('is sent once more, then surfaced as a phase_error', async () => {
+    vi.useFakeTimers();
+    const { dispatcher, calls } = makeDispatcher();
+    const errors: string[] = [];
+    dispatcher.on('planner_error', (e: Error) => errors.push(e.message));
+    // Claude Code gives the error as the reply's text too.
+    calls.sendMessage.mockResolvedValue({ output: 'API Error: 529', error: 'API Error: 529' });
+    const delivered = dispatcher.deliver(iterDone());
+    await vi.advanceTimersByTimeAsync(1_000);
+    const replies = await delivered;
+    expect(calls.sendMessage).toHaveBeenCalledTimes(2);
+    expect(calls.stopSession).not.toHaveBeenCalled();
+    expect(replies).toMatchObject([
+      { type: 'phase_error', payload: { agent: 'planner', phase: 'send', error: 'API Error: 529' } },
+    ]);
+    expect(errors).toEqual(['API Error: 529']);
+  });
+
+  it('is a phase_error too when its session cannot be started', async () => {
+    const { dispatcher } = makeDispatcher({}, { startThrowsFor: 'planner' });
+    expect(await dispatcher.deliver(iterDone())).toMatchObject([
+      { type: 'phase_error', payload: { agent: 'planner', error: 'planner failed to start' } },
+    ]);
+    await expect(dispatcher.deliver(Msg.chat(0, { text: 'hi' }))).rejects.toThrow('planner failed to start');
+  });
+
+  it('carries on when the second send works', async () => {
+    vi.useFakeTimers();
+    const { dispatcher, calls } = makeDispatcher();
+    calls.sendMessage.mockRejectedValueOnce(new Error('subprocess died'));
+    calls.sendMessage.mockResolvedValue({ output: 'noted', error: undefined });
+    const delivered = dispatcher.deliver(iterDone());
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await delivered).toEqual([]);
+    expect(calls.sendMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it('is a failure too when it wrote something first, but nothing that takes the loop on', async () => {
+    vi.useFakeTimers();
+    const died = 'the claude process exited with code 1 before the turn finished';
+    const { dispatcher, calls } = makeDispatcher();
+    calls.sendMessage.mockResolvedValue({ output: 'Let me look at the verdict first.', error: died });
+    const narrated = dispatcher.deliver(iterDone());
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await narrated).toMatchObject([{ type: 'phase_error', payload: { agent: 'planner', error: died } }]);
+    expect(calls.sendMessage).toHaveBeenCalledTimes(2);
+
+    // A control it did write is carried out, once.
+    calls.sendMessage.mockResolvedValue({
+      output: '```autoloop\n{"tool": "notify_user", "args": {"summary": "iter 0 is done"}}\n```\nNow the next',
+      error: died,
+    });
+    const told = await dispatcher.deliver(iterDone());
+    expect(told.map((r) => r.type)).toEqual(['push_user', 'phase_error']);
+    expect(calls.sendMessage).toHaveBeenCalledTimes(3);
+  });
+
+  it('is not sent again for a chat, whose caller hears of it', async () => {
+    const { dispatcher, calls } = makeDispatcher();
+    calls.sendMessage.mockResolvedValue({ output: '', error: 'usage limit reached' });
+    const replies = await dispatcher.deliver(Msg.chat(0, { text: 'hi' }));
+    expect(calls.sendMessage).toHaveBeenCalledTimes(1);
+    expect(replies).toMatchObject([
+      { type: 'phase_error', payload: { agent: 'planner', error: 'usage limit reached' } },
+    ]);
+  });
+
+  it('still counts when it gave its reply before the error', async () => {
+    const { dispatcher, calls } = makeDispatcher();
+    calls.sendMessage.mockResolvedValue({
+      output: '```autoloop\n{"tool": "pause_loop", "args": {"reason": "wait"}}\n```',
+      error: 'background work was stopped',
+    });
+    const replies = await dispatcher.deliver(iterDone());
+    expect(calls.sendMessage).toHaveBeenCalledTimes(1);
+    expect(replies.map((r) => r.type)).toEqual(['pause']);
+  });
+});
+
 describe('ClaudeAgentDispatcher — phase_error surfacing', () => {
+  it('returns a phase_error when the Coder or the Reviewer cannot be started', async () => {
+    const coder = makeDispatcher({}, { startThrowsFor: 'coder' });
+    const directive = Msg.directive(0, { goal: 'g', constraints: [], success_criteria: [], max_attempts: 1 });
+    expect(await coder.dispatcher.deliver(directive)).toMatchObject([
+      { type: 'phase_error', payload: { agent: 'coder', phase: 'start', error: 'coder failed to start' } },
+    ]);
+    const reviewer = makeDispatcher({}, { startThrowsFor: 'reviewer' });
+    const request = Msg.reviewRequest(0, { iter: 0, ledger_path: reviewer.ledgerDir, prior_metrics: [] });
+    expect(await reviewer.dispatcher.deliver(request)).toMatchObject([
+      { type: 'phase_error', payload: { agent: 'reviewer', phase: 'start', error: 'reviewer failed to start' } },
+    ]);
+  });
+
   it('returns a phase_error instead of an empty directive_ack when Coder returns no output', async () => {
     const { dispatcher } = makeDispatcher({}, { sendOutput: '   ' });
     await dispatcher.spawnSubagents();
@@ -1159,6 +1254,15 @@ describe('ClaudeAgentDispatcher — updatePushPolicy guard', () => {
 });
 
 describe('ClaudeAgentDispatcher — stageReviewSandbox whitelist', () => {
+  it('stages the iteration’s files and not the evidence an interrupted gate left', () => {
+    const { dispatcher, ledgerDir } = makeDispatcher();
+    const iterDir = path.join(ledgerDir, 'iter', '1');
+    fs.mkdirSync(path.join(iterDir, 'evidence'), { recursive: true });
+    fs.writeFileSync(path.join(iterDir, 'diff.patch'), 'x');
+    (dispatcher as unknown as { stageReviewSandbox(iter: number): void }).stageReviewSandbox(1);
+    expect(fs.readdirSync(path.join(ledgerDir, 'reviewer_sandbox', 'iter-1'))).toEqual(['diff.patch']);
+  });
+
   it('preserves reviewer_memory.md AND reviewer_log.jsonl across iters', async () => {
     const { dispatcher, ledgerDir } = makeDispatcher();
     await dispatcher.spawnSubagents();

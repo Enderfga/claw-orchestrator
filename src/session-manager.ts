@@ -593,6 +593,7 @@ import {
   newFailoverState,
   nextTarget,
   normalizeFallbackEngines,
+  primaryTarget,
   normalizeFallbackTarget,
   readOnlyOn,
   pushRecord,
@@ -663,6 +664,8 @@ import {
 } from './delegation.js';
 import {
   coordinatorCharter,
+  memberEngineLabel,
+  ownEngineAllowed,
   normalizeSwarm,
   swarmsOf,
   workerCharter,
@@ -2107,6 +2110,15 @@ export class SessionManager {
     // past a parent that holds it short of them. Its instruction directories are its parent's.
     const defaults = startedFor ? withoutReach(configured) : configured;
     const parentDirs = startedFor ? this.sessions.get(startedFor)?.config.instructionDirs : undefined;
+    // The caller's launcher holds everything started for the session it was put on, whoever starts it: it may
+    // be the only sandbox the session has. A run keeps it on its record, as it may outlive that session.
+    const direct = worksFor ?? config.swarmOf;
+    const heldLauncher =
+      direct !== undefined
+        ? this.sessions.get(direct)?.config.launcher
+        : config.ownerRunId
+          ? this._kernel?.get(config.ownerRunId)?.permissionLimits?.launcher
+          : undefined;
     const fullConfig: SessionConfig = {
       // Configured defaults first: anything below, and anything the caller set,
       // goes over them.
@@ -2131,6 +2143,7 @@ export class SessionManager {
       ...config,
       model,
       ...(resumeId ? { resumeSessionId: resumeId } : {}),
+      ...(heldLauncher?.length && !config.launcher?.length ? { launcher: heldLauncher } : {}),
     };
 
     // Resolve model alias (an ACP agent's models are its own names)
@@ -2244,7 +2257,9 @@ export class SessionManager {
               : undefined;
       if (clash) throw new Error(`swarm and ${clash} cannot be combined: the coordinator adds workers of its own`);
       fullConfig.swarm = swarm;
-      const charter = coordinatorCharter(swarm);
+      const model = fullConfig.resolvedModel || fullConfig.model;
+      const own = { ...primaryTarget(fullConfig), ...(model ? { model } : {}) };
+      const charter = coordinatorCharter(swarm, ownEngineAllowed(own, swarm.engines));
       if (!fullConfig.appendSystemPrompt?.includes(charter)) {
         fullConfig.appendSystemPrompt = [fullConfig.appendSystemPrompt, charter].filter(Boolean).join('\n\n');
       }
@@ -3899,6 +3914,7 @@ export class SessionManager {
       runsCommands:
         !readOnly &&
         !sandboxMode &&
+        !cfg.launcher?.length &&
         (cfg.permissionMode === 'bypassPermissions' || cfg.dangerouslySkipPermissions === true),
     };
     const opts: ModeOptions = { ...parsed };
@@ -5321,7 +5337,10 @@ export class SessionManager {
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
       ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),
       appendSystemPrompt: workerCharter(member.name, where, member.readOnly),
-      ...(member.resumeId ? { resumeSessionId: member.resumeId } : {}),
+      // A conversation belongs to the engine that had it: on another, the worker begins a new one.
+      ...(member.resumeId && (member.resumeOn ?? memberEngineLabel(member)) === memberEngineLabel(member)
+        ? { resumeSessionId: member.resumeId }
+        : {}),
       // Not in the registry: the swarm's state keeps what it takes to start it again.
       skipPersistence: true,
       swarmOf: state.coordinator,
@@ -5365,7 +5384,14 @@ export class SessionManager {
         const m = this.sessions.get(name);
         if (!m) return undefined;
         const model = m.config.resolvedModel || m.config.model;
-        return { engine: this._engineOf(m), ...(model ? { model } : {}), readOnly: readsOnly(m.config), cwd: m.cwd };
+        const engine = this._engineOf(m);
+        return {
+          engine,
+          ...(model ? { model } : {}),
+          target: { ...primaryTarget(m.config), engine },
+          readOnly: readsOnly(m.config),
+          cwd: m.cwd,
+        };
       },
       freeSlots: () => this.freeSessionSlots(),
       usageLimit: (name, error) => {
@@ -5373,6 +5399,11 @@ export class SessionManager {
         if (!m) return undefined;
         const limit = classifyUsageLimit(this._engineOf(m), { text: error, session: m.session });
         return limit ? { ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}) } : undefined;
+      },
+      // The session's record too: a turn run as a mode ends with the mode's own account of an interrupt.
+      isInterruptError: (name, error) => {
+        const halted = this.sessions.get(name)?.halted;
+        return [interruptedReason(name), stoppedReason(name)].some((r) => r === error || r === halted);
       },
       isBudgetError: (error) => /^Budget exceeded for session /.test(error),
       withLandHold: (coordinator, member, fn) => this._withSwarmLandHold(coordinator, member, fn),
@@ -6520,6 +6551,7 @@ export class SessionManager {
       ...(left !== undefined ? { maxBudgetUsd: left } : {}),
       runsCommands:
         !readOnly &&
+        !cfg.launcher?.length &&
         cfg.permissionMode === 'bypassPermissions' &&
         (sandboxMode === undefined || sandboxMode === 'danger-full-access'),
     };
@@ -6777,6 +6809,8 @@ export class SessionManager {
         );
     }
     // A mode running off it stops with it: a workflow run is cancelled (a mode's child is one of its delegates).
+    // Its send ends here, before the session does, and for this reason.
+    if (managed.modeInterrupt) managed.halted ??= stoppedReason(name);
     await managed.modeInterrupt?.().catch(() => undefined);
     // So do the runs started for it (a mode, a delegated job); their ends tell it nothing now. A
     // delegated run still starting, not linked to it yet, is cancelled once it has started.

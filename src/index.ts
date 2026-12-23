@@ -2268,7 +2268,7 @@ const plugin = {
     registerTool({
       name: 'council_accept',
       description:
-        'Accept and finalize council work. Cleans up all council scaffolding: removes worktrees, deletes council/* branches, removes plan.md and reviews/ directory. Only call after reviewing with council_review.',
+        "Accept and finalize council work. Cleans up what the council made: its agents' worktrees, council/<agent> branches and review files, and plan.md. Only call after reviewing with council_review.",
       parameters: {
         type: 'object',
         properties: { id: { type: 'string', description: 'Council session ID' } },

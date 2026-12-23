@@ -862,7 +862,7 @@ post that names another seat and answers its round report, or says it approves o
 
 ### `council_accept`
 
-Accept and finalize council work. Cleans up all council scaffolding: removes worktrees, deletes `council/*` branches, removes `plan.md` and `reviews/` directory. The status `accepted` is recorded on the run, so `council_status` reports it, after a restart too.
+Accept and finalize council work. Cleans up what this council made: removes its agents' worktrees, deletes their `council/<agent>` branches, removes `plan.md` and their review files (`reviews/<agent>-on-*.md`). Other worktrees under `.worktrees/` and other files in `reviews/` stay. The status `accepted` is recorded on the run, so `council_status` reports it, after a restart too.
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |
@@ -1207,7 +1207,9 @@ way. `status` says what became of the message:
 | `unconfirmed`  | The run stopped while the Planner had the message. It is not resent; `unconfirmed_chat` in `autoloop_status` reports it.                                                                                                                                                                                |
 
 `reply` is `''` for every status but `completed`. The call fails only with an
-error handing over this message itself, such as a Planner transport failure.
+error handing over this message itself, such as a Planner transport failure, or
+with the error the Planner's turn for it ended in without a reply (a usage
+limit, say); the message is not sent again.
 
 The message is accepted only once it is stored in the run checkpoint; otherwise
 the call fails with `autoloop chat could not be persisted` (or a stopping,

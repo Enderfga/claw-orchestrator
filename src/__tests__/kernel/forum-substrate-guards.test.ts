@@ -491,6 +491,9 @@ describe('a score written into the spool’s config', () => {
       );
       expect(score({}, 'codex')).toBe('undefined undefined');
       expect(score({ coderEngine: 'claude' })).toBe('x y');
+      const run = JSON.parse(fs.readFileSync(file, 'utf8'));
+      atomicWriteJson(file, { ...run, permissionLimits: { launcher: ['box'] } });
+      expect(forum.forumPost(dir, 'a', { title: 'INFO: under a launcher' }).score).toBe('undefined undefined');
     } finally {
       delete process.env.SCORE_TEST_TOKEN;
       delete process.env.SCORE_TEST_KEY;

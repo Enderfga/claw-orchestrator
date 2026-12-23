@@ -143,6 +143,92 @@ describe('swarm git', () => {
     expect((await landBranch(repo, a.branch, 'main')).ok).toBe(true);
     expect(fs.readFileSync(path.join(repo, 'b.txt'), 'utf8')).toBe('two\nmine\n');
   });
+
+  /** A worker's edit of a file the coordinator changed too, synced: the conflict is in the worker's worktree. */
+  async function conflicted(file = 'a.txt', mine = 'parser\n', theirs = 'coordinator\n') {
+    const a = await author('parser');
+    write(a.worktree, file, mine);
+    await commitWorktree(a.worktree, 'parser work');
+    write(repo, file, theirs);
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-qm', 'coordinator work');
+    expect((await syncWorktree(a.worktree, repo)).conflicts).toEqual([file]);
+    return a;
+  }
+
+  it('commits no conflict marker: an unresolved merge is refused, by a second sync too, and left as it is', async () => {
+    const a = await conflicted();
+    await expect(commitWorktree(a.worktree, 'work')).rejects.toThrow(/unresolved conflict in a\.txt/);
+    expect(await syncWorktree(a.worktree, repo)).toMatchObject({ ok: false, conflicts: ['a.txt'] });
+    // Half resolved is not resolved.
+    write(a.worktree, 'a.txt', 'coordinator\n=======\nparser\n>>>>>>> main\n');
+    await expect(commitWorktree(a.worktree, 'work')).rejects.toThrow(/unresolved conflict/);
+    expect(git(a.worktree, 'diff', '--name-only', '--diff-filter=U')).toBe('a.txt');
+    write(a.worktree, 'a.txt', 'both\n');
+    expect(await commitWorktree(a.worktree, 'resolved')).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it('holds a conflict that carries no markers unresolved until its file changes or is staged', async () => {
+    const a = await conflicted('logo.bin', 'a\0parser', 'a\0coordinator');
+    await expect(commitWorktree(a.worktree, 'work')).rejects.toThrow(/unresolved conflict in logo\.bin/);
+    git(a.worktree, 'add', 'logo.bin');
+    expect(await commitWorktree(a.worktree, 'kept mine')).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it.each(['binary', '-merge'])('holds a text file git may not merge (%s) unresolved the same way', async (attr) => {
+    write(repo, '.gitattributes', `pkg.lock ${attr}\n`);
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-qm', 'attributes');
+    const a = await conflicted('pkg.lock');
+    await expect(commitWorktree(a.worktree, 'work')).rejects.toThrow(/unresolved conflict in pkg\.lock/);
+    write(a.worktree, 'pkg.lock', 'both\n');
+    expect(await commitWorktree(a.worktree, 'resolved')).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it("takes a marked file edited back to the worker's version as resolved", async () => {
+    const a = await conflicted();
+    write(a.worktree, 'a.txt', 'parser\n');
+    expect(await commitWorktree(a.worktree, 'kept mine')).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it('holds a file one side deleted unresolved until it is changed or deleted', async () => {
+    const a = await author('parser');
+    write(a.worktree, 'a.txt', 'parser\n');
+    await commitWorktree(a.worktree, 'parser work');
+    git(repo, 'rm', '-q', 'a.txt');
+    git(repo, 'commit', '-qm', 'coordinator work');
+    expect((await syncWorktree(a.worktree, repo)).conflicts).toEqual(['a.txt']);
+    await expect(commitWorktree(a.worktree, 'work')).rejects.toThrow(/unresolved conflict in a\.txt/);
+    fs.rmSync(path.join(a.worktree, 'a.txt'));
+    expect(await commitWorktree(a.worktree, 'resolved')).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it('says when git cannot take the work, rather than that there is none', async () => {
+    const a = await author('parser');
+    write(a.worktree, 'new.txt', 'work\n');
+    const lock = path.join(git(a.worktree, 'rev-parse', '--absolute-git-dir'), 'index.lock');
+    fs.writeFileSync(lock, '');
+    await expect(commitWorktree(a.worktree, 'work')).rejects.toThrow(/index\.lock/);
+    fs.rmSync(lock);
+    expect(await commitWorktree(a.worktree, 'work')).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it('names files as they are, whatever their characters', async () => {
+    const file = '图表 "a".md';
+    const a = await author('parser');
+    write(a.worktree, file, 'parser\n');
+    await commitWorktree(a.worktree, 'parser work');
+    write(repo, file, 'uncommitted\n');
+    expect(await landBranch(repo, a.branch, 'main')).toMatchObject({ ok: false, reason: 'dirty', files: [file] });
+    expect(await branchDiff(repo, a.branch, 1_000)).toContain('图表');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-qm', 'coordinator work');
+    expect(await landBranch(repo, a.branch, 'main')).toMatchObject({ ok: false, reason: 'conflict', files: [file] });
+    expect((await syncWorktree(a.worktree, repo)).conflicts).toEqual([file]);
+    write(a.worktree, file, 'both\n');
+    await commitWorktree(a.worktree, 'resolved');
+    expect(await landBranch(repo, a.branch, 'main')).toMatchObject({ ok: true, files: [file] });
+  });
 });
 
 describe('branchDiff', () => {

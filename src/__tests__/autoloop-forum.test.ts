@@ -230,11 +230,49 @@ describe('autoloop forum — the envelope mirror', () => {
     await bridge.flush();
     expect(posts(id)).toEqual([]);
 
-    runner.emit('push', { level: 'decision', summary: 'approve the plan?', channel: 'both' }, push);
+    runner.emit('push', { level: 'decision', summary: 'approve the plan?', channel: 'both' }, runner.agent(push));
+    // The runner's own notices ask nobody anything.
+    runner.emit('push', {}, Msg.pushUser(1, { level: 'decision', summary: 'paused', channel: 'both' }));
     await bridge.flush();
-    const [post] = posts(id);
-    expect(post).toMatchObject({ from: 'orchestrator', title: 'ASK: approve the plan?', to: ['user'] });
+    const [post, notice] = posts(id);
+    expect(post).toMatchObject({ from: 'planner', title: 'ASK: approve the plan?', to: ['user'] });
     expect(post.body).toContain('two options');
+    expect(notice).toMatchObject({ from: 'orchestrator', title: 'FAIL: paused' });
+  });
+
+  it('closes a clarification with the next directive, and a decision with the user’s next chat', async () => {
+    const id = standaloneForum();
+    const bridge = makeBridge(id);
+    const runner = new FakeRunner();
+    bridge.attach(runner);
+    const ask = (question: string) =>
+      runner.emit('message', runner.agent(Msg.directiveAck(0, { understood: false, clarification: question })));
+    const decide = (summary: string) => {
+      const push = runner.agent(Msg.pushUser(0, { level: 'decision', summary, channel: 'both' }));
+      runner.emit('push', push.payload, push);
+    };
+    const open = () => forum.openAsksOf(id).map((p) => p.title);
+    ask('which parser?');
+    ask('which seed?');
+    decide('merge now?');
+    decide('raise the budget?');
+    // A question the Coder posted itself is answered by whoever answers it.
+    await forum.forumRuntimePost(id, { from: 'coder', title: 'ASK @planner: my own', to: ['planner'], via: 'reply' });
+    await bridge.flush();
+    expect(open()).toHaveLength(5);
+
+    // A bridge made by a resume has nothing but the forum to go by.
+    bridge.close();
+    const resumed = makeBridge(id);
+    resumed.attach(runner);
+    runner.emit(
+      'message',
+      runner.agent(Msg.directive(0, { goal: 'use A', constraints: [], success_criteria: [], max_attempts: 1 })),
+    );
+    resumed.mirrorChat(Msg.chat(0, { text: 'yes, raise it' }));
+    await resumed.flush();
+    expect(open()).toEqual(['ASK: merge now?', 'ASK @planner: my own']);
+    resumed.close();
   });
 
   it('mirrors the user’s chat as the user’s post, handed to the Planner as its turn and not again', async () => {

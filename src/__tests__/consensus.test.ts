@@ -19,6 +19,11 @@ describe('parseConsensus', () => {
     // Variant formats
     { name: 'lowercase consensus: yes', content: 'consensus: yes', expected: true },
     { name: 'markdown bold no', content: '**consensus**: no', expected: false },
+    { name: 'bold around the colon', content: '**Consensus:** YES', expected: true },
+    { name: 'bold vote', content: 'Consensus: **YES**', expected: true },
+    { name: 'bold word and vote', content: '**Consensus:** **NO**\n**Consensus**: **YES**', expected: true },
+    { name: 'bold vote in the tag', content: '[CONSENSUS: **YES**]', expected: true },
+    { name: 'not yet', content: 'consensus: yes\nconsensus: not yet', expected: false },
     { name: 'CONSENSUS=YES', content: 'CONSENSUS=YES', expected: true },
     { name: 'Chinese voting YES', content: '共识投票：YES', expected: true },
     { name: '[CONSENSUS]: NO', content: '[CONSENSUS]: NO', expected: false },
@@ -57,6 +62,10 @@ describe('parseConsensus', () => {
 describe('stripConsensusTags', () => {
   it('removes [CONSENSUS: YES] tag', () => {
     expect(stripConsensusTags('Report here\n[CONSENSUS: YES]\n')).toBe('Report here');
+  });
+
+  it('removes a tag whose vote is bold', () => {
+    expect(stripConsensusTags('Report here\n[CONSENSUS: **YES**]')).toBe('Report here');
   });
 
   it('removes all consensus tags', () => {
@@ -110,6 +119,8 @@ describe('hasConsensusMarker agrees with parseConsensusWithSource', () => {
     'consensus: yes',
     'consensus no',
     '**consensus**: yes',
+    '**Consensus:** YES',
+    '[CONSENSUS: **NO**]',
     'CONSENSUS=YES',
     'CONSENSUS=NO',
     '[CONSENSUS]: YES',

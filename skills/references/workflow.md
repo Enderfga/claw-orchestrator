@@ -280,7 +280,10 @@ credentials — so custom engines reach a run in memory, through `fanout_start` 
 A fan-out's synthesis pass always runs read-only — `permissionMode: "plan"` and
 `sandboxMode: "read-only"` (`plan` alone on `acp`, which cannot be held to a
 sandbox) — whatever `synthesisPermissionMode` says: it reads the agents' answers
-and writes one of its own, in the directory the agents shared.
+and writes one of its own, in the directory the agents shared. In a run started for
+a session that denies tools it is denied them too: a `synthesisEngine` that cannot be
+held to that fails the node before its agents start, and with none named an agent's
+engine that can stands in for the default.
 
 Any other agent on `acp` that is to read only, because it sets both `permissionMode: "plan"` and
 `sandboxMode: "read-only"` or because the run is for a session that only reads, runs under `plan` alone as well. One
@@ -462,7 +465,7 @@ stop and interrupt, which cancel the run; its workspace lineage. The run's outco
 Such a run also carries the session's limits, `permissionLimits` (`StartOptions.permissionLimits`, set from the
 session when none is given), into its subflows and fan-out goal runs. Every agent its nodes start without
 permissions of its own — fan-out and council agents, agent and map sessions, a verifier's fixer — is held to them:
-never further than the session may go ([sessions.md](./sessions.md#modes), how the agents are held). Fan-out agents,
+never further than the session may go, and under its `launcher` ([sessions.md](./sessions.md#modes), how the agents are held). Fan-out agents,
 council seats and fixers that name no permission mode bypass permissions only where the session does, and an agent
 on an engine that cannot hold the tools the session denies is refused, as is an agent, map item, fan-out agent or
 swarm coordinator whose `fallbackEngines` names such an engine. A swarm node's coordinator is held the same way,

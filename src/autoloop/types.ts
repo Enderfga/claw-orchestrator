@@ -25,7 +25,8 @@ export type AutoloopRoleBindings = Partial<Record<AutoloopRoleName, AutoloopRole
  * It returns once this message's Planner turn has finished and the runner-bound
  * controls that turn emitted have been handled (a control that fails is logged
  * as a run error, not returned), without waiting for Coder or Reviewer work the
- * turn started.
+ * turn started. It throws when that Planner turn ended in an error without a
+ * reply.
  *
  * - `completed`: the Planner turn that handled this message finished. The reply
  *   is that turn's prose, and is `''` when the turn had none (a control-only

@@ -253,6 +253,44 @@ describe("a read-only session's children", () => {
   });
 });
 
+describe("a session under a caller's launcher", () => {
+  const launcher = ['/opt/sandbox.sh', 'task'];
+
+  it('has every agent started for it run under the launcher too', async () => {
+    await start({ launcher, permissionMode: 'bypassPermissions' });
+    await call('p', 'delegate', { engine: 'claude', task: 'x', name: 'c' });
+    expect(live('p-c').config.launcher).toEqual(launcher);
+    // A child's own child, and one on another engine.
+    await call('p-c', 'delegate', { engine: 'codex', task: 'x', name: 'd' });
+    expect(live('p-c-d').config.launcher).toEqual(launcher);
+    await mgr.sendMessage('p', 'faster', { mode: 'boost@agy' });
+    expect(live('p-boost-1').config.launcher).toEqual(launcher);
+    // An agent of a run started for it, whose record keeps it for a resume.
+    const run = await call('p', 'delegate', { mode: oneAgent(), task: 'x' });
+    expect(live(runSession()!).config.launcher).toEqual(launcher);
+    expect(internals().kernel.get(run.runId).permissionLimits.launcher).toEqual(launcher);
+    await mgr.startSession({
+      name: 'planner',
+      cwd: tmpDir,
+      engine: 'claude',
+      launcher,
+      executor: { engine: 'codex' },
+      noSessionPersistence: true,
+    });
+    await internals()._executorSession('planner', internals().sessions.get('planner'));
+    expect(live('planner-executor').config.launcher).toEqual(launcher);
+  });
+
+  it('runs no contract check its agent wrote on the host, outside the launcher', async () => {
+    await start({ launcher, permissionMode: 'bypassPermissions' });
+    const contract = { checks: [{ type: 'command', cmd: 'true' }] };
+    const asked = JSON.stringify({ verb: 'workflow', route: 'clawo', workflow: { ...workflow(), contract } });
+    expect(await call('p', 'delegate', { mode: asked, task: 'x' })).toMatchObject({ ok: false });
+    expect(internals()._agentSpecParent('p', internals().sessions.get('p')).runsCommands).toBe(false);
+    expect(runSession()).toBeUndefined();
+  });
+});
+
 describe("Claude Code's workflow as a delegate's mode", () => {
   it('runs natively on the Claude target the agent named, with its model', async () => {
     await start({ engine: 'codex' });

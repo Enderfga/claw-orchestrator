@@ -148,7 +148,11 @@ function checkEnvOf(run: RunRecord | undefined): NodeJS.ProcessEnv {
       | undefined;
     return { ...node, config: { ...node.config, ...(now?.engine ? { coderEngine: now.engine } : {}) } };
   });
-  return chooseCheckEnv(contract ?? {}, { nodes }).env ?? withoutServerCredential(process.env);
+  const launcher = run?.permissionLimits?.launcher;
+  return (
+    chooseCheckEnv(contract ?? {}, { nodes, ...(launcher ? { launcher } : {}) }).env ??
+    withoutServerCredential(process.env)
+  );
 }
 
 /**

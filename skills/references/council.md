@@ -61,11 +61,14 @@ Every agent must include `[CONSENSUS: YES]` or `[CONSENSUS: NO]` at the end of e
 
 - **All agents vote YES** — consensus reached; status becomes `awaiting_user` (ready for review / accept / reject)
 - **Max rounds reached** — status `max_rounds`
+- **Every agent failed in a round** — no login, no quota, an unknown model; status `error`, with each agent's
+  error. A round in which an agent ran out of time does not end the council this way
 - **Aborted** — user intervention; status `error`
 
-An agent that fails or errors in a round counts as a NO for that round, whatever it had written by then. A loosely
-formatted vote (for example `CONSENSUS=YES`) is still read, and a missing vote counts as NO. Votes are read from
-each agent's own reply only; a vote shown in a forum post is a copy for readers and is never counted.
+An agent that fails or errors in a round counts as a NO for that round, whatever it had written by then; a report
+it wrote before the error is kept. A loosely formatted vote (for example `CONSENSUS=YES` or `**Consensus:** YES`) is
+still read, and a missing vote counts as NO. Votes are read from each agent's own reply only; a vote shown in a forum
+post is a copy for readers and is never counted.
 
 ### The run forum
 
@@ -107,7 +110,9 @@ workflow spec of your own with a forum, such a council is left off the forum and
 
 A council whose process stopped part-way carries on when its run is resumed (`workflow_resume`): the rounds
 every seat finished are on the run record, and the council starts again at the round after them, with the
-history built from the forum. A round some seats had not finished runs again in full.
+history built from the forum. Each seat carries on from its `council/<agent>` branch, in the worktree the stopped
+council left. A round some seats had not finished runs again in full: what they committed in it stays on their
+branches, uncommitted changes are discarded.
 
 ## Quick Start
 
@@ -193,7 +198,7 @@ themselves.
 | `council_abort`  | Stop all agent sessions, terminate a council running in this process, and remove the worktrees it created.          |
 | `council_inject` | Post the user's message on the run's forum; every agent's next round prompt carries it. Messages add up.            |
 | `council_review` | Review completed council output: changed files, branches, plan status, reviews (files and forum posts), summaries.  |
-| `council_accept` | Accept work and clean up: remove worktrees, branches, plan.md, reviews/.                                            |
+| `council_accept` | Accept work and clean up: remove its worktrees, branches and review files, and plan.md.                             |
 | `council_reject` | Reject work: rewrite plan.md with feedback for the council to retry.                                                |
 
 ## Post-Processing Lifecycle
@@ -209,8 +214,8 @@ After a council reaches consensus or hits max rounds, use the review/accept/reje
 Returns a structured report:
 
 - **changedFiles**: all files modified by the council with insertion/deletion counts
-- **branches**: remaining `council/*` branches
-- **worktrees**: remaining council worktrees
+- **branches**: this council's remaining `council/<agent>` branches
+- **worktrees**: this council's remaining worktrees
 - **planContent**: full plan.md text (check for unchecked tasks)
 - **reviews**: review files in `reviews/` directory
 - **agentSummaries**: final-round output preview from each agent
@@ -224,11 +229,12 @@ Returns a structured report:
 
 Checks out `main` (or `master`), then cleans up all council scaffolding:
 
-- Removes the worktrees under `{projectDir}/.worktrees/`, and that directory —
-  selection is by containment, so a worktree of yours that merely has `council`
-  somewhere in its path is never touched
-- Deletes all `council/*` branches
-- Removes `plan.md` and `reviews/` directory
+- Removes this council's worktrees, `{projectDir}/.worktrees/<agent>` on branch `council/<agent>`, and the
+  `.worktrees/` directory when that empties it. Worktrees of your own there, and what an earlier council with
+  other agent names left, stay
+- Deletes the agents' `council/<agent>` branches
+- Removes `plan.md` and the agents' review files (`reviews/<agent>-on-<target>.md`), and `reviews/` when that
+  empties it
 - Sets council status to `accepted`, recorded on the run so `council_status` reports it
 
 ### 3. Reject
@@ -359,9 +365,9 @@ and a spec of your own.
 
 ## Changed-file reporting
 
-`council_review` diffs against the **merge-base** of `HEAD` and the first
-`council/*` branch — the point where the council's work started — and includes
-files the agents created, which a tracked-file diff cannot see.
+`council_review` diffs against the **merge-base** of `HEAD` and the first of its
+agents' `council/<agent>` branches — the point where the council's work started —
+and includes files the agents created, which a tracked-file diff cannot see.
 
 Each `CouncilChangedFile` carries `change` — git's own account (`added` /
 `modified` / `deleted`). `status` is optional and stays undefined until a

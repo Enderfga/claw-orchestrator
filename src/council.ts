@@ -67,6 +67,7 @@ import { fenceForumText } from './kernel/forum.js';
 import { memberSendOptions, memberTurnTimeoutMs } from './member-run.js';
 import { heldPermissions, toolLimitsProblem } from './kernel/limits.js';
 import { failedSendCostUsd, sessionCostUsd } from './kernel/agent-step.js';
+import { isTurnTimeout } from './fanout.js';
 
 // Forward-declare SessionManager to avoid circular imports at the type level.
 // The actual instance is injected via constructor.
@@ -95,10 +96,14 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * `setupWorktrees` only ever creates `{projectDir}/.worktrees/{agent}`, so
  * containment under that directory is the actual predicate.
  *
+ * The user may keep worktrees of their own under `.worktrees/` too, so with
+ * `seats` only those seats' are returned, and one that has another branch
+ * checked out than its seat's is not.
+ *
  * `--porcelain` because the human-readable format is whitespace-separated and
  * `split(/\s+/)[0]` truncates any path containing a space.
  */
-export async function councilWorktreePaths(projectDir: string): Promise<string[]> {
+export async function councilWorktreePaths(projectDir: string, seats?: string[]): Promise<string[]> {
   const listed = await spawnAsync('git', ['-C', projectDir, 'worktree', 'list', '--porcelain'], {
     timeout: GIT_CMD_TIMEOUT_MS,
   }).catch(() => ({ stdout: '', stderr: '' }));
@@ -114,10 +119,23 @@ export async function councilWorktreePaths(projectDir: string): Promise<string[]
   const self = real(projectDir);
   const root = path.join(self, '.worktrees') + path.sep;
   return listed.stdout
-    .split('\n')
-    .filter((l) => l.startsWith('worktree '))
-    .map((l) => real(l.slice('worktree '.length).trim()))
-    .filter((p) => p && p !== self && (p + path.sep).startsWith(root));
+    .split('\n\n')
+    .map((entry) => {
+      const lines = entry.split('\n');
+      const at = lines.find((l) => l.startsWith('worktree '));
+      return {
+        path: at ? real(at.slice('worktree '.length).trim()) : '',
+        // Absent on a detached HEAD.
+        branch: lines.find((l) => l.startsWith('branch '))?.slice('branch '.length),
+      };
+    })
+    .filter((w) => w.path && w.path !== self && (w.path + path.sep).startsWith(root))
+    .filter(
+      (w) =>
+        !seats ||
+        seats.some((s) => w.path === root + s && (w.branch === undefined || w.branch === `refs/heads/council/${s}`)),
+    )
+    .map((w) => w.path);
 }
 
 function spawnAsync(
@@ -264,6 +282,15 @@ async function commitSeatWork(wtDir: string, agentName: string, round: number): 
   return true;
 }
 
+/** Remove a directory that holds nothing; one that holds something, or is not there, is left. */
+function removeIfEmpty(dir: string): void {
+  try {
+    fs.rmdirSync(dir);
+  } catch {
+    // Not empty, or not there.
+  }
+}
+
 /** Best-effort cleanup of already-created worktrees when a batch creation fails */
 async function cleanupCreatedWorktrees(
   worktreeMap: Map<string, string>,
@@ -280,11 +307,15 @@ async function cleanupCreatedWorktrees(
   }
 }
 
-/** Set up git worktrees — one isolated directory per agent */
+/**
+ * Set up git worktrees — one isolated directory per agent. A `resume` keeps the
+ * branch of a seat whose worktree is gone: it holds the finished rounds' work.
+ */
 async function setupWorktrees(
   projectDir: string,
   agents: AgentPersona[],
   logger?: Logger,
+  resume = false,
 ): Promise<Map<string, string>> {
   const log = logger || createConsoleLogger('Council');
   const worktreeMap = new Map<string, string>();
@@ -348,8 +379,9 @@ async function setupWorktrees(
 
     if (fs.existsSync(wtDir)) {
       // A seat of an earlier council wrote this worktree: git runs here as in a seat's (`seatGit`).
-      const isValid = await seatGit(wtDir, ['rev-parse', '--git-dir'])
-        .then(() => true)
+      // In a plain directory git finds the project's own checkout, which must not be reset.
+      const isValid = await seatGit(wtDir, ['rev-parse', '--show-toplevel'])
+        .then((r) => fs.realpathSync(r.stdout.trim()) === fs.realpathSync(wtDir))
         .catch(() => false);
       if (isValid) {
         // Warn: hard reset discards uncommitted changes from any previous run
@@ -376,13 +408,26 @@ async function setupWorktrees(
       });
     }
 
-    await spawnAsync('git', ['-C', projectDir, 'branch', '-D', branch], { timeout: GIT_CMD_TIMEOUT_MS }).catch(
-      (err) => {
-        log.error(`Failed to delete branch ${branch}:`, err.message);
-      },
-    );
+    const keepBranch =
+      resume &&
+      (await spawnAsync('git', ['-C', projectDir, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], {
+        timeout: GIT_CMD_TIMEOUT_MS,
+      })
+        .then(() => true)
+        .catch(() => false));
+    if (keepBranch) {
+      // A worktree whose directory is gone still holds its branch until it is pruned.
+      await spawnAsync('git', ['-C', projectDir, 'worktree', 'prune'], { timeout: GIT_CMD_TIMEOUT_MS }).catch(() => {});
+    } else {
+      await spawnAsync('git', ['-C', projectDir, 'branch', '-D', branch], { timeout: GIT_CMD_TIMEOUT_MS }).catch(
+        (err) => {
+          log.error(`Failed to delete branch ${branch}:`, err.message);
+        },
+      );
+    }
     try {
-      await spawnAsync('git', ['-C', projectDir, 'worktree', 'add', wtDir, '-b', branch], {
+      const target = keepBranch ? [wtDir, branch] : [wtDir, '-b', branch];
+      await spawnAsync('git', ['-C', projectDir, 'worktree', 'add', ...target], {
         timeout: WORKTREE_CMD_TIMEOUT_MS,
       });
     } catch (err) {
@@ -405,6 +450,11 @@ async function setupWorktrees(
 /** A reply that says something: not empty, and not only the engine's "[Agent completed …]" stand-in. */
 function isSubstantive(content: string): boolean {
   return content.replace(/^\[Agent completed[^\]]*\]\s*/i, '').trim().length > 0;
+}
+
+/** Whether a failed turn wrote something of its own: an engine may give the error as the reply's text too. */
+function wroteBeside(content: string, error: string): boolean {
+  return isSubstantive(content) && content.trim() !== error.trim();
 }
 
 /**
@@ -657,9 +707,10 @@ export class Council extends EventEmitter {
   private manager: SessionManagerLike;
   private agentTimeoutMs: number;
   private _aborted = false;
+  private _suspended = false;
 
   private _stopped(): boolean {
-    return this._aborted || this.config.signal?.aborted === true;
+    return this._aborted || this._suspended || this.config.signal?.aborted === true;
   }
   private _activeSessions = new Set<string>();
   private _session: CouncilSession | null = null;
@@ -723,12 +774,22 @@ export class Council extends EventEmitter {
     this._pendingInjections.push(message);
   }
 
-  abort(): void {
-    this._aborted = true;
+  private _stopSessions(): void {
     for (const name of this._activeSessions) {
       this.manager.stopSession(name).catch(() => {});
     }
     this._activeSessions.clear();
+  }
+
+  /** Stop for a run that is resumed later: the seats' worktrees and branches stay for it. */
+  suspend(): void {
+    this._suspended = true;
+    this._stopSessions();
+  }
+
+  abort(): void {
+    this._aborted = true;
+    this._stopSessions();
     // Discard the run's worktrees — an aborted run has nothing to review.
     // Best-effort here: abort() is synchronous, and run() cleans up again on
     // its way out for the case where this fired before setup had finished.
@@ -792,8 +853,11 @@ export class Council extends EventEmitter {
     this._activeSessions.add(sessionName);
 
     let content = '';
-    /** Why the turn that wrote `content` failed, when it did. */
-    let failure: string | undefined;
+    // Why the turn that wrote `content` failed: `sendMessage` returns a failed turn's error, it does not throw it.
+    let turnError: string | undefined;
+    // Failed with nothing to show for it. A report that came before the error is kept.
+    const failed = (): boolean =>
+      turnError !== undefined && !hasConsensusMarker(content) && !wroteBeside(content, turnError);
     // The message the seat is sent: its round prompt, after the preface (its forum brief).
     let message: string | undefined;
     let leave: (() => void) | undefined;
@@ -816,6 +880,8 @@ export class Council extends EventEmitter {
             content: `\n[Empty response, retry ${attempt}/${EMPTY_RESPONSE_MAX_RETRIES}]\n`,
           });
           await sleep(EMPTY_RESPONSE_RETRY_DELAY_MS);
+          // An abort meanwhile removed the worktree, and a start would make its directory again.
+          if (this._stopped()) throw new Error('Council aborted');
         }
 
         // Start a session for this agent, no further than the session the council runs for may go.
@@ -857,6 +923,14 @@ export class Council extends EventEmitter {
           // The run's own session: its messages go through the run's forum.
           ...(this.config.runId ? { ownerRunId: this.config.runId } : {}),
         });
+        // Stopped while it started, when no stop could reach the session: it gets no task (stopped below).
+        if (this._stopped()) {
+          if (this._aborted) {
+            // The start may have made the removed worktree's directory again, empty. Only that is removed.
+            await fs.promises.rmdir(workDir).catch(() => {});
+          }
+          throw new Error('Council aborted');
+        }
 
         if (message === undefined) {
           // On the forum for the length of its round; the brief is read once it is on.
@@ -881,16 +955,18 @@ export class Council extends EventEmitter {
         if (result.output) relay(result.output);
 
         content = result.output;
-        failure = result.error;
+        turnError = result.error;
 
-        // Check if response is substantive
-        const stripped = content.replace(/^\[Agent completed[^\]]*\]\s*/i, '').trim();
-        if (stripped.length > 0 || hasConsensusMarker(content)) break;
+        // Check if response is substantive: an engine may give a turn's error as its text too.
+        if (!failed() && (isSubstantive(content) || hasConsensusMarker(content))) break;
 
         if (attempt === EMPTY_RESPONSE_MAX_RETRIES) {
           this.logger.info(`${agent.name}: empty after ${EMPTY_RESPONSE_MAX_RETRIES} retries`);
         }
       }
+
+      if (failed()) throw new Error(turnError);
+      if (turnError) this.logger.warn?.(`[council] ${agent.name} round ${round}: ${turnError}`);
 
       // Follow-up if response is too short and has no consensus marker
       const strippedContent = content.replace(/^\[Agent completed[^\]]*\]\s*/i, '').trim();
@@ -904,9 +980,18 @@ export class Council extends EventEmitter {
               { timeout: FOLLOWUP_TIMEOUT_MS, parentRunId: sessionId },
             );
             if (followup.output) relay(followup.output);
+            if (followup.error) {
+              // Asking again does not help, and an error is no report to put in place of the one there is.
+              this.logger.warn?.(`[council] ${agent.name} round ${round}: ${followup.error}`);
+              if (!isSubstantive(content) || wroteBeside(followup.output, followup.error)) {
+                content = followup.output;
+                turnError = followup.error;
+              }
+              break;
+            }
             if (followup.output.trim().length > 0) {
               content = followup.output;
-              failure = followup.error;
+              turnError = undefined;
               if (hasConsensusMarker(content) || content.length >= MIN_COMPLETE_RESPONSE_LENGTH) break;
             }
           } catch {
@@ -914,6 +999,7 @@ export class Council extends EventEmitter {
           }
           await sleep(EMPTY_RESPONSE_RETRY_DELAY_MS);
         }
+        if (failed()) throw new Error(turnError);
       }
     } finally {
       try {
@@ -934,7 +1020,7 @@ export class Council extends EventEmitter {
 
     const { vote, source: consensusSource } = parseConsensusWithSource(content);
     // A turn cut short did not finish what its text may already vote for.
-    const consensus = vote && !failure;
+    const consensus = vote && !turnError;
     if (consensusSource !== 'strict') {
       // Loose-variant or absent vote — surface it so degraded consensus
       // detection is visible (e.g. an agent that forgot the [CONSENSUS: …] tag).
@@ -949,7 +1035,7 @@ export class Council extends EventEmitter {
       consensus,
       sessionKey: sessionName,
       timestamp: new Date().toISOString(),
-      ...(failure ? { error: failure } : {}),
+      ...(turnError ? { error: turnError } : {}),
     };
 
     this.emitEvent({ type: 'agent-complete', sessionId, round, agent: agent.name, content, consensus });
@@ -1008,7 +1094,12 @@ export class Council extends EventEmitter {
     // Set up git worktrees
     let worktreeMap: Map<string, string>;
     try {
-      worktreeMap = await setupWorktrees(this.config.projectDir, this.config.agents, this.logger);
+      worktreeMap = await setupWorktrees(
+        this.config.projectDir,
+        this.config.agents,
+        this.logger,
+        session.responses.length > 0,
+      );
     } catch (err) {
       session.status = 'error';
       session.endTime = new Date().toISOString();
@@ -1138,6 +1229,15 @@ export class Council extends EventEmitter {
           this.logger.info(`Votes: ${yesCount}/${this.config.agents.length} YES`);
         }
 
+        // Another round would fail the same way (no login, no quota, an unknown model). Not so turns
+        // that ran out of time: the next round carries on with what they left in the worktrees.
+        const errors = roundResults.flatMap((r) => ('error' in r ? [`${r.agent}: ${r.error}`] : []));
+        if (errors.length === roundResults.length && !errors.some(isTurnTimeout)) {
+          session.status = 'error';
+          if (!this._stopped()) session.error = `every seat failed in round ${round}: ${errors.join('; ')}`;
+          break;
+        }
+
         if (round < this.config.maxRounds) {
           await sleep(INTER_ROUND_DELAY_MS);
         }
@@ -1178,7 +1278,7 @@ export class Council extends EventEmitter {
       this.emitEvent({ type: 'error', sessionId: session.id, error: (err as Error).message });
       // The run failed — there is nothing to review, so don't orphan the
       // worktrees on disk. (Successful runs keep them for the accept flow.)
-      await this._discardWorktrees();
+      if (!this._suspended || this._aborted) await this._discardWorktrees();
       throw err;
     }
   }
@@ -1188,7 +1288,11 @@ export class Council extends EventEmitter {
   private generateSummary(session: CouncilSession): string {
     const maxRound = session.responses.length > 0 ? Math.max(...session.responses.map((r) => r.round)) : 0;
     const statusText =
-      session.status === 'awaiting_user' || session.status === 'consensus' ? 'Consensus reached' : 'Max rounds reached';
+      session.status === 'awaiting_user' || session.status === 'consensus'
+        ? 'Consensus reached'
+        : session.status === 'error'
+          ? `Ended in error${session.error ? `: ${session.error}` : ''}`
+          : 'Max rounds reached';
     const lines = [
       `# Council Summary\n`,
       `- **Task**: ${session.task}`,
@@ -1273,12 +1377,15 @@ export class Council extends EventEmitter {
         r.stdout
           .trim()
           .split('\n')
-          .filter((b) => b.startsWith('council/')),
+          .filter((b) => session.config.agents.some((a) => b === `council/${a.name}`)),
       )
       .catch(() => [] as string[]);
 
     // Gather worktrees
-    const councilWorktrees = await councilWorktreePaths(dir);
+    const councilWorktrees = await councilWorktreePaths(
+      dir,
+      session.config.agents.map((a) => a.name),
+    );
 
     // Check plan.md
     const planPath = path.join(dir, 'plan.md');
@@ -1348,10 +1455,6 @@ export class Council extends EventEmitter {
   }
 
   /**
-   * Internal cleanup helper — removes worktrees, branches, plan.md, and reviews/.
-   * Each cleanup step is independently gated by the `options` flags.
-   */
-  /**
    * Where the council's work started: the merge-base between the current HEAD and
    * the first council branch. Falls back to HEAD (working-tree changes only) when
    * there are no council branches to fork from.
@@ -1368,8 +1471,15 @@ export class Council extends EventEmitter {
     return 'HEAD';
   }
 
+  /**
+   * Internal cleanup helper — removes the seats' worktrees, branches and review
+   * files, and plan.md. Each step is independently gated by the `options` flags.
+   * What the council did not make stays: the user may keep worktrees under
+   * `.worktrees/` and files under `reviews/`.
+   */
   private async _cleanup(
     projectDir: string,
+    seats: string[],
     options: {
       removeWorktrees?: boolean;
       deleteBranches?: boolean;
@@ -1391,7 +1501,7 @@ export class Council extends EventEmitter {
 
     // Remove council worktrees
     if (options.removeWorktrees) {
-      for (const wtPath of await councilWorktreePaths(projectDir)) {
+      for (const wtPath of await councilWorktreePaths(projectDir, seats)) {
         const removed = await spawnAsync('git', ['-C', projectDir, 'worktree', 'remove', '--force', wtPath], {
           timeout: WORKTREE_CMD_TIMEOUT_MS,
         })
@@ -1404,26 +1514,7 @@ export class Council extends EventEmitter {
         // so a failed remove still reported the path as cleaned up.
         if (removed) result.worktreesRemoved.push(wtPath);
       }
-      // Also remove .worktrees directory if it exists
-      const dotWorktrees = path.join(projectDir, '.worktrees');
-      if (fs.existsSync(dotWorktrees)) {
-        // Remove any remaining worktree dirs via git first
-        for (const entry of fs.readdirSync(dotWorktrees)) {
-          const wtPath = path.join(dotWorktrees, entry);
-          if (fs.statSync(wtPath).isDirectory()) {
-            await spawnAsync('git', ['-C', projectDir, 'worktree', 'remove', '--force', wtPath], {
-              timeout: WORKTREE_CMD_TIMEOUT_MS,
-            }).catch(() => {});
-            if (!result.worktreesRemoved.includes(wtPath)) result.worktreesRemoved.push(wtPath);
-          }
-        }
-        // Clean up the directory itself if empty
-        try {
-          fs.rmSync(dotWorktrees, { recursive: true, force: true });
-        } catch {
-          // May fail if not empty; that's ok
-        }
-      }
+      removeIfEmpty(path.join(projectDir, '.worktrees'));
       await spawnAsync('git', ['-C', projectDir, 'worktree', 'prune'], { timeout: GIT_CMD_TIMEOUT_MS }).catch(() => {});
     }
 
@@ -1435,11 +1526,12 @@ export class Council extends EventEmitter {
         { timeout: GIT_CMD_TIMEOUT_MS },
       ).catch(() => ({ stdout: '', stderr: '' }));
       for (const branch of branchResult.stdout.trim().split('\n')) {
-        if (branch.startsWith('council/')) {
+        if (seats.some((s) => branch === `council/${s}`)) {
           await spawnAsync('git', ['-C', projectDir, 'branch', '-D', branch], {
             timeout: GIT_CMD_TIMEOUT_MS,
-          }).catch((err) => this.logger.error(`Failed to delete branch ${branch}:`, err.message));
-          result.branchesDeleted.push(branch);
+          })
+            .then(() => result.branchesDeleted.push(branch))
+            .catch((err) => this.logger.error(`Failed to delete branch ${branch}:`, err.message));
         }
       }
     }
@@ -1451,18 +1543,22 @@ export class Council extends EventEmitter {
       if (result.planDeleted) fs.unlinkSync(planPath);
     }
 
-    // Remove reviews/
+    // Remove the seats' review files (`reviews/<seat>-on-<target>.md`)
     if (options.removeReviews) {
       const reviewsDir = path.join(projectDir, 'reviews');
-      result.reviewsDeleted = fs.existsSync(reviewsDir);
-      if (result.reviewsDeleted) fs.rmSync(reviewsDir, { recursive: true, force: true });
+      const entries = fs.existsSync(reviewsDir) ? fs.readdirSync(reviewsDir) : [];
+      for (const f of entries.filter((e) => e.endsWith('.md') && seats.some((s) => e.startsWith(`${s}-on-`)))) {
+        fs.unlinkSync(path.join(reviewsDir, f));
+        result.reviewsDeleted = true;
+      }
+      if (result.reviewsDeleted) removeIfEmpty(reviewsDir);
     }
 
     return result;
   }
 
   /**
-   * Accept the council's work: clean up worktrees, branches, plan.md, and reviews/.
+   * Accept the council's work: clean up its seats' worktrees, branches and reviews, and plan.md.
    * Should only be called after reviewing via `review()`.
    */
   async accept(): Promise<CouncilAcceptResult> {
@@ -1475,7 +1571,8 @@ export class Council extends EventEmitter {
       spawnAsync('git', ['-C', dir, 'checkout', 'master'], { timeout: GIT_CMD_TIMEOUT_MS }).catch(() => {}),
     );
 
-    const { worktreesRemoved, branchesDeleted, planDeleted, reviewsDeleted } = await this._cleanup(dir, {
+    const seats = session.config.agents.map((a) => a.name);
+    const { worktreesRemoved, branchesDeleted, planDeleted, reviewsDeleted } = await this._cleanup(dir, seats, {
       removeWorktrees: true,
       deleteBranches: true,
       removePlan: true,

@@ -346,7 +346,7 @@ function fakeManager(
       return { name: cfg.name as string, created: '', cwd: (cfg.cwd as string) ?? '', paused: false, stats: {} };
     },
     sendMessage: async (name: string, message: string, o?: { onChunk?: (c: string) => void }) => {
-      const m = /-([A-Za-z0-9]+)-r(\d+)$/.exec(name)!;
+      const m = /-([A-Za-z0-9_]+)-r(\d+)$/.exec(name)!;
       const s: Sent = { name, seat: m[1], round: Number(m[2]), message };
       sent.push(s);
       live.add(name);

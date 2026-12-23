@@ -1390,7 +1390,12 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
       throw new Error(`[autoloop] planner does not accept message type=${env.type}`);
     }
 
-    await this.ensurePlanner();
+    try {
+      await this.ensurePlanner();
+    } catch (err) {
+      if (env.type === 'chat') throw err;
+      return this.plannerFailed(env, (err as Error).message);
+    }
 
     // Compose the prompt fed into the Planner session. For S2 we only handle
     // user chat; iter_done / directive_ack are wired in S4.
@@ -1414,21 +1419,48 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
     const message = this.withForum('planner', promptText);
     if (env.type === 'chat') this.config.forum?.mirrorChat(env);
     const pendingTimeout = this.pendingSendTimeout(env, 'planner', dispatchId);
-    const result = await this.sendAttempt(
-      this.plannerName,
-      this.withRoleInstructions('planner', this.plannerSelection, this.plannerSystemPrompt, message),
-      pendingTimeout,
-    );
-    this.forumTurnSent('planner');
+    const send = () =>
+      this.sendAttempt(
+        this.plannerName,
+        this.withRoleInstructions('planner', this.plannerSelection, this.plannerSystemPrompt, message),
+        pendingTimeout,
+      );
+    // Failed with no reply: an engine may give the error as the reply's text too. Where nobody reads the reply,
+    // text with no control in it is none either: a turn cut short leaves what it wrote until then.
+    const failed = (r: SendMessageResult): boolean => {
+      if (!r.error) return false;
+      const text = (r.output ?? '').trim();
+      return env.type === 'chat' ? ['', r.error.trim()].includes(text) : parsePlannerReply(text).calls.length === 0;
+    };
+    let result: SendMessageResult;
+    if (env.type === 'chat') {
+      result = await send();
+    } else {
+      // Nobody waits for this turn, so a failure is tried again here and then
+      // surfaced. The Planner's conversation is kept: only the send is repeated.
+      const attempt = () =>
+        this.ensurePlanner()
+          .then(send)
+          .catch((err: unknown) => ({ output: '', error: (err as Error).message }));
+      result = await attempt();
+      if (failed(result) && !result.recoverable_timeout && !this.closed) {
+        this.logger.warn?.(`[autoloop] planner send failed, trying again: ${result.error}`);
+        await new Promise((r) => setTimeout(r, 500 + Math.floor(Math.random() * 250)));
+        if (!this.closed) result = await attempt();
+      }
+    }
 
     if (result.recoverable_timeout) {
+      this.forumTurnSent('planner');
       return [Msg.sendTimeout(env.iter, result.recoverable_timeout)];
     }
 
+    if (result.error && failed(result)) return this.plannerFailed(env, result.error);
     if (result.error) {
       this.logger.error?.(`[autoloop] planner send error: ${result.error}`);
       this.emit('planner_error', new Error(result.error));
     }
+    this.forumTurnSent('planner');
 
     const replyText = (result.output ?? '').trim();
 
@@ -1574,7 +1606,27 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
     }
     // Auto-compact after each Planner turn if context is filling up.
     await this.maybeCompact('planner', this.plannerName);
-    return handlerResult.emitted_messages;
+    const emitted = handlerResult.emitted_messages;
+    // Cut short before it wrote anything that takes the loop on (telling the user does not): nobody acts next.
+    if (result.error && env.type !== 'chat' && emitted.every((m) => m.type === 'push_user')) {
+      return [...emitted, ...this.phaseFailed(env.iter, 'planner', 'send', result.error)];
+    }
+    return emitted;
+  }
+
+  /** The Planner took no turn for `env`: on record, and for the runner to act on. */
+  private plannerFailed(env: AnyAutoloopMessage, error: string): AnyAutoloopMessage[] {
+    this.logger.error?.(`[autoloop] planner send error: ${error}`);
+    this.emit('planner_error', new Error(error));
+    return this.phaseFailed(env.iter, 'planner', 'send', error);
+  }
+
+  private phaseFailed(iter: number, agent: AutoloopRoleName, phase: string, error: string): AnyAutoloopMessage[] {
+    // A turn cut by the run's own stop is no failure to act on.
+    if (this.closed) return [];
+    const payload = { agent, phase, error };
+    this.appendDecisionLog({ kind: 'phase_error', actor: 'dispatcher', payload });
+    return [Msg.phaseError(iter, payload)];
   }
 
   // ─── Coder ──────────────────────────────────────────────────────────────
@@ -1602,7 +1654,11 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
     if (env.type !== 'directive') {
       throw new Error(`[autoloop] coder does not accept message type=${env.type}`);
     }
-    await this.ensureCoder();
+    try {
+      await this.ensureCoder();
+    } catch (err) {
+      return this.phaseFailed(env.iter, 'coder', 'start', (err as Error).message);
+    }
 
     // Compose directive prompt + write directive.json to ledger so Reviewer
     // and history can see exactly what the Coder was asked.
@@ -1926,8 +1982,9 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
     if (!fs.existsSync(iterSrc)) return;
     const dest = path.join(this.reviewerSandboxDir, `iter-${iter}`);
     fs.mkdirSync(dest, { recursive: true });
-    for (const ent of fs.readdirSync(iterSrc)) {
-      fs.copyFileSync(path.join(iterSrc, ent), path.join(dest, ent));
+    // Files only: a gate that was interrupted leaves its evidence directory here.
+    for (const ent of fs.readdirSync(iterSrc, { withFileTypes: true })) {
+      if (ent.isFile()) fs.copyFileSync(path.join(iterSrc, ent.name), path.join(dest, ent.name));
     }
     // Also surface goal.json + plan.md if they exist at the workspace root.
     for (const f of ['plan.md', 'goal.json']) {
@@ -1947,7 +2004,11 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
     if (env.type !== 'review_request') {
       throw new Error(`[autoloop] reviewer does not accept message type=${env.type}`);
     }
-    await this.ensureReviewer();
+    try {
+      await this.ensureReviewer();
+    } catch (err) {
+      return this.phaseFailed(env.payload.iter, 'reviewer', 'start', (err as Error).message);
+    }
     this.stageReviewSandbox(env.payload.iter);
 
     const promptText = [

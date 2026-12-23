@@ -137,7 +137,7 @@ export async function executeCouncilNode(node: NodeSpec, ctx: NodeContext): Prom
     output:
       session.finalSummary ??
       session.responses.map((r) => `## ${r.agent} (round ${r.round})\n\n${r.content}`).join('\n\n'),
-    error: ok ? undefined : 'council ended in error',
+    error: ok ? undefined : (session.error ?? 'council ended in error'),
     // What the agents spent, so the run's cost includes it.
     costUsd: session.costUsd,
     consensusVotes,

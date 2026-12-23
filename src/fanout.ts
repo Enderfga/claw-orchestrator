@@ -30,7 +30,7 @@ import { sanitizeCwd } from './validation.js';
 import { DEFAULT_WORKSPACE_WAIT_MS } from './workspace-lock.js';
 import { fenceForumText } from './kernel/forum/render.js';
 import { memberSendOptions, memberTurnTimeoutMs } from './member-run.js';
-import { deniedToolsProblem, heldPermissions, type PermissionLimits } from './kernel/limits.js';
+import { deniedToolsProblem, heldPermissions, toolLimitsProblem, type PermissionLimits } from './kernel/limits.js';
 import { fallbackEnginesToolsProblem } from './failover.js';
 import { failedSendCostUsd, sessionCostUsd } from './kernel/agent-step.js';
 import * as path from 'node:path';
@@ -280,11 +280,12 @@ export class Fanout {
       // Each agent isolates its own failure (never throws); collect all. No more
       // agents run at once than there are session slots, so the rest wait for one.
       const agents = this.config.agents;
+      const synthesisEngine = this.config.synthesize && agents.length >= 2 ? this._synthesisEngine() : undefined;
       const slots = this.manager.freeSessionSlots?.() ?? agents.length;
       this.session.results = await mapBounded(agents, slots, (a) => this._runAgent(a));
-      if (!this._stopped() && this.config.synthesize) {
+      if (!this._stopped() && synthesisEngine) {
         const ok = this.session.results.filter((r) => r.ok);
-        if (ok.length >= 2) this.session.synthesis = await this._synthesize(ok);
+        if (ok.length >= 2) this.session.synthesis = await this._synthesize(ok, synthesisEngine);
       }
       if (!this._aborted) {
         this.session.status = 'done';
@@ -480,7 +481,25 @@ export class Fanout {
     }
   }
 
-  private async _synthesize(results: FanoutAgentResult[]): Promise<string | undefined> {
+  /**
+   * The engine the synthesis pass runs on, held to the tools the session denies. Throws, before any
+   * agent is paid for, when the one named cannot be; unnamed, an agent's engine that can stands in.
+   */
+  private _synthesisEngine(): EngineType {
+    const limits = this.config.permissionLimits;
+    const engine = this.config.synthesisEngine || defaultEngine();
+    const refused = toolLimitsProblem(engine, limits);
+    if (!refused) return engine;
+    // A model was named for the engine it was meant to run on.
+    const named = this.config.synthesisEngine || this.config.synthesisModel;
+    const other = named
+      ? undefined
+      : this.config.agents.map((a) => a.engine).find((e) => e && !toolLimitsProblem(e, limits));
+    if (!other) throw new Error(`synthesis: ${refused}`);
+    return other;
+  }
+
+  private async _synthesize(results: FanoutAgentResult[], engine: EngineType): Promise<string | undefined> {
     const sessionName = this._sessionName('synthesis');
     // The agents' answers are its material, and the forum posts written as
     // blocks in them were posted already: fenced, a synthesis that quotes one
@@ -495,7 +514,7 @@ export class Fanout {
       `You are synthesizing ${results.length} independent responses to the same task. Produce one ` +
       `consolidated best answer: reconcile agreements, note meaningful disagreements, and keep the ` +
       `strongest ideas from each.\n\nTask:\n${this.config.task}\n\nResponses:\n\n${combined}`;
-    const engine = this.config.synthesisEngine || defaultEngine();
+    const denied = this.config.permissionLimits?.disallowedTools;
     const name = this.config.synthesisName;
     const onText = name ? this.config.onAgentText : undefined;
     let leave: (() => void) | undefined;
@@ -514,6 +533,7 @@ export class Fanout {
         ...(this.config.synthesisA2aAgent === undefined ? {} : { a2aAgent: this.config.synthesisA2aAgent }),
         permissionMode: 'plan',
         ...(engine === 'acp' || engine === 'a2a' ? {} : { sandboxMode: 'read-only' as const }),
+        ...(denied?.length ? { disallowedTools: denied } : {}),
         // Stopped after its send too: background work its turn launches reports before it is.
         awaitBackground: true,
         maxTurns: this.config.maxTurnsPerAgent ?? DEFAULT_MAX_TURNS,

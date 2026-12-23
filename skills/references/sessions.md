@@ -415,6 +415,9 @@ the session (`RunRecord.permissionLimits`, [workflow.md](./workflow.md#runs-star
   its allowed tools to the agents there that write. A session that denies tools refuses an agent on any other
   engine, which would run with those tools all the same, and one whose `fallbackEngines` names such an engine; and
   `auto` calls no such engine.
+- A `launcher` on the session: every agent runs under it too, on whatever engine, a swarm's workers and an
+  executor included, and a contract an agent wrote runs no check on the host. `restricted` and `tools` shape the
+  session they are set on and are not passed on; deny a tool with `disallowedTools` to hold the agents as well.
 - The defaults file: an agent started for another session's work takes none of its `permissionMode`,
   `sandboxMode`, `allowedTools`, `addDir` or `instructionDirs` (its instruction directories are its parent's), so a
   default cannot take it further than the session it works for.
@@ -712,7 +715,8 @@ code block, so every engine can:
 The caller sees the reply without its blocks. A worker's reply with no `<swarm-post>` is posted to the coordinator;
 the coordinator's own reply is for the user and wakes nobody. Only a block's `to=` wakes anyone: an `@name` in the
 text does not. A post block is posted as soon as the reply streams it; the other blocks run after the turn, in the
-reply's order, so a post that follows an add reaches the worker it adds.
+reply's order, so a post that follows an add reaches the worker it adds. A block shown inside another block's body (a
+brief that says how to report) is text.
 
 **Delivery.** The board is a forum of its own (`fm-swarm-<id>`); clawo writes every post for the member it is from,
 so no agent posts as another, and the board's own record says who was handed what. A post that names a member is
@@ -724,7 +728,7 @@ is itself a command, whose turn leaves the posts for the next one; a swarm turn 
 member is in flight or waiting.
 
 **Members.** A worker is the session `<coordinator>-<name>`, `swarmOf` the coordinator. It runs on the engine the add
-names, else on the coordinator's engine and model, with the coordinator's `fallbackEngines`, so a worker at a usage
+names, else on the coordinator's engine and model (refused when the swarm's `engines` leave them out), with the coordinator's `fallbackEngines`, so a worker at a usage
 limit moves engine as any session does. The add may also give it `model` and `effort`, and `mode` or `command` for each
 of its turns: `<swarm-add name="hardener" engine="agy" mode="boost">brief</swarm-add>`. A mode worker runs every turn as
 that mode ([Modes](#modes)), with the board's posts as its task; a command worker runs every turn through the command,
@@ -785,19 +789,24 @@ registry, and takes nothing that widens what it may do from the defaults file â€
 
 **Landing.** `<swarm-land>` commits what the worker left uncommitted, then checks the merge without touching any
 tree (`git merge-tree`). A conflict is not merged: clawo merges the coordinator's HEAD into the worker's branch
-instead and hands the conflicting files to the worker to resolve, then the coordinator lands again. A merge that
+instead and hands the conflicting files to the worker to resolve, then the coordinator lands again. Until they are
+resolved a land is refused, and clawo commits none of git's conflict markers; a conflicting file without markers (a
+binary one, one `.gitattributes` keeps git from merging, or one a side deleted) counts as resolved once it changed or `git add` took it. A merge that
 would write a file with uncommitted changes in the coordinator's directory is refused, as is a land after the
 coordinator's directory moved to another branch. The land holds the coordinator's workspace and the worker's sends.
 Git runs with hooks, fsmonitor and submodule recursion off. Stopping a worker or ending the swarm never deletes a
-branch; the end lists the branches nobody landed.
+branch, and removes a worktree only once its work is committed: one with an unresolved conflict, or with work git
+could not commit, is kept and named. The end lists the branches with commits nobody landed.
 
 **Limits and the end.** `true`, or `{ engines?, maxWorkers?, maxTurns?, turnTimeoutMs?, unattended? }`: the engines
 workers may run on (all when absent); workers at a time (default 4, at most 16); turns of all members together
 (default 200; the last runs to its end, and the swarm ends `failed` rather than start one more); how long one turn
 may run (default 30 minutes, then it is interrupted). The coordinator's
 `maxBudgetUsd` covers every worker, stopped ones included. Two workers trading more than six posts without the
-coordinator in between have the next one sent to the coordinator. A member whose turns fail twice in a row is
-`failing`, and the coordinator is told; one at a usage limit with no engine left waits until it lifts.
+coordinator in between have the next one sent to the coordinator. The posts a failed turn carried are handed again
+after 30 seconds, except when a person interrupted the turn or stopped the worker. A member whose turns fail twice in a row is `failing`,
+and the coordinator is told: posts to it are held until the coordinator posts to it, and a worker that posts to it
+hears so. One at a usage limit with no engine left waits until it lifts, its posts too.
 The swarm ends `done` (`<swarm-done>`), `budget`, `failed` (its turns, or a coordinator whose turns keep failing),
 `stopped` (`session_stop`) or `stalled`: with `unattended` (as `clawo swarm` runs it), when every member is idle
 with nothing to read the coordinator is told once, and a coordinator that then does nothing ends the swarm.
@@ -812,7 +821,8 @@ board's last post â€” and
 `swarmOf` on a worker. `clawo swarm status` and `clawo swarm board` read them over HTTP (`/swarm/status`,
 `/swarm/board`). The swarm is kept in `~/.claw-orchestrator/swarms/<id>.json`. A coordinator stopped to be resumed
 (an idle cleanup, a server shutdown, `keepPersisted`) puts its swarm to sleep with the workers' worktrees; started
-again by name, it goes on, and a worker starts again on its own conversation when a post names it. A post handed in
+again by name, it goes on, and a worker starts again on its own conversation when a post names it (a new one when the
+conversation is on another engine than it starts on). A post handed in
 a turn that never ended is handed again, once. A swarm with work in flight is not idled out.
 
 `swarm` is not a `clawo config` default, and is refused with `delegation`, `executor`, `worktree` and `jsonSchema`.

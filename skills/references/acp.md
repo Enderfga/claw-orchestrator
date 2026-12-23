@@ -124,10 +124,10 @@ the decision becomes a slash command, advertised through `available_commands_upd
 Neither command merges anything: the agents merge their own work into the main branch
 during the rounds.
 
-| Command                        | Effect                                                                                                                                                   |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/council_accept`              | Accept the work the agents have merged on the main branch, and clean up: the worktrees, the `council/*` branches, `plan.md` and `reviews/` are removed.  |
-| `/council_reject [<feedback>]` | Reject the work: `plan.md` is rewritten with the feedback and committed. Worktrees and branches are kept so the council can retry. Feedback is optional. |
+| Command                        | Effect                                                                                                                                                                   |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/council_accept`              | Accept the work the agents have merged on the main branch, and clean up: the agents' worktrees, `council/<agent>` branches and review files, and `plan.md`, are removed. |
+| `/council_reject [<feedback>]` | Reject the work: `plan.md` is rewritten with the feedback and committed. Worktrees and branches are kept so the council can retry. Feedback is optional.                 |
 
 Any other prompt while a council is parked is answered with a reminder of these two
 commands and runs nothing, so a second run cannot start over the same worktrees.

@@ -1724,9 +1724,11 @@ export class RunKernel extends EventEmitter {
     // it; `Council` and `Fanout` have their own `abort()`, and without calling
     // it a shutdown waits out the node timeout instead of stopping.
     for (const [, live] of handle.handles) {
-      const abortable = live as { abort?: () => void };
+      const abortable = live as { abort?: () => void; suspend?: () => void };
       try {
-        abortable.abort?.();
+        // A handle that keeps on disk what its resume needs stops without discarding it.
+        if (handle.txn.suspended && abortable.suspend) abortable.suspend();
+        else abortable.abort?.();
       } catch {
         // Best-effort: an engine that fails to abort must not block the others.
       }

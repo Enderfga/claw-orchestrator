@@ -5,6 +5,7 @@
  * See src/swarm.ts for the grammar and the state.
  */
 
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { createForum, forumPosts, forumRuntimeAppend } from './kernel/forum/index.js';
@@ -16,6 +17,7 @@ import { commandWord } from './command-timeouts.js';
 import { parseModeSpec } from './modes.js';
 import { EFFORT_LEVELS, type EffortLevel, type EngineType } from './types.js';
 import {
+  aheadOfActions,
   blockRecipients,
   checkWorkerName,
   COORDINATOR,
@@ -23,8 +25,11 @@ import {
   DEFAULT_SWARM_TURN_TIMEOUT_MS,
   DEFAULT_SWARM_TURNS,
   DEFAULT_SWARM_WORKERS,
+  engineLabel,
+  memberEngineLabel,
   newSwarmId,
   openSwarmOf,
+  ownEngineAllowed,
   pairKey,
   renderSwarmInbox,
   renderSwarmRoster,
@@ -45,7 +50,18 @@ import {
   type SwarmState,
   type SwarmWorkspace,
 } from './swarm.js';
-import { addWorkerWorktree, commitWorktree, landBranch, removeWorktree, repoState, syncWorktree } from './swarm-git.js';
+import {
+  addWorkerWorktree,
+  commitWorktree,
+  hasUnlandedCommits,
+  landBranch,
+  putAwayWorktree,
+  removeWorktree,
+  repoState,
+  syncWorktree,
+  UnresolvedConflictError,
+} from './swarm-git.js';
+import type { FallbackTarget } from './failover.js';
 
 /** What the swarm needs of the session manager. */
 export interface SwarmHost {
@@ -66,14 +82,18 @@ export interface SwarmHost {
   interrupt(name: string, reason?: string): Promise<void>;
   /** The conversation id a session resumes from. */
   resumeIdOf(name: string): string | undefined;
-  /** The engine and model a session runs on, and whether it reads only. */
-  describe(name: string): { engine: string; model?: string; readOnly: boolean; cwd: string } | undefined;
+  /** The engine and model a session runs on (`target`: with its preset or agent), and whether it reads only. */
+  describe(
+    name: string,
+  ): { engine: string; model?: string; target: FallbackTarget; readOnly: boolean; cwd: string } | undefined;
   /** Sessions that may still start. Undefined: no limit known. */
   freeSlots(): number | undefined;
   /** Whether an error ended a turn on a usage limit, and when it lifts. */
   usageLimit(name: string, error: string): { resetsAt?: string } | undefined;
   /** Whether an error is the spend cap. */
   isBudgetError(error: string): boolean;
+  /** Whether a turn that ended with this error was ended by a person: the session interrupted, or stopped. */
+  isInterruptError(name: string, error: string): boolean;
   /** Run `fn` holding the coordinator's workspace (under a name of the swarm's own) and the member's sends. */
   withLandHold<T>(coordinator: string, member: string, fn: () => Promise<T>): Promise<T>;
   /** What stopped workers spent, kept on the coordinator. */
@@ -103,12 +123,17 @@ const STATE_SAVE_DEBOUNCE_MS = 50;
 const SWARM_POST_TEXT_CHARS = 60_000;
 /** How long a member that hit a usage limit with no time given waits before it is tried again. */
 const LIMIT_BACKOFF_MS = 30 * 60_000;
+/**
+ * How long a member waits after a failed turn before it is handed the turn's posts again: two failures in a
+ * row mark it failing, so a short outage must not use up both, and a turn that timed out is still being stopped.
+ */
+const FAILED_TURN_BACKOFF_MS = 30_000;
 
 export class SwarmRuntime {
   readonly state: SwarmState;
   private readonly relays = new Map<string, SwarmPostRelay>();
   private pumpScheduled = false;
-  private limitTimer?: NodeJS.Timeout;
+  private retryTimer?: NodeJS.Timeout;
   private saveTimer?: NodeJS.Timeout;
   /** Members whose turn this swarm started and has not seen end. */
   private readonly inTurn = new Set<string>();
@@ -125,6 +150,14 @@ export class SwarmRuntime {
   /** What the coordinator did in its turn now: a post to a member, or an action. */
   private coordinatorActed = false;
   private detached = false;
+  /** The coordinator is being stopped to be resumed: no turn and no action starts any more. */
+  private stopping = false;
+  /** A worker is being added: its session may still be starting. */
+  private adding = false;
+  /** Workers whose session is being started: settles once it is up, or has failed to. */
+  private readonly starting = new Map<SwarmMember, Promise<void>>();
+  /** When a member whose turn failed may be handed posts again. */
+  private readonly retryAt = new WeakMap<SwarmMember, number>();
 
   private constructor(
     private readonly host: SwarmHost,
@@ -222,7 +255,7 @@ export class SwarmRuntime {
     return Object.values(this.state.members).some(
       (m) =>
         m.state !== 'killed' &&
-        (this.inTurn.has(m.session) || this.turnOf.has(m.session) || this.pendingIds(m).length > 0),
+        (this.inTurn.has(m.session) || this.turnOf.has(m.session) || this.deliverable(m).length > 0),
     );
   }
 
@@ -317,6 +350,14 @@ export class SwarmRuntime {
         `${from} and ${redirected.join(', ')} have traded ${SWARM_PAIR_LIMIT} posts without you; ${post.id} came to you instead. Settle it, or post to them to let them go on.`,
       );
     }
+    const failing = fromWorker ? recipients.filter((n) => this.state.members[n].state === 'failing') : [];
+    if (failing.length) {
+      this.post(
+        'orchestrator',
+        [from],
+        `${post.id} is held: ${failing.join(', ')} is failing, and is handed posts again once the coordinator posts to it.`,
+      );
+    }
     this.save();
     this.schedule();
     return post;
@@ -343,10 +384,9 @@ export class SwarmRuntime {
   handed(session: string, ids: string[], turn = `t-${Date.now().toString(36)}`): void {
     const m = this.memberOf(session);
     if (!m) return;
-    if (ids.length) {
-      recordDelivered(this.state.board, m.name, ids, 'turn', turn);
-      this.turnOf.set(session, turn);
-    }
+    if (ids.length) recordDelivered(this.state.board, m.name, ids, 'turn', turn);
+    this.turnOf.set(session, turn);
+    this.retryAt.delete(m);
     this.resumed.delete(m.name);
     this.pausedTurns.delete(session);
     m.briefed = true;
@@ -373,10 +413,7 @@ export class SwarmRuntime {
     const m = this.memberOf(session);
     const relay = this.relays.get(session);
     if (!m || !relay || m.state === 'killed') return;
-    // Only the posts ahead of the reply's first action: one after it may be for a worker it adds.
-    const first = swarmBlocks(text).find((b) => b.kind !== 'post');
-    const ahead = first ? text.slice(0, first.start) : text;
-    for (const b of relay.take(ahead)) this.postBlock(m, b);
+    for (const b of relay.take(aheadOfActions(text))) this.postBlock(m, b);
   }
 
   private postBlock(m: SwarmMember, b: SwarmBlock): void {
@@ -402,11 +439,13 @@ export class SwarmRuntime {
     const paused = this.pausedTurns.delete(session) && !!end.error;
     const turn = this.turnOf.get(session);
     if (turn) {
-      recordSettled(this.state.board, m.name, turn, !end.error, paused);
+      // What a failed turn carried is handed again, unless a person stopped the turn: starting it again is theirs.
+      // A swarm being put to sleep stops its workers itself.
+      const again = paused || (!!end.error && (this.stopping || !this.host.isInterruptError(session, end.error)));
+      recordSettled(this.state.board, m.name, turn, !end.error, again);
       this.turnOf.delete(session);
     }
-    const resume = this.host.resumeIdOf(session);
-    if (resume) m.resumeId = resume;
+    this.noteResume(m);
     if (m.state === 'killed') {
       this.save();
       return withoutSwarmBlocks(end.text);
@@ -464,6 +503,15 @@ export class SwarmRuntime {
     return visible;
   }
 
+  /** Keep the conversation a member's session resumes from, and the engine it is on: another cannot take it. */
+  private noteResume(m: SwarmMember): void {
+    const id = this.host.resumeIdOf(m.session);
+    if (!id) return;
+    m.resumeId = id;
+    const on = this.host.describe(m.session)?.target;
+    m.resumeOn = on ? engineLabel(on) : memberEngineLabel(m);
+  }
+
   /** Run `fn` after the actions queued before it, its failure posted back to the member. */
   private queue(m: SwarmMember, b: SwarmBlock, fn: () => Promise<void>): void {
     this.actionsInFlight++;
@@ -497,8 +545,10 @@ export class SwarmRuntime {
       return;
     }
     m.errors++;
+    this.retryAt.set(m, Date.now() + FAILED_TURN_BACKOFF_MS);
     if (m.errors >= SWARM_FAILURES_TO_FAIL) {
       m.state = 'failing';
+      m.failedAt = lastPostId(this.state.board);
       if (m.name === COORDINATOR) {
         void this.end('failed', `the coordinator's turns keep failing: ${m.lastError}`);
         return;
@@ -506,7 +556,7 @@ export class SwarmRuntime {
       this.post(
         'orchestrator',
         [COORDINATOR],
-        `${m.name}'s last ${m.errors} turns failed (${m.lastError}). Kill it and add another, or post to it to try again.`,
+        `${m.name}'s last ${m.errors} turns failed (${m.lastError}). Kill it and add another, or post to it to try again: it is handed what its failed turns carried too.`,
       );
     } else m.state = 'idle';
   }
@@ -518,6 +568,17 @@ export class SwarmRuntime {
     return pendingFor(this.state.board, m.name, { includeUnsettled: this.resumed.has(m.name) }).pending.map(
       (p) => p.id,
     );
+  }
+
+  /**
+   * The posts waiting for a member that will reach it by themselves: a failing member's are held until the
+   * coordinator, which was told, posts to it after the failure.
+   */
+  private deliverable(m: SwarmMember): string[] {
+    const waiting = this.pendingIds(m);
+    if (m.state !== 'failing' || !waiting.length) return waiting;
+    const released = this.board(m.failedAt).some((p) => p.from === COORDINATOR && waiting.includes(p.id));
+    return released ? waiting : [];
   }
 
   /** How many posts wait for a member of a swarm (one not running here too). */
@@ -569,24 +630,27 @@ export class SwarmRuntime {
   }
 
   private async pump(): Promise<void> {
-    if (this.ended || this.detached || this.state.paused) return;
+    if (this.state.paused) return;
     const now = Date.now();
-    let nextLimit: number | undefined;
+    let next: number | undefined;
     for (const m of Object.values(this.state.members)) {
-      if (m.state === 'killed') continue;
-      const waiting = this.pendingIds(m);
-      if (!waiting.length) continue;
+      // Asked for each member: the swarm may end while one is started or handed its posts.
+      if (this.ended || this.detached || this.stopping) return;
+      if (m.state === 'killed' || !this.deliverable(m).length) continue;
+      const retry = this.retryAt.get(m);
+      if (retry !== undefined && retry > now) {
+        next = Math.min(next ?? retry, retry);
+        continue;
+      }
       if (m.state === 'limited') {
         const until = m.limitedUntil ? Date.parse(m.limitedUntil) : NaN;
         if (!(until <= now)) {
-          if (Number.isFinite(until)) nextLimit = Math.min(nextLimit ?? until, until);
+          if (Number.isFinite(until)) next = Math.min(next ?? until, until);
           continue;
         }
         m.state = 'idle';
         delete m.limitedUntil;
       }
-      // A post to a failing member is held: the coordinator was told, and a post from it tries again.
-      if (m.state === 'failing' && !waiting.some((id) => this.fromCoordinator(id))) continue;
       if (this.inTurn.has(m.session)) {
         await this.deliverMidTurn(m);
         continue;
@@ -594,13 +658,19 @@ export class SwarmRuntime {
       if (!this.host.hasSession(m.session)) {
         if (m.name === COORDINATOR) continue;
         try {
-          await this.host.startWorker(this.state, m);
+          await this.startSession(m);
         } catch (err) {
+          if (this.live(m.name) !== m) continue;
+          if (this.ended || this.stopping) return;
           m.state = 'failing';
+          m.failedAt = lastPostId(this.state.board);
           m.lastError = (err as Error).message;
           this.post('orchestrator', [COORDINATOR], `${m.name} could not start again: ${m.lastError}`);
           continue;
         }
+        // Killed while it started, or the swarm ended or was put to sleep: that stops the session.
+        if (this.live(m.name) !== m) continue;
+        if (this.ended || this.stopping) return;
       }
       if (!this.host.isIdle(m.session)) {
         await this.deliverMidTurn(m);
@@ -619,16 +689,31 @@ export class SwarmRuntime {
         this.turnEnded(m.session, { text: '', error: err.message });
       });
     }
-    if (nextLimit !== undefined) {
-      clearTimeout(this.limitTimer);
-      this.limitTimer = setTimeout(() => this.schedule(), Math.max(1000, nextLimit - now));
-      this.limitTimer.unref?.();
+    if (next !== undefined) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = setTimeout(() => this.schedule(), Math.max(1000, next - now));
+      this.retryTimer.unref?.();
     }
     this.checkQuiet();
   }
 
-  private fromCoordinator(id: string): boolean {
-    return this.board().some((p) => p.id === id && p.from === COORDINATOR);
+  /** Start a worker's session, kept in `starting` until it is up or has failed to. */
+  private startSession(m: SwarmMember): Promise<void> {
+    const start = this.host.startWorker(this.state, m).finally(() => this.starting.delete(m));
+    this.starting.set(
+      m,
+      start.catch(() => undefined),
+    );
+    return start;
+  }
+
+  /** End a worker's start still running: it may hang, or wait in a launcher's queue. */
+  private async endStart(m: SwarmMember): Promise<void> {
+    // Asked again: until its engine is started there is nothing to stop yet.
+    for (let start = this.starting.get(m); start; start = this.starting.get(m)) {
+      await this.host.stopSession(m.session).catch(() => undefined);
+      await Promise.race([start, new Promise((r) => setTimeout(r, 50))]);
+    }
   }
 
   private async deliverMidTurn(m: SwarmMember): Promise<void> {
@@ -640,13 +725,14 @@ export class SwarmRuntime {
       .deliverMidTurn(m.session, renderSwarmInbox(this.id, m.name, posts, this.roster()))
       .catch(() => false);
     if (!ok) return;
-    recordDelivered(this.state.board, m.name, ids, 'push');
+    // With the turn it went into: one that fails hands it again.
+    recordDelivered(this.state.board, m.name, ids, 'push', this.turnOf.get(m.session));
     this.resumed.delete(m.name);
     this.save();
   }
 
   /**
-   * Nothing is happening or coming: no action running, and every member idle with nothing to read.
+   * Nothing is happening or coming: no action running, and every member idle with nothing it will be handed.
    * `ending`: a member whose turn is ending now counts as idle.
    */
   private quiet(ending?: string): boolean {
@@ -655,7 +741,7 @@ export class SwarmRuntime {
       .filter((m) => m.state !== 'killed')
       .every(
         (m) =>
-          !this.pendingIds(m).length &&
+          !this.deliverable(m).length &&
           !this.turnOf.has(m.session) &&
           (m.session === ending ||
             (!this.inTurn.has(m.session) && (!this.host.hasSession(m.session) || this.host.isIdle(m.session)))),
@@ -694,9 +780,11 @@ export class SwarmRuntime {
 
   private async act(m: SwarmMember, b: SwarmBlock): Promise<void> {
     if (this.ended) return;
+    if (this.stopping) throw new Error('the swarm was stopped before it ran; write it again');
     switch (b.kind) {
       case 'add':
-        return this.add(b);
+        this.adding = true;
+        return this.add(b).finally(() => (this.adding = false));
       case 'kill':
         return this.kill(b.attrs.name ?? '');
       case 'land':
@@ -730,7 +818,16 @@ export class SwarmRuntime {
     const allowedAs = run.model
       ? { ...(target ?? { engine: coordinator.engine as EngineType }), model: run.model }
       : target;
-    if (allowedAs && !engineAllowed(allowedAs, this.state.spec.engines)) {
+    const own = this.host.describe(coordinator.session)?.target;
+    const ownTarget: FallbackTarget = {
+      ...(own?.engine === coordinator.engine ? own : {}),
+      engine: coordinator.engine as EngineType,
+      ...coordinatorModel(coordinator),
+    };
+    const allowed = allowedAs
+      ? engineAllowed(allowedAs, this.state.spec.engines)
+      : ownEngineAllowed(ownTarget, this.state.spec.engines);
+    if (!allowed) {
       throw new Error(`this swarm's workers run only on ${this.state.spec.engines!.join(', ')}`);
     }
     // A mode sent to another engine goes only where the swarm's workers may run.
@@ -776,6 +873,10 @@ export class SwarmRuntime {
         branch,
         baseSha: repo.head,
       });
+      if (this.ended) {
+        await putAwayWorktree(repo.repo, worktree, `swarm ${this.id}: ${name}'s work`);
+        return;
+      }
       workspace = { kind: 'worktree', cwd: made.cwd, repo: repo.repo, worktree, branch, baseSha: repo.head };
       readOnly = readOnly ?? false;
       if (repo.dirty.length && !made.resumed) {
@@ -806,7 +907,7 @@ export class SwarmRuntime {
       workspace,
       readOnly: !!readOnly,
       state: 'idle',
-      ...(prior?.resumeId ? { resumeId: prior.resumeId } : {}),
+      ...(prior?.resumeId ? { resumeId: prior.resumeId, resumeOn: prior.resumeOn ?? memberEngineLabel(prior) } : {}),
       turns: prior?.turns ?? 0,
       errors: 0,
       landed: prior?.landed ?? [],
@@ -816,8 +917,11 @@ export class SwarmRuntime {
     this.state.members[name] = member;
     addStandaloneMember(this.state.board, name);
     try {
-      await this.host.startWorker(this.state, member);
+      // Put to sleep meanwhile, it is a member with its brief, and starts when the swarm goes on.
+      if (!this.stopping) await this.startSession(member);
     } catch (err) {
+      if (this.ended) return;
+      if (this.stopping) return this.brief(member, brief);
       member.state = 'killed';
       if (workspace.kind === 'worktree' && workspace.repo && workspace.worktree && !prior) {
         await removeWorktree(workspace.repo, workspace.worktree).catch(() => undefined);
@@ -825,8 +929,14 @@ export class SwarmRuntime {
       this.save();
       throw new Error(`${name} could not start: ${(err as Error).message}`);
     }
+    // The end stops it with the other workers.
+    if (this.ended) return;
+    this.brief(member, brief);
+  }
+
+  private brief(m: SwarmMember, text: string): void {
     this.save();
-    this.post(COORDINATOR, [name], brief);
+    this.post(COORDINATOR, [m.name], text);
   }
 
   private async kill(raw: string): Promise<void> {
@@ -840,18 +950,19 @@ export class SwarmRuntime {
       { ts: new Date().toISOString(), type: 'leave', who: m.name, expire: true, ...(upTo ? { upTo } : {}) },
     ]);
     this.save();
-    await this.retire(m, { kill: true, reason: 'the coordinator removed this worker from the swarm' });
+    const left = await this.retire(m, { kill: true, reason: 'the coordinator removed this worker from the swarm' });
     const branch = m.workspace.branch ? `; its branch ${m.workspace.branch} is kept` : '';
-    this.post('orchestrator', [COORDINATOR], `[killed] ${name}${branch}.`);
+    const worktree = left ? `; its worktree ${m.workspace.worktree} is kept, its work not all committed: ${left}` : '';
+    this.post('orchestrator', [COORDINATOR], `[killed] ${name}${branch}${worktree}.`);
   }
 
-  /** Stop a worker's session and put its worktree away, its branch kept. */
+  /** Stop a worker's session and put its worktree away, its branch kept. Answers why the worktree had to stay, if it had. */
   private async retire(
     m: SwarmMember,
     opts: { kill?: boolean; keepWorktree?: boolean; reason?: string } = {},
-  ): Promise<void> {
-    const resume = this.host.resumeIdOf(m.session);
-    if (resume) m.resumeId = resume;
+  ): Promise<string | undefined> {
+    await this.endStart(m);
+    this.noteResume(m);
     if (this.host.hasSession(m.session)) {
       if (opts.kill) await this.host.interrupt(m.session, opts.reason).catch(() => undefined);
       await this.host
@@ -861,14 +972,18 @@ export class SwarmRuntime {
         );
     }
     this.inTurn.delete(m.session);
-    this.state.retiredUsd = this.host.retiredUsd(this.state.coordinator);
+    this.state.retiredUsd = Math.max(this.state.retiredUsd, this.host.retiredUsd(this.state.coordinator));
     const ws = m.workspace;
     if (ws.kind === 'worktree' && ws.repo && ws.worktree && !opts.keepWorktree) {
       // Its engine may still be writing for a moment after the stop.
       await new Promise((r) => setTimeout(r, 1500));
-      await commitWorktree(ws.worktree, `swarm ${this.id}: ${m.name}'s work`).catch(() => undefined);
-      await removeWorktree(ws.repo, ws.worktree).catch(() => undefined);
+      const left = await putAwayWorktree(ws.repo, ws.worktree, `swarm ${this.id}: ${m.name}'s work`).catch(
+        (err: Error) => err.message,
+      );
+      if (left) this.host.logger.warn(`[swarm ${this.id}] ${m.name}'s worktree ${ws.worktree} is kept: ${left}`);
+      return left;
     }
+    return undefined;
   }
 
   private async land(raw: string): Promise<void> {
@@ -883,9 +998,26 @@ export class SwarmRuntime {
       );
     }
     const outcome = await this.host.withLandHold(this.state.coordinator, m.session, async () => {
-      if (ws.worktree) await commitWorktree(ws.worktree, `swarm ${this.id}: ${name}'s work`);
+      try {
+        if (ws.worktree) await commitWorktree(ws.worktree, `swarm ${this.id}: ${name}'s work`);
+      } catch (err) {
+        if (err instanceof UnresolvedConflictError) return err;
+        throw err;
+      }
       return landBranch(this.state.cwd, ws.branch!, this.state.branch);
     });
+    if (outcome instanceof UnresolvedConflictError) {
+      const asked = this.live(name) ? ` ${name} has been asked to resolve it.` : ` It is in ${ws.worktree}.`;
+      this.post('orchestrator', [COORDINATOR], `[not landed] ${name}: ${outcome.message}.${asked}`);
+      if (this.live(name)) {
+        this.post(
+          'orchestrator',
+          [name],
+          `Your branch cannot be landed yet: ${outcome.message}. Resolve it, then say so.`,
+        );
+      }
+      return;
+    }
     if (outcome.ok) {
       m.landed.push(outcome.sha);
       this.save();
@@ -1006,7 +1138,7 @@ export class SwarmRuntime {
 
   /**
    * The swarm ends: every worker stops, worktrees are put away with their branches kept, and the
-   * end is posted with the branches nobody landed.
+   * end is posted with the branches that have work nobody landed.
    */
   async end(state: Exclude<SwarmRunState, 'running' | 'waiting'>, text: string): Promise<void> {
     if (this.ended) return;
@@ -1022,10 +1154,18 @@ export class SwarmRuntime {
       await this.host.interrupt(this.state.coordinator, reason).catch(() => undefined);
     }
     for (const m of workers) await this.retire(m, { kill: state !== 'done', reason });
-    const unlanded = Object.values(this.state.members)
-      .filter((m) => m.workspace.kind === 'worktree' && m.workspace.branch && !m.landed.length)
-      .map((m) => m.workspace.branch!);
-    const branches = unlanded.length ? `\nBranches not landed: ${unlanded.join(', ')}.` : '';
+    const unlanded: string[] = [];
+    const kept: string[] = [];
+    for (const { workspace: ws } of Object.values(this.state.members)) {
+      if (ws.kind !== 'worktree') continue;
+      if (ws.branch && (await hasUnlandedCommits(this.state.cwd, this.state.branch ?? 'HEAD', ws.branch))) {
+        unlanded.push(ws.branch);
+      }
+      if (ws.worktree && fs.existsSync(ws.worktree)) kept.push(ws.worktree);
+    }
+    const branches =
+      (unlanded.length ? `\nBranches not landed: ${unlanded.join(', ')}.` : '') +
+      (kept.length ? `\nWorktrees kept, their work not all committed: ${kept.join(', ')}.` : '');
     try {
       forumRuntimeAppend(this.state.board, {
         from: 'orchestrator',
@@ -1049,6 +1189,12 @@ export class SwarmRuntime {
     if (!keep) {
       await this.end('stopped', 'the coordinator was stopped');
     } else {
+      this.stopping = true;
+      // A worker still starting is a member with its brief first; the actions queued after it do not run.
+      if (this.adding) {
+        for (const m of [...this.starting.keys()]) await this.endStart(m);
+        await this.actions;
+      }
       for (const m of Object.values(this.state.members)) {
         if (m.name === COORDINATOR || m.state === 'killed') continue;
         await this.retire(m, { keepWorktree: true });
@@ -1057,7 +1203,7 @@ export class SwarmRuntime {
       this.save();
     }
     this.detached = true;
-    clearTimeout(this.limitTimer);
+    clearTimeout(this.retryTimer);
     this.flush();
   }
 

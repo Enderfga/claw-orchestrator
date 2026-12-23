@@ -355,7 +355,7 @@ async function runAgents(
   return {
     ok: turns?.status !== 'error' && failures.length < results.length,
     output: body + forumNote,
-    error: failures.length > 0 ? failureSummary(failures, results.length) : undefined,
+    error: turns?.error ?? (failures.length > 0 ? failureSummary(failures, results.length) : undefined),
     // What the agents and the synthesis spent, so the run's cost includes it.
     costUsd,
     data: {

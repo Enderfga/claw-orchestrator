@@ -143,18 +143,19 @@ carry it, and only on an engine that takes messages mid-turn (Claude Code,
 **What the loop posts.** Each envelope is posted once, under the role that sent
 it, or as `orchestrator` when the runner or an operator sent it:
 
-| Envelope                       | Post                                                                                                                     |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
-| user chat                      | The user's post `INFO @planner: …` to the Planner alone (its @names address no other role), handed over as its turn.     |
-| `directive`                    | `INFO @coder: iter N directive — <goal>`, with constraints and criteria; the Coder's turn.                               |
-| `directive_ack`                | `ASK @planner: iter N — <question>` when the Coder needs a clarification; the Planner's turn.                            |
-| `iter_artifacts`               | `DONE: iter N — <summary>`: files changed, the evaluation, paths to `diff.patch` and `eval_output.json`; never the diff. |
-| `review_verdict`               | `WIN: iter N advance` or `FAIL: iter N hold/rollback`, with the audit notes and the acceptance result, for the Planner.  |
-| `phase_error`, `send_timeout`  | `FAIL @planner: …` with the error.                                                                                       |
-| `pause`, `resume`, `terminate` | `INFO: loop paused / resumed / terminated — <reason>`, for the user.                                                     |
-| `push_user`                    | `INFO`, `FAIL` or `ASK` for the user, as the push goes out (a repeat the push dedup drops is not posted).                |
+| Envelope                       | Post                                                                                                                      |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| user chat                      | The user's post `INFO @planner: …` to the Planner alone (its @names address no other role), handed over as its turn.      |
+| `directive`                    | `INFO @coder: iter N directive — <goal>`, with constraints and criteria; the Coder's turn.                                |
+| `directive_ack`                | `ASK @planner: iter N — <question>` when the Coder needs a clarification; the Planner's turn.                             |
+| `iter_artifacts`               | `DONE: iter N — <summary>`: files changed, the evaluation, paths to `diff.patch` and `eval_output.json`; never the diff.  |
+| `review_verdict`               | `WIN: iter N advance` or `FAIL: iter N hold/rollback`, with the audit notes and the acceptance result, for the Planner.   |
+| `phase_error`, `send_timeout`  | `FAIL @planner: …` with the error.                                                                                        |
+| `pause`, `resume`, `terminate` | `INFO: loop paused / resumed / terminated — <reason>`, for the user.                                                      |
+| `push_user`                    | `INFO`, `FAIL` or `ASK` (a decision the Planner asks for), as the push goes out (a repeat the dedup drops is not posted). |
 
-`review_request` and `iter_done` are not posted. A Planner turn whose controls
+The next `directive` answers the clarifications still open, and the user's next chat the last decision the Planner
+asked for, so neither stays listed as an open ASK. `review_request` and `iter_done` are not posted. A Planner turn whose controls
 were refused also posts `FAIL @planner: control rejected (iter N)` with the
 diagnostic, so the Planner sees it with its next turn. Each `coder_log` entry is
 also an `INFO` post by the Coder (`coder_log.jsonl` is still written). Reply blocks
@@ -453,13 +454,15 @@ for the `CustomEngineConfig` shape.
 | on_stall_30min         | warn / wechat                                         |
 | on_decision_needed     | decision / both                                       |
 
-The runtime fires five of these itself: `on_stall_30min` (30 minutes without
-activity), `on_metric_regression_2` (two `rollback` verdicts in a row),
+The runtime fires six of these itself: `on_stall_30min` (30 minutes without
+activity, once per idle period and during a long turn too; also when the
+activity lease expires and pauses the run), `on_decision_needed` when a send
+timeout pauses the run (the push names the dispatch and the timeout a resume
+has to exceed), `on_metric_regression_2` (two `rollback` verdicts in a row),
 `on_reviewer_reject_2` (two `hold` or `rollback` verdicts in a row),
 `on_phase_error`, and `on_target_hit` (only when an acceptance contract passes,
-see [Acceptance contracts](#acceptance-contracts)). `on_start`,
-`on_iter_done_ok` and `on_decision_needed` are policy entries for the Planner's
-own `notify_user` calls.
+see [Acceptance contracts](#acceptance-contracts)). `on_start` and
+`on_iter_done_ok` are policy entries for the Planner's own `notify_user` calls.
 
 A 5-minute dedup on (level, summary) prevents duplicate pushes from the same
 event. Channels: `auto` and `both` walk WeChat → WhatsApp → email and stop at
@@ -501,10 +504,15 @@ compact, through the app-server's own thread compaction.
 
 ## Phase-error circuit
 
-Subprocess deaths (Claude session lost), failed `git commit` in an iter, and
+Subprocess deaths (Claude session lost), a Coder or Reviewer session that
+cannot be started, failed `git commit` in an iter, and
 other phase-bound failures surface as `phase_error` messages instead of
 silently masquerading as a "clarification request". An empty or whitespace-only
-Coder reply is also a phase error. A non-empty Coder reply without a valid
+Coder reply is also a phase error. So is a Planner turn on an `iter_done` or a
+`directive_ack` that fails, after one more try, with no control in its reply, or
+with none that sends a message to the loop (`notify_user` and the tools that
+write files or set the push policy do not); a chat whose
+Planner turn fails is not: `autoloop_chat` returns the error. A non-empty Coder reply without a valid
 `iter_complete` returns `directive_ack` (`understood: false`) without review or
 iteration advance. Structured `request_clarification` keeps a short
 `clarification` question. Any other incomplete turn puts fixed status/decision
@@ -526,7 +534,12 @@ path does the same: a reply without a valid `review_complete` is still a
 `phase_error`s and:
 
 1. Fires `on_phase_error` on each one (defaults to error / both channels).
-2. After `phaseErrorCircuit` consecutive errors (default **3**) emits a
+2. Below the threshold, gives the loop its next turn: a Coder error goes to the
+   Planner as a `directive_ack` (`understood: false`) naming the failure. After a
+   Reviewer error the same iteration is reviewed again, and a message whose
+   Planner turn failed is sent to the Planner again, after 1 minute, then 5,
+   unless the Planner has sent a directive meanwhile.
+3. After `phaseErrorCircuit` consecutive errors (default **3**) emits a
    `decision`-level push and an automatic `terminate { reason:
 'phase_error_circuit' }`.
 
