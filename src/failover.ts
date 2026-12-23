@@ -402,6 +402,8 @@ export function failoverConfig(config: SessionConfig, target: FallbackTarget): P
 /** The configuration a session starts with on an engine it ran on before: what it had there, on a new conversation. */
 export function returnConfig(left: SessionConfig, target: FallbackTarget): Partial<SessionConfig> {
   const back: Partial<SessionConfig> = { ...left, ...target };
+  // The entry's effort was for its first visit; what the session had there follows a change made since.
+  if (left.effort) back.effort = left.effort;
   for (const k of ['resumeSessionId', 'claudeResumeId', 'forkSession', 'customSessionId', 'resolvedModel'] as const) {
     delete back[k];
   }

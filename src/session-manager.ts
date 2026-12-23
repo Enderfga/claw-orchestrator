@@ -2303,6 +2303,17 @@ export class SessionManager {
     // real engine even when it came from the persisted registry.
     fullConfig.engine = engine;
 
+    // An ACP agent is held to reading by clawo refusing its permission requests, which it does not send in a mode
+    // that accepts edits: the defaults file's mode stays off a session something else made read-only.
+    if (
+      engine === 'acp' &&
+      config.acpMode === undefined &&
+      readsOnly(fullConfig) &&
+      !readsOnly({ ...configured, engine })
+    ) {
+      delete fullConfig.acpMode;
+    }
+
     // Subagent definitions, the defaults file's included, refused before anything spawns on an engine
     // that cannot pass them on: the session would run without them.
     const agentsRefused = agentsUnsupported(engine, fullConfig.agents, config.agents === undefined);
@@ -2429,10 +2440,14 @@ export class SessionManager {
       // A session that denies tools moves only to engines that take a tool list, or it would run with them
       // after a usage limit. A list the caller gave is refused; one from the registry or the defaults file
       // keeps only the engines that can hold them.
-      const denied = fullConfig.disallowedTools;
-      // The same for a Claude Code session with a built-in tool set of its own. A session that moves here at a
-      // limit had its list checked when it started, and defaults this engine adds do not take the list away.
-      const own = replaces?.newConversation ? undefined : builtinToolLimit(fullConfig);
+      // A session whose engine is replaced (a move at a limit, a restart) had its list checked when it started,
+      // and defaults an engine it moved to adds do not take the list away: only tools denied since are checked.
+      const before = replaces?.managed.config.disallowedTools;
+      const denied = replaces?.newConversation
+        ? undefined
+        : fullConfig.disallowedTools?.filter((t) => !before?.includes(t));
+      // The same for a Claude Code session with a built-in tool set of its own, which no restart changes.
+      const own = replaces ? undefined : builtinToolLimit(fullConfig);
       const problemOf = (list: unknown): string | undefined => fallbackEnginesToolsProblem(list, denied, own);
       if (problemOf(fullConfig.fallbackEngines)) {
         if (config.fallbackEngines !== undefined) {

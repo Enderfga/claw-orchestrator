@@ -859,6 +859,66 @@ describe('a session with fallbackEngines', () => {
     });
   });
 
+  it('comes back to an entry that names an effort on the effort set since', async () => {
+    await start({ engine: 'claude', model: 'opus', fallbackEngines: [{ engine: 'codex', effort: 'low' }] as never });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const freed = () => (mgr as any).sessions.get('s').failover.setAside.clear();
+    behaviour.claude = () => ({ refuse: "You've hit your weekly limit" });
+    await mgr.sendMessage('s', 'one');
+    expect(sessionsOf('s').at(-1)!.config).toMatchObject({ engine: 'codex', effort: 'low' });
+    mgr.setEffort('s', 'high');
+    freed();
+    behaviour.claude = () => 'claude answers';
+    behaviour.codex = () => ({ throw: CODEX_LIMIT });
+    await mgr.sendMessage('s', 'two');
+    freed();
+    behaviour.claude = () => ({ refuse: "You've hit your weekly limit" });
+    behaviour.codex = () => 'codex answers';
+    await mgr.sendMessage('s', 'three');
+    expect(sessionsOf('s').at(-1)!.config).toMatchObject({ engine: 'codex', effort: 'high' });
+  });
+
+  describe('with defaults for the engine it moves to', () => {
+    const saved = process.env.CLAWO_CONFIG;
+    const defaults = (engines: unknown) => {
+      process.env.CLAWO_CONFIG = path.join(tmpDir, 'config.json');
+      fs.writeFileSync(process.env.CLAWO_CONFIG, JSON.stringify({ engines }));
+    };
+    afterEach(() => {
+      if (saved === undefined) delete process.env.CLAWO_CONFIG;
+      else process.env.CLAWO_CONFIG = saved;
+    });
+
+    it.each([
+      ['tools', { tools: ['Read', 'Edit'] }],
+      ['disallowedTools', { disallowedTools: ['WebFetch'] }],
+    ])("restarts there under that engine's default %s, whatever else is on its list", async (_field, claude) => {
+      defaults({ claude });
+      await start({ engine: 'grok', fallbackEngines: ['claude:opus', 'codex'] });
+      behaviour.grok = () => ({ throw: GROK_LIMIT });
+      expect((await mgr.sendMessage('s', 'one')).output).toBe('claude answers');
+      await mgr.updateTools('s', { allowedTools: ['Read'], merge: true });
+      expect(sessionsOf('s').at(-1)!.config).toMatchObject({ engine: 'claude', allowedTools: ['Read'], ...claude });
+      // A tool denied now is one codex could not be held to.
+      await expect(mgr.updateTools('s', { disallowedTools: ['Bash'], merge: true })).rejects.toThrow(/codex/);
+      expect(mgr.listSessions()).toHaveLength(1);
+    });
+
+    it('takes no default ACP mode there on a session that reads only', async () => {
+      defaults({ acp: { acpMode: 'accept-edits' } });
+      behaviour.grok = () => ({ throw: GROK_LIMIT });
+      await start({ engine: 'grok', sandboxMode: 'read-only', fallbackEngines: ['acp:kimi-code'] });
+      await mgr.sendMessage('s', 'q');
+      expect(on('s', 'acp').config.permissionMode).toBe('plan');
+      expect(on('s', 'acp').config.acpMode).toBeUndefined();
+      await mgr.stopSession('s');
+      made = [];
+      await start({ engine: 'grok', fallbackEngines: ['acp:kimi-code'] });
+      await mgr.sendMessage('s', 'q');
+      expect(on('s', 'acp').config.acpMode).toBe('accept-edits');
+    });
+  });
+
   it('holds a session to its built-in tool set on every engine it may move to', async () => {
     const claude = { engine: 'claude', model: 'opus' } as const;
     await expect(

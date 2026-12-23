@@ -994,7 +994,8 @@ limit:
    leaves (model, tool lists on any other engine, resume ids, profiles, `turnCommand`). Another Claude Code entry
    also keeps `tools`, `restricted` and `strictMcpConfig`. A
    session that reads only — read-only, or in a plan mode — runs read-only on the new engine
-   (`sandboxMode: 'read-only'`), whatever way the engine it left had of holding it there; and a turn
+   (`sandboxMode: 'read-only'`), whatever way the engine it left had of holding it there, and takes no
+   `acpMode` from the defaults file on an ACP agent; and a turn
    that writes on the new engine where it did not on the old (a plan send the new engine takes as an
    instruction) waits for its workspace and holds it.
 3. The conversation goes with it as the handoff record (see [Handing off to another
