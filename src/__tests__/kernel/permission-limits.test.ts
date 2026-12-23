@@ -428,6 +428,29 @@ describe("the kernel holds a run's agents to its permissionLimits", () => {
     expect(m.configs).toHaveLength(0);
   });
 
+  it('tells fan-out agents the limits hold read-only to post by blocks, not in a shell', async () => {
+    const m = recorder();
+    const told: string[] = [];
+    const kernel = kernelWith({
+      ...m,
+      async sendMessage(_name: string, message: string) {
+        told.push(message);
+        return { output: 'ok', events: [] } as never;
+      },
+    });
+    const agents = ['fa', 'fb'].map((name) => ({ name, engine: 'claude' as const }));
+    const run = await kernel.start(
+      { name: 'brief', cwd: tmp, forum: {}, nodes: [{ id: 'fan', kind: 'fanout', prompt: 'look', agents }] },
+      { permissionLimits: { permissionMode: 'plan' } },
+    );
+    await kernel.wait(run.runId);
+    expect(told).toHaveLength(2);
+    for (const text of told) {
+      expect(text).toContain('This session is read-only');
+      expect(text).not.toContain('run them in a shell');
+    }
+  });
+
   it('carries the limits into a subflow, whose agents are held too', async () => {
     const m = recorder();
     const kernel = kernelWith(m);

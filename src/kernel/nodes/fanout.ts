@@ -38,7 +38,7 @@ import { sanitizeCwd } from '../../validation.js';
 import { boundedErrorReason } from '../../sanitize.js';
 import type { EngineType } from '../../types.js';
 import { attemptScope, finishAgentWorktree, prepareAgentWorktree, type AgentWorktree } from '../candidates.js';
-import { deniedToolsProblem, heldPermissions } from '../limits.js';
+import { deniedToolsProblem, heldPermissions, limitsReadOnly } from '../limits.js';
 import { loadNodeSchema, settleStructured } from '../structured.js';
 import type { LoadedSchema } from '../../structured-output.js';
 
@@ -527,7 +527,7 @@ async function runTurnAgents(
   const readOnly = (agent: string): boolean => {
     const a = agents.find((x) => x.name === agent);
     if (!a) return agent === synthesis;
-    return a.sandboxMode === 'read-only' || a.permissionMode === 'plan';
+    return a.sandboxMode === 'read-only' || a.permissionMode === 'plan' || limitsReadOnly(ctx.record.permissionLimits);
   };
   // Each agent's name on the forum; the synthesis is called by its member name already.
   const nameOf = (agent: string): string =>
