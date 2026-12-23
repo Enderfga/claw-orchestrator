@@ -5818,16 +5818,21 @@ export class SessionManager {
   /**
    * Let the workspace go once the session's engine is idle: a turn that timed
    * out leaves its process stopping, and it can still write until it exits
-   * (at most the stop grace and the kill wait). Work a turn left running in the
-   * background writes as the turn did, so the hold stays until it has reported
-   * back or the engine process has ended. A stopped session's holds are
+   * (at most the stop grace and the kill wait). On an engine whose one process
+   * runs every turn (claude, codex-app), a send that timed out only stopped
+   * waiting: the turn goes on, and so does the hold until it ends. Work a turn
+   * left running in the background writes as the turn did, so the hold stays
+   * until it has reported back or the engine process has ended. A stopped session's holds are
    * released with it.
    */
   private _releaseWhenIdle(managed: ManagedSession, hold: WorkspaceHold): void {
-    const session = managed.session;
-    if ((session.pendingBackground?.() ?? 0) > 0 && session.isReady) {
+    const session = managed.session as ISession & { turnRunning?: boolean; turnActive?: boolean };
+    const working = (): boolean =>
+      session.isReady &&
+      ((session.pendingBackground?.() ?? 0) > 0 || (session.turnRunning ?? session.turnActive ?? false));
+    if (working()) {
       const poll = setInterval(() => {
-        if ((session.pendingBackground?.() ?? 0) > 0 && session.isReady) return;
+        if (working()) return;
         clearInterval(poll);
         this._releaseWhenIdle(managed, hold);
       }, BACKGROUND_POLL_MS);
