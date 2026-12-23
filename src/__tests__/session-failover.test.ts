@@ -759,4 +759,25 @@ describe('a session with fallbackEngines', () => {
     expect(carried).toContain('write a.ts');
     expect(carried).toMatch(/<executor-report task="1" ok="true">\nwrote a\.ts/);
   });
+
+  it('refuses a rewind or a command that waited behind a send which moved the session to another engine', async () => {
+    await start();
+    const grok = on('s', 'grok');
+    const ran: string[] = [];
+    Object.assign(grok, {
+      commandStyle: 'rpc',
+      rewind: async () => (ran.push('rewind'), { ok: true, turnsRemoved: 1 }),
+      runCommand: async (name: string) => (ran.push(name), { name, ok: true, text: '', startedTurn: true }),
+    });
+    behaviour.grok = () => ({ throw: GROK_LIMIT });
+    const sent = mgr.sendMessage('s', 'question');
+    const rewind = mgr.rewindSession('s', { turns: 1 }).catch((e: Error) => e.message);
+    const command = mgr.runSessionCommand('s', 'compact').catch((e: Error) => e.message);
+    expect((await sent).output).toBe('codex answers');
+    expect(await rewind).toMatch(/now runs on codex.*ask again/);
+    expect(await command).toMatch(/now runs on codex.*ask again/);
+    expect(ran).toEqual([]);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect((mgr as any).sessions.get('s').transcript.entries).toHaveLength(2);
+  });
 });

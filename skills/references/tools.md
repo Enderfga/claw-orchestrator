@@ -307,7 +307,8 @@ without the conversation before it, so it has nothing to compact either (`ok: tr
 ### `session_update_tools`
 
 Update tool permissions at runtime. Restarts the engine with `--resume`, under the same session: its
-spend, turns, conversation record and fallback state stay. Refused while a turn is in flight.
+spend, turns, conversation record and fallback state stay. Refused while a turn is in flight or waiting, an
+orchestrated send is running, or background work a turn launched has not reported back.
 
 | Parameter         | Type     | Description                                                                        |
 | ----------------- | -------- | ---------------------------------------------------------------------------------- |
@@ -321,7 +322,8 @@ spend, turns, conversation record and fallback state stay. Refused while a turn 
 
 Hot-swap model mid-conversation; refused while a turn is in flight. In place where the engine can
 (`live: true`: no restart, nothing reloaded); otherwise the engine restarts with `--resume`
-(`live: false`, `restarted: true`), keeping the session's spend, turns and conversation record.
+(`live: false`, `restarted: true`), keeping the session's spend, turns and conversation record; that restart is
+refused where `session_update_tools` is.
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |

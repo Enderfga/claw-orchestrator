@@ -7208,6 +7208,17 @@ export class SessionManager {
     return (managed.config.engine || 'claude') as EngineType;
   }
 
+  /**
+   * Work checked against the engine the session ran on when it was asked for, and that waited for the
+   * send chain since: refused when a send it waited behind replaced that engine (a usage limit, a crash).
+   */
+  private _refuseReplaced(name: string, managed: ManagedSession, session: ISession): void {
+    if (managed.session === session) return;
+    throw new Error(
+      `the engine of session '${name}' was replaced while this waited (it now runs on ${this._engineOf(managed)}); ask again`,
+    );
+  }
+
   private _unsupported(name: string, managed: ManagedSession, what: string): CapabilityUnsupportedError {
     return new CapabilityUnsupportedError(`${what} is not supported on ${this._engineOf(managed)} (session '${name}')`);
   }
@@ -7283,6 +7294,7 @@ export class SessionManager {
       let hold: WorkspaceHold | undefined;
       let watch: LiveBudgetWatch | undefined;
       if (held) {
+        this._refuseReplaced(name, managed, session);
         this._checkBudgets(name, managed);
         hold = await this._holdWorkspace(name, managed, 'turn', turnWritesWorkspace(managed.config));
         // Measured while it runs, and stopped past a cap, as a send's turn is.
@@ -7530,6 +7542,7 @@ export class SessionManager {
       }
     }
     return this._withSendChain(name, managed, async () => {
+      this._refuseReplaced(name, managed, session);
       // Restoring files writes them: it takes the workspace's turn as a writing turn does.
       const hold = await this._holdWorkspace(name, managed, 'rewind', !!target.files);
       let outcome: RewindOutcome;
@@ -7708,6 +7721,7 @@ export class SessionManager {
       throw new Error(`Session '${name}' has no claude session ID — cannot resume after restart`);
     }
 
+    this._refuseRestart(name, managed, 'switching model');
     const oldConfig = { ...managed.config };
     const resume = sessionId ? { resumeSessionId: sessionId } : {};
     try {
@@ -7718,6 +7732,23 @@ export class SessionManager {
     } catch (err) {
       this.logger.error(`switchModel failed for '${name}':`, err);
       throw new Error(`Failed to switch model for '${name}': ${(err as Error).message}`);
+    }
+  }
+
+  /**
+   * Restarting the engine takes the session's workspace hold and ends the background work running in its
+   * process: refused while a send runs or waits, an orchestrated send is between its steps, or such work is pending.
+   */
+  private _refuseRestart(name: string, managed: ManagedSession, what: string): void {
+    if (managed.session.isBusy || managed.sendChain || managed.orchestrateChain) {
+      throw new Error(`Session '${name}' has work in progress or waiting. Wait for it to finish before ${what}.`);
+    }
+    const pending = managed.session.pendingBackground?.() ?? 0;
+    if (pending > 0) {
+      throw new Error(
+        `Session '${name}' has ${pending} piece${pending === 1 ? '' : 's'} of background work running, which restarting ` +
+          `its engine would end. Wait for the work to report back before ${what}.`,
+      );
     }
   }
 
@@ -8101,6 +8132,7 @@ export class SessionManager {
         `Session '${name}' is currently processing a message. Wait for it to finish before updating tools.`,
       );
     }
+    this._refuseRestart(name, managed, 'updating tools');
 
     // An agy session with no harvested conversation yet has no history to
     // preserve — restart it fresh instead of rejecting the update.

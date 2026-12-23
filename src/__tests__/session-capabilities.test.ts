@@ -549,6 +549,63 @@ describe('live model and effort switches', () => {
     expect(p.effort).toBe('low');
     await expect(mgr.switchEffort('p', 'loud' as EffortLevel)).rejects.toThrow(/effort must be one of/);
   });
+
+  it('refuses a restart while a send waits, an orchestrated send runs or background work is pending', async () => {
+    let pending = 0;
+    class Restarted extends PlainSession {
+      pendingBackground(): number {
+        return pending;
+      }
+    }
+    await start(() => new Restarted(), 'r');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const managed = (mgr as any).sessions.get('r');
+    const both = async (why: RegExp): Promise<void> => {
+      await expect(mgr.updateTools('r', { allowedTools: ['Read'] })).rejects.toThrow(why);
+      await expect(mgr.switchModel('r', 'opus')).rejects.toThrow(why);
+    };
+    managed.sendChain = Promise.resolve();
+    await both(/has work in progress or waiting/);
+    managed.sendChain = undefined;
+    managed.orchestrateChain = Promise.resolve();
+    await both(/has work in progress or waiting/);
+    managed.orchestrateChain = undefined;
+    pending = 2;
+    await both(/2 pieces of background work/);
+    expect(made).toHaveLength(1);
+    pending = 0;
+    await mgr.updateTools('r', { allowedTools: ['Read'] });
+    expect(made).toHaveLength(2);
+  });
+
+  it('still switches the model in place while a send waits', async () => {
+    const s = await start(() => new CapableSession(), 'sw');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (mgr as any).sessions.get('sw').sendChain = Promise.resolve();
+    expect((await mgr.switchModel('sw', 'opus')).live).toBe(true);
+    expect(s.liveModel).toMatch(/^claude-opus/);
+  });
+
+  it("takes a proxied session back to a Claude model off the proxy, and keeps a caller's own baseUrl", async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const m = mgr as any;
+    m._ensureProxyServer = async () => 18999;
+    const configs: SessionConfig[] = [];
+    m._createSession = (_engine: string, config: SessionConfig): ISession => {
+      configs.push(config);
+      return new PlainSession();
+    };
+    await mgr.startSession({ name: 'px', cwd: tmpDir, engine: 'claude', model: 'gpt-5.5' });
+    expect(configs[0].baseUrl).toMatch(/18999/);
+    await mgr.switchModel('px', 'opus');
+    expect(configs[1].baseUrl).toBeUndefined();
+    await mgr.switchModel('px', 'gpt-5.5');
+    expect(configs[2].baseUrl).toMatch(/18999/);
+
+    await mgr.startSession({ name: 'own', cwd: tmpDir, engine: 'claude', model: 'gpt-5.5', baseUrl: 'http://own' });
+    await mgr.switchModel('own', 'opus');
+    expect(configs[4].baseUrl).toBe('http://own');
+  });
 });
 
 describe('turns the engine starts itself', () => {
