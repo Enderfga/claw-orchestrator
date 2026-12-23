@@ -877,7 +877,7 @@ A session is recorded in the resume registry, `~/.openclaw/claude-sessions.json`
 
 - **Memory TTL**: an idle session is unloaded after `sessionTtlMinutes` (default 120; 60 under `clawo serve`), counted from the end of its last turn or other work; a session whose goal is active is not idle. Its registry entry stays.
 - **Disk TTL**: 7 days since the last activity.
-- **Auto-resume**: `startSession` with a registered name resumes that conversation, restoring its engine, model, working directory, `sandboxMode`, `autoCompactPercent` and `chrome`. Other options — permission mode, tool lists, system prompts — are not stored; pass them again. Every clawo process reads the registry as it stands, so a session used through one is resumed by another.
+- **Auto-resume**: `startSession` with a registered name resumes that conversation, restoring its engine, model (a Claude Code alias such as `opus` as named), the agent of an `acp`, `custom` or `a2a` session when it was given as a preset id or a URL, working directory, `sandboxMode`, `autoCompactPercent` and `chrome`. Other options — permission mode, tool lists, system prompts — are not stored; pass them again, as an agent given as an inline config. Every clawo process reads the registry as it stands, so a session used through one is resumed by another.
 - **Not recorded**: sessions started with `noSessionPersistence`, and sessions whose engine has not reported a resume id yet.
 
 ### Session Resume & Fork
@@ -1018,9 +1018,11 @@ spend cap). A context limit, a turn limit, a disk quota, a limit that names noth
 call limit reached"), an auth failure or a crash is not a usage limit, and moves nothing.
 
 After the move the session is the new engine's: `coding_session_status` shows its `engine` and the
-moves in `failovers`, its `stats` and `costUsd` add up every engine it ran on, and the registry entry
-names the new engine, so resuming the session by name resumes there, with the engine it started on
-still first in its list.
+moves in `failovers`, its `stats` and `costUsd` add up every engine it ran on, and once the new engine
+has answered a turn the registry entry names it, so resuming the session by name resumes there, with
+the engine it started on still first in its list. Until then, as when every engine is at its limit, the
+entry stays with the engine that holds the conversation. An engine the session comes back to runs the
+model it was last switched to there.
 
 The list is checked when the session starts: an engine that could never take the session — one that
 takes no MCP servers when the session has `mcpServers` — fails the start, and so does a list on a session with

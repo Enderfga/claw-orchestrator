@@ -58,6 +58,10 @@ interface PersistedSession {
   cwd: string;
   model?: string;
   engine?: EngineType;
+  /** The agent an `acp`, `custom` or `a2a` session runs, when named by id or URL: an inline config may hold secrets. */
+  acpAgent?: string;
+  customEngine?: string;
+  a2aAgent?: string;
   sandboxMode?: SessionConfig['sandboxMode'];
   autoCompactPercent?: number;
   chrome?: boolean;
@@ -77,6 +81,9 @@ interface PersistedSession {
   lastResumed: string;
   lastActivity: number;
 }
+
+/** The field that names the agent a session on one of these engines runs. */
+const AGENT_FIELDS = { acp: 'acpAgent', custom: 'customEngine', a2a: 'a2aAgent' } as const;
 
 function loadPersistedSessions(): Map<string, PersistedSession> {
   try {
@@ -1014,6 +1021,12 @@ interface ManagedSession {
   versionCommand?: string;
   /** The engines it moves between on usage limits (`fallbackEngines`), and the spend of those it left. */
   failover?: FailoverState;
+  /**
+   * The registry entry is still that of an engine the session moved away from, which holds its
+   * conversation: the one it runs on has not answered a turn yet, and may never. A resume by name
+   * goes back to the conversation until it has (`_entryMoved`).
+   */
+  entryOfLeft?: boolean;
   /**
    * What the engine processes it restarted in place counted before they stopped
    * (a new tool list, a model the engine switches only by restarting): the
@@ -2155,7 +2168,10 @@ export class SessionManager {
     const skipPersist = !!(config.skipPersistence || config.noSessionPersistence);
     // Another process may have used the name since. A session of this one's goes on from what it holds.
     if (!skipPersist && !replaces) this._refreshPersisted();
-    const persisted = skipPersist || replaces?.newConversation ? undefined : this.persistedSessions.get(name);
+    const persisted =
+      skipPersist || replaces?.newConversation || replaces?.managed.entryOfLeft
+        ? undefined
+        : this.persistedSessions.get(name);
     // Unified: only use resumeSessionId (claudeResumeId is an internal alias, not exposed)
     // The defaults file (src/clawo-config.ts) decides what a caller leaves out:
     // the engine, then that engine's other fields.
@@ -2166,9 +2182,15 @@ export class SessionManager {
     // A resume id belongs to the engine that issued it. A start under the same
     // name on another engine (an Autoloop role rebound to a new engine) begins a
     // new conversation instead of handing that engine a foreign id.
-    const persistedResumeId =
-      persisted && (persisted.engine ?? 'claude') === engine ? persisted.claudeSessionId : undefined;
-    const resumeId = config.resumeSessionId ?? persistedResumeId;
+    // So is one of another agent of an engine that runs several.
+    const agentField = engine in AGENT_FIELDS ? AGENT_FIELDS[engine as keyof typeof AGENT_FIELDS] : undefined;
+    const persistedAgent = agentField && persistedEngine === engine ? persisted?.[agentField] : undefined;
+    const agent = agentField && (config[agentField] ?? persistedAgent);
+    const own =
+      persisted && (persisted.engine ?? 'claude') === engine && (!persistedAgent || agent === persistedAgent)
+        ? persisted
+        : undefined;
+    const resumeId = config.resumeSessionId ?? own?.claudeSessionId;
 
     // ORDER IS LOAD-BEARING — do not "fix" it by moving `...config` up.
     //
@@ -2188,7 +2210,7 @@ export class SessionManager {
     const model =
       config.model ||
       // A registry entry's model is its engine's: a session restarted on another engine does not take it.
-      (persisted && (persisted.engine ?? 'claude') === engine ? persisted.model : undefined) ||
+      own?.model ||
       configured.model ||
       defaultModelFor(engine, generalModel) ||
       defaultModelFor(engine, this.pluginConfig.defaultModel, true);
@@ -2225,6 +2247,7 @@ export class SessionManager {
       ...config,
       model,
       ...(resumeId ? { resumeSessionId: resumeId } : {}),
+      ...(agentField && agent ? { [agentField]: agent } : {}),
     };
 
     // Resolve model alias (an ACP agent's models are its own names)
@@ -2547,7 +2570,7 @@ export class SessionManager {
       skipPersistence: skipPersist,
       ...(account ? { account: account.name } : {}),
       ...(versionCommand ? { versionCommand } : {}),
-      ...(fullConfig.fallbackEngines?.length ? { failover: this._failoverStateOf(fullConfig, persisted) } : {}),
+      ...(fullConfig.fallbackEngines?.length ? { failover: this._failoverStateOf(fullConfig, own) } : {}),
     };
     replaces?.adopt(fresh);
     const managed = replaces?.managed ?? fresh;
@@ -3295,6 +3318,7 @@ export class SessionManager {
               managed.pendingHandoff = undefined;
             }
           }
+          if (!turnError && !localCommand) this._entryMoved(name, managed);
           const value = structured?.structuredOutput;
           // Its answers go back to whoever they answer; one turn started for a sender's messages answers with its text.
           this._messaging.turnEnded(
@@ -5306,11 +5330,11 @@ export class SessionManager {
    * name after a move, from the engine it first started on, placed at the one it
    * runs on now.
    */
-  private _failoverStateOf(config: SessionConfig, persisted: PersistedSession | undefined): FailoverState {
+  private _failoverStateOf(config: SessionConfig, resumed: PersistedSession | undefined): FailoverState {
     // Only a resume of the session as it was: started on another engine, it is a new ring.
-    if (persisted?.failoverPrimary && (persisted.engine ?? 'claude') === config.engine) {
+    if (resumed?.failoverPrimary) {
       try {
-        return newFailoverState(config, normalizeFallbackTarget(persisted.failoverPrimary));
+        return newFailoverState(config, normalizeFallbackTarget(resumed.failoverPrimary));
       } catch {
         // An entry this version cannot read starts the ring afresh.
       }
@@ -8087,6 +8111,8 @@ export class SessionManager {
     const leaving = state.current;
     ctx.moves.tried.add(leaving);
     setAside(state, leaving, limit, now);
+    // The session may have been switched to another model since the ring was made.
+    if (managed.config.model) state.ring[leaving] = { ...state.ring[leaving], model: managed.config.model };
     const fromEngine = this._engineOf(managed);
     const fromModel = managed.config.resolvedModel || managed.config.model;
     const conversation = ctx.handoff ?? managed.transcript;
@@ -8108,7 +8134,12 @@ export class SessionManager {
         if (managed.config.executor) await this._executorSession(name, managed);
         const oldPid = managed.session.pid;
         // The registry entry is the old engine's: its model and resume id must not
-        // reach the new one. The new engine's entry replaces it.
+        // reach the new one. The new engine's entry replaces it, at once when the old
+        // one's conversation is empty, else once the new one has answered a turn.
+        const keepEntry =
+          managed.entryOfLeft ||
+          (this.persistedSessions.has(name) &&
+            (!!carried || !!managed.config.resumeSessionId || managed.session.getStats().turnsSucceeded > 0));
         await this._startReservedSession(name, config, () => undefined, {
           managed,
           newConversation: true,
@@ -8135,6 +8166,7 @@ export class SessionManager {
             old.stop();
             managed.session = fresh.session;
             managed.config = fresh.config;
+            managed.entryOfLeft = keepEntry;
             managed.claudeSessionId = fresh.claudeSessionId;
             managed.lastActivity = fresh.lastActivity;
             managed.cannotCompact = undefined;
@@ -8145,11 +8177,6 @@ export class SessionManager {
             else delete managed.account;
           },
         });
-        if (!managed.skipPersistence && !this._managedResumeId(managed) && this.persistedSessions.has(name)) {
-          // No entry for the new engine yet (it has no id before its first turn): the old one goes.
-          this._forgetPersisted(name);
-          this._debouncedSave();
-        }
         if (oldPid !== undefined && oldPid !== managed.session.pid) this._pidCommands.delete(oldPid);
         const record: FailoverRecord = {
           from: fallbackLabel(state.ring[leaving]),
@@ -8162,7 +8189,7 @@ export class SessionManager {
         pushRecord(state, record);
         // The new engine's entry was saved before `current` moved: save it again now, with
         // the engine the session started on, so a re-sent turn that fails still resumes the ring.
-        if (!managed.skipPersistence) this._persistSession(name, managed);
+        if (!keepEntry) this._saveMovedEntry(name, managed);
         ctx.moves.records.push(record);
         managed.pendingHandoff = carried;
         this.logger.info(
@@ -9576,7 +9603,25 @@ export class SessionManager {
     if (merged) this.persistedSessions = merged;
   }
 
+  /** A turn was answered on the engine the session runs on: the registry entry is that engine's from here on. */
+  private _entryMoved(name: string, managed: ManagedSession): void {
+    if (!managed.entryOfLeft) return;
+    managed.entryOfLeft = undefined;
+    this._saveMovedEntry(name, managed);
+  }
+
+  /** Put the entry of the engine the session moved to in place of the old one's, which goes even when the new has no id. */
+  private _saveMovedEntry(name: string, managed: ManagedSession): void {
+    if (managed.skipPersistence) return;
+    if (this._managedResumeId(managed)) this._persistSession(name, managed);
+    else if (this.persistedSessions.has(name)) {
+      this._forgetPersisted(name);
+      this._debouncedSave();
+    }
+  }
+
   private _persistSession(name: string, managed: ManagedSession): void {
+    if (managed.entryOfLeft) return;
     const resumeSessionId = this._managedResumeId(managed);
     if (!resumeSessionId) {
       if (managed.config.engine === 'agy' && this.persistedSessions.has(name)) {
@@ -9587,13 +9632,20 @@ export class SessionManager {
     }
     managed.claudeSessionId = resumeSessionId;
     const existing = this.persistedSessions.get(name);
+    const { model, resolvedModel, modelOverrides, engine, acpAgent, customEngine, a2aAgent } = managed.config;
+    // An alias of Claude Code's own is resumed as named, so it follows the alias. The overrides are not
+    // stored: a name one of them maps is kept as the model it stood for.
+    const asNamed = (engine ?? 'claude') === 'claude' && !!model && !modelOverrides?.[model];
     this._persistDirty.add(name);
     this.persistedSessions.set(name, {
       name,
       claudeSessionId: resumeSessionId,
       cwd: managed.cwd,
-      model: managed.config.resolvedModel || managed.config.model,
-      engine: managed.config.engine,
+      model: asNamed ? model : resolvedModel || model,
+      engine,
+      ...(engine === 'acp' && typeof acpAgent === 'string' ? { acpAgent } : {}),
+      ...(engine === 'custom' && typeof customEngine === 'string' ? { customEngine } : {}),
+      ...(engine === 'a2a' && typeof a2aAgent === 'string' ? { a2aAgent } : {}),
       sandboxMode: managed.config.sandboxMode,
       autoCompactPercent: managed.config.autoCompactPercent,
       chrome: managed.config.chrome,

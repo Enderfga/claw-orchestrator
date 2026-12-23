@@ -3427,6 +3427,20 @@ describe('SessionManager', () => {
       expect(createdConfigs.at(-1)).toMatchObject({ engine: 'cursor', chrome: true });
     });
 
+    it("resumes on a Claude Code alias as named, and on an overridden one's model", async () => {
+      await mgr.startSession({ name: 'alias', cwd: '/tmp', model: 'opus' });
+      await mgr.stopSession('alias', { keepPersisted: true });
+      await mgr.startSession({ name: 'alias', cwd: '/tmp' });
+      expect(createdConfigs.at(-1)!.model).toBe('opus');
+
+      // The overrides are not stored, so the name alone would lose the model it stood for.
+      const modelOverrides = { opus: 'claude-opus-4-1' };
+      await mgr.startSession({ name: 'over', cwd: '/tmp', model: 'opus', modelOverrides });
+      await mgr.stopSession('over', { keepPersisted: true });
+      await mgr.startSession({ name: 'over', cwd: '/tmp' });
+      expect(createdConfigs.at(-1)!.model).toBe('claude-opus-4-1');
+    });
+
     it('persists and restores the real Codex thread ID', async () => {
       await mgr.startSession({ name: 'codex-persist', cwd: '/tmp', engine: 'codex', sandboxMode: 'read-only' });
       lastMock().threadId = '019c6dcb-93ad-7dc1-b531-418d213b8761';
