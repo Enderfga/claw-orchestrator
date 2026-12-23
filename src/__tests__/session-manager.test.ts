@@ -3447,6 +3447,66 @@ describe('SessionManager', () => {
     });
   });
 
+  // ─── Agent, skill and rule files ──────────────────────────────────────
+
+  describe('agent, skill and rule files', () => {
+    let dir: string;
+    beforeEach(() => (dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-sm-files-'))));
+    afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    it('writes an agent with a name, and descriptions YAML reads whatever they hold', () => {
+      const description = 'Use when: "reviewing"\nmore';
+      const file = mgr.createAgent('rev', dir, description, 'Review.');
+      expect(fs.readFileSync(file, 'utf8')).toBe(
+        `---\nname: rev\ndescription: ${JSON.stringify(description)}\n---\n\nReview.\n`,
+      );
+      expect(mgr.listAgents(dir)[0]).toMatchObject({ name: 'rev', description });
+
+      const skill = mgr.createSkill('deploy', dir, { description, trigger: 'on: deploy' });
+      expect(fs.readFileSync(skill, 'utf8')).toContain(
+        `description: ${JSON.stringify(description)}\ntrigger: "on: deploy"\n`,
+      );
+      expect(mgr.listSkills(dir)[0]).toMatchObject({ name: 'deploy', description });
+
+      const rule = mgr.createRule('ts', dir, { description, paths: '**/*.ts', condition: 'a: b' });
+      expect(fs.readFileSync(rule, 'utf8')).toContain('paths: "**/*.ts"\nif: "a: b"\n');
+      expect(mgr.listRules(dir)[0]).toMatchObject({ description, paths: '**/*.ts', condition: 'a: b' });
+      // A list, or a value already quoted, is YAML as it stands.
+      const list = mgr.createRule('list', dir, { paths: '["src/**", "bin/**"]', condition: "'a: b'" });
+      expect(fs.readFileSync(list, 'utf8')).toContain(`paths: ["src/**", "bin/**"]\nif: 'a: b'\n`);
+    });
+
+    it('reads an unquoted description as it stands', () => {
+      fs.mkdirSync(path.join(dir, '.claude', 'agents'), { recursive: true });
+      fs.writeFileSync(path.join(dir, '.claude', 'agents', 'old.md'), '---\ndescription: "Fast" reviews\n---\n');
+      expect(mgr.listAgents(dir)[0].description).toBe('"Fast" reviews');
+    });
+
+    it('refuses to create what exists, and leaves it as it is', () => {
+      for (const [kind, create] of [
+        ['agent', () => mgr.createAgent('x', dir, 'd', 'mine')],
+        ['skill', () => mgr.createSkill('x', dir, { prompt: 'mine' })],
+        ['rule', () => mgr.createRule('x', dir, { content: 'mine' })],
+      ] as const) {
+        const file = create();
+        const before = fs.readFileSync(file, 'utf8');
+        expect(create).toThrow(`${kind} 'x' already exists at ${file}`);
+        expect(fs.readFileSync(file, 'utf8')).toBe(before);
+      }
+    });
+
+    it('lists a skill linked into the directory, and skips a dangling link', () => {
+      const skills = path.join(dir, '.claude', 'skills');
+      const elsewhere = path.join(dir, 'linked');
+      fs.mkdirSync(skills, { recursive: true });
+      fs.mkdirSync(elsewhere);
+      fs.writeFileSync(path.join(elsewhere, 'SKILL.md'), '---\ndescription: shared\n---\n');
+      fs.symlinkSync(elsewhere, path.join(skills, 'linked'));
+      fs.symlinkSync(path.join(dir, 'gone'), path.join(skills, 'gone'));
+      expect(mgr.listSkills(dir)).toEqual([{ name: 'linked', hasSkillMd: true, description: 'shared' }]);
+    });
+  });
+
   // ─── Input Validation ─────────────────────────────────────────────────
 
   describe('input validation', () => {

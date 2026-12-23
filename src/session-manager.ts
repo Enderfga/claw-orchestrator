@@ -361,6 +361,35 @@ function heldExecutor(spec: ExecutorSpec, denied: string[] | undefined): { spec?
   return { problem, spec: kept };
 }
 
+/** The first `key:` of a Markdown file's frontmatter, unquoted when it is a JSON string (as clawo writes it). */
+function frontmatterValue(content: string, key: string): string {
+  const value = new RegExp(`^---\\n(?:[\\s\\S]*?\\n)?${key}:\\s*(.+)`).exec(content)?.[1].trim() ?? '';
+  if (!value.startsWith('"')) return value;
+  try {
+    return String(JSON.parse(value));
+  } catch {
+    return value;
+  }
+}
+
+/** `text` as a YAML value, whatever it holds. */
+const yamlText = (text: string): string => JSON.stringify(text);
+
+/** `text` as a YAML value, unless the caller wrote one: a list, or a quoted string. */
+const yamlValue = (text: string): string => (/^\s*[["']/.test(text) ? text : yamlText(text));
+
+/** Write a file that is not there yet; one that is stays as it is. */
+function createFile(what: string, filePath: string, content: string): string {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  try {
+    fs.writeFileSync(filePath, content, { flag: 'wx' });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    throw new Error(`${what} already exists at ${filePath}`, { cause: err });
+  }
+  return filePath;
+}
+
 /** What a turn running when its session is stopped fails with. */
 function stoppedReason(name: string): string {
   return `Session '${name}' was stopped`;
@@ -8257,12 +8286,12 @@ export class SessionManager {
   createAgent(name: string, cwd?: string, description?: string, prompt?: string): string {
     validateName(name);
     const safeCwd = sanitizeCwd(cwd);
-    const dir = path.join(safeCwd || os.homedir(), '.claude', 'agents');
-    fs.mkdirSync(dir, { recursive: true });
-    const filePath = path.join(dir, `${name}.md`);
-    const content = `---\ndescription: ${description || name}\n---\n\n${prompt || `You are ${name}.`}\n`;
-    fs.writeFileSync(filePath, content);
-    return filePath;
+    const filePath = path.join(safeCwd || os.homedir(), '.claude', 'agents', `${name}.md`);
+    // Claude Code takes no agent file without a `name`.
+    const content =
+      `---\nname: ${name}\ndescription: ${yamlText(description || name)}\n---\n\n` +
+      `${prompt || `You are ${name}.`}\n`;
+    return createFile(`agent '${name}'`, filePath, content);
   }
 
   listSkills(cwd?: string): SkillInfo[] {
@@ -8276,14 +8305,15 @@ export class SessionManager {
     for (const dir of dirs) {
       if (!fs.existsSync(dir)) continue;
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.isDirectory() || seen.has(entry.name)) continue;
+        if (seen.has(entry.name)) continue;
+        const target = path.join(dir, entry.name);
+        const linked = entry.isSymbolicLink() && fs.statSync(target, { throwIfNoEntry: false })?.isDirectory();
+        if (!entry.isDirectory() && !linked) continue;
         seen.add(entry.name);
         const skillMd = path.join(dir, entry.name, 'SKILL.md');
         let description = '';
         if (fs.existsSync(skillMd)) {
-          const content = fs.readFileSync(skillMd, 'utf8');
-          const match = content.match(/^---\n[\s\S]*?description:\s*(.+)/m);
-          if (match) description = match[1].trim();
+          description = frontmatterValue(fs.readFileSync(skillMd, 'utf8'), 'description');
         }
         all.push({ name: entry.name, hasSkillMd: fs.existsSync(skillMd), description });
       }
@@ -8294,15 +8324,12 @@ export class SessionManager {
   createSkill(name: string, cwd?: string, opts?: { description?: string; prompt?: string; trigger?: string }): string {
     validateName(name);
     const safeCwd = sanitizeCwd(cwd);
-    const dir = path.join(safeCwd || os.homedir(), '.claude', 'skills', name);
-    fs.mkdirSync(dir, { recursive: true });
-    const filePath = path.join(dir, 'SKILL.md');
+    const filePath = path.join(safeCwd || os.homedir(), '.claude', 'skills', name, 'SKILL.md');
     let content = '---\n';
-    if (opts?.description) content += `description: ${opts.description}\n`;
-    if (opts?.trigger) content += `trigger: ${opts.trigger}\n`;
+    if (opts?.description) content += `description: ${yamlText(opts.description)}\n`;
+    if (opts?.trigger) content += `trigger: ${yamlValue(opts.trigger)}\n`;
     content += `---\n\n${opts?.prompt || `# ${name}\n\nSkill instructions here.\n`}\n`;
-    fs.writeFileSync(filePath, content);
-    return filePath;
+    return createFile(`skill '${name}'`, filePath, content);
   }
 
   listRules(cwd?: string): RuleInfo[] {
@@ -8317,15 +8344,12 @@ export class SessionManager {
         if (seen.has(name)) continue;
         seen.add(name);
         const content = fs.readFileSync(path.join(dir, f), 'utf8');
-        const descMatch = content.match(/^---\n[\s\S]*?description:\s*(.+)/m);
-        const pathsMatch = content.match(/^---\n[\s\S]*?paths:\s*(.+)/m);
-        const ifMatch = content.match(/^---\n[\s\S]*?if:\s*(.+)/m);
         all.push({
           name,
           file: f,
-          description: descMatch?.[1]?.trim() || '',
-          paths: pathsMatch?.[1]?.trim() || '',
-          condition: ifMatch?.[1]?.trim() || '',
+          description: frontmatterValue(content, 'description'),
+          paths: frontmatterValue(content, 'paths'),
+          condition: frontmatterValue(content, 'if'),
         });
       }
     }
@@ -8339,16 +8363,13 @@ export class SessionManager {
   ): string {
     validateName(name);
     const safeCwd = sanitizeCwd(cwd);
-    const dir = path.join(safeCwd || os.homedir(), '.claude', 'rules');
-    fs.mkdirSync(dir, { recursive: true });
-    const filePath = path.join(dir, `${name}.md`);
+    const filePath = path.join(safeCwd || os.homedir(), '.claude', 'rules', `${name}.md`);
     let fileContent = '---\n';
-    if (opts?.description) fileContent += `description: ${opts.description}\n`;
-    if (opts?.paths) fileContent += `paths: ${opts.paths}\n`;
-    if (opts?.condition) fileContent += `if: ${opts.condition}\n`;
+    if (opts?.description) fileContent += `description: ${yamlText(opts.description)}\n`;
+    if (opts?.paths) fileContent += `paths: ${yamlValue(opts.paths)}\n`;
+    if (opts?.condition) fileContent += `if: ${yamlValue(opts.condition)}\n`;
     fileContent += `---\n\n${opts?.content || `# ${name}\n\nRule instructions here.\n`}\n`;
-    fs.writeFileSync(filePath, fileContent);
-    return filePath;
+    return createFile(`rule '${name}'`, filePath, fileContent);
   }
 
   // ─── Agent Teams ───────────────────────────────────────────────────────
@@ -9999,8 +10020,7 @@ export class SessionManager {
       .filter((f) => f.endsWith('.md'))
       .map((f) => {
         const content = fs.readFileSync(path.join(dir, f), 'utf8');
-        const match = content.match(/^---\n[\s\S]*?description:\s*(.+)/m);
-        return { name: f.replace('.md', ''), file: f, description: match?.[1]?.trim() || '' };
+        return { name: f.replace('.md', ''), file: f, description: frontmatterValue(content, 'description') };
       });
   }
 
