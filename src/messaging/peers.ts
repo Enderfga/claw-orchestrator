@@ -322,8 +322,8 @@ export class PeerStore {
 
   /**
    * A new inbound link for `name`. A known peer's token is replaced (the old one stops working),
-   * and what this invite does not say is kept: what it may reach, wake, rate, size and expiry.
-   * Its token, once.
+   * and what this invite does not say is kept: what it may reach, wake, rate, size and expiry (one
+   * already past is not: the new link's has to be given). Its token, once.
    */
   invite(name: string, opts: InviteOptions = {}): { token: string; link: InboundLink } {
     if (!isPeerName(name)) throw new Error(`a peer's name is ${PEER_NAME.source}, not ${JSON.stringify(name)}`);
@@ -335,6 +335,11 @@ export class PeerStore {
     const link = this.update((peers) => {
       const rec = peers[name] ?? { name, id: crypto.randomBytes(6).toString('hex') };
       const prev = rec.inbound;
+      if (opts.expiresInMs === undefined && prev?.expiresAt && Date.parse(prev.expiresAt) <= now) {
+        throw new Error(
+          `the link for ${name} expired on ${prev.expiresAt}; say how long the new one works: --expires <duration> (30d, 12h), or --expires never`,
+        );
+      }
       rec.inbound = {
         tokenHash: hashToken(token),
         publish: opts.publish ?? prev?.publish ?? [],

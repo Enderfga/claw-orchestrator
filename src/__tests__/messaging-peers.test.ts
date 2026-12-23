@@ -1409,6 +1409,18 @@ describe('inviting again, and a store that cannot be read', () => {
     expect(() => store.invite('henry', { ratePerHour: Number('abc') })).toThrow(/whole number/);
   });
 
+  it('a link past its expiry is renewed only with a new one: no token that is dead already', async () => {
+    const store = new PeerStore(path.join(ROOT, 'store-late', 'peers.json'));
+    store.invite('henry', { publish: ['reviewer'], expiresInMs: 1 });
+    await settle(5);
+    const before = store.get('henry')!.inbound!;
+    expect(() => store.invite('henry')).toThrow(`expired on ${before.expiresAt}`);
+    expect(store.get('henry')!.inbound).toEqual(before);
+    const { token, link } = store.invite('henry', { expiresInMs: 60_000 });
+    expect(link.publish).toEqual(['reviewer']);
+    expect(store.authenticate(`Bearer ${token}`)?.peer.name).toBe('henry');
+  });
+
   it('a peers.json that cannot be read is refused for writing, not overwritten', () => {
     const store = new PeerStore(path.join(ROOT, 'store-bad', 'peers.json'));
     store.invite('henry', { publish: ['reviewer'] });

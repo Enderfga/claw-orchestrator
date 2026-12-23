@@ -235,6 +235,7 @@ the network, each owner deciding what the other may reach. The link is two halve
   open: a task of the peer's waiting for a member's answer fails within two seconds, and so does one whose
   member is no longer published to it or whose token expired. Inviting again gives a new token (the old one
   stops working) and keeps what the new invite does not set: what it may reach, wake, rate, size and expiry.
+  A link past its expiry is renewed only with an `--expires` of its own (a duration, or `never`).
   A peer removed (`clawo peer remove`) and invited again under the same name is a new peer: it sees none of
   the old one's tasks or conversations.
 - **outbound** (`clawo peer add <name> <url> --token -`): how this clawo reaches the peer — the URL of its
