@@ -7,7 +7,9 @@ The CLI is an HTTP client that talks to the Claw Orchestrator embedded server. U
 - **Address**: commands reach the server at `CLAWO_API_URL` (default `http://127.0.0.1:18796`).
 - **Token**: every request carries the server's token, when the CLI finds one, as `Authorization: Bearer <token>`. The CLI reads it from `CLAWO_AUTH_TOKEN`, then `OPENCLAW_SERVER_TOKEN`, then `~/.openclaw/server-token`, which the server writes when it starts. See [Getting Started](./getting-started.md) for how the server chooses the token.
 - **Reads over GET**: the read routes also answer `GET`, with their fields in the query string: `GET /session/status?name=<session>`, likewise `/session/cost` and `/session/team-list`, `/session/grep?name=<session>&pattern=<regex>&limit=<n>`, and `/runs` and `/runs/outcomes` ([observability.md](./observability.md)). Every other route answers only `POST`. In a `POST` a body field wins over the query string's.
-- **Errors**: when the server reports an error or cannot be reached, a command prints `Failed: <error>` to stderr and exits 1. With `--json`, `session-send` and `session-status` print the JSON result instead and still exit 1. A `session-send` whose turn failed exits 1 too.
+- **Errors**: when the server reports an error or cannot be reached, a command prints `Failed: <error>` to stderr and exits 1. With `--json`, `session-send` and `session-status` print the JSON result instead and still exit 1. A `session-send` whose turn failed exits 1 too. `--wait` keeps asking for up to a minute when the server cannot be reached while a run goes on; after that it exits 1, with `--json` printing `{ "ok": false, "runId", "error" }`. A server that restarted leaves its runs suspended: `--wait` then exits 1 and names `clawo workflow resume <runId>`, which continues the run, with `--json` printing the run as it is.
+- **Quotes**: a task, message or other text of several words is one argument and goes in quotes; with words left over, a command starts nothing and exits 1.
+- **Numbers**: a flag that takes a number (`--max-budget`, `--budget`, `--timeout`, `--n`, …) refuses anything else, `'$5'` and an empty value included, before anything starts. A budget of 0 is no spend cap, and the command says so on stderr.
 
 ## Server
 
@@ -15,7 +17,7 @@ The CLI is an HTTP client that talks to the Claw Orchestrator embedded server. U
 clawo serve [-p, --port <port>] [-H, --host <host>] [--ultraapp-runtime host|docker]
 ```
 
-Start the standalone embedded server (default port 18796, bound to `127.0.0.1`, or `OPENCLAW_SERVER_HOST` when set; pass `-H 0.0.0.0` for remote access, which exposes command execution as the server's user to anyone with the token — see [Security model](./getting-started.md#security-model)). `--ultraapp-runtime` selects how ultraapp builds run: `host` (default, spawns Node directly) or `docker`. The server also starts the ultraapp reverse-proxy router on port 19000 (or the next free port); if the router cannot start, ultraapp deploys are skipped and the server runs without it. If the server's port is already in use, `clawo serve` prints an error and exits 1.
+Start the standalone embedded server (default port 18796, bound to `127.0.0.1`, or `OPENCLAW_SERVER_HOST` when set; pass `-H 0.0.0.0` for remote access, which exposes command execution as the server's user to anyone with the token — see [Security model](./getting-started.md#security-model)). `--ultraapp-runtime` selects how ultraapp builds run: `host` (default, spawns Node directly) or `docker`. The server also starts the ultraapp reverse-proxy router on port 19000 (or the next free port); if the router cannot start, ultraapp deploys are skipped and the server runs without it. If the server's port is already in use, `clawo serve` prints an error and exits 1. On a port other than 18796 it prints the `CLAWO_API_URL` the other commands need.
 
 Under `clawo serve` the session manager allows 32 concurrent sessions and unloads a session after 60 idle minutes (the plugin defaults are 5 and 120). Override with `OPENCLAW_SERVE_MAX_SESSIONS` and `OPENCLAW_SERVE_TTL_MINUTES`.
 
@@ -52,7 +54,7 @@ The server exposes an OpenAI-compatible chat completions endpoint, enabling any 
 3. A hash of the model, system prompt and tool definitions (`sys-<hash>`)
 4. `default`, when all of those are empty
 
-An `X-Session-Reset: 1` (or `true`) header answers the request from a fresh session: the session under that key is stopped first, and the fresh one is stopped once the reply is sent.
+An `X-Session-Reset: 1` (or `true`) header answers the request from a fresh session: with an `X-Session-Id` or `user`, the session under that key is stopped first; under a hashed key, which callers share, it is stopped once its running turn ends, and the new conversation runs beside it in a session of its own. The fresh session is stopped once the reply is sent.
 
 **Model routing:** The `model` field picks the engine. A model id or alias in the model registry routes to the engine it is registered under (`opus` → Claude, `gemini-3.8-flash` / `agy-pro` → Antigravity), and an `agy/` prefix always selects Antigravity (`agy`). Other names route by prefix:
 
@@ -82,7 +84,9 @@ Run as an Agent Client Protocol agent over stdio (same as the `clawo-acp` binary
 clawo session-start [name] [--claude | --codex | --codex-app | --agy | --grok | --cursor | --opencode | --acp <preset> | --a2a <preset|url> | --custom <preset> | -e <engine>] [options]
 ```
 
-`name` defaults to `session-<timestamp>`. Starting a name that is already live returns that session unchanged; a name in the resume registry resumes its conversation (see [sessions.md](./sessions.md#session-persistence)).
+`name` defaults to `session-<timestamp>`. The session runs in `-d <dir>`, or in the
+directory the command is run in; one resumed by name without `-d` keeps its own. Starting a name that is already live
+returns that session unchanged, and the command says that the options given were not applied; a name in the resume registry resumes its conversation (see [sessions.md](./sessions.md#session-persistence)).
 
 **One set of flags for every engine.** The engine is picked with a shorthand or `-e`; with neither, the
 configured default engine runs (Claude Code out of the box — see [`clawo config`](#clawo-config)). Every
@@ -346,7 +350,7 @@ verified run and median duration. `--since` defaults to `30d` there. See
 ## Agents, Skills and Rules
 
 ```bash
-clawo agents-list [-d, --cwd <dir>]
+clawo agents-list [-d, --cwd <dir>]            # <dir>/.claude; without -d, ~/.claude
 clawo agents-create <name> [-d, --cwd <dir>] [--description <desc>] [--prompt <prompt>]
 
 clawo skills-list [-d, --cwd <dir>]
@@ -376,7 +380,7 @@ each of its `clawo msg` commands.
 
 ```bash
 clawo msg who [--json]                            # who is on the forum, idle or busy, what waits for each
-clawo msg send <name...> <text|->                 # --summary, --re pNNNNN; - reads the text from stdin
+clawo msg send <name...> <text|->                 # --summary, --re pNNNNN (repeatable); - reads the text from stdin
 clawo msg send --as <script> <name...> <text|->   # from a script no agent runs (a monitor, a cron job)
 clawo msg reply <id> <text|->
 clawo msg inbox [--all] [--json]
@@ -466,7 +470,7 @@ Start the built-in `solve` workflow — triage → implement → verify → repa
 green — and let the runtime decide whether it worked.
 
 ```bash
-clawo solve "<task>" [--claude | --codex | … | --acp <preset> | -e <engine[:model]>] [--check "<command>"]...
+clawo solve "<task>" [--claude | --codex | … | --acp <preset> | --a2a <preset|url> | -e <engine[:model]>] [--check "<command>"]...
             [--contract <file>] [-m <model>] [--effort <level>] [--permission-mode <mode>] [--sandbox <mode>]
             [--append-system-prompt <text>] [--scouts <list>] [--reviewers <list>] [--max-repairs N]
             [--human-gate] [--forum] [--cwd <dir>] [--wait] [--json]
@@ -517,7 +521,11 @@ before it (`clawo swarm list`) is refused as an unknown command; a one-word task
 The coordinator runs unattended (`swarm.unattended`): when every member is idle with nothing to read it is told
 once, and a swarm it then leaves as it is ends `stalled`. The command prints each post as it lands and returns when
 the swarm ends: exit 0 for `done`, 1 otherwise (`stalled`, `failed`, `budget`, `stopped`, or `--timeout` passed,
-which leaves the swarm running). `--budget` (default 10) is the coordinator's `maxBudgetUsd`, which covers every
+which leaves the swarm running). It also exits 1 when the server has not answered for 30 seconds, and when the
+server restarted under it: the swarm is then asleep until its coordinator is started again, and the command prints
+how: `clawo session-start <name>` with the budget, permission mode and effort it had, which a session started again by
+name does not keep (without `--max-budget-usd` it has no spend cap). A coordinator cut off in its first turn has added
+nobody yet: run the same `clawo swarm` again. `--budget` (default 10) is the coordinator's `maxBudgetUsd`, which covers every
 worker. Its members run tests and commits with nobody there to approve them, so without `--permission-mode` or
 `--sandbox` the coordinator runs with `bypassPermissions`, which its writing workers take on their engines. The coordinator is a session like any other (`--name`, default `swarm-<time>`): `clawo session-send` talks
 to it, `clawo session-stop` ends the swarm.
@@ -627,8 +635,9 @@ is not a failure. A state marked `*` (`running*`) is a run no process is running
 suspended by a shutdown, or left by a process that ended. `resume` continues it,
 `cancel` ends it.
 
-`approve` answers the gate a run is parked on: it approves unless the last
-argument is `reject`, `false` or `no`. The answer is posted on the run's forum as
+`approve` answers the gate a run is parked on: with no last
+argument, or with `approve` or `yes`, it approves; `reject`, `deny`, `no` or `false` rejects; any other word
+answers nothing and exits 1. The answer is posted on the run's forum as
 the user's (`DONE: approved` or `FAIL: rejected`, answering the gate's `ASK @user`);
 `--comment` is its body, and is also handed to the next agent as a steer.
 
@@ -732,6 +741,7 @@ mode. Run by a clawo session's agent from its shell, where its engine process ha
 (`CLAWO_MEMBER_URL`, `CLAWO_MEMBER_TOKEN`), it acts for that session as its delegation tools do: the agent is a child
 of the session, counted in its tree and under its caps ([sessions.md](./sessions.md#delegation)). Run anywhere else,
 it starts a session of its own on the server, sends the task and stops the session (one given `--name` is kept).
+stderr names the session as it starts. Ctrl-C or `SIGTERM` stops it too; one given `--name` goes on with its task.
 
 ```bash
 clawo delegate codex "Review src/auth.ts for injection bugs"           # a child on Codex
@@ -777,7 +787,8 @@ clawo config unset defaults.engine
 
 A key is `defaults.<field>` or `engines.<engine>.<field>`, with the field named as a `session_start` parameter
 (`clawo session-start --help` lists them). A value is read as its field's type: `true`/`false`, a number, a
-comma list, or JSON. Unknown fields, engines and values are refused. The file is
+comma list, or JSON. Unknown fields, engines and values are refused, and `set` and `unset` refuse a file that is not
+valid JSON. The file is
 `~/.claw-orchestrator/config.json` (`CLAWO_CONFIG` to move it), written readable by its owner only, and read on
 every session start by the server on this host, so a change applies to the next session without a restart.
 

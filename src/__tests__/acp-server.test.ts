@@ -729,6 +729,21 @@ describe('a single-engine turn on the real session manager', () => {
     }
   }
 
+  it('ends a turn that failed part-way with its error, after the text it had', async () => {
+    const manager = {
+      startSession: async (config: Record<string, unknown>) => ({ name: String(config.name) }),
+      sendMessage: async () => ({ output: 'half an answer', error: 'Budget exceeded: $5 of $5' }),
+      stopSession: async () => {},
+    };
+    const { conn, updates, prompt } = await connectAgent(manager, '/repo');
+    await expect(prompt('hi')).rejects.toMatchObject({ data: { details: 'Budget exceeded: $5 of $5' } });
+    expect(updates).toContainEqual({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'half an answer' },
+    });
+    conn.close();
+  });
+
   it('streams the text before the turn ends, and opens and closes each tool call', async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));

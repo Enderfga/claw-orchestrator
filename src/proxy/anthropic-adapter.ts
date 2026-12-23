@@ -111,7 +111,13 @@ export interface OpenAIResponse {
     message?: { content?: string | null; tool_calls?: OpenAIToolCall[] };
     finish_reason?: string;
   }>;
-  usage?: { prompt_tokens?: number; completion_tokens?: number };
+  usage?: OpenAIUsage;
+}
+
+interface OpenAIUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  prompt_tokens_details?: { cached_tokens?: number } | null;
 }
 
 // Re-export for backward compat (tests import from here)
@@ -299,6 +305,21 @@ function normalizeMessagesForOpenAI(messages: OpenAIMessage[]): OpenAIMessage[] 
 
 // ─── OpenAI → Anthropic Response Conversion ──────────────────────────────────
 
+/** OpenAI counts cached tokens inside `prompt_tokens`; Anthropic's `input_tokens` leaves them out. */
+function convertUsage(usage: OpenAIUsage | undefined): {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_input_tokens: number;
+} {
+  const prompt = usage?.prompt_tokens || 0;
+  const cached = Math.min(usage?.prompt_tokens_details?.cached_tokens || 0, prompt);
+  return {
+    input_tokens: prompt - cached,
+    output_tokens: usage?.completion_tokens || 0,
+    cache_read_input_tokens: cached,
+  };
+}
+
 export function convertOpenAIToAnthropic(resp: OpenAIResponse, originalModel: string): AnthropicResponse {
   const choice = resp.choices?.[0];
   const message = choice?.message;
@@ -361,12 +382,7 @@ export function convertOpenAIToAnthropic(resp: OpenAIResponse, originalModel: st
     content,
     stop_reason: stopReason,
     stop_sequence: null,
-    usage: {
-      input_tokens: resp.usage?.prompt_tokens || 0,
-      output_tokens: resp.usage?.completion_tokens || 0,
-      cache_creation_input_tokens: 0,
-      cache_read_input_tokens: 0,
-    },
+    usage: { ...convertUsage(resp.usage), cache_creation_input_tokens: 0 },
   };
 }
 
@@ -408,7 +424,7 @@ export async function* convertStreamOpenAIToAnthropic(
   let lastToolIndex = 0; // anthropic index (0 = text, 1+ = tools)
   let currentToolCallId: string | null = null;
   let finishReason: string | null = null;
-  let completionTokens = 0;
+  let usage: OpenAIUsage | undefined;
 
   for await (const line of stream) {
     if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
@@ -420,15 +436,12 @@ export async function* convertStreamOpenAIToAnthropic(
       continue;
     }
 
+    // OpenAI sends usage in a last chunk with no choices; others put it on the chunk that
+    // finishes, or a running total on every one. The latest counts.
+    usage = (chunk.usage as OpenAIUsage | null | undefined) ?? usage;
+
     const choices = chunk.choices as Array<Record<string, unknown>> | undefined;
-    if (!choices?.length) {
-      // Usage chunk (OpenAI sends usage in final chunk)
-      const usage = chunk.usage as Record<string, number> | undefined;
-      if (usage) {
-        completionTokens = usage.completion_tokens || 0;
-      }
-      continue;
-    }
+    if (!choices?.length) continue;
 
     const delta = choices[0].delta as Record<string, unknown> | undefined;
     if (!delta) {
@@ -532,7 +545,7 @@ export async function* convertStreamOpenAIToAnthropic(
   yield sseEvent('message_delta', {
     type: 'message_delta',
     delta: { stop_reason: stopReason, stop_sequence: null },
-    usage: { output_tokens: completionTokens },
+    usage: convertUsage(usage),
   });
 
   // message_stop

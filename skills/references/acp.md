@@ -94,6 +94,9 @@ That is the only way to reach a mode in a client that does not draw the picker.
 A `council`, `ultraplan` or `ultrareview` turn gives up after 30 minutes; a council
 is aborted at that point.
 
+A single-agent turn that fails part-way (the engine process exits, a spend cap is reached) delivers the text it
+had, then ends the prompt with an `internal error` naming the reason.
+
 ### Council
 
 Council defaults here are deliberately far below the library's own — that config is

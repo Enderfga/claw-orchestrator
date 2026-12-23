@@ -456,6 +456,7 @@ describe('asides and rewinds', () => {
     const s = await start(() => new CapableSession(), 'r');
     await mgr.sendMessage('r', 'one');
     await mgr.sendMessage('r', 'two');
+    await expect(mgr.rewindSession('r', { turns: 1, files: 'false' as never })).rejects.toThrow(/`files` must be true/);
     expect(await mgr.rewindSession('r', { turns: 1, files: true })).toEqual({
       ok: true,
       turnsRemoved: 1,

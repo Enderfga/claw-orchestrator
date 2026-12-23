@@ -88,6 +88,8 @@ Output modes: `text/plain` and the same image types.
 - A message without `contextId` opens a context with a new UUID; the response names it. A client may choose
   its own `contextId` (1–128 letters, digits, `.`, `_`, `-`, starting with a letter or digit); another one is
   refused with `InvalidParams`.
+- A message sent again in its context — the same `messageId` and parts, after its response was lost — is
+  answered with the task the first one started, unless that task failed or was canceled.
 - Tasks of one context run one at a time, in the order they arrived; each later one waits `SUBMITTED`.
 - A context that names no `cwd` works in a directory of its own, `~/.claw-orchestrator/a2a/a2a-<contextId>`
   (`CLAWO_A2A_DIR` moves the root), created mode 0700.

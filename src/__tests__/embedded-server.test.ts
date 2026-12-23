@@ -21,6 +21,7 @@ import {
 import type { SessionManager } from '../session-manager.js';
 import { resolveAlias } from '../models.js';
 import { useIsolatedHome } from './helpers/isolate-home.js';
+import { postCutInside } from './helpers/split-body.js';
 
 // Isolate ~/.openclaw/server-token to a per-file temp dir — see helper docs.
 useIsolatedHome();
@@ -593,6 +594,17 @@ describe('EmbeddedServer', () => {
         expect((err as NodeJS.ErrnoException).code).toMatch(/EPIPE|ECONNRESET/);
       }
     });
+  });
+
+  it('keeps a character that arrives in two reads', async () => {
+    await server.start();
+    const res = await postCutInside(
+      `http://127.0.0.1:${port}/session/send`,
+      JSON.stringify({ name: 'test', message: '请检查这个函数' }),
+      '检',
+    );
+    expect(res.status).toBe(200);
+    expect(manager.sendMessage).toHaveBeenCalledWith('test', '请检查这个函数', expect.any(Object));
   });
 
   describe('content type enforcement', () => {

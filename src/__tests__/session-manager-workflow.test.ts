@@ -126,6 +126,22 @@ describe('workflow lifecycle', () => {
     expect(manager.workflowEvidence(rec.runId)?.passed).toBe(false);
   });
 
+  it('answers a gate only with true or false', async () => {
+    const kernel = stubAgents(manager);
+    const { runId } = await manager.workflowStart({
+      name: 'x',
+      cwd: tmp,
+      nodes: [{ id: 'gate', kind: 'human_gate', prompt: 'ok?' }],
+    });
+    while (kernel.get(runId)?.state !== 'awaiting_human') await new Promise((r) => setTimeout(r, 10));
+    for (const approved of ['false', 'true', undefined, null, 1]) {
+      await expect(manager.workflowApprove(runId, approved as never)).rejects.toThrow(/approved.*true or false/);
+    }
+    expect(kernel.get(runId)?.state).toBe('awaiting_human');
+    expect(await manager.workflowApprove(runId, true)).toEqual({ answered: true });
+    expect((await kernel.wait(runId)).state).toBe('completed');
+  });
+
   it('lists runs and reports an unknown one rather than returning undefined', async () => {
     const kernel = stubAgents(manager);
     const rec = await manager.workflowStart({ name: 'x', cwd: tmp, nodes: [{ id: 'a', kind: 'agent', prompt: 'go' }] });

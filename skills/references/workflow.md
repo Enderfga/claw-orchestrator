@@ -1293,8 +1293,9 @@ run's `workflow_list` entry), then sends each kernel event as a `workflow-event`
 Cancel and steer reach a run only while it executes in this process. Answering a
 gate does not need that: a run parked by a process that has since exited is
 resumed with the answer attached. `POST /workflow/<id>/approve` takes
-`{ approved: true | false, comment? }`; a body without a boolean `approved` gets 400. On the CLI, `reject`, `false` or `no`
-as the last argument of `clawo workflow approve` rejects; anything else approves, and `--comment <text>` adds a comment.
+`{ approved: true | false, comment? }`; a body without a boolean `approved` gets 400. On the CLI, `clawo workflow approve <id>`
+approves, and `reject` (or `deny`, `no`, `false`) as its last argument rejects; a word that is neither an approval nor a
+rejection answers nothing and exits 1. `--comment <text>` adds a comment.
 
 A gate asks on the run's forum: the orchestrator posts `ASK @user: <first line of
 the prompt>`, with the whole prompt as its body (once; a gate run again while its

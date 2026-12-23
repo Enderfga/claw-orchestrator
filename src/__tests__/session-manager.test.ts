@@ -466,8 +466,29 @@ describe('SessionManager', () => {
       const info2 = await mgr.startSession({ name: 'dup', cwd: '/other' });
 
       expect(info1.name).toBe(info2.name);
+      expect(info1.existing).toBeUndefined();
+      expect(info2).toMatchObject({ existing: true, cwd: '/tmp' });
       // Only one mock was created
       expect(mockSessions.length).toBe(1);
+    });
+
+    it("defaultCwd stands in for the server's own directory, and for nothing else", async () => {
+      const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-default-cwd-')));
+      const gone = path.join(dir, 'gone');
+      try {
+        expect((await mgr.startSession({ name: 'd1', defaultCwd: dir })).cwd).toBe(dir);
+        expect(mgr['sessions'].get('d1')!.config).not.toHaveProperty('defaultCwd');
+        expect((await mgr.startSession({ name: 'd2', cwd: '/tmp', defaultCwd: dir })).cwd).toBe('/tmp');
+        // A caller on another machine: its directory is not made here.
+        expect((await mgr.startSession({ name: 'd3', defaultCwd: gone })).cwd).toBe(process.cwd());
+        expect(fs.existsSync(gone)).toBe(false);
+        // A session resumed by name keeps the directory it was started in.
+        const registry = mgr['persistedSessions'] as unknown as Map<string, Record<string, unknown>>;
+        registry.set('d4', { ...registry.get('d1'), name: 'd4', cwd: '/tmp' });
+        expect((await mgr.startSession({ name: 'd4', defaultCwd: dir })).cwd).toBe('/tmp');
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     it('startSession generates name if none provided', async () => {
@@ -524,6 +545,7 @@ describe('SessionManager', () => {
 
       expect(info1.name).toBe('concurrent');
       expect(info2.name).toBe('concurrent');
+      expect([info1.existing, info2.existing]).toEqual([undefined, true]);
       // Only one underlying session should have been created
       expect(mockSessions.length).toBe(1);
     });
@@ -715,6 +737,32 @@ describe('SessionManager', () => {
         { type: 'tool_use', item: { id: 'i1', type: 'command_execution' } },
         { type: 'tool_result', toolCallId: 'c1', status: 'completed' },
       ]);
+    });
+
+    it("a send's signal stops its own turn, and drops it while it waits for another's", async () => {
+      await mgr.startSession({ name: 'signal', cwd: '/tmp' });
+      const session = lastMock();
+      const ends: Array<(text: string) => void> = [];
+      session.sendImplementation = () =>
+        new Promise((resolve) => ends.push((text) => resolve({ text, event: { type: 'result' } })));
+      const interrupt = vi.spyOn(mgr, 'interruptSession').mockImplementation(async () => {
+        ends.at(-1)!('stopped');
+        return { interrupted: true };
+      });
+
+      const first = new AbortController();
+      const second = new AbortController();
+      const running = mgr.sendMessage('signal', 'one', { signal: first.signal });
+      const waiting = mgr.sendMessage('signal', 'two', { signal: second.signal });
+      await vi.waitFor(() => expect(session.sendCalls).toHaveLength(1));
+
+      second.abort();
+      expect(interrupt).not.toHaveBeenCalled();
+      first.abort();
+      expect(interrupt).toHaveBeenCalledTimes(1);
+      expect((await running).output).toBe('stopped');
+      await expect(waiting).rejects.toThrow(/abort/i);
+      expect(session.sendCalls).toHaveLength(1);
     });
 
     it('serializes concurrent sendMessage calls on the same session', async () => {

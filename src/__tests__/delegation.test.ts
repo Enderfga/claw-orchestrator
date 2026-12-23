@@ -34,6 +34,7 @@ import {
 } from '../delegation.js';
 import { readRunLedger, readRunOutcomes } from '../run-ledger.js';
 import type { NativeModes } from '../modes.js';
+import { postCutInside } from './helpers/split-body.js';
 import { AGY_NATIVE_MODES } from '../persistent-agy-session.js';
 import { CLAUDE_NATIVE_MODES } from '../persistent-session.js';
 
@@ -151,6 +152,22 @@ describe('the delegation endpoint', () => {
         body: '{"name":"x"}',
       });
       expect(await r.json()).toEqual({ ok: false, error: 'no such agent' });
+    } finally {
+      endpoint.close();
+    }
+  });
+
+  it('keeps a character that arrives in two reads', async () => {
+    const tasks: unknown[] = [];
+    const endpoint = new DelegationEndpoint(async (_parent, _tool, args) => {
+      tasks.push(args.task);
+      return { ok: true };
+    });
+    try {
+      await postCutInside(`${await endpoint.url()}/delegate`, JSON.stringify({ task: '请检查这个函数' }), '检', {
+        Authorization: `Bearer ${endpoint.token('p')}`,
+      });
+      expect(tasks).toEqual(['请检查这个函数']);
     } finally {
       endpoint.close();
     }

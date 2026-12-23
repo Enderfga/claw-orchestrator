@@ -991,6 +991,12 @@ export interface SendOptions {
    * its workspace. The turn's note says the earlier of the two.
    */
   deadlineAt?: number;
+  /**
+   * Set by clawo's own callers, not a tool parameter: aborted, it stops this
+   * send — its turn if that is running, never another send's; a send still
+   * waiting its turn is dropped.
+   */
+  signal?: AbortSignal;
 }
 
 // ─── Stream Events ───────────────────────────────────────────────────────────
@@ -1021,6 +1027,8 @@ export interface SessionInfo {
   /** The engine the session runs on: the one asked for, or the configured default. */
   engine?: EngineType;
   claudeSessionId?: string;
+  /** On a start: the name was live already, and this is that session, unchanged by the call. */
+  existing?: true;
   created: string;
   cwd: string;
   model?: string;

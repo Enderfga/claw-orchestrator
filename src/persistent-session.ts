@@ -2847,6 +2847,12 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       this._noteLiveUsage(message, agent !== '');
     } else if (inner.type === 'message_delta') {
       const id = this._liveStreaming.get(agent);
+      // The proxy knows a request's prompt only at its end: its `message_start`, and so its
+      // `assistant` events, say 0. Without this the turn's sum over its requests would stand in.
+      const known = id === undefined ? undefined : this._liveRequests.get(id);
+      if (agent === '' && known && known.in + known.cacheRead + known.cacheCreate === 0) {
+        this._noteRequestPrompt({ message: { usage: inner.usage } });
+      }
       if (id !== undefined) this._noteLiveUsage({ id, usage: inner.usage }, agent !== '');
     }
   }

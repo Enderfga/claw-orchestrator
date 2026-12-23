@@ -1586,6 +1586,26 @@ describe('PersistentClaudeSession', () => {
       emit({ type: 'result', usage: { input_tokens: 2, output_tokens: 4, cache_read_input_tokens: 300_000 } });
       expect(session.getStats().contextPercent).toBe(30);
     });
+
+    it('contextPercent is the last request of a proxied turn, whose prompt only its message_delta says', () => {
+      const emit = (e: Record<string, unknown>) => mockProc.stdout.emit('data', Buffer.from(JSON.stringify(e) + '\n'));
+      for (const [id, prompt] of [
+        ['m1', 60_000],
+        ['m2', 80_000],
+      ] as const) {
+        const none = { input_tokens: 0, output_tokens: 0 };
+        emit({ type: 'stream_event', event: { type: 'message_start', message: { id, usage: none } } });
+        emit({ type: 'assistant', message: { id, role: 'assistant', content: [], usage: none } });
+        const usage = { input_tokens: 20_000, output_tokens: 5, cache_read_input_tokens: prompt - 20_000 };
+        emit({ type: 'stream_event', event: { type: 'message_delta', usage } });
+      }
+      emit({
+        type: 'result',
+        usage: { input_tokens: 40_000, output_tokens: 10, cache_read_input_tokens: 100_000 },
+        modelUsage: { 'claude-opus-5-5': { contextWindow: 200_000 } },
+      });
+      expect(session.getStats()).toMatchObject({ contextPercent: 40, tokensIn: 40_000, cachedTokens: 100_000 });
+    });
   });
 
   describe('onContextHigh', () => {

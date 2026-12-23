@@ -25,7 +25,7 @@ const info = await manager.startSession({
 });
 ```
 
-Starting a name that is already live returns that session's info unchanged. The number of live sessions is capped by `maxConcurrentSessions` (default 5; 32 under `clawo serve`).
+Starting a name that is already live returns that session's info with `existing: true`; the options of the second start are not applied. The number of live sessions is capped by `maxConcurrentSessions` (default 5; 32 under `clawo serve`).
 
 Key options:
 
@@ -820,9 +820,10 @@ effort, mode or command, state, workspace, branch, landed commits, waiting posts
 board's last post — and
 `swarmOf` on a worker. `clawo swarm status` and `clawo swarm board` read them over HTTP (`/swarm/status`,
 `/swarm/board`). The swarm is kept in `~/.claw-orchestrator/swarms/<id>.json`. A coordinator stopped to be resumed
-(an idle cleanup, a server shutdown, `keepPersisted`) puts its swarm to sleep with the workers' worktrees; started
-again by name, it goes on, and a worker starts again on its own conversation when a post names it (a new one when the
-conversation is on another engine than it starts on). A post handed in
+(an idle cleanup, a server shutdown, `keepPersisted`) puts its swarm to sleep with the workers' worktrees
+(`asleep: true` in its status); started again by name, it goes on (give `maxBudgetUsd` and `permissionMode` again: a
+session started again by name does not keep them), and a worker starts again on its own conversation when a post names
+it (a new one when the conversation is on another engine than it starts on). A post handed in
 a turn that never ended is handed again, once. A swarm with work in flight is not idled out.
 
 `swarm` is not a `clawo config` default, and is refused with `delegation`, `executor`, `worktree` and `jsonSchema`.

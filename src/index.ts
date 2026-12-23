@@ -35,7 +35,7 @@ import {
   councilWorkflow,
   fanoutWorkflow,
   goalWorkflow,
-  MODE_TEMPLATE_NAMES,
+  TEMPLATE_NAMES,
   MODE_TEMPLATES,
   modeEngineEntry,
   modeTemplateDefaults,
@@ -1559,7 +1559,7 @@ const plugin = {
           },
           template: {
             type: 'string',
-            enum: ['solve', 'council', 'fanout', 'goal', ...MODE_TEMPLATE_NAMES],
+            enum: [...TEMPLATE_NAMES],
             description:
               "Build a built-in workflow instead of supplying `spec`. `solve` = triage → implement → review → verify → repair-until-green. `goal` = a /goal on one Codex thread or Claude Code session (`task` is the objective) → verify → repair on the same thread. `mode-boost`, `mode-teamwork`, `mode-best-of-n`, `mode-deep-research` and `mode-review` = clawo's own versions of those modes, agents on any engines (see `modeOptions`).",
           },
@@ -1734,6 +1734,10 @@ const plugin = {
         let spec = args.spec as WorkflowSpec | undefined;
         if (!spec) {
           const template = (args.template as string) || 'solve';
+          // The schema's enum is not enforced on the way in, and `solve` writes code.
+          if (!(TEMPLATE_NAMES as readonly string[]).includes(template)) {
+            throw new Error(`Unknown template '${template}'; the templates are ${TEMPLATE_NAMES.join(', ')}`);
+          }
           const task = args.task as string;
           if (!task) throw new Error('workflow_start needs `spec`, or `template` with `task`');
           const agents = (args.agents as SolveArgs['scouts']) ?? [{ name: 'agent' }];
@@ -1743,6 +1747,7 @@ const plugin = {
               cwd,
               agents,
               maxRounds: args.maxRounds as number | undefined,
+              ...(typeof args.maxBudgetUsd === 'number' ? { maxBudgetUsd: args.maxBudgetUsd } : {}),
               ...(args.forum === undefined ? {} : { forum: args.forum as boolean }),
             });
           } else if (template === 'fanout') {

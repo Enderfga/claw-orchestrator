@@ -669,6 +669,7 @@ import {
   normalizeSwarm,
   swarmsOf,
   workerCharter,
+  SWARM_ENDED,
   type SwarmMember,
   type SwarmSpec,
   type SwarmState,
@@ -1842,6 +1843,11 @@ export async function interruptRunning(session: unknown, engine: string): Promis
   throw new Error(`An ${engine} session can't be interrupted`);
 }
 
+/** `dir`, checked as a working directory, when it is a directory on this machine: its caller may be on another. */
+function existingDir(dir: string | undefined): string | undefined {
+  return dir && fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ? sanitizeCwd(dir) : undefined;
+}
+
 export class SessionManager {
   private sessions = new Map<string, ManagedSession>();
   /** Goal adapters over `claude` sessions, by session name; dropped when the session stops. */
@@ -1985,7 +1991,11 @@ export class SessionManager {
 
   // ─── Session Lifecycle ─────────────────────────────────────────────────
 
-  async startSession(config: Partial<SessionConfig> & { name?: string }): Promise<SessionInfo> {
+  /**
+   * `defaultCwd`: where the caller is, used in place of this process's own directory when neither the
+   * call nor the resume registry names one. Not part of the session's config.
+   */
+  async startSession(config: Partial<SessionConfig> & { name?: string; defaultCwd?: string }): Promise<SessionInfo> {
     const name = config.name || `session-${Date.now()}`;
     const compactAt = config.autoCompactPercent;
     if (compactAt !== undefined && !(Number.isFinite(compactAt) && compactAt >= 1 && compactAt <= 99)) {
@@ -2000,11 +2010,11 @@ export class SessionManager {
 
     // Check pending first — a concurrent caller may have already started creation
     const pending = this._pendingSessions.get(name);
-    if (pending) return pending;
+    if (pending) return { ...(await pending), existing: true };
 
     if (this.sessions.has(name)) {
       const existing = this.sessions.get(name)!;
-      return this._toSessionInfo(name, existing);
+      return { ...this._toSessionInfo(name, existing), existing: true };
     }
 
     // Create the promise and register it in _pendingSessions BEFORE any async work,
@@ -2025,7 +2035,7 @@ export class SessionManager {
 
   private async _doStartSession(
     name: string,
-    config: Partial<SessionConfig> & { name?: string },
+    config: Partial<SessionConfig> & { name?: string; defaultCwd?: string },
   ): Promise<SessionInfo> {
     if (this.freeSessionSlots() === 0) {
       throw new Error(`Max concurrent sessions (${this.pluginConfig.maxConcurrentSessions}) reached`);
@@ -2053,7 +2063,7 @@ export class SessionManager {
    */
   private async _startReservedSession(
     name: string,
-    config: Partial<SessionConfig> & { name?: string },
+    { defaultCwd, ...config }: Partial<SessionConfig> & { name?: string; defaultCwd?: string },
     release: () => void,
     adopt?: (fresh: ManagedSession) => ManagedSession,
   ): Promise<SessionInfo> {
@@ -2125,7 +2135,7 @@ export class SessionManager {
       ...defaults,
       ...(parentDirs?.length ? { instructionDirs: parentDirs } : {}),
       name,
-      cwd: config.cwd || persisted?.cwd || process.cwd(),
+      cwd: config.cwd || persisted?.cwd || existingDir(defaultCwd) || process.cwd(),
       permissionMode: config.permissionMode || defaults.permissionMode || this.pluginConfig.defaultPermissionMode,
       effort: config.effort || configured.effort || this.pluginConfig.defaultEffort,
       sandboxMode: config.sandboxMode ?? persisted?.sandboxMode ?? defaults.sandboxMode,
@@ -2496,7 +2506,22 @@ export class SessionManager {
   }
 
   async sendMessage(name: string, message: string, options: SendOptions = {}): Promise<SendResult> {
-    return this._sendOrOrchestrate(name, message, options);
+    const { signal } = options;
+    if (!signal) return this._sendOrOrchestrate(name, message, options);
+    // An interrupt hits whatever turn the session is running, so it goes out only once this send's
+    // own is; until then `_sendTurn` drops the send when it comes to it.
+    let dispatched = false;
+    const stop = (): void => {
+      if (dispatched) void this.interruptSession(name).catch(() => undefined);
+    };
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+      return await this._sendOrOrchestrate(name, message, options, () => {
+        dispatched = true;
+      });
+    } finally {
+      signal.removeEventListener('abort', stop);
+    }
   }
 
   /**
@@ -2746,6 +2771,7 @@ export class SessionManager {
     let background: BackgroundWaiter | undefined;
 
     try {
+      options.signal?.throwIfAborted();
       managed.lastActivity = Date.now();
       // A swarm's member: the posts for it go in front of its message. The user sending to a
       // coordinator lets a paused swarm go on, or, after one ended, starts the next.
@@ -2898,6 +2924,8 @@ export class SessionManager {
         turnWritesWorkspace(managed.config, { plan: options.plan }),
       );
       const waited = workspaceHold?.waitedMs ? { workspaceWaitMs: workspaceHold.waitedMs } : {};
+      // Called off while it waited for the workspace, or for a compaction.
+      options.signal?.throwIfAborted();
 
       // A plain session answers a message by writing a `<new-forum-post>` block: it goes back to
       // the sender, as the block is completed and from the whole reply.
@@ -5540,12 +5568,16 @@ export class SessionManager {
     }
   }
 
-  /** A coordinator's swarm as `coding_session_status` and `clawo swarm status` show it: live, or the last one it led. */
+  /**
+   * A coordinator's swarm as `coding_session_status` and `clawo swarm status` show it: live, or the last one it led.
+   * `asleep`: one that has not ended and does not run here, until its coordinator is started again.
+   */
   swarmStatus(name: string): Record<string, unknown> | undefined {
     const rt = this._swarms.get(name);
     if (rt) return rt.status();
     const last = swarmsOf(name)[0];
-    return last ? SwarmRuntime.statusOf(last) : undefined;
+    if (!last) return undefined;
+    return { ...SwarmRuntime.statusOf(last), ...(SWARM_ENDED.has(last.state) ? {} : { asleep: true }) };
   }
 
   /** A coordinator's swarm board, oldest first: its posts after `since` (a post id). */
@@ -6713,6 +6745,8 @@ export class SessionManager {
    * queued as a steer for the next agent.
    */
   async workflowApprove(runId: string, approved: boolean, comment?: string): Promise<{ answered: boolean }> {
+    // Tool arguments arrive unchecked: the string "false" is not an approval, nor a missing value a refusal.
+    if (typeof approved !== 'boolean') throw new Error('`approved` must be true or false');
     return { answered: await this.kernel.approveStored(runId, approved, comment) };
   }
 
@@ -7372,6 +7406,8 @@ export class SessionManager {
     if (byMessage && (typeof target.messageId !== 'string' || !target.messageId.trim())) {
       throw new Error('messageId must not be empty');
     }
+    // Restoring overwrites files, and tool arguments arrive unchecked: the string "false" is not a yes.
+    if (target.files != null && typeof target.files !== 'boolean') throw new Error('`files` must be true or false');
     const session = managed.session;
     const codexApp = session as Partial<CodexAppSession>;
     const codexRollback = typeof codexApp.interrupt === 'function' && typeof codexApp.rollback === 'function';
@@ -9034,6 +9070,8 @@ export class SessionManager {
     all?: boolean;
     dryRun?: boolean;
   }): Promise<{ stdout: string; stderr: string; dryRun: boolean }> {
+    // Tool arguments arrive unchecked: the string "false" must not purge every project.
+    if (opts.all != null && typeof opts.all !== 'boolean') throw new Error('`all` must be true or false');
     const dryRun = opts.dryRun !== false; // default true
     const args = ['project', 'purge'];
     if (opts.all) args.push('--all');
@@ -9161,7 +9199,7 @@ export class SessionManager {
             return;
           }
         }
-        const body: Buffer[] = [];
+        const chunks: Buffer[] = [];
         let size = 0;
         let aborted = false;
         req.on('data', (chunk: Buffer) => {
@@ -9173,7 +9211,7 @@ export class SessionManager {
             req.destroy();
             return;
           }
-          body.push(chunk);
+          chunks.push(chunk);
         });
         req.on('end', () => {
           if (aborted) return;
@@ -9181,7 +9219,8 @@ export class SessionManager {
             method,
             url: rawUrl.slice(token.length + 1) || '/',
             headers: req.headers as Record<string, string>,
-            json: async () => JSON.parse(Buffer.concat(body).toString('utf8')),
+            // Decoded whole: a chunk can end inside a multi-byte character.
+            json: async () => JSON.parse(Buffer.concat(chunks).toString('utf8')),
           };
           const httpRes = {
             status: (code: number) => {

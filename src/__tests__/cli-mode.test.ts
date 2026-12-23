@@ -233,3 +233,106 @@ describe('clawo session-send', () => {
     expect(requests[1].body).toMatchObject({ mode: { verb: 'review', judges: 2 }, timeout: 9000 });
   }, 30_000);
 });
+
+describe('a number a command cannot read', () => {
+  it('is refused before anything starts, so no spend cap is dropped', async () => {
+    for (const args of [
+      ['swarm', 'build the page', '--budget', '$20'],
+      ['swarm', 'build the page', '--budget', ''],
+      ['mode', 'boost', 'x', '--max-budget', '$5'],
+      ['solve', 'fix it', '--max-budget', '5usd'],
+      ['fanout', 'x', '--max-budget', '$5'],
+      ['goal', 'x', '--max-budget', '-5'],
+      ['session-start', 's', '--max-budget', ''],
+      ['session-start', 's', '--max-budget', '-5'],
+      ['session-start', 's', '--max-turns', '-1.5'],
+      ['mode', 'best-of-n', 'x', '--n', 'three'],
+      ['session-send', 's', 'x', '-t', 'abc'],
+    ]) {
+      const r = await run(args);
+      expect([args, r.code]).toEqual([args, 1]);
+      expect(r.stderr).toMatch(/number/);
+    }
+    expect(requests).toEqual([]);
+  }, 60_000);
+
+  it('takes a budget of 0 as no cap, and says so', async () => {
+    const r = await run(['mode', 'boost', 'x', '--max-budget', '0']);
+    expect(r.code).toBe(0);
+    expect(requests[0].body.maxBudgetUsd).toBe(0);
+    expect(r.stderr).toContain('a budget of 0 is no spend cap');
+    const session = await run(['session-start', 's', '--max-budget', '0']);
+    expect(session.code).toBe(0);
+    expect(session.stderr).toContain('a budget of 0 is no spend cap');
+  }, 30_000);
+});
+
+describe('text of several words without its quotes', () => {
+  it('is refused rather than cut to its first word', async () => {
+    for (const args of [
+      ['solve', 'fix', 'the', 'login', 'bug'],
+      ['goal', 'make', 'tests', 'pass'],
+      ['mode', 'boost', 'fix', 'the', 'parser'],
+      ['session-send', 's', 'delete', 'nothing', 'yet'],
+      ['workflow', 'steer', 'wf-1', 'do', 'not', 'push'],
+    ]) {
+      const r = await run(args);
+      expect([args, r.code]).toEqual([args, 1]);
+      expect(r.stderr).toMatch(/too many arguments/);
+      expect(r.stderr).toMatch(/goes in quotes/);
+    }
+    expect(requests).toEqual([]);
+  }, 60_000);
+
+  it('still takes a default command, and arguments a command joins itself', async () => {
+    const r = await run(['session-command', 's', '/review', 'the', 'last', 'commit']);
+    expect(r.code).toBe(0);
+    expect(requests[0].body).toMatchObject({ command: '/review', args: 'the last commit' });
+  }, 30_000);
+});
+
+describe('clawo workflow approve', () => {
+  it('approves or rejects on the words for it, in any case', async () => {
+    for (const [words, approved] of [
+      [[], true],
+      [['Yes'], true],
+      [['approved'], true],
+      [['reject'], false],
+      [['Rejected'], false],
+      [['deny'], false],
+      [['n'], false],
+    ] as Array<[string[], boolean]>) {
+      requests = [];
+      const r = await run(['workflow', 'approve', 'wf-1', ...words]);
+      expect(r.code).toBe(0);
+      expect([words, requests.map((q) => q.body)]).toEqual([words, [{ approved }]]);
+    }
+  }, 60_000);
+
+  it('answers nothing on a word it does not know', async () => {
+    for (const word of ['later', '']) {
+      const r = await run(['workflow', 'approve', 'wf-1', word]);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toMatch(/approve or reject.*--comment/);
+    }
+    expect(requests).toEqual([]);
+  }, 30_000);
+});
+
+describe('the engine shorthands of solve and fanout', () => {
+  it('take --cursor, and solve --a2a too', async () => {
+    const fan = await run(['fanout', 'x', '--codex', '--cursor']);
+    expect(fan.code).toBe(0);
+    const spec = requests[0].body.spec as { nodes: Array<{ agents: Array<{ engine: string }> }> };
+    expect(spec.nodes[0].agents.map((a) => a.engine)).toEqual(['codex', 'cursor']);
+    for (const [flags, agent] of [
+      [['--cursor'], { engine: 'cursor' }],
+      [['--a2a', 'https://agent.example.com'], { engine: 'a2a', a2aAgent: 'https://agent.example.com' }],
+    ] as Array<[string[], Record<string, string>]>) {
+      requests = [];
+      expect((await run(['solve', 'x', ...flags])).code).toBe(0);
+      const solve = requests[0].body.spec as { nodes: Array<{ id: string }> };
+      expect(solve.nodes.find((n) => n.id === 'implement')).toMatchObject(agent);
+    }
+  }, 30_000);
+});

@@ -620,6 +620,8 @@ interface StatusSeen {
 /** One event or task from the peer, read field by field: nothing it sends can throw here. */
 interface Seen {
   taskId?: string;
+  /** The context of a task, when the event carries the task. */
+  contextId?: string;
   status?: StatusSeen;
   /** The questions a task's history holds (the peer's own messages in it): none is missed for a later status. */
   asked?: Question[];
@@ -665,6 +667,7 @@ export function readEvent(raw: unknown): Seen {
       .flatMap((m) => questionsOf(m));
     return {
       taskId: str(task.id),
+      contextId: str(task.contextId),
       status: statusOf(task.status),
       ...(asked.length ? { asked } : {}),
       ...(text ? { artifact: { text, append: false } } : {}),
@@ -962,7 +965,8 @@ export class PeerLinks {
       peer,
       member,
       name,
-      contextId,
+      // A message the peer already had, sent again, is a task of the context it was first sent in.
+      contextId: seen.contextId ?? contextId,
       sender: post.from,
       origin: post.id,
       last: post.id,

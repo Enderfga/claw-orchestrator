@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -21,10 +21,13 @@ let url = '';
 let requests: Array<{ path: string; auth?: string; body: Record<string, unknown> }> = [];
 /** What the stub answers each route with, in turn; the last one stays. */
 let answers: Record<string, Array<Record<string, unknown>>> = {};
+/** The stub never answers a send: the task runs on. */
+let sendHangs = false;
 
 function run(
   args: string[],
   env: Record<string, string> = {},
+  onChild?: (child: ChildProcess) => void,
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const base = { ...process.env };
@@ -33,6 +36,7 @@ function run(
     const child = spawn(TSX, [CLI, ...args], {
       env: { ...base, CLAWO_API_URL: url, CLAWO_AUTH_TOKEN: 'test-token', NODE_NO_WARNINGS: '1', ...env },
     });
+    onChild?.(child);
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));
@@ -49,6 +53,7 @@ beforeAll(async () => {
       const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
       const route = (req.url ?? '').split('?')[0];
       requests.push({ path: route, ...(req.headers.authorization ? { auth: req.headers.authorization } : {}), body });
+      if (route === '/session/send' && sendHangs) return;
       const queue = answers[route];
       const answer = queue?.length ? (queue.length > 1 ? queue.shift()! : queue[0]) : { ok: true };
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -64,6 +69,7 @@ afterAll(() => server.close());
 beforeEach(() => {
   requests = [];
   answers = {};
+  sendHangs = false;
 });
 
 describe('clawo delegate inside a session', () => {
@@ -163,6 +169,34 @@ describe('clawo delegate outside a session', () => {
     // The server's own token, not a session's.
     expect(requests[0].auth).toBe('Bearer test-token');
   });
+
+  /** Run with the send never answered, and end it with SIGTERM once the send is in. */
+  async function interrupted(args: string[]) {
+    sendHangs = true;
+    let child: ChildProcess | undefined;
+    const done = run(args, {}, (c) => (child = c));
+    const until = Date.now() + 20_000;
+    while (!requests.some((q) => q.path === '/session/send') && Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    child!.kill('SIGTERM');
+    return done;
+  }
+
+  it('stops its session when it is interrupted, and names it from the start', async () => {
+    const r = await interrupted(['delegate', 'codex', 'refactor it']);
+    expect(requests.map((q) => q.path)).toEqual(['/session/start', '/session/send', '/session/stop']);
+    const name = requests[0].body.name as string;
+    expect(requests[2].body).toEqual({ name });
+    expect(r.stderr).toContain(`[${name}] started`);
+    expect(r.stderr).toContain(`SIGTERM: stopping session ${name}`);
+  }, 30_000);
+
+  it('leaves a session it named running when it is interrupted, and says so', async () => {
+    const r = await interrupted(['delegate', 'codex', 'refactor it', '--name', 'keep']);
+    expect(requests.map((q) => q.path)).toEqual(['/session/start', '/session/send']);
+    expect(r.stderr).toContain('SIGTERM: session keep goes on with the task: clawo session-stop keep ends it');
+  }, 30_000);
 
   it('keeps a session it named, takes a mode, and has nothing to wait for', async () => {
     answers['/session/send'] = [{ ok: true, output: 'reviewed' }];

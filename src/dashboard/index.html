@@ -1029,7 +1029,11 @@
       const state = {
         tab: 'autoloop',
         selectedId: null,
-        runs: [],
+        // The tab's runs, null until they are read once.
+        runs: null,
+        // Raised whenever another run is opened or the pane is left: an open that finds it changed after a
+        // request stops, so a late answer never lands in another run's pane.
+        openSeq: 0,
         // autoloop run-detail caches keyed by run_id
         autoloop: {
           state: null,
@@ -1099,12 +1103,15 @@
         $('councilNew').hidden = tab !== 'council';
         $('autoloopNew').hidden = tab !== 'autoloop';
         state.selectedId = null;
+        state.runs = null;
         closeStreams();
+        renderList();
         renderEmptyMain();
         refreshList();
       }
 
       function closeStreams() {
+        state.openSeq++;
         if (state.autoloop.eventSource) {
           state.autoloop.eventSource.close();
           state.autoloop.eventSource = null;
@@ -1143,7 +1150,17 @@
           workflow: 'workflow run',
         };
         const noun = labels[state.tab] || 'run';
-        if (state.runs.length === 0) {
+        if (!state.runs) {
+          $('main').innerHTML = '<div class="empty" style="margin-top:80px">Loading…</div>';
+        } else if (state.runs.length === 0 && state.tab === 'workflow') {
+          // Nothing here starts one, so there is no button.
+          $('main').innerHTML = `
+            <div class="empty empty-cta">
+              <h2>No workflow runs yet</h2>
+              <p>Start one with <code>clawo solve</code> or the <code>workflow_start</code> tool.</p>
+            </div>
+          `;
+        } else if (state.runs.length === 0) {
           const triggerId =
             state.tab === 'autoloop' ? 'autoloopNew' : state.tab === 'council' ? 'councilNew' : 'forgeNew';
           $('main').innerHTML = `
@@ -1160,6 +1177,7 @@
 
       // ─── List polling ─────────────────────────────────────────────
       async function refreshList() {
+        const tab = state.tab;
         try {
           const url =
             state.tab === 'autoloop'
@@ -1174,7 +1192,21 @@
               ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }
               : {};
           const r = await fetch(url, opts);
-          const j = await r.json();
+          // An error from a proxy may not be JSON.
+          const j = await r.json().catch(() => ({}));
+          if (tab !== state.tab) return;
+          // The runs last read stay on screen: a request that failed says nothing about them.
+          if (!r.ok || !j.ok) {
+            const why =
+              r.status === 401
+                ? 'signed out: open /login?token=<server token>'
+                : `error: ${j.error || `HTTP ${r.status}`}`;
+            $('status').textContent = why;
+            if (!state.runs && !state.selectedId) {
+              $('main').innerHTML = `<div class="empty" style="margin-top:80px">${escapeHtml(why)}</div>`;
+            }
+            return;
+          }
           state.runs = state.tab === 'council' ? j.councils || [] : j.runs || [];
           renderList();
           // Refresh the empty-state CTA — runs may have just appeared or
@@ -1212,6 +1244,10 @@
 
       function renderList() {
         const ul = $('runlist');
+        if (!state.runs) {
+          ul.innerHTML = '';
+          return;
+        }
         if (state.runs.length === 0) {
           const noun =
             state.tab === 'autoloop'
@@ -1732,7 +1768,7 @@
         }
         state.selectedId = j.runId;
         await refreshList();
-        openForgeRun(j.runId);
+        if (state.selectedId === j.runId) openDetail(j.runId);
       });
 
       function renderForgeShell() {
@@ -1790,6 +1826,7 @@
       }
 
       async function openForgeRun(runId) {
+        const seq = state.openSeq;
         state.forge.runId = runId;
         renderForgeShell();
         try {
@@ -1799,6 +1836,7 @@
             body: '{}',
           });
           const j = await r.json();
+          if (seq !== state.openSeq) return;
           if (!j.ok) {
             $('forgeMessages').textContent = 'error: ' + (j.error || 'unknown');
             return;
@@ -1809,6 +1847,7 @@
           setForgeMode(j.state.mode);
           for (const e of j.chat || []) renderChatEntry(e);
         } catch (err) {
+          if (seq !== state.openSeq) return;
           $('forgeMessages').textContent = 'fetch failed: ' + err.message;
           return;
         }
@@ -2240,6 +2279,7 @@
               btn.textContent = 'Resume run';
               return;
             }
+            if (state.selectedId !== runId) return;
             closeStreams();
             openAutoloop(runId);
           } catch (err) {
@@ -2252,6 +2292,7 @@
       }
 
       async function openAutoloop(id) {
+        const seq = state.openSeq;
         renderAutoloopShell();
         state.autoloop.runId = id;
         $('auto-id').textContent = id;
@@ -2260,6 +2301,7 @@
         try {
           const r = await fetch(`/autoloop/${encodeURIComponent(id)}/state`);
           const j = await r.json();
+          if (seq !== state.openSeq) return;
           if (j.ok) {
             state.autoloop.state = j.state;
             state.autoloop.live = j.live !== false;
@@ -2267,6 +2309,7 @@
           }
           const logR = await fetch(`/autoloop/${encodeURIComponent(id)}/push_log`);
           const logJ = await logR.json();
+          if (seq !== state.openSeq) return;
           if (logJ.ok) {
             state.autoloop.pushLog = logJ.entries || [];
             paintPushLog();
@@ -2277,6 +2320,7 @@
           const histR = await fetch(`/autoloop/${encodeURIComponent(id)}/chat_history`);
           if (histR.ok) {
             const histJ = await histR.json();
+            if (seq !== state.openSeq) return;
             if (histJ.ok && Array.isArray(histJ.entries)) {
               // Route each persisted chat entry into its owning pane by the
               // `who` field. 'user'/'planner'/'system' → planner pane;
@@ -2307,11 +2351,8 @@
         } catch (err) {
           /* ignore */
         }
+        if (seq !== state.openSeq) return;
         // SSE
-        if (state.autoloop.eventSource) {
-          state.autoloop.eventSource.close();
-          state.autoloop.eventSource = null;
-        }
         if (
           state.autoloop.state &&
           (state.autoloop.state.status === 'terminated' || state.autoloop.state.status === 'crashed')
@@ -2628,12 +2669,14 @@
       }
 
       async function openCouncil(id) {
+        const seq = state.openSeq;
         renderCouncilShell();
         $('c-id').textContent = id;
         openForum(id);
         try {
           const r = await fetch(`/council/${encodeURIComponent(id)}/state`);
           const j = await r.json();
+          if (seq !== state.openSeq) return;
           if (j.ok) {
             state.council.session = j.session;
             paintCouncilState();
@@ -2652,6 +2695,7 @@
         } catch (err) {
           /* ignore */
         }
+        if (seq !== state.openSeq) return;
         const es = new EventSource(`/council/${encodeURIComponent(id)}/events`);
         state.council.eventSource = es;
         es.addEventListener('snapshot', (e) => {
@@ -2668,7 +2712,7 @@
         const s = state.council.session;
         if (!s) return;
         $('c-status').innerHTML = `<span class="badge ${s.status}">${s.status}</span>`;
-        const rounds = s.responses && s.responses.length > 0 ? Math.max(...s.responses.map((r) => r.round)) : 0;
+        const rounds = Math.max(s.liveRound || 0, ...(s.responses || []).map((r) => r.round));
         $('c-round').textContent = rounds;
         $('c-agents').textContent = (s.config?.agents || []).map((a) => a.name).join(', ');
         $('c-task').textContent = s.task || '';
@@ -2712,10 +2756,13 @@
           default:
             return; // skip chunks/tools at this resolution
         }
-        // Update rounds count from latest event with a round
-        if (ev.round && state.council.session) {
-          const cur = state.council.session;
-          cur.responses = cur.responses || [];
+        // The server sends one snapshot per connection, so the header follows the events.
+        const cur = state.council.session;
+        if (cur) {
+          if (ev.round) cur.liveRound = Math.max(cur.liveRound || 0, ev.round);
+          if (ev.type === 'complete') cur.status = ev.status;
+          // An agent's error leaves the council running; one without an agent is its end.
+          else if (ev.type === 'error' && !ev.agent) cur.status = 'error';
           paintCouncilState();
         }
         paintCouncilStream();
