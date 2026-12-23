@@ -2712,7 +2712,7 @@
         const s = state.council.session;
         if (!s) return;
         $('c-status').innerHTML = `<span class="badge ${s.status}">${s.status}</span>`;
-        const rounds = s.responses && s.responses.length > 0 ? Math.max(...s.responses.map((r) => r.round)) : 0;
+        const rounds = Math.max(s.liveRound || 0, ...(s.responses || []).map((r) => r.round));
         $('c-round').textContent = rounds;
         $('c-agents').textContent = (s.config?.agents || []).map((a) => a.name).join(', ');
         $('c-task').textContent = s.task || '';
@@ -2756,10 +2756,13 @@
           default:
             return; // skip chunks/tools at this resolution
         }
-        // Update rounds count from latest event with a round
-        if (ev.round && state.council.session) {
-          const cur = state.council.session;
-          cur.responses = cur.responses || [];
+        // The server sends one snapshot per connection, so the header follows the events.
+        const cur = state.council.session;
+        if (cur) {
+          if (ev.round) cur.liveRound = Math.max(cur.liveRound || 0, ev.round);
+          if (ev.type === 'complete') cur.status = ev.status;
+          // An agent's error leaves the council running; one without an agent is its end.
+          else if (ev.type === 'error' && !ev.agent) cur.status = 'error';
           paintCouncilState();
         }
         paintCouncilStream();
