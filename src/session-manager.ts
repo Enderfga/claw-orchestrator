@@ -9889,12 +9889,12 @@ export class SessionManager {
             /* missing or malformed — start fresh */
           }
           const merged: Record<string, unknown> = {};
-          // Keep entries from OTHER LIVE owners untouched. Entries whose
-          // ownerPid is a dead process are stale bookkeeping — drop them so
-          // the file doesn't grow unboundedly across server restarts. The
-          // child processes those entries used to track were already reaped
-          // by _cleanupOrphanedPids (which runs at SessionManager init,
-          // before the first save).
+          // Keep entries from OTHER LIVE owners untouched. An entry whose
+          // ownerPid is a dead process stays while the engine it records
+          // runs: the owner may have crashed after this process started, and
+          // the next SessionManager's _cleanupOrphanedPids finds the engine
+          // by it. The others are stale bookkeeping — drop them so the file
+          // doesn't grow unboundedly across server restarts.
           for (const [key, raw] of Object.entries(existing)) {
             if (typeof raw === 'number') continue; // legacy format — drop on first save
             const entry = raw as Partial<PidEntry>;
@@ -9903,7 +9903,7 @@ export class SessionManager {
             try {
               process.kill(entry.ownerPid, 0);
             } catch {
-              continue; // owner dead — stale entry, drop it
+              if (!this._isRecordedProcess(entry.pid, entry)) continue;
             }
             merged[key] = entry;
           }

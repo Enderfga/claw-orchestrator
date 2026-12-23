@@ -215,6 +215,25 @@ describe('SessionManager PID-file cross-process safety', () => {
       }
     });
 
+    it('keeps its entry through the saves of a process that outlives its owner', () => {
+      const mgr = new SessionManager();
+      const { pid, command } = orphan();
+      const saved = (): number[] =>
+        Object.values(JSON.parse(fs.readFileSync(PID_FILE, 'utf8')) as Record<string, { pid: number }>).map(
+          (e) => e.pid,
+        );
+      try {
+        record(pid, command);
+        (mgr as unknown as { _savePids: () => void })._savePids();
+        expect(saved()).toEqual([pid]);
+        record(pid, 'kimi acp');
+        (mgr as unknown as { _savePids: () => void })._savePids();
+        expect(saved()).toEqual([]);
+      } finally {
+        process.kill(pid, 'SIGKILL');
+      }
+    });
+
     it('is left alone when the pid now runs something else', async () => {
       const { pid } = orphan();
       try {
