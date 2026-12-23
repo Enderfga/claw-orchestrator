@@ -2689,8 +2689,7 @@ export class RunKernel extends EventEmitter {
         },
         (costUsd) => {
           // A goal's later attempt goes on on the same thread and reports the thread's whole spend.
-          const goal = spec.kind === 'goal' || (spec.kind === 'fanout' && spec.agents.some((a) => a.objective));
-          if (!(goal && wentOn())) this._addCost(txn, costUsd);
+          if (!(spec.kind === 'goal' && wentOn())) this._addCost(txn, costUsd);
         },
       );
       if (last.ok || handle.signal.aborted) return last;
