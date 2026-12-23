@@ -12,6 +12,7 @@
  * The process is started for the one call and killed when it answers.
  */
 
+import { LineReader } from './line-reader.js';
 import { killEngineTree, spawnEngine } from './engine-spawn.js';
 
 /** How long one call may take, `initialize` included. */
@@ -43,7 +44,6 @@ export function grokAcpCall(
   const timeoutMs = opts.timeoutMs ?? GROK_ACP_CALL_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
     let settled = false;
-    let pending = '';
     let stderr = '';
     const proc = spawnEngine(bin, ['agent', 'stdio'], {
       launcher: opts.launcher,
@@ -77,22 +77,16 @@ export function grokAcpCall(
       else if (reply.id === 2) finish(null, reply.result);
     };
     proc.stdin?.on('error', () => {});
-    proc.stdout?.on('data', (chunk: Buffer) => {
-      pending += chunk.toString('utf8');
-      let nl: number;
-      while ((nl = pending.indexOf('\n')) >= 0) {
-        const line = pending.slice(0, nl).trim();
-        pending = pending.slice(nl + 1);
-        if (!line.startsWith('{')) continue;
-        let msg: RpcReply & { method?: string };
-        try {
-          msg = JSON.parse(line) as RpcReply & { method?: string };
-        } catch {
-          continue;
-        }
-        // Notifications (`_x.ai/mcp/servers_updated`, …) carry no id.
-        if (msg.method === undefined && typeof msg.id === 'number') onReply(msg);
+    new LineReader(proc.stdout, (line) => {
+      if (!line.trim().startsWith('{')) return;
+      let msg: RpcReply & { method?: string };
+      try {
+        msg = JSON.parse(line) as RpcReply & { method?: string };
+      } catch {
+        return;
       }
+      // Notifications (`_x.ai/mcp/servers_updated`, …) carry no id.
+      if (msg.method === undefined && typeof msg.id === 'number') onReply(msg);
     });
     proc.stderr?.on('data', (d: Buffer) => {
       stderr = (stderr + d.toString()).slice(-2000);

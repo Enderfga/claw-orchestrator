@@ -39,9 +39,9 @@
  */
 
 import { ChildProcess } from 'node:child_process';
+import { LineReader } from './line-reader.js';
 import { killEngineTree, signalEngineGroup, spawnEngine, STOPPED_ENGINE_GRACE_MS } from './engine-spawn.js';
 import { EventEmitter } from 'node:events';
-import * as readline from 'node:readline';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -341,7 +341,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   private options: SessionConfig;
   private codexBin: string;
   private proc: ChildProcess | null = null;
-  private _rl: readline.Interface | null = null;
+  private _rl: LineReader | null = null;
   private _isReady = false;
   private _isPaused = false;
   private _isBusy = false;
@@ -558,8 +558,11 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     });
     this.proc = child;
 
-    this._rl = readline.createInterface({ input: this.proc.stdout!, crlfDelay: Infinity });
-    this._rl.on('line', (line) => this._handleLine(line));
+    this._rl = new LineReader(
+      child.stdout,
+      (line) => this._handleLine(line),
+      (err) => this.emit(SESSION_EVENT.LOG, `[codex-app] stdout: ${err.message}`),
+    );
 
     this.proc.stderr?.on('data', (data: Buffer) => {
       this.emit(SESSION_EVENT.LOG, `[codex-app-stderr] ${sanitizeSecrets(data.toString())}`);
@@ -596,7 +599,6 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       end(null, `failed (${err.message})`);
     });
     this.proc.stdin?.on('error', (err) => this.emit(SESSION_EVENT.LOG, `[codex-app] stdin: ${err.message}`));
-    this._rl.on('error', (err) => this.emit(SESSION_EVENT.LOG, `[codex-app] stdout: ${err.message}`));
 
     // 1. initialize
     await this._request('initialize', codexInitializeParams());

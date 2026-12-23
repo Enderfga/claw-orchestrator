@@ -16,9 +16,9 @@
  */
 
 import { ChildProcess } from 'node:child_process';
+import { LineReader } from './line-reader.js';
 import { EngineProcessSet, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { EventEmitter } from 'node:events';
-import * as readline from 'node:readline';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -129,7 +129,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
   // Persistent mode state
   private proc: ChildProcess | null = null;
-  private _rl: readline.Interface | null = null;
+  private _rl: LineReader | null = null;
   private _streamCallbacks: StreamCallbacks | null = null;
   private _contextHighFired = false;
   /** Prompt of the turn in flight's latest request, from its `assistant` event (0 until one reports usage). */
@@ -141,7 +141,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   private currentProc: ChildProcess | null = null;
   /** One-shot processes until each closes; see `EngineProcessSet`. */
   private readonly oneShotProcs = new EngineProcessSet();
-  private _currentRl: readline.Interface | null = null;
+  private _currentRl: LineReader | null = null;
 
   // Shared state
   private _isReady = false;
@@ -354,8 +354,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     this.proc.unref();
 
     // Parse stdout line-by-line
-    this._rl = readline.createInterface({ input: this.proc.stdout!, crlfDelay: Infinity });
-    this._rl.on('line', (line) => {
+    const onLine = (line: string): void => {
       if (!line.trim()) return;
       try {
         const event = JSON.parse(line) as StreamEvent;
@@ -365,10 +364,10 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         // same way stderr is before logging.
         this.emit(SESSION_EVENT.LOG, `[${this.engineConfig.name}-stdout] ${this.sanitize(line)}`);
       }
-    });
-    this._rl.on('error', (err: Error) => {
-      this._emitError(new Error(`readline error: ${err.message}`));
-    });
+    };
+    this._rl = new LineReader(this.proc.stdout, onLine, (err) =>
+      this._emitError(new Error(`stdout error: ${err.message}`)),
+    );
 
     this.proc.stderr?.on('data', (data: Buffer) => {
       this.emit(SESSION_EVENT.LOG, `[${this.engineConfig.name}-stderr] ${this.sanitize(data.toString())}`);
@@ -652,9 +651,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         }
       }, timeout);
 
-      const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
-      this._currentRl = rl;
-      rl.on('line', (line: string) => {
+      const rl = new LineReader(proc.stdout, (line) => {
         if (!line.trim()) return;
         try {
           const event = JSON.parse(line) as Record<string, unknown>;
@@ -672,6 +669,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
           this.emit(SESSION_EVENT.TEXT, line + '\n');
         }
       });
+      this._currentRl = rl;
 
       proc.stderr?.on('data', (data: Buffer) => {
         const sanitized = this.sanitize(data.toString());

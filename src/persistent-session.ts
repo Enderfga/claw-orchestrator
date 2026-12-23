@@ -6,10 +6,10 @@
  */
 
 import { ChildProcess } from 'node:child_process';
+import { LineReader } from './line-reader.js';
 import { spawnEngine } from './engine-spawn.js';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import * as readline from 'node:readline';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -319,7 +319,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private options: SessionConfig & { hooks?: HookConfig; modelOverrides?: Record<string, string> };
   private claudeBin: string;
   private proc: ChildProcess | null = null;
-  private _rl: readline.Interface | null = null;
+  private _rl: LineReader | null = null;
   private _isReady = false;
   private _isPaused = false;
   /** The session's `mcpServers` as a `--mcp-config` file of its own, removed when its process ends. */
@@ -1022,25 +1022,21 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     this.proc.unref();
 
     // Parse stdout line-by-line
-    this._rl = readline.createInterface({ input: this.proc.stdout!, crlfDelay: Infinity });
-    this._rl.on('line', (line) => {
+    const onLine = (line: string): void => {
       if (!line.trim()) return;
       try {
         const event = JSON.parse(line) as StreamEvent;
         this._handleEvent(event);
       } catch (err) {
         // Distinguish malformed JSON (a protocol bug) from plain log lines so
-        // operators can triage. readline guarantees whole lines, so this is
+        // operators can triage. LineReader guarantees whole lines, so this is
         // never a frame-split artifact.
         this.emit(SESSION_EVENT.LOG, `[stdout] ${line}${err instanceof Error ? ` (parse: ${err.message})` : ''}`);
       }
-    });
-    // Without an 'error' handler a stdout stream fault (ECONNRESET, premature
-    // close) makes readline emit an unhandled 'error' that crashes the monitor
-    // process itself — exactly what Recovery > Complexity forbids.
-    this._rl.on('error', (err: Error) => {
-      this._emitError(new Error(`readline error: ${err.message}`));
-    });
+    };
+    this._rl = new LineReader(this.proc.stdout, onLine, (err) =>
+      this._emitError(new Error(`stdout error: ${err.message}`)),
+    );
 
     this.proc.stderr?.on('data', (data: Buffer) => {
       const text = data.toString();

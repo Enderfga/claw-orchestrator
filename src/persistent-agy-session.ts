@@ -33,6 +33,7 @@
  * nothing on stderr. Treat a wrong model as a failed turn, not a quiet swap.
  */
 
+import { LineReader } from './line-reader.js';
 import { killEngineTree, spawnEngine } from './engine-spawn.js';
 import type { ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -1178,7 +1179,6 @@ export class PersistentAgySession extends BaseOneShotSession {
       // carries the answer plus real usage. Anything unparseable is forwarded as
       // text so a format change degrades to the old plain-text behaviour instead
       // of losing the turn.
-      let pending = '';
       const handleLine = (line: string, hadNewline: boolean) => {
         const trimmed = line.trim();
         if (!trimmed) return;
@@ -1313,12 +1313,7 @@ export class PersistentAgySession extends BaseOneShotSession {
           if (r.finished_reason && finishedReason !== 'print_timeout') finishedReason = r.finished_reason;
         }
       };
-      proc.stdout?.on('data', (data: Buffer) => {
-        pending += data.toString();
-        const lines = pending.split('\n');
-        pending = lines.pop() ?? '';
-        for (const line of lines) handleLine(line, true);
-      });
+      const reader = new LineReader(proc.stdout, handleLine);
 
       proc.stderr?.on('data', (data: Buffer) => {
         const sanitized = sanitizeSecrets(data.toString());
@@ -1331,7 +1326,7 @@ export class PersistentAgySession extends BaseOneShotSession {
         this.currentProc = null;
         // What it spent is counted below, in the session's totals.
         if (this._liveTurn?.own === own) this._liveTurn = undefined;
-        if (pending) handleLine(pending, false);
+        reader.end();
 
         const text = resultText.replace(/\n$/, '');
 

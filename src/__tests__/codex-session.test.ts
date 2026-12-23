@@ -1085,6 +1085,24 @@ describe('PersistentCodexSession — codex 0.171 flags', () => {
     mockSpawn.mockReturnValue(mockProc);
   });
 
+  it('streams a character split across two chunks whole', async () => {
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
+    await session.start();
+    const texts: string[] = [];
+    const p = session.send('hi', { waitForComplete: true, callbacks: { onText: (t) => texts.push(t) } });
+    const line = Buffer.from(
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '你好' } }) + '\n',
+    );
+    const cut = line.indexOf(Buffer.from('你')) + 1;
+    mockProc.stdout.push(line.subarray(0, cut));
+    await new Promise((r) => setTimeout(r, 5));
+    mockProc.stdout.push(line.subarray(cut));
+    await new Promise((r) => setTimeout(r, 5));
+    runTurn(mockProc, 'thread-split');
+    await p;
+    expect(texts[0]).toContain('你好');
+  });
+
   // Measured on 0.171.0: a turn that runs a command first emits a commentary
   // agent_message ("Running the command.") and then the answer, both as plain
   // agent_message items with no phase. `--output-last-message` holds the answer

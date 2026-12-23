@@ -22,6 +22,7 @@ import {
 } from './engine-spawn.js';
 
 import * as http from 'node:http';
+import { StringDecoder } from 'node:string_decoder';
 import { createRequire } from 'node:module';
 
 const _require = createRequire(import.meta.url);
@@ -8607,9 +8608,11 @@ export class SessionManager {
         takeLastMessage();
         reject(Object.assign(new Error(message), { stdout, stderr }));
       };
+      const outDecoder = new StringDecoder('utf8');
+      const errDecoder = new StringDecoder('utf8');
       const onData = (chunk: Buffer, stream: 'out' | 'err'): void => {
-        if (stream === 'out') stdout += chunk.toString('utf8');
-        else stderr += chunk.toString('utf8');
+        if (stream === 'out') stdout += outDecoder.write(chunk);
+        else stderr += errDecoder.write(chunk);
         if (stdout.length + stderr.length > opts.maxBuffer) {
           killEngineTree(proc);
           fail(`codex output exceeded ${opts.maxBuffer} bytes`);
@@ -8633,7 +8636,7 @@ export class SessionManager {
         }
         settled = true;
         clearTimeout(timer);
-        resolve({ stdout, stderr, lastMessage: takeLastMessage() });
+        resolve({ stdout: stdout + outDecoder.end(), stderr, lastMessage: takeLastMessage() });
       });
     });
   }

@@ -120,6 +120,27 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
     expect(() => proc.stdin.emit('error', new Error('write EPIPE'))).not.toThrow();
   });
 
+  // JSON carries U+2028 and U+2029 raw; node:readline ends a line at each.
+  it('keeps a message holding U+2028 whole', async () => {
+    const proc = createMockProc(
+      defaultResponder((m) => (m.method === 'turn/start' ? { turn: { id: 'u' } } : undefined)),
+    );
+    const session = await startSession(proc);
+    const note = (method: string, params: unknown) =>
+      proc.stdout.push(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+    const p = session.send('go', { waitForComplete: true });
+    await new Promise((r) => setTimeout(r, 5));
+    note('turn/started', { threadId: 't1', turn: { id: 'u' } });
+    for (const [text, phase] of [
+      ['I will read it first.', 'commentary'],
+      ['final:\u2028answer', 'final_answer'],
+    ]) {
+      note('item/completed', { threadId: 't1', turnId: 'u', item: { type: 'agentMessage', id: phase, text, phase } });
+    }
+    note('turn/completed', { threadId: 't1', turn: { id: 'u', status: 'completed' } });
+    expect(((await p) as { text: string }).text).toBe('final:\u2028answer');
+  });
+
   it('thread/start handshake captures the thread id', async () => {
     const session = await startSession(createMockProc(defaultResponder()));
     expect(session.codexThreadId).toBe('t1');

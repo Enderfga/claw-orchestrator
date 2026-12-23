@@ -53,6 +53,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { ChildProcess } from 'node:child_process';
+import { LineReader } from './line-reader.js';
 import { killEngineTree, spawnEngine } from './engine-spawn.js';
 import {
   GROK_MEDIA_GENERATION,
@@ -764,9 +765,6 @@ export class PersistentGrokSession extends BaseOneShotSession {
         mediaPrompts: new Map(),
         media: [],
       };
-      // A chunk can end inside a line, and inside a multi-byte character.
-      const decoder = new StringDecoder('utf8');
-      let pending = '';
       let stderr = '';
       let settled = false;
 
@@ -799,15 +797,8 @@ export class PersistentGrokSession extends BaseOneShotSession {
         }
       }, timeout);
 
-      proc.stdout?.on('data', (d: Buffer) => {
-        if (settled) return;
-        pending += decoder.write(d);
-        let nl: number;
-        while ((nl = pending.indexOf('\n')) >= 0) {
-          const line = pending.slice(0, nl);
-          pending = pending.slice(nl + 1);
-          this._onLine(line, turn, options);
-        }
+      const reader = new LineReader(proc.stdout, (line) => {
+        if (!settled) this._onLine(line, turn, options);
       });
 
       proc.stderr?.on('data', (d: Buffer) => {
@@ -844,12 +835,9 @@ export class PersistentGrokSession extends BaseOneShotSession {
         removePrompt();
         this.currentProc = null;
         if (settled) return;
-        settled = true;
-
         // The last line may come without a newline.
-        const rest = pending + decoder.end();
-        pending = '';
-        if (rest.trim()) this._onLine(rest, turn, options);
+        reader.end();
+        settled = true;
 
         // The `end` event carries everything the json object does but the reply,
         // which arrived as the `text` pieces. A refused turn (usage limit, auth)
@@ -1450,6 +1438,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
         return;
       }
       this.sideProcs.add(proc);
+      const decoder = new StringDecoder('utf8');
       let stdout = '';
       let stderr = '';
       let settled = false;
@@ -1462,7 +1451,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
       }, timeoutMs);
       proc.stdin?.on('error', () => {});
       proc.stdin?.end(input ?? '');
-      proc.stdout?.on('data', (d: Buffer) => (stdout += d.toString('utf8')));
+      proc.stdout?.on('data', (d: Buffer) => (stdout += decoder.write(d)));
       proc.stderr?.on('data', (d: Buffer) => (stderr += sanitizeSecrets(d.toString())));
       proc.on('error', (err) => {
         if (settled) return;
@@ -1476,7 +1465,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve({ stdout, stderr, code });
+        resolve({ stdout: stdout + decoder.end(), stderr, code });
       });
     });
   }

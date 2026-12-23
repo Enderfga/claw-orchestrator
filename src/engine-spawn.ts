@@ -31,6 +31,7 @@
 import crossSpawn from 'cross-spawn';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { statSync } from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { execFileSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { withoutServerCredential } from './kernel/secrets.js';
@@ -416,10 +417,12 @@ export function execEngine(bin: string, args: string[], opts: ExecEngineOptions 
       if (typeof timer.unref === 'function') timer.unref();
     }
 
+    // One per stream: a multi-byte character can be split across two chunks.
+    const outDecoder = new StringDecoder('utf8');
+    const errDecoder = new StringDecoder('utf8');
     const onData = (chunk: Buffer, stream: 'out' | 'err'): void => {
-      const text = chunk.toString('utf8');
-      if (stream === 'out') stdout += text;
-      else stderr += text;
+      if (stream === 'out') stdout += outDecoder.write(chunk);
+      else stderr += errDecoder.write(chunk);
       if (stdout.length + stderr.length > maxBuffer) {
         killEngineTree(child);
         fail(`execEngine: maxBuffer ${maxBuffer} bytes exceeded: ${bin}`, null);
@@ -431,6 +434,8 @@ export function execEngine(bin: string, args: string[], opts: ExecEngineOptions 
     child.on('close', (code: number | null) => {
       if (settled) return;
       if (timer) clearTimeout(timer);
+      stdout += outDecoder.end();
+      stderr += errDecoder.end();
       if (code === 0) {
         settled = true;
         resolve({ stdout, stderr });

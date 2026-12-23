@@ -24,6 +24,7 @@
  * a fork's source) is billed from what its rollouts held when it started.
  */
 
+import { LineReader } from './line-reader.js';
 import { killEngineTree, spawnEngine } from './engine-spawn.js';
 import {
   writeFileSync,
@@ -770,7 +771,6 @@ export class PersistentCodexSession extends BaseOneShotSession {
     };
 
     return new Promise<TurnResult>((resolve, reject) => {
-      let stdoutBuf = '';
       let stderr = '';
       let assistantText = '';
       // Tool items reported as they started (`item.started`); their `item.completed` ends them.
@@ -919,15 +919,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
         }
       };
 
-      proc.stdout?.on('data', (data: Buffer) => {
-        stdoutBuf += data.toString();
-        let nl: number;
-        while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
-          const line = stdoutBuf.slice(0, nl);
-          stdoutBuf = stdoutBuf.slice(nl + 1);
-          handleEvent(line);
-        }
-      });
+      const reader = new LineReader(proc.stdout, handleEvent);
 
       proc.stderr?.on('data', (data: Buffer) => {
         const sanitized = sanitizeSecrets(data.toString());
@@ -985,7 +977,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
         settled = true;
 
         // Drain any final partial line as an event attempt.
-        if (stdoutBuf.trim()) handleEvent(stdoutBuf);
+        reader.end();
         // Neither completed nor failed: the last thing it reported is why.
         turnError ??= streamError;
 
