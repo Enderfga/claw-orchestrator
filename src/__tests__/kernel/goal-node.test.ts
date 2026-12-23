@@ -782,8 +782,9 @@ describe('goal node after a crash', () => {
 describe('goal node spend', () => {
   it('reports the thread spend once, including an attempt that never returned', async () => {
     // Session 1 has spent 0.30 on the thread when its app-server dies; session 2
-    // resumes the same thread, whose total reaches 0.50, and completes.
-    const costs = [0.3, 0.5];
+    // resumes the same thread, spends 0.20 more, and completes. A session reports
+    // only its own spend, also on a thread it resumed.
+    const costs = [0.3, 0.2];
     const m = fakeManager((_c, n) => {
       const s = new FakeGoalSession('thread-$');
       if (n === 1) s.onSet = (_p, self) => setTimeout(() => self.emit('close', 1), 5);
@@ -807,6 +808,44 @@ describe('goal node spend', () => {
     expect(done!.nodes.goal.state).toBe('succeeded');
     expect(done!.costUsd).toBeCloseTo(0.5, 6);
     expect((done!.nodes.goal.data as GoalNodeData).reportedCostUsd).toBeCloseTo(0.5, 6);
+  });
+
+  /** A goal whose checks pass on the third visit, each visit's session spending the next of `costs`. */
+  async function repairRun(costs: number[], maxBudgetUsd?: number) {
+    const cwd = path.join(tmp, 'repo');
+    fs.mkdirSync(cwd);
+    const sessionCost = new Map<string, number>();
+    const m = fakeManager((config, n) => {
+      const s = new FakeGoalSession('thread-R');
+      s.onSet = (p, self) => {
+        if (p.objective === undefined) return;
+        sessionCost.set(String(config.name), costs[n - 1] ?? 0);
+        if (n === 3) fs.writeFileSync(path.join(cwd, 'done.txt'), 'x');
+        self.move('complete');
+      };
+      return s;
+    });
+    Object.assign(m, { getStatus: (name: string) => ({ stats: { costUsd: sessionCost.get(name) ?? 0 } }) });
+    const contract = { checks: [{ id: 'done-file', type: 'file' as const, path: 'done.txt' }] };
+    const spec = {
+      ...goalWorkflow({ task: 'create done.txt', cwd, contract, maxRepairs: 2, engine: 'codex' }),
+      ...(maxBudgetUsd !== undefined ? { maxBudgetUsd } : {}),
+    };
+    const kernel = kernelWith(m);
+    return (await kernel.wait((await kernel.start(spec, { contract } as never)).runId))!;
+  }
+
+  it('adds up the spend of every repair round', async () => {
+    const done = await repairRun([5, 3, 2]);
+    expect(done.outcome).toBe('verified');
+    expect(done.nodes.goal.visits).toBe(3);
+    expect(done.costUsd).toBeCloseTo(10, 6);
+  });
+
+  it('holds the repair rounds together to the run’s spend cap', async () => {
+    const done = await repairRun([5, 3, 2], 7);
+    expect(done.outcome).not.toBe('verified');
+    expect(done.costUsd).toBeCloseTo(8, 6);
   });
 });
 

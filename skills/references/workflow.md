@@ -709,7 +709,8 @@ what an unattended run needs around that loop.
   `lastError`, the agent's last reply (`lastMessage`, at most 4,000 characters)
   and the thread's spend (`costUsd`), updated as the goal moves (progress at most
   every 10 s, status changes at once). `workflow_status` and `clawo workflow show`
-  read it while the goal runs. The spend is added to the run's `costUsd`.
+  read it while the goal runs. The spend covers every session of the goal, reopened ones and repair rounds
+  included, and is added to the run's `costUsd`.
 - **Resume reattaches, it does not restart.** A resumed run hands the stored
   thread id to `thread/resume`; a goal that had not finished continues where it
   was. If the resume lands on a different thread the node fails rather than

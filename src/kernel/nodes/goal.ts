@@ -135,7 +135,7 @@ export interface GoalNodeData {
   resumes: number;
   /** The agent's last reply, at most 4,000 characters from its end. */
   lastMessage?: string;
-  /** The thread's spend so far, priced from codex's cumulative token totals. */
+  /** What every session of this goal has spent, on each thread and engine it ran on. */
   costUsd?: number;
   /** Times a usage limit moved the goal's Claude session to the next account. */
   accountSwitches?: number;
@@ -534,16 +534,15 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   };
   const reported = prior?.reportedCostUsd ?? 0;
   let sessionName = '';
-  // Codex reports thread totals, so the spend only ever grows; a reopened
-  // session that has not been told the totals yet must not pull it back down.
+  // What the goal had spent when the current session opened: a session counts only its own spend, also on a
+  // thread it resumed.
+  let costBase = 0;
   const readCost = () => {
     if (!sessionName) return;
     try {
       const status = manager.getStatus?.(sessionName);
       const cost = status?.stats.costUsd;
-      if (typeof cost === 'number' && carried().costUsd + cost > (data.costUsd ?? 0)) {
-        data.costUsd = carried().costUsd + cost;
-      }
+      if (typeof cost === 'number') data.costUsd = Math.max(data.costUsd ?? 0, costBase + cost);
       // The model that ran, once the engine has said: an alias the session was given (`agy-pro`, Cursor's `auto`)
       // names the model it resolved to only in what the engine reports.
       const model = status?.reportedModel ?? status?.model;
@@ -811,6 +810,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   };
   const open = async (threadId: string | undefined): Promise<string | undefined> => {
     await release();
+    costBase = data.costUsd ?? 0;
     const visit = ctx.record.nodes[spec.id]?.visits ?? 1;
     sessionName = `${ctx.runId}-${spec.id}-v${visit}a${ctx.attempt}${opened > 0 ? `-r${opened}` : ''}`;
     opened += 1;
