@@ -53,6 +53,17 @@ describe('the defaults file', () => {
     expect(unsetConfigValue('defaults.engine')).toBe(false);
   });
 
+  it('is not written over when it cannot be read as it is', () => {
+    for (const broken of ['{"defaults":{"engine":"codex","effort":"high"},}', '["codex"]']) {
+      fs.writeFileSync(configPath(), broken);
+      expect(() => setConfigValue('defaults.engine', 'agy')).toThrow(configPath());
+      expect(() => unsetConfigValue('defaults.engine')).toThrow(/fix it first/);
+      expect(fs.readFileSync(configPath(), 'utf8')).toBe(broken);
+    }
+    fs.writeFileSync(configPath(), '');
+    expect(setConfigValue('defaults.engine', 'agy')).toBe('agy');
+  });
+
   it('is readable by its owner only, since a default such as mcpServers can hold credentials', () => {
     fs.writeFileSync(configPath(), '{}\n', { mode: 0o644 });
     fs.chmodSync(configPath(), 0o644);
