@@ -13,6 +13,7 @@ const ROOT = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'clawo-forum
 process.env.CLAWO_WF_DIR = path.join(ROOT, 'wf');
 process.env.CLAWO_FORUM_SPOOL_ROOT = path.join(ROOT, 'spool');
 
+const { composeObjective } = await import('../../kernel/nodes/goal.js');
 const forum = await import('../../kernel/forum.js');
 const { atomicWriteJson, runDir } = await import('../../kernel/store.js');
 
@@ -160,6 +161,40 @@ describe('a brief for a member that cannot look posts up', () => {
     expect(writeOnly).toContain('2 earlier posts from the user not shown');
     expect(writeOnly).not.toContain('posts.jsonl');
     expect(forum.forumBrief(id, 'coder', ['planner', 'coder'], {})).toContain('not shown; list has them');
+  });
+
+  it('fits a goal objective: posts cut, the file named, and the posts that name it still there', async () => {
+    const id = makeRun();
+    await forum.forumRuntimePost(id, { from: 'user', title: 'INFO: rules', body: long('A', 3_000) });
+    await forum.forumRuntimePost(id, { from: 'orchestrator', title: 'INFO @coder: port', body: 'use port 8081' });
+    const objective = () =>
+      composeObjective([forum.forumBrief(id, 'coder', ['coder'], {}, { readOnly: true, bounded: true })], 'OBJECTIVE');
+    expect(objective()).not.toContain('[cut to fit');
+    expect(objective()).toContain('use port 8081');
+    expect(objective()).toContain("the user's posts whole: ");
+    const { post } = await forum.forumRuntimePost(id, { from: 'orchestrator', title: 'INFO: all', body: long('B') });
+    const brief = forum.forumBrief(id, 'coder', ['coder'], {}, { readOnly: true, bounded: true });
+    expect(brief).not.toContain('END-B');
+    expect(brief).toContain('these posts whole: ');
+    expect(forum.forumRuntimeEvents(id)).not.toContainEqual(expect.objectContaining({ id: post.id, via: 'brief' }));
+  });
+
+  it('hands a write-only member what the orchestrator posts to it or to everyone, and nothing of a teammate', async () => {
+    const id = makeRun();
+    for (const title of ['INFO @coder: named', 'INFO: everyone', 'INFO @planner: other']) {
+      await forum.forumRuntimePost(id, { from: 'orchestrator', title, body: `BODY ${title}` });
+    }
+    await forum.forumRuntimePost(id, { from: 'orchestrator', title: 'INFO: own record', data: { round: 1 } });
+    forum.forumPost(forum.ensureForumSpool(id, {}), 'planner', { title: 'ASK @coder: peer' });
+    const { posts } = forum.forumSnapshot(id);
+    forum.forumMarkDelivered(id, 'coder', [posts[0].id, posts[1].id], 'push');
+    const brief = (opts: object) =>
+      forum.forumBrief(id, 'coder', ['planner', 'coder'], {}, { readOnly: true, canRead: false, ...opts });
+    expect(brief({})).toContain('BODY INFO @coder: named');
+    expect(brief({})).toContain('BODY INFO: everyone');
+    expect(brief({})).not.toMatch(/other|own record|peer/);
+    expect(brief({ userPosts: 'named' })).not.toContain('everyone');
+    expect(brief({ kept: true })).not.toContain('BODY');
   });
 
   it('names the file in a short brief, unless its caller hands over the rest', async () => {

@@ -686,7 +686,7 @@ describe('a member that cannot run the forum command', () => {
     expect(brief).toMatch(/This session is read-only, so the forum command is not available to you/);
     expect(brief).not.toMatch(/forum --dir/);
     expect(brief).toMatch(/The forum now:[\s\S]*p00001 {2}build → @reviewer .*ASK @reviewer does the fix hold\?/);
-    expect(brief).toMatch(/In full, the posts that name you:[\s\S]*see sum\.js/);
+    expect(brief).toMatch(/In full, the posts that name you or everyone:[\s\S]*see sum\.js/);
 
     expect(postedMidTurn).toBe(true);
     const posts = fs

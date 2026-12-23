@@ -900,13 +900,14 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   });
   // On a run with a forum the goal is on it while it works: a post pushed to it
   // waits with the steers and reaches the turn in flight within a tick. It is
-  // recorded as delivered only once it is in the turn. A Codex objective holds
-  // 4,000 characters, so a Codex goal gets the short brief.
+  // recorded as delivered only once it is in the turn. Except on Claude the brief
+  // shares the objective's 4,000 characters; a Codex goal gets the short one.
   const forumIntro = forum
     ? forumBrief(forum.runId, self, forumTeamOf(forum.runId), forum.config, {
         readOnly: spec.sandboxMode === 'read-only',
         kept: !!startThread,
-        retriedAt: ctx.retriedAt,
+        retrySince: ctx.retrySince,
+        ...(claude ? {} : { bounded: true }),
         ...(codex ? { compact: true } : {}),
       })
     : undefined;

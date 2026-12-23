@@ -564,16 +564,18 @@ describe('an agent node’s result', () => {
 });
 
 describe('a post pushed into a turn that then fails', () => {
-  const run = async (node: Record<string, unknown>) => {
+  const run = async (node: Record<string, unknown>, failures = 1) => {
     let runId = '';
     const prompts: string[] = [];
     const m = fakeManager(async (_name, prompt) => {
       prompts.push(prompt);
-      if (prompts.length > 1) return 'done';
+      if (prompts.length > failures) return 'done';
+      if (prompts.length > 1) throw new Error('the engine died again');
       const spool = forumSpoolDir(runId);
       forumPost(spool, 'peer', { title: 'ASK @impl: use the new schema', body: 'PEER-BODY' });
       await forumRuntimePost(runId, { from: 'orchestrator', title: 'INFO @impl: port changed', body: 'ORCH-BODY' });
-      await until(() => Object.values(m.midTurn).flat().length === 2);
+      await forumRuntimePost(runId, { from: 'orchestrator', title: 'INFO: freeze lifted', body: 'ALL-BODY' });
+      await until(() => Object.values(m.midTurn).flat().length === 3);
       throw new Error('the engine died');
     });
     const kernel = kernelWith(m);
@@ -582,13 +584,13 @@ describe('a post pushed into a turn that then fails', () => {
       cwd: tmp,
       forum: true,
       nodes: [
-        { id: 'impl', kind: 'agent', prompt: 'x', retry: { max: 1, backoffMs: 20 }, ...node },
+        { id: 'impl', kind: 'agent', prompt: 'x', retry: { max: failures, backoffMs: 20 }, ...node },
         { id: 'peer', kind: 'agent', prompt: 'y' },
       ],
     } as WorkflowSpec);
     runId = started.runId;
     await kernel.wait(runId);
-    return prompts[1];
+    return prompts[failures];
   };
 
   it('is in the brief of the retry, by title for one that can read it', async () => {
@@ -596,12 +598,21 @@ describe('a post pushed into a turn that then fails', () => {
     const unread = /that you have not read:\n((?: {2}.*\n)+)/.exec(brief)![1];
     expect(unread).toContain('port changed');
     expect(unread).toContain('use the new schema');
+    expect(unread).toContain('freeze lifted');
   });
 
   it('is in the brief of the retry whole for a read-only one', async () => {
     const brief = await run({ sandboxMode: 'read-only' });
     expect(brief).toContain('ORCH-BODY');
     expect(brief).toContain('PEER-BODY');
+    expect(brief).toContain('ALL-BODY');
+  });
+
+  it('is still there for the retry after the next', async () => {
+    const brief = await run({ sandboxMode: 'read-only' }, 2);
+    expect(brief).toContain('ORCH-BODY');
+    expect(brief).toContain('PEER-BODY');
+    expect(brief).toContain('ALL-BODY');
   });
 });
 

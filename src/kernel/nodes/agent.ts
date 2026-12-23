@@ -355,7 +355,7 @@ export async function executeAgentNode(node: NodeSpec, ctx: NodeContext): Promis
       logger: ctx.logger,
       // A retry of a node that keeps its conversation starts one of its own; a pinned session is resumed.
       kept: !!spec.sessionName || (!!spec.continueConversation && ctx.attempt === 1),
-      retriedAt: ctx.retriedAt,
+      retrySince: ctx.retrySince,
       ...(spec.forumNorms ? { norms: spec.forumNorms } : {}),
     },
   );

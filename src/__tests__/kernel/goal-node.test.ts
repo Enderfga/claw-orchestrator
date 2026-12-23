@@ -1449,6 +1449,40 @@ describe('a goal on a forum', () => {
       { from: 'goal', title: 'DONE: goal output', via: 'output' },
     ]);
   });
+
+  it('has room for the posts that name it in an objective of 4,000 characters, on every engine', async () => {
+    const { forumRuntimePost } = await import('../../kernel/forum.js');
+    let runId = '';
+    const m = fakeManager(() => {
+      const s = new FakeGoalSession(`chat-${m.sessions.size}`);
+      s.onSet = async (_p, self) => {
+        if (m.sessions.size === 1) {
+          await forumRuntimePost(runId, { from: 'user', title: 'INFO: rules', body: 'must hold. '.repeat(300) });
+          await forumRuntimePost(runId, { from: 'orchestrator', title: 'INFO @second: port', body: 'use port 8081' });
+        }
+        self.move('complete', { tokensUsed: 1, timeUsedSeconds: 1 });
+      };
+      return s;
+    });
+    Object.assign(m, { goalSession: (name: string) => m.sessions.get(name) });
+    const kernel = kernelWith(m);
+    const goal = { kind: 'goal', engine: 'cursor', sandboxMode: 'read-only', objective: 'do it' };
+    const run = await kernel.start({
+      name: 'two',
+      cwd: tmp,
+      forum: true,
+      nodes: [
+        { ...goal, id: 'first', next: 'second' },
+        { ...goal, id: 'second' },
+      ],
+    } as WorkflowSpec);
+    runId = run.runId;
+    expect((await kernel.wait(runId))!.state).toBe('completed');
+    const objective = String(([...m.sessions.values()][1] as FakeGoalSession).sets[0].objective);
+    expect(objective).toContain('use port 8081');
+    expect(objective).toContain("the user's posts whole: ");
+    expect(objective).not.toContain('[cut to fit');
+  });
 });
 
 describe('a goal on Cursor', () => {

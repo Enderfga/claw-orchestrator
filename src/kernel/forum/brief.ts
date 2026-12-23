@@ -27,6 +27,7 @@ import {
   FORUM_TAGS,
   INBOX_FULL_POSTS,
   MAX_BODY_CHARS,
+  PUSH_BODY_CHARS,
   type ForumConfig,
   type ForumDeliveryVia,
   type ForumEvent,
@@ -76,13 +77,15 @@ export interface ForumBriefOptions {
    * and no listing of the forum (a Codex goal objective holds 4,000 characters).
    */
   compact?: boolean;
+  /** The brief goes into a goal objective of 4,000 characters: every post in it is cut, and the file with all of them named. */
+  bounded?: boolean;
   /** The brief goes into a conversation that had an earlier one: what it was handed then is not listed again. */
   kept?: boolean;
   /**
-   * For a retry of a failed attempt, when this attempt started. What the member was handed or read in
-   * the attempt before counts as unread: that conversation is gone.
+   * For a retry, when the first attempt of the visit started. What the member was handed or read
+   * since counts as unread: those conversations are gone.
    */
-  retriedAt?: string;
+  retrySince?: string;
   /** User's posts the prompt around the brief carries whole: the brief cuts them for every member. */
   carried?: ReadonlySet<string>;
   /**
@@ -116,13 +119,6 @@ function bodyRoom(
     left -= Math.min(max, p.body.length);
   }
   return room;
-}
-
-/** When the attempt before the one that started at `retriedAt` put `self` on the forum. */
-function lastJoinBefore(runId: string, self: string, retriedAt: string): string | undefined {
-  return forumRuntimeEvents(runId)
-    .filter((e) => e.type === 'join' && e.who === self && e.ts < retriedAt)
-    .at(-1)?.ts;
 }
 
 /**
@@ -163,13 +159,14 @@ export function forumBrief(
   const room = bodyRoom(
     fromUser,
     opts.compact ? COMPACT_USER_BODY_CHARS : BRIEF_USER_BODY_CHARS,
-    (readOnly || !canRead) && !opts.compact,
+    (readOnly || !canRead) && !opts.compact && !opts.bounded,
     opts.carried,
   );
   // A post whose body the brief cuts is not handed over by it: it is neither
   // reported nor recorded, so a mode with a turn inbox hands it over there.
   const cut = new Set(fromUser.filter((p) => p.body.length > room.get(p.id)!).map((p) => p.id));
   opts.onUserPosts?.([...userIds].filter((pid) => !cut.has(pid)));
+  const wholeAt = `${path.join(forumStoreDir(runId), POSTS)} (one JSON object a line)`;
   const older = allFromUser.length - fromUser.length;
   const missing = older > 0 || [...cut].some((pid) => !opts.carried?.has(pid));
   const omitted: string[] = [];
@@ -177,9 +174,7 @@ export function forumBrief(
     const left = older > 0 ? `${older} earlier post${older > 1 ? 's' : ''} from the user not shown` : '';
     // Only a member that may read the forum is told where all of it is.
     if (canRead && readOnly) {
-      omitted.push(
-        `  … ${left ? `${left}; ` : ''}the user's posts whole: ${path.join(forumStoreDir(runId), POSTS)} (one JSON object a line)`,
-      );
+      omitted.push(`  … ${left ? `${left}; ` : ''}the user's posts whole: ${wholeAt}`);
     } else if (left) omitted.push(`  … ${left}${canRead ? '; list has them' : ''}`);
   }
   const userSection = fromUser.length
@@ -190,6 +185,22 @@ export function forumBrief(
         ...omitted,
       ]
     : [];
+  const since = opts.kept ? undefined : opts.retrySince;
+  const seen = seenBy(self, view.posts, since ? view.events.filter((e) => e.ts < since) : view.events);
+  // What the tool caller posts as the orchestrator, to the member or to everyone, stands for every
+  // session of the member, as the user's posts do. The runtime's own records (a verdict, a mirrored
+  // message) carry `data`, and do not.
+  const ordered = (p: ForumPost) => !p.data && forumAuthority(runId, p) === 'orchestrator';
+  // A caller that hands over the rest itself gives the member a new post to everyone whole.
+  const toAll = (p: ForumPost) => !named && ordered(p) && toWholeRun(p, team) && (seen.has(p.id) || !opts.onUserPosts);
+  const forYou = visible.filter(
+    (p) =>
+      !userIds.has(p.id) &&
+      (p.to.includes(self) || toAll(p)) &&
+      (!seen.has(p.id) || (!opts.kept && ordered(p))) &&
+      (canRead || ordered(p)),
+  );
+  const full = forYou.slice(-INBOX_FULL_POSTS);
   // In backticks: an agent quoting its brief has not posted (blocks in code are text).
   const block =
     '`<new-forum-post title="TAG: one-line summary" re="p00012">details</new-forum-post>` (without the backticks)';
@@ -215,8 +226,10 @@ export function forumBrief(
       '',
       `${tagLine} ${opts.norms ?? WRITE_ONLY_NORMS}`,
       ...userSection,
+      ...(full.length ? ['', 'From the orchestrator:', ...full.map((p) => formatPush(p, runId, self, true))] : []),
+      ...(forYou.length > full.length ? [`  … ${forYou.length - full.length} earlier not shown`] : []),
     ];
-    shown = [...userIds];
+    shown = [...userIds, ...full.map((p) => p.id)];
   } else {
     const pushLine =
       push === 'none'
@@ -263,19 +276,13 @@ export function forumBrief(
     ];
     const open = visible.filter((p) => p.tags.includes('ASK') && !answers(view, p));
     const fails = visible.filter((p) => p.tags.includes('FAIL'));
-    const failed = opts.retriedAt && !opts.kept ? lastJoinBefore(runId, self, opts.retriedAt) : undefined;
-    const seen = seenBy(self, view.posts, failed ? view.events.filter((e) => e.ts < failed) : view.events);
-    // What the tool caller posts as the orchestrator stands for every session of the member, as the
-    // user's posts do. The runtime's own records (a verdict, a mirrored message) carry `data`, and do not.
-    const stands = (p: ForumPost) => !opts.kept && !p.data && forumAuthority(runId, p) === 'orchestrator';
-    const forYou = visible.filter((p) => p.to.includes(self) && !userIds.has(p.id) && (!seen.has(p.id) || stands(p)));
     const item = (p: ForumPost) => `  ${postLine(runId, p)}`;
     const section = (head: string, ps: ForumPost[]) =>
       ps.length
         ? ['', head, ...ps.slice(-cap).map(item), ...(ps.length > cap ? [`  … ${ps.length - cap} more`] : [])]
         : [];
     const brief = [
-      ...section(`Posts that name you (@${self}) and that you have not read:`, forYou),
+      ...section(`Posts that name you (@${self}) or everyone, and that you have not read:`, forYou),
       ...section('Open ASKs nobody has answered yet:', open),
       ...section('FAIL posts so far:', fails),
     ];
@@ -296,9 +303,24 @@ export function forumBrief(
       if (opts.compact) {
         lines.push(...section('Open ASKs nobody has answered yet:', open), ...section('FAIL posts so far:', fails));
       }
-      const full = forYou.slice(-INBOX_FULL_POSTS);
-      if (full.length)
-        lines.push('', `In full, the posts that name you:`, ...full.map((p) => formatPush(p, runId, self, true)));
+      if (full.length && opts.bounded) {
+        const over = full.filter((p) => p.body.length > PUSH_BODY_CHARS);
+        for (const p of over) cut.add(p.id);
+        lines.push(
+          '',
+          `The posts that name you or everyone:`,
+          ...full.map((p) =>
+            forumEnvelope(p, runId, self, forumAuthority(runId, p), { bodyChars: PUSH_BODY_CHARS, command: false }),
+          ),
+          ...(over.length ? [`  … these posts whole: ${wholeAt}`] : []),
+        );
+      } else if (full.length) {
+        lines.push(
+          '',
+          `In full, the posts that name you or everyone:`,
+          ...full.map((p) => formatPush(p, runId, self, true)),
+        );
+      }
     } else if (brief.length || userSection.length) {
       lines.push('', `The forum already has ${visible.length} posts.`, ...userSection, ...brief);
     }

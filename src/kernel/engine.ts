@@ -285,8 +285,8 @@ export interface NodeContext {
    * one's session.
    */
   attempt: number;
-  /** For a retry, when this attempt started (ISO): what its forum brief needs to tell the failed one's deliveries. */
-  retriedAt?: string;
+  /** For a retry, when the visit's first attempt started (ISO): what its forum brief needs to tell the failed ones' deliveries. */
+  retrySince?: string;
   /**
    * How long this attempt may run: the node's `timeoutMs`, or the kernel's node
    * default; undefined for the kinds that own their timeout (autoloop, goal). A
@@ -2437,6 +2437,7 @@ export class RunKernel extends EventEmitter {
                 : this.nodeTimeoutMs);
     let last: NodeResult = { ok: false, error: 'not attempted' };
 
+    const visitStartedAt = new Date().toISOString();
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (handle.signal.aborted) return { ok: false, error: 'cancelled' };
       // The attempt counter goes in with the state change, so a refused write
@@ -2476,7 +2477,7 @@ export class RunKernel extends EventEmitter {
         cwd: txn.record.cwd,
         ...(txn.record.parentSession ? { parentSession: txn.record.parentSession } : {}),
         attempt,
-        ...(attempt > 1 ? { retriedAt: new Date().toISOString() } : {}),
+        ...(attempt > 1 ? { retrySince: visitStartedAt } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs, deadlineAt: Date.now() + Math.min(timeoutMs, MAX_TIMER_MS) } : {}),
         ...(txn.record.spec.maxBudgetUsd !== undefined
           ? { budgetUsd: Math.max(0, txn.record.spec.maxBudgetUsd - (txn.record.costUsd ?? 0)) }

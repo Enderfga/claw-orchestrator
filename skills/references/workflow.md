@@ -1103,9 +1103,12 @@ one tag: `WIN`, `FAIL`, `ASK`, `FIX`, `DONE`, `INFO` (other leading capitals, su
 `R1 FAIL: …`, are passed over; a post with none counts as `OTHER`). `@name` addresses a member; a post
 id in the text or `--re` refers to a post. The brief starts with the user's last ten posts — whole for a member
 that cannot run the command, up to 64,000 characters between them; cut at 1,500 each for one that can read the
-rest — then the posts that name the member and that it has not seen, the open ASKs and the FAILs so far. When
+rest or for a goal, whose brief shares the objective's 4,000 characters (on Codex the last three, at 500) — then
+the posts that name the member and that it has not seen, with those the tool caller posted to everyone as
+`orchestrator`, the open ASKs and the FAILs so far. When
 posts are left out it says so. A node's new session (a retry, another visit) is also listed what the tool caller
-posted to it as `orchestrator`, and a retry whatever the failed attempt was handed. Each mode
+posted to it or to everyone as `orchestrator`, and a retry whatever the failed attempts of the visit were handed;
+a member that only posts is handed the orchestrator's posts, not its teammates'. Each mode
 writes its own norms into the brief: a coding agent posts a clear WIN or FAIL with what it measured; a
 council seat leaves its round report and vote to its reply and posts reviews as
 `WIN: approve @seat …` / `FAIL @seat: request changes …`; a reviewer posts each finding as
