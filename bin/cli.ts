@@ -13,11 +13,15 @@ import {
   addEngineFlags,
   addSessionFlags,
   agentFields,
+  budgetArg,
+  countArg,
   engineFromFlags,
+  numberArg,
+  portArg,
   sessionBody,
 } from './session-flags.js';
 import { printSendResult, processOutput, streamSessionSend } from './session-send-output.js';
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import type { GoalArgs } from '../src/kernel/templates/index.js';
 import { MODE_VERBS, modeVerbOf } from '../src/modes.js';
 import { createRequire } from 'node:module';
@@ -156,12 +160,15 @@ program
 program
   .command('serve')
   .description('Start standalone embedded server (for use without OpenClaw)')
-  .option('-p, --port <port>', 'Port', '18796')
+  .option('-p, --port <port>', 'Port', portArg, 18796)
   .option('-H, --host <host>', 'Bind address (default: 127.0.0.1, use 0.0.0.0 for remote access)')
-  .option(
-    '--ultraapp-runtime <mode>',
-    "ultraapp runtime mode: 'host' (default; spawns Node directly, no Docker) or 'docker' (uses docker build/run for isolation)",
-    'host',
+  .addOption(
+    new Option(
+      '--ultraapp-runtime <mode>',
+      "ultraapp runtime mode: 'host' (spawns Node directly, no Docker) or 'docker' (uses docker build/run for isolation)",
+    )
+      .choices(['host', 'docker'])
+      .default('host'),
   )
   .action(async (opts) => {
     const { SessionManager } = await import('../src/session-manager.js');
@@ -184,7 +191,7 @@ program
     });
 
     // ultraapp runtime mode (host = default, docker = opt-in for isolation)
-    const runtimeMode: 'host' | 'docker' = opts.ultraappRuntime === 'docker' ? 'docker' : 'host';
+    const runtimeMode: 'host' | 'docker' = opts.ultraappRuntime;
     manager.setUltraappRuntimeMode(runtimeMode);
     console.log(`[ultraapp] runtime mode: ${runtimeMode}`);
 
@@ -207,7 +214,7 @@ program
       console.warn(`[ultraapp] router failed to start: ${(err as Error).message} — deploys will be skipped`);
     }
 
-    const server = new EmbeddedServer(manager, parseInt(opts.port), opts.host);
+    const server = new EmbeddedServer(manager, opts.port, opts.host);
     controlToken = () => server.controlToken();
     // Every plugin tool, on this manager, behind POST /tool/<name> (`clawo tool`).
     const { toolsFor } = await import('../src/index.js');
@@ -279,6 +286,7 @@ program
   .option(
     '-t, --timeout <ms>',
     "Timeout (default 1800000; a command that starts long work, such as agy's /boost, and a mode default to their own)",
+    countArg,
   )
   .option(
     '--mode <verb[@route]|json>',
@@ -311,7 +319,7 @@ program
       plan: opts.plan,
       ...(opts.model ? { model: opts.model } : {}),
       ...(opts.image.length ? { images: (opts.image as string[]).map((p) => path.resolve(p)) } : {}),
-      ...(opts.timeout ? { timeout: parseInt(opts.timeout, 10) } : {}),
+      ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}),
       ...(mode !== undefined ? { mode } : {}),
       ...(opts.command ? { command: opts.command } : {}),
       ...(opts.awaitBackground ? { awaitBackground: true } : {}),
@@ -363,17 +371,21 @@ addAgentFlags(
         '--engines <list>',
         "Engines for clawo's route, engine[:model] each, comma-separated; roles take them in turn",
       )
-      .option('--n <n>', 'best-of-n candidates, swarm workers, deep-research breadth (2-8)')
-      .option('--rounds <n>', 'boost improver rounds, teamwork audit rounds (1-5)')
-      .option('--judges <n>', 'review refuters, best-of-n judges (1-5)')
+      .option('--n <n>', 'best-of-n candidates, swarm workers, deep-research breadth (2-8)', countArg)
+      .option('--rounds <n>', 'boost improver rounds, teamwork audit rounds (1-5)', countArg)
+      .option('--judges <n>', 'review refuters, best-of-n judges (1-5)', countArg)
       .option('--level <level>', 'review level (low, medium, high, xhigh, max)')
       .option('-c, --check <command>', 'Acceptance check clawo runs itself, e.g. "npm test" (repeatable)', collect, [])
-      .option('--max-budget <usd>', 'Spend cap for the session and everything the mode starts, in USD')
+      .option('--max-budget <usd>', 'Spend cap for the session and everything the mode starts, in USD', budgetArg)
       .option(
         '--worktree',
         "Land the work on a branch of its own (clawo/<runId>) instead of the working tree (clawo's route)",
       )
-      .option('--timeout-minutes <n>', 'Wall-clock budget (default per mode: boost 60, teamwork 240, review 30, …)')
+      .option(
+        '--timeout-minutes <n>',
+        'Wall-clock budget (default per mode: boost 60, teamwork 240, review 30, …)',
+        numberArg,
+      )
       .option('-d, --cwd <dir>', 'Project directory', process.cwd())
       .option('--json', 'Print the whole result as JSON'),
     'Start the session on',
@@ -390,7 +402,6 @@ addAgentFlags(
   } catch (err) {
     return usage((err as Error).message);
   }
-  const num = (v: unknown): number | undefined => (v === undefined ? undefined : Number(v));
   const contract = buildContract(opts.check as string[], undefined);
   const mode = {
     verb,
@@ -403,13 +414,13 @@ addAgentFlags(
             .filter(Boolean),
         }
       : {}),
-    ...(opts.n !== undefined ? { n: num(opts.n) } : {}),
-    ...(opts.rounds !== undefined ? { rounds: num(opts.rounds) } : {}),
-    ...(opts.judges !== undefined ? { judges: num(opts.judges) } : {}),
+    ...(opts.n !== undefined ? { n: opts.n } : {}),
+    ...(opts.rounds !== undefined ? { rounds: opts.rounds } : {}),
+    ...(opts.judges !== undefined ? { judges: opts.judges } : {}),
     ...(opts.level ? { level: opts.level } : {}),
     ...(contract ? { contract } : {}),
     ...(opts.worktree ? { worktree: true } : {}),
-    ...(opts.timeoutMinutes !== undefined ? { timeoutMinutes: num(opts.timeoutMinutes) } : {}),
+    ...(opts.timeoutMinutes !== undefined ? { timeoutMinutes: opts.timeoutMinutes } : {}),
   };
   const name = `mode-${verb}-${Date.now().toString(36)}`;
   // Unattended, as solve, fanout, swarm and goal are: the mode's agents run commands (tests, builds)
@@ -424,7 +435,7 @@ addAgentFlags(
     ...(fromE?.model ? { model: fromE.model } : {}),
     ...(fromE?.acpAgent && !picked.acpAgent ? { acpAgent: fromE.acpAgent } : {}),
     ...(fromE?.a2aAgent && !picked.a2aAgent ? { a2aAgent: fromE.a2aAgent } : {}),
-    ...(opts.maxBudget ? { maxBudgetUsd: parseFloat(opts.maxBudget) } : {}),
+    ...(opts.maxBudget !== undefined ? { maxBudgetUsd: opts.maxBudget } : {}),
     // Kept out of the server's registry only, as a delegate child is: the engine keeps its
     // conversation. An ephemeral Codex thread runs neither its review nor its goal.
     skipPersistence: true,
@@ -595,8 +606,8 @@ delegateCmd
   .option('--mode <verb[@route]|json>', `Run the task as a mode: ${MODE_VERBS.join(', ')}; verb@route picks the route`)
   .option('--command <command>', "One of the engine's own commands the task goes through, e.g. /boost")
   .option('--name <name>', 'A name for the agent, to address it later')
-  .option('--wait <seconds>', 'Inside a session: how long to wait before answering "running" (default 45)')
-  .option('--timeout-minutes <n>', "How long the task may run (default: the command's or the mode's own)")
+  .option('--wait <seconds>', 'Inside a session: how long to wait before answering "running" (default 45)', numberArg)
+  .option('--timeout-minutes <n>', "How long the task may run (default: the command's or the mode's own)", numberArg)
   .option('-d, --cwd <dir>', 'Outside a session: the project directory', process.cwd())
   .option('--json', 'Print the whole result as JSON')
   .action(async (engineArg: string | undefined, taskArg: string | undefined, opts) => {
@@ -610,10 +621,10 @@ delegateCmd
       return usage((err as Error).message);
     }
     if (!engine && mode === undefined) return usage('name the engine, or give --mode');
-    const minutes = opts.timeoutMinutes === undefined ? undefined : Number(opts.timeoutMinutes);
+    const minutes = opts.timeoutMinutes as number | undefined;
     const caller = delegateCaller();
     if (caller) {
-      const wait = opts.wait === undefined ? 45 : Math.max(0, Number(opts.wait));
+      const wait: number = opts.wait ?? 45;
       const r = await delegateAndWait(
         caller,
         'delegate',
@@ -665,7 +676,7 @@ delegateCmd
   .command('wait')
   .description('Wait for an agent still on its task (inside a session)')
   .argument('<name>', 'The agent, as delegate named it')
-  .option('--wait <seconds>', 'How long to wait before answering "running" again (default 45)')
+  .option('--wait <seconds>', 'How long to wait before answering "running" again (default 45)', numberArg)
   .option('--json', 'Print the whole result as JSON')
   .action(async (name: string, opts) => {
     const caller = delegateCaller();
@@ -674,7 +685,7 @@ delegateCmd
         'nothing to wait for: outside a session, clawo delegate waits for its task itself (clawo session-status shows a session)',
       );
     }
-    const wait = opts.wait === undefined ? 45 : Math.max(0, Number(opts.wait));
+    const wait: number = opts.wait ?? 45;
     printDelegateResult(await delegateAndWait(caller, 'delegate_wait', { name }, wait), !!opts.json);
   });
 
@@ -684,12 +695,12 @@ delegateCmd
   .argument('<name>', 'The agent, as delegate named it (outside a session: its session)')
   .argument('<message>', 'The next task')
   .option('--command <command>', "One of the engine's own commands the task goes through")
-  .option('--wait <seconds>', 'Inside a session: how long to wait before answering "running" (default 45)')
+  .option('--wait <seconds>', 'Inside a session: how long to wait before answering "running" (default 45)', numberArg)
   .option('--json', 'Print the whole result as JSON')
   .action(async (name: string, message: string, opts) => {
     const caller = delegateCaller();
     if (caller) {
-      const wait = opts.wait === undefined ? 45 : Math.max(0, Number(opts.wait));
+      const wait: number = opts.wait ?? 45;
       const r = await delegateAndWait(
         caller,
         'delegate_send',
@@ -899,7 +910,7 @@ program
     'One row per workflow run instead of per turn: `run` lists them; `model`, `engine` or `workflow` groups them with verified rate and cost',
   )
   .option('--workflow <name>', 'With --by: only runs of this workflow (solve, goal, fanout, …)')
-  .option('-n, --limit <n>', 'Max rows', '50')
+  .option('-n, --limit <n>', 'Max rows', countArg, 50)
   .option('--session <name>', 'Filter by session name')
   .option('--engine <engine>', 'Filter by engine')
   .option('--parent <id>', 'Filter by council / fanout / autoloop / workflow run id')
@@ -918,7 +929,7 @@ program
       }
       const q = new URLSearchParams({ since: opts.since ?? '30d' });
       if (opts.by !== 'run') q.set('by', opts.by);
-      else q.set('limit', String(parseInt(opts.limit, 10) || 50));
+      else q.set('limit', String(opts.limit || 50));
       if (opts.workflow) q.set('workflow', opts.workflow);
       const out = await api(`/runs/outcomes?${q.toString()}`);
       if (!out.ok) {
@@ -940,7 +951,7 @@ program
       );
       return;
     }
-    const params = new URLSearchParams({ since: opts.since ?? '24h', limit: String(parseInt(opts.limit, 10) || 50) });
+    const params = new URLSearchParams({ since: opts.since ?? '24h', limit: String(opts.limit || 50) });
     if (opts.session) params.set('session', opts.session);
     if (opts.engine) params.set('engine', opts.engine);
     if (opts.parent) params.set('parent', opts.parent);
@@ -963,9 +974,9 @@ program
 program
   .command('session-grep <name> <pattern>')
   .description('Search session history')
-  .option('-n, --limit <n>', 'Max results', '50')
+  .option('-n, --limit <n>', 'Max results', countArg, 50)
   .action(async (name, pattern, opts) => {
-    const r = await api('/session/grep', 'POST', { name, pattern, limit: parseInt(opts.limit) });
+    const r = await api('/session/grep', 'POST', { name, pattern, limit: opts.limit });
     if (!r.ok) {
       fail(r.error);
       return;
@@ -1011,7 +1022,7 @@ program
   .description(
     "List a session's engine commands (no command), or run one: slash commands, skills, custom commands, engine RPCs",
   )
-  .option('-t, --timeout <ms>', 'Timeout for a command that starts a turn')
+  .option('-t, --timeout <ms>', 'Timeout for a command that starts a turn', countArg)
   .option('--json', 'Print the whole result as JSON')
   .action(async (name: string, command: string | undefined, args: string[], opts) => {
     const params = command
@@ -1020,7 +1031,7 @@ program
           action: 'run',
           command,
           ...(args.length ? { args: args.join(' ') } : {}),
-          ...(opts.timeout ? { timeout: parseInt(opts.timeout, 10) } : {}),
+          ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}),
         }
       : { name, action: 'list' };
     const r = await callTool('session_command', params);
@@ -1162,12 +1173,12 @@ program
 program
   .command('session-aside <name> <question>')
   .description('Ask a session a side question, answered from its context without adding to its conversation')
-  .option('-t, --timeout <ms>', 'Timeout')
+  .option('-t, --timeout <ms>', 'Timeout', countArg)
   .action(async (name: string, question: string, opts) => {
     const r = await callTool('session_aside', {
       name,
       question,
-      ...(opts.timeout ? { timeout: parseInt(opts.timeout, 10) } : {}),
+      ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}),
     });
     if (r) console.log(String(r.text ?? ''));
   });
@@ -1177,13 +1188,13 @@ program
   .description(
     "Rewind a session's conversation by turns, or to a message; --files restores the files too, where the engine can",
   )
-  .option('--turns <n>', 'Turns to drop from the end')
+  .option('--turns <n>', 'Turns to drop from the end', countArg)
   .option('--message-id <id>', "Go back to this message (the engine's id) instead")
   .option('--files', 'Restore the files the dropped turns changed, too')
   .action(async (name: string, opts) => {
     const r = await callTool('session_rewind', {
       name,
-      ...(opts.turns !== undefined ? { turns: Number(opts.turns) } : {}),
+      ...(opts.turns !== undefined ? { turns: opts.turns } : {}),
       ...(opts.messageId ? { messageId: opts.messageId } : {}),
       ...(opts.files ? { files: true } : {}),
     });
@@ -1344,7 +1355,7 @@ program
   .argument('[text]', 'Steer text, or approve/reject for `approve`')
   .option('--state <state>', 'Filter by run state (list)')
   .option('--workflow <name>', 'Filter by workflow name (list)')
-  .option('--limit <n>', 'Max rows (list)', '25')
+  .option('--limit <n>', 'Max rows (list)', countArg, 25)
   .option(
     '--contract <file>',
     'resume: the run contract as you hold it now; a difference is recorded as drift, never applied',
@@ -1809,12 +1820,12 @@ addAgentFlags(
       '--check-env <mode>',
       'minimal | inherit: the environment checks run with (default: minimal when an agent worked in a sandbox)',
     )
-    .option('--max-repairs <n>', 'Repair attempts while the checks are red', '3')
+    .option('--max-repairs <n>', 'Repair attempts while the checks are red', countArg, 3)
     .option(
       '--isolate',
       "Work in a git worktree of the repository's HEAD; what the run leaves is saved to a local branch clawo/<runId>, and your checkout is not written",
     )
-    .option('--max-budget <usd>', 'Spend cap for the whole run in USD; it fails when reached')
+    .option('--max-budget <usd>', 'Spend cap for the whole run in USD; it fails when reached', budgetArg)
     .option('--human-gate', 'Wait for `clawo workflow approve` before writing anything')
     .option(
       '--forum',
@@ -1864,9 +1875,9 @@ addAgentFlags(
     implementer: implementer as never,
     reviewers: reviewers as never,
     humanGate: opts.humanGate,
-    maxRepairs: Math.max(0, parseInt(opts.maxRepairs, 10) || 0),
+    maxRepairs: opts.maxRepairs,
     ...(opts.isolate ? { isolation: 'worktree' as const } : {}),
-    ...(opts.maxBudget ? { maxBudgetUsd: parseFloat(opts.maxBudget) } : {}),
+    ...(opts.maxBudget !== undefined ? { maxBudgetUsd: opts.maxBudget } : {}),
     ...(opts.forum ? { forum: true } : {}),
   });
   await startWorkflow(spec, cwd, buildContract(opts.check, opts.contract, undefined, opts), opts);
@@ -1889,13 +1900,13 @@ addAgentFlags(
     .option('--opencode', 'Add an OpenCode agent')
     .option('--acp <preset>', 'Add an ACP agent (repeatable)', collect, [])
     .option('--a2a <agent>', 'Add an A2A agent, a preset id or its URL (repeatable)', collect, [])
-    .option('--max-budget <usd>', 'Spend cap for the whole run in USD; it fails when reached')
+    .option('--max-budget <usd>', 'Spend cap for the whole run in USD; it fails when reached', budgetArg)
     .option('-s, --synthesize', 'Merge the answers in a final pass (needs two or more agents)')
     .option(
       '--forum',
       "Give the agents a shared forum: they post findings and ASKs and read each other's while they work (read-only agents post through their reply)",
     )
-    .option('--agent-timeout <minutes>', 'How long each agent may run (default 30)')
+    .option('--agent-timeout <minutes>', 'How long each agent may run (default 30)', numberArg)
     .option(
       '--workspace-lock <mode>',
       'serialize (default): writable agents in one directory take turns; off: they run in parallel too',
@@ -1946,14 +1957,14 @@ addAgentFlags(
   }
   if (!(await enginesKnown(agents))) return;
   const cwd = path.resolve(opts.cwd);
-  const agentTimeoutMs = opts.agentTimeout ? Math.max(1, parseFloat(opts.agentTimeout)) * 60_000 : undefined;
+  const agentTimeoutMs = opts.agentTimeout !== undefined ? Math.max(1, opts.agentTimeout) * 60_000 : undefined;
   const spec = fanoutWorkflow({
     task,
     cwd,
     agents: agents as never,
     synthesize: !!opts.synthesize,
     agentTimeoutMs,
-    ...(opts.maxBudget ? { maxBudgetUsd: parseFloat(opts.maxBudget) } : {}),
+    ...(opts.maxBudget !== undefined ? { maxBudgetUsd: opts.maxBudget } : {}),
     ...(opts.forum ? { forum: true } : {}),
     ...(opts.workspaceLock ? { workspaceLock: opts.workspaceLock as 'serialize' | 'off' } : {}),
   });
@@ -1991,11 +2002,15 @@ addAgentFlags(
 )
   .option('--name <name>', "The coordinator's session name (default: swarm-<time>)")
   .option('--engines <list>', 'Engines the workers may run on, comma-separated (engine or engine:model; default: any)')
-  .option('--max-workers <n>', 'Workers at a time (default 4, at most 16)')
-  .option('--max-turns <n>', 'Turns of every member together before the swarm ends (default 200)')
-  .option('--turn-timeout <minutes>', 'How long one turn of a member may run (default 30)')
-  .option('--budget <usd>', 'Spend cap for the whole swarm in USD (default 10)', '10')
-  .option('--timeout <minutes>', 'Give up following after this long; the swarm goes on (default: until it ends)')
+  .option('--max-workers <n>', 'Workers at a time (default 4, at most 16)', countArg)
+  .option('--max-turns <n>', 'Turns of every member together before the swarm ends (default 200)', countArg)
+  .option('--turn-timeout <minutes>', 'How long one turn of a member may run (default 30)', numberArg)
+  .option('--budget <usd>', 'Spend cap for the whole swarm in USD', budgetArg, 10)
+  .option(
+    '--timeout <minutes>',
+    'Give up following after this long; the swarm goes on (default: until it ends)',
+    numberArg,
+  )
   .option('--cwd <dir>', 'Project directory', process.cwd())
   .option('--json', 'Print the final status as JSON')
   .action(async (task: string, opts) => {
@@ -2024,9 +2039,9 @@ addAgentFlags(
         .split(',')
         .map((e) => e.trim())
         .filter(Boolean);
-    if (opts.maxWorkers) swarm.maxWorkers = parseInt(opts.maxWorkers, 10);
-    if (opts.maxTurns) swarm.maxTurns = parseInt(opts.maxTurns, 10);
-    if (opts.turnTimeout) swarm.turnTimeoutMs = Math.round(parseFloat(opts.turnTimeout) * 60_000);
+    if (opts.maxWorkers !== undefined) swarm.maxWorkers = opts.maxWorkers;
+    if (opts.maxTurns !== undefined) swarm.maxTurns = opts.maxTurns;
+    if (opts.turnTimeout !== undefined) swarm.turnTimeoutMs = Math.round(opts.turnTimeout * 60_000);
     // Unattended: its members run commands (tests, commits) with nobody there to approve them, unless told otherwise.
     const fields = agentFields(opts);
     const started = await api('/session/start', 'POST', {
@@ -2036,7 +2051,7 @@ addAgentFlags(
       ...fields,
       ...(fields.permissionMode || fields.sandboxMode ? {} : { permissionMode: 'bypassPermissions' }),
       swarm,
-      maxBudgetUsd: parseFloat(opts.budget),
+      maxBudgetUsd: opts.budget,
     });
     if (started.ok === false) return fail(started);
     if (!opts.json) console.error(`swarm coordinator: ${name}`);
@@ -2047,7 +2062,7 @@ addAgentFlags(
       if (r.ok === false) console.error(`The coordinator's first turn failed: ${String(r.error)}`);
       return r;
     });
-    const deadline = opts.timeout ? Date.now() + parseFloat(opts.timeout) * 60_000 : Infinity;
+    const deadline = opts.timeout !== undefined ? Date.now() + opts.timeout * 60_000 : Infinity;
     let since: string | undefined;
     let status: Record<string, unknown> | undefined;
     for (;;) {
@@ -2133,7 +2148,7 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
     '--thread <id>',
     "Start on this existing thread (a codex thread, a claude session, another engine's conversation id): its goal is replaced, its history kept",
   )
-  .option('--token-budget <n>', 'Tokens the goal may spend before it stops as budgetLimited')
+  .option('--token-budget <n>', 'Tokens the goal may spend before it stops as budgetLimited', countArg)
   .option(
     '--native-goal',
     "Run the engine's own goal loop instead of clawo's turn loop: agy, grok, cursor and OpenCode 2 have one (Claude Code and Codex run their own either way)",
@@ -2144,9 +2159,9 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
     collect,
     [],
   )
-  .option('--goal-timeout <minutes>', 'Wall-clock budget for one goal pass (default: none)')
+  .option('--goal-timeout <minutes>', 'Wall-clock budget for one goal pass (default: none)', numberArg)
   .option('-c, --check <command>', 'Acceptance check the runtime runs after the goal (repeatable)', collect, [])
-  .option('--check-timeout <minutes>', 'Timeout for each --check (default 10)')
+  .option('--check-timeout <minutes>', 'Timeout for each --check (default 10)', numberArg)
   .option('--contract <file>', 'Acceptance contract JSON file (merged with --check)')
   .option(
     '--pass-env <name>',
@@ -2162,8 +2177,8 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
     '--isolate',
     "Work in a git worktree of the repository's HEAD; what the run leaves is saved to a local branch clawo/<runId>, and your checkout is not written",
   )
-  .option('--max-budget <usd>', 'Spend cap for the whole run in USD; it fails when reached')
-  .option('--max-repairs <n>', 'Times a red verdict sends the goal back to the same thread', '1')
+  .option('--max-budget <usd>', 'Spend cap for the whole run in USD; it fails when reached', budgetArg)
+  .option('--max-repairs <n>', 'Times a red verdict sends the goal back to the same thread', countArg, 1)
   .option(
     '--forum',
     "Put the goal on the run's forum: it reads the posts for it and posts its findings and ASKs while it works",
@@ -2206,7 +2221,7 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
       process.exitCode = 1;
       return;
     }
-    const minutes = (v: string | undefined) => (v ? Math.max(1, parseFloat(v)) * 60_000 : undefined);
+    const minutes = (v: number | undefined) => (v !== undefined ? Math.max(1, v) * 60_000 : undefined);
     const cwd = path.resolve(opts.cwd);
     const contract = buildContract(opts.check, opts.contract, minutes(opts.checkTimeout), opts);
     const spec = goalWorkflow({
@@ -2222,13 +2237,13 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
       ...(opts.claudeAccount ? { claudeAccount: opts.claudeAccount } : {}),
       launcher: opts.launcher.length ? opts.launcher : undefined,
       threadId: opts.thread,
-      tokenBudget: opts.tokenBudget ? parseInt(opts.tokenBudget, 10) : undefined,
+      tokenBudget: opts.tokenBudget,
       ...(opts.nativeGoal ? { nativeGoal: true } : {}),
       ...(opts.fallback.length ? { fallbackEngines: opts.fallback as string[] } : {}),
       goalTimeoutMs: minutes(opts.goalTimeout),
-      maxRepairs: Math.max(0, parseInt(opts.maxRepairs, 10) || 0),
+      maxRepairs: opts.maxRepairs,
       ...(opts.isolate ? { isolation: 'worktree' as const } : {}),
-      ...(opts.maxBudget ? { maxBudgetUsd: parseFloat(opts.maxBudget) } : {}),
+      ...(opts.maxBudget !== undefined ? { maxBudgetUsd: opts.maxBudget } : {}),
     });
     await startWorkflow(opts.forum ? { ...spec, forum: true } : spec, cwd, contract, opts);
   });
@@ -2502,10 +2517,10 @@ msg
   .description(
     'Deliver to terminal agents until nothing has waited for them for a while (started by clawo msg when no clawo process does)',
   )
-  .option('--idle <seconds>', 'Stop after this long with nothing waiting', '300')
+  .option('--idle <seconds>', 'Stop after this long with nothing waiting', numberArg, 300)
   .action(async (opts) => {
     const { runDeliverer } = await import('../src/messaging/cli.js');
-    await runDeliverer({ idleMs: Number(opts.idle) * 1000 });
+    await runDeliverer({ idleMs: opts.idle * 1000 });
   });
 
 // ─── Peers: agents of other people (src/messaging/peers.ts) ──────────────────
@@ -2571,7 +2586,7 @@ peer
     '--url <url>',
     "This clawo's door as the peer reaches it (default: this machine's Tailscale address, if Tailscale runs here)",
   )
-  .option('--port <port>', 'The port clawo serve listens on, for the default URL', '18796')
+  .option('--port <port>', 'The port clawo serve listens on, for the default URL', portArg, 18796)
   .option('--as <name>', 'What the peer should call this clawo, in the command it is given (default: this host name)')
   .option('--json', 'JSON output')
   .action(async (name: string, opts) => {
@@ -2813,7 +2828,7 @@ peer
   .command('log')
   .description("The messages to and from a peer's agents on the standing forum, newest last")
   .argument('<name>')
-  .option('--limit <n>', 'How many', '20')
+  .option('--limit <n>', 'How many', countArg, 20)
   .option('--json', 'JSON output')
   .action(async (name: string, opts) => {
     const { standingForumId } = await import('../src/messaging/standing.js');
@@ -2824,7 +2839,7 @@ peer
       .posts.filter(
         (p) => p.data?.peer === name || p.from.startsWith(prefix) || (p.direct ?? []).some((d) => d.startsWith(prefix)),
       )
-      .slice(-Math.max(1, Number(opts.limit) || 20));
+      .slice(-Math.max(1, opts.limit || 20));
     if (opts.json) return console.log(JSON.stringify(posts, null, 2));
     if (!posts.length) return console.log(`No messages with ${name}.`);
     for (const p of posts) {
@@ -2841,7 +2856,7 @@ program
   .argument('<action>', 'type | state')
   .requiredOption('--pane <target>', 'A tmux target: pane (%12), window, session, or session:window')
   .argument('[text...]', 'What to type (type); a command such as /compact is typed as one')
-  .option('--wait <seconds>', 'How long to wait for the box to be free', '30')
+  .option('--wait <seconds>', 'How long to wait for the box to be free', numberArg, 30)
   .action(async (action: string, words: string[], opts) => {
     const tty = await import('../src/messaging/tty.js');
     const info = await tty.paneInfo(opts.pane);
@@ -2854,7 +2869,7 @@ program
     if (action !== 'type') return usage('clawo tty type | state --pane <target>');
     const text = words.join(' ');
     if (!text.trim()) return usage('nothing to type');
-    const deadline = Date.now() + Number(opts.wait) * 1000;
+    const deadline = Date.now() + opts.wait * 1000;
     for (;;) {
       if ((await tty.boxState(info.pane)) === 'empty' && (await tty.keysQuiet(info.pane))) break;
       if (Date.now() > deadline) return fail(`the box of ${info.pane} was not free for ${opts.wait}s; nothing typed`);

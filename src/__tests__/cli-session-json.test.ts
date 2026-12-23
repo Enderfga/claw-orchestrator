@@ -102,32 +102,51 @@ describe('session CLI for scripts', () => {
 });
 
 describe('clawo serve', () => {
+  async function serve(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+    // Its own process group: tsx runs the script in a child process, which
+    // killing tsx alone would leave behind.
+    const child = spawn(TSX, [CLI, 'serve', ...args], { env: process.env, detached: true });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => (stdout += d));
+    child.stderr.on('data', (d) => (stderr += d));
+    // A serve that cannot bind and does not exit keeps running forever, so
+    // give it a deadline rather than wait for a close that never comes.
+    const code = await new Promise<number | null>((resolve) => {
+      const deadline = setTimeout(() => {
+        process.kill(-child.pid!, 'SIGKILL');
+        resolve(null);
+      }, 20_000);
+      child.on('close', (c) => {
+        clearTimeout(deadline);
+        resolve(c);
+      });
+    });
+    return { code, stdout, stderr };
+  }
+
   it('exits 1 with a message when its port is already taken', async () => {
     const holder = net.createServer();
     await new Promise<void>((r) => holder.listen(0, '127.0.0.1', r));
     const port = (holder.address() as AddressInfo).port;
     try {
-      // Its own process group: tsx runs the script in a child process, which
-      // killing tsx alone would leave behind.
-      const child = spawn(TSX, [CLI, 'serve', '-p', String(port)], { env: process.env, detached: true });
-      let stderr = '';
-      child.stderr.on('data', (d) => (stderr += d));
-      // A serve that cannot bind and does not exit keeps running forever, so
-      // give it a deadline rather than wait for a close that never comes.
-      const code = await new Promise<number | null>((resolve) => {
-        const deadline = setTimeout(() => {
-          process.kill(-child.pid!, 'SIGKILL');
-          resolve(null);
-        }, 20_000);
-        child.on('close', (c) => {
-          clearTimeout(deadline);
-          resolve(c);
-        });
-      });
-      expect(code).toBe(1);
-      expect(stderr).toContain(`port ${port} is already in use`);
+      const r = await serve(['-p', String(port)]);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain(`port ${port} is already in use`);
     } finally {
       holder.close();
     }
   }, 30_000);
+
+  it('refuses a port or a runtime mode it cannot read, before anything starts', async () => {
+    const port = await serve(['-p', '99999']);
+    expect(port.code).toBe(1);
+    expect(port.stdout).toBe('');
+    expect(port.stderr).toMatch(/--port <port>' argument '99999' is invalid.*1 to 65535/);
+    // A misspelt docker must not run generated apps on the host.
+    const mode = await serve(['--ultraapp-runtime', 'Docker', '-p', '99999']);
+    expect(mode.code).toBe(1);
+    expect(mode.stdout).toBe('');
+    expect(mode.stderr).toMatch(/'Docker' is invalid.*host, docker/);
+  }, 60_000);
 });

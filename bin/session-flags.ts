@@ -14,7 +14,7 @@
 
 import * as fs from 'node:fs';
 
-import type { Command } from 'commander';
+import { InvalidArgumentError, type Command } from 'commander';
 import { SESSION_START_PROPERTIES } from '../src/session-params.js';
 
 type Kind =
@@ -143,6 +143,46 @@ export function addSessionFlags(cmd: Command): Command {
   return cmd;
 }
 
+/** A flag's number: the whole text, not a prefix of it (`5usd`), and never '' (an unset shell variable), which `Number` reads as 0. */
+function numberOf(value: unknown): number | undefined {
+  const text = String(value).trim();
+  const n = text === '' ? NaN : Number(text);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/** commander parser of a number flag: 0 or more. */
+export function numberArg(value: string): number {
+  const n = numberOf(value);
+  if (n === undefined || n < 0) throw new InvalidArgumentError('It takes a number, 0 or more.');
+  return n;
+}
+
+/** commander parser of a count: a whole number, 0 or more. */
+export function countArg(value: string): number {
+  const n = numberOf(value);
+  if (n === undefined || n < 0 || !Number.isInteger(n))
+    throw new InvalidArgumentError('It takes a whole number, 0 or more.');
+  return n;
+}
+
+/**
+ * commander parser of a spend cap. 0 is no cap, and said: a shell expands an unquoted or double-quoted
+ * `$20` to `0` before clawo sees it.
+ */
+export function budgetArg(value: string): number {
+  const usd = numberOf(value);
+  if (usd === undefined || usd < 0) throw new InvalidArgumentError('It takes a number of USD, e.g. 5 or 2.50.');
+  if (usd === 0) console.error('Note: a budget of 0 is no spend cap');
+  return usd;
+}
+
+/** commander parser of a port to listen on. */
+export function portArg(value: string): number {
+  const n = /^\d+$/.test(value) ? Number(value) : 0;
+  if (n < 1 || n > 65535) throw new InvalidArgumentError('It takes a port number from 1 to 65535.');
+  return n;
+}
+
 function parseScalar(raw: string): string | number | boolean {
   if (raw === 'true' || raw === 'false') return raw === 'true';
   if (raw.trim() !== '' && Number.isFinite(Number(raw))) return Number(raw);
@@ -169,8 +209,8 @@ function parseValue(f: SessionFlag, value: unknown): unknown {
       if (value === 'false') return false;
       throw new Error(`${f.spec.replace(/ .*/, '')} takes true or false, got ${String(value)}`);
     case 'number': {
-      const n = Number(value);
-      if (!Number.isFinite(n)) throw new Error(`${f.spec.replace(/ .*/, '')} needs a number, got ${String(value)}`);
+      const n = numberOf(value);
+      if (n === undefined) throw new Error(`${f.spec.replace(/ .*/, '')} needs a number, got ${String(value)}`);
       return n;
     }
     case 'list':

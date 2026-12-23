@@ -8,6 +8,7 @@ The CLI is an HTTP client that talks to the Claw Orchestrator embedded server. U
 - **Token**: every request carries the server's token, when the CLI finds one, as `Authorization: Bearer <token>`. The CLI reads it from `CLAWO_AUTH_TOKEN`, then `OPENCLAW_SERVER_TOKEN`, then `~/.openclaw/server-token`, which the server writes when it starts. See [Getting Started](./getting-started.md) for how the server chooses the token.
 - **Reads over GET**: the read routes also answer `GET`, with their fields in the query string: `GET /session/status?name=<session>`, likewise `/session/cost` and `/session/team-list`, `/session/grep?name=<session>&pattern=<regex>&limit=<n>`, and `/runs` and `/runs/outcomes` ([observability.md](./observability.md)). Every other route answers only `POST`. In a `POST` a body field wins over the query string's.
 - **Errors**: when the server reports an error or cannot be reached, a command prints `Failed: <error>` to stderr and exits 1. With `--json`, `session-send` and `session-status` print the JSON result instead and still exit 1. A `session-send` whose turn failed exits 1 too.
+- **Numbers**: a flag that takes a number (`--max-budget`, `--budget`, `--timeout`, `--n`, …) refuses anything else, `'$5'` and an empty value included, before anything starts. A budget of 0 is no spend cap, and the command says so on stderr.
 
 ## Server
 

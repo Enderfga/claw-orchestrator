@@ -233,3 +233,31 @@ describe('clawo session-send', () => {
     expect(requests[1].body).toMatchObject({ mode: { verb: 'review', judges: 2 }, timeout: 9000 });
   }, 30_000);
 });
+
+describe('a number a command cannot read', () => {
+  it('is refused before anything starts, so no spend cap is dropped', async () => {
+    for (const args of [
+      ['swarm', 'build the page', '--budget', '$20'],
+      ['swarm', 'build the page', '--budget', ''],
+      ['mode', 'boost', 'x', '--max-budget', '$5'],
+      ['solve', 'fix it', '--max-budget', '5usd'],
+      ['fanout', 'x', '--max-budget', '$5'],
+      ['goal', 'x', '--max-budget', '-5'],
+      ['session-start', 's', '--max-budget', ''],
+      ['mode', 'best-of-n', 'x', '--n', 'three'],
+      ['session-send', 's', 'x', '-t', 'abc'],
+    ]) {
+      const r = await run(args);
+      expect([args, r.code]).toEqual([args, 1]);
+      expect(r.stderr).toMatch(/number/);
+    }
+    expect(requests).toEqual([]);
+  }, 60_000);
+
+  it('takes a budget of 0 as no cap, and says so', async () => {
+    const r = await run(['mode', 'boost', 'x', '--max-budget', '0']);
+    expect(r.code).toBe(0);
+    expect(requests[0].body.maxBudgetUsd).toBe(0);
+    expect(r.stderr).toContain('a budget of 0 is no spend cap');
+  }, 30_000);
+});
