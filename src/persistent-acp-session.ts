@@ -46,7 +46,7 @@ import { Readable, Writable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
 
 import { AcpAgentState, type AcpPlanEntry, type AcpSetting, type AcpTurnSettings } from './acp-capabilities.js';
-import { killEngineTree, signalEngineGroup, spawnEngine } from './engine-spawn.js';
+import { killEngineGroupLater, killEngineTree, signalEngineGroup, spawnEngine } from './engine-spawn.js';
 import { resolveAcpAgent } from './engine-presets.js';
 import { resolveAlias } from './models.js';
 import { SESSION_EVENT, MAX_HISTORY_ITEMS, DEFAULT_HISTORY_LIMIT, TURN_TIMEOUT_MS } from './constants.js';
@@ -778,6 +778,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     this.conn = null;
     if (this.proc) {
       killEngineTree(this.proc);
+      killEngineGroupLater(this.proc);
       this.proc = null;
     }
     this._endRuns();

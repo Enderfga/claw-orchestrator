@@ -16,7 +16,7 @@ import { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as readline from 'node:readline';
 
-import { killEngineTree, signalEngineGroup, spawnEngine, STOPPED_ENGINE_GRACE_MS } from './engine-spawn.js';
+import { killEngineGroupLater, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { sanitizeSecrets } from './sanitize.js';
 
 /**
@@ -191,17 +191,8 @@ export class CodexAppClient extends EventEmitter implements CodexRpc {
     const ended = this.closed;
     this.end('was closed');
     if (ended && this.proc.exitCode !== null) return;
-    const proc = this.proc;
-    killEngineTree(proc);
-    const escalate = setTimeout(() => {
-      try {
-        signalEngineGroup(proc, 'SIGKILL');
-      } catch {
-        // Already gone.
-      }
-    }, STOPPED_ENGINE_GRACE_MS);
-    escalate.unref?.();
-    proc.once('exit', () => clearTimeout(escalate));
+    killEngineTree(this.proc);
+    killEngineGroupLater(this.proc);
   }
 
   private handleLine(line: string): void {
