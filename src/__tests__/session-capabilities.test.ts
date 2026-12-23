@@ -466,6 +466,17 @@ describe('asides and rewinds', () => {
     await expect(mgr.rewindSession('cx', { messageId: 'm1' })).rejects.toThrow(/by turns/);
   });
 
+  it('drops the turns codex_rollback removed from the handoff record', async () => {
+    const s = await start(() => new CodexAppLike(), 'cx', { engine: 'codex-app' });
+    await mgr.sendMessage('cx', 'one');
+    await mgr.sendMessage('cx', 'two');
+    expect(await mgr.codexRollback('cx', 1)).toEqual({ ok: true, numTurns: 1 });
+    expect(s.rollbacks).toEqual([1]);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const transcript = (mgr as any).sessions.get('cx').transcript;
+    expect(transcript.entries.map((e: { text: string }) => e.text)).toEqual(['one', 'reply: one']);
+  });
+
   it('refuses a rewind on an engine that has none, and a target that is not one thing', async () => {
     await start(() => new PlainSession(), 'p');
     await expect(mgr.rewindSession('p', { turns: 1 })).rejects.toThrow(/rewind is not supported on agy/);

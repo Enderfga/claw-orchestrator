@@ -1448,6 +1448,19 @@ describe('SessionManager', () => {
       expect(h.details[0].ready).toBe(true);
       expect(h.details[0].turns).toBeDefined();
     });
+
+    it('counts what a session spent before its engine was restarted, as session_list does', async () => {
+      await mgr.startSession({ name: 'h', cwd: '/tmp' });
+      await mgr.sendMessage('h', 'hello');
+      await mgr.switchModel('h', 'sonnet');
+      const listed = mgr.listSessions()[0];
+      expect(listed.stats.turns).toBe(1);
+      expect(mgr.health().details[0]).toMatchObject({
+        turns: 1,
+        turnsSucceeded: 1,
+        costUsd: listed.costUsd,
+      });
+    });
   });
 
   // ─── Shutdown ───────────────────────────────────────────────────────

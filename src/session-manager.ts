@@ -8456,7 +8456,7 @@ export class SessionManager {
     circuitBreakers: Record<string, { failures: number; backoffUntil: string | null }>;
   } {
     const details = Array.from(this.sessions.entries()).map(([name, managed]) => {
-      const stats = managed.session.getStats();
+      const stats = withRetired(managed.session.getStats(), this._retiredOf(managed));
       return {
         name,
         ready: stats.isReady,
@@ -8464,7 +8464,7 @@ export class SessionManager {
         paused: managed.session.isPaused,
         turns: stats.turns,
         turnsSucceeded: stats.turnsSucceeded,
-        costUsd: stats.costUsd,
+        costUsd: Math.round(this._spentUsd(managed) * 10000) / 10000,
         contextPercent: stats.contextPercent,
         lastActivity: stats.lastActivity,
       };
@@ -8731,7 +8731,9 @@ export class SessionManager {
 
   /** Drops the last `numTurns` turns from the conversation; files the turns changed stay changed. */
   async codexRollback(name: string, numTurns: number): Promise<{ ok: true; numTurns: number }> {
+    const managed = this._getSession(name);
     await this._getCodexAppSession(name, 'thread/revert').rollback(numTurns);
+    if (managed.transcript) dropLastTurns(managed.transcript, numTurns);
     return { ok: true, numTurns };
   }
 
