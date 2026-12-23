@@ -75,7 +75,8 @@ there (`cancelled: false` here).
 Steers survive a restart. They are logged when they arrive and recorded as
 consumed when the node that took them finishes, so on resume every steer no
 finished node consumed is queued again — including one a node was holding when
-it died, which goes to that node's retry. A `goal` node delivers steers into
+it died, which goes to that node's retry. A steer an attempt took and then failed
+goes to the next attempt too, which starts new sessions. A `goal` node delivers steers into
 the running turn as they arrive, so one delivered before a crash is delivered
 again after the resume; one it took and never handed over (the goal ended with
 no turn running) goes back to the queue when the node ends, for the next node,
@@ -1213,7 +1214,8 @@ spend. Before each node the kernel compares what the run has spent with the cap 
 reached (a verifier still runs, to say what state the run left); each node's sessions get what is left as their
 own cap, a council's agents too; a fan-out's agents and a map's items, which run at once, each get an even share
 of it (a fan-out's goal agent runs its child run under its share), a
-verifier's fix rounds stop once it is spent, and a goal stops, paused, once it has spent it.
+verifier's fix rounds stop once it is spent, and a goal stops, paused, once it has spent it. What a failed or
+timed-out attempt spent counts too, and a node is not retried once the cap is reached.
 
 ## Control
 

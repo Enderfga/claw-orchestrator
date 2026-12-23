@@ -994,6 +994,7 @@ describe('amendFinishedNode', () => {
     expect(done!.state).toBe('completed');
   });
 });
+
 /** Rewrite a run's checkpoint to what a process that died left behind. */
 function leftBehind(runId: string, edit: (r: RunRecord) => void): void {
   const record = loadRun(runId)!;
@@ -1181,3 +1182,105 @@ describe('visits a resume adds', () => {
   });
 });
 
+describe('a steer taken by an attempt that failed', () => {
+  it('goes to the retry, once, and is recorded as consumed once', async () => {
+    const got: string[][] = [];
+    const { kernel } = makeKernel({
+      agent: async (_n, ctx) => {
+        await new Promise((r) => setTimeout(r, 20));
+        got.push(ctx.takeSteer());
+        return got.length < 3 ? { ok: false, error: 'flaky' } : { ok: true };
+      },
+    });
+    const run = await kernel.start({
+      name: 'steered',
+      nodes: [{ id: 'a', kind: 'agent', prompt: 'a', retry: { max: 2, backoffMs: 1 } }],
+    });
+    kernel.steer(run.runId, 'use postgres');
+    await kernel.wait(run.runId);
+    expect(got).toEqual([['use postgres'], ['use postgres'], ['use postgres']]);
+    const consumed = readEvents(run.runId).filter((e) => e.type === 'steer_consumed');
+    expect(consumed.map((e) => (e as { count: number }).count)).toEqual([1]);
+  });
+
+  it('is not taken again by an attempt the kernel gave up on', async () => {
+    const got: Record<number, string[]> = {};
+    const { kernel } = makeKernel({
+      agent: async (_n, ctx) => {
+        if (ctx.attempt === 1) {
+          while (!ctx.signal.aborted) await new Promise((r) => setTimeout(r, 5));
+          got[1] = ctx.takeSteer();
+          return { ok: false, error: 'cancelled' };
+        }
+        got[2] = ctx.takeSteer();
+        return { ok: true };
+      },
+    });
+    const run = await kernel.start({
+      name: 'steered',
+      nodes: [{ id: 'a', kind: 'agent', prompt: 'a', timeoutMs: 60, retry: { max: 1, backoffMs: 40 } }],
+    });
+    kernel.steer(run.runId, 'use postgres');
+    await kernel.wait(run.runId);
+    expect(got).toEqual({ 1: [], 2: ['use postgres'] });
+  });
+});
+
+describe('what failed attempts spent', () => {
+  const retried = (over: Record<string, unknown> = {}, max?: number): WorkflowSpec => ({
+    name: 'spend',
+    ...(max === undefined ? {} : { maxBudgetUsd: max }),
+    nodes: [{ id: 'a', kind: 'agent', prompt: 'a', retry: { max: 2, backoffMs: 1 }, ...over } as never],
+  });
+
+  it('is in the run cost, and out of what the next attempt may spend', async () => {
+    const left: Array<number | undefined> = [];
+    const { kernel } = makeKernel({
+      agent: async (_n, ctx) => {
+        left.push(ctx.budgetUsd);
+        return left.length < 3 ? { ok: false, error: 'flaky', costUsd: 4 } : { ok: true, costUsd: 1 };
+      },
+    });
+    const done = await kernel.wait((await kernel.start(retried({}, 20))).runId);
+    expect(left).toEqual([20, 16, 12]);
+    expect([done!.state, done!.costUsd]).toEqual(['completed', 9]);
+  });
+
+  it('ends the retries once the cap is reached', async () => {
+    let attempts = 0;
+    const { kernel } = makeKernel({
+      agent: async () => (attempts++, { ok: false, error: 'flaky', costUsd: 4 }),
+    });
+    const done = await kernel.wait((await kernel.start(retried({}, 5))).runId);
+    expect(attempts).toBe(2);
+    expect([done!.state, done!.costUsd]).toEqual(['failed', 8]);
+    expect(done!.error).toContain('flaky');
+  });
+
+  it('includes an attempt that timed out, once it has stopped', async () => {
+    const { kernel } = makeKernel({
+      agent: async (_n, ctx) => {
+        await new Promise<void>((resolve) => ctx.setHandle({ abort: () => setTimeout(resolve, 10) }));
+        return { ok: false, error: 'stopped', costUsd: 1.5 };
+      },
+    });
+    const done = await kernel.wait((await kernel.start(retried({ timeoutMs: 40 }))).runId);
+    expect(done!.nodes.a.error).toContain('timed out');
+    expect(done!.costUsd).toBe(4.5);
+  });
+
+  it('includes a timed-out attempt that stops only after the run moved on', async () => {
+    const { kernel } = makeKernel({
+      agent: async () => {
+        // It offers nothing to stop it by, so the kernel does not wait for it.
+        await new Promise((r) => setTimeout(r, 120));
+        return { ok: false, error: 'late', costUsd: 2 };
+      },
+    });
+    kernel.setExecutor('router', async () => (await new Promise((r) => setTimeout(r, 200)), { ok: true }));
+    const spec = retried({ timeoutMs: 60, retry: undefined, onFailure: 'continue' });
+    spec.nodes.push({ id: 'r', kind: 'router', routes: [] });
+    const done = await kernel.wait((await kernel.start(spec)).runId);
+    expect([done!.state, done!.costUsd]).toEqual(['completed', 2]);
+  });
+});

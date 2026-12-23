@@ -58,6 +58,8 @@ export function makeFanoutExecutor(kernel: RunKernel) {
 /** Checkpointed on the node so a resumed parent reattaches to its goal runs. */
 interface FanoutNodeData {
   goalRuns?: Record<string, string>;
+  /** How much of each goal run's spend is in this run's cost already, by run id: a reattached run reports its total. */
+  goalReportedUsd?: Record<string, number>;
 }
 
 async function runFanout(node: NodeSpec, ctx: NodeContext, kernel: RunKernel | undefined): Promise<NodeResult> {
@@ -202,7 +204,17 @@ async function runAgents(
       ),
     ),
   ]);
-  if (ctx.signal.aborted) return { ok: false, error: 'cancelled', data: { goalRuns } };
+  const goalReportedUsd = { ...prior?.goalReportedUsd };
+  let costUsd = turns?.costUsd ?? 0;
+  for (const r of goals) {
+    if (!r.goal || r.costUsd === undefined) continue;
+    costUsd += Math.max(0, r.costUsd - (goalReportedUsd[r.goal.runId] ?? 0));
+    goalReportedUsd[r.goal.runId] = r.costUsd;
+  }
+  const goalData = goalAgents.length > 0 ? { goalRuns, goalReportedUsd } : {};
+  // Checkpointed before the result: a retry reads it, and a failed attempt's result keeps no data.
+  if (goalAgents.length > 0) ctx.publish(goalData);
+  if (ctx.signal.aborted) return { ok: false, error: 'cancelled', data: { goalRuns, ...goalData }, costUsd };
 
   // Results in the order the spec lists the agents; an agent refused before it
   // ran (its worktree or schema) is a failed result of its own.
@@ -246,7 +258,6 @@ async function runAgents(
   const body =
     turns?.synthesis ??
     results.map((r) => `## ${r.agent}${r.ok ? '' : ' (failed)'}\n\n${r.output || r.error || ''}`).join('\n\n');
-  const costUsd = (turns?.costUsd ?? 0) + goals.reduce((sum, r) => sum + (r.costUsd ?? 0), 0);
 
   // Each answer, and the synthesis, handed over on the run's forum now that the
   // whole node has finished: the agents never saw each other's while they worked.
@@ -306,7 +317,7 @@ async function runAgents(
       synthesis: turns?.synthesis,
       ...(synthesisFile ? { synthesisFile } : {}),
       synthesisError: turns?.synthesisError,
-      ...(goalAgents.length > 0 ? { goalRuns } : {}),
+      ...goalData,
       ...(asks ? { forum: { openAsks: asks.openAsks } } : {}),
     },
   };

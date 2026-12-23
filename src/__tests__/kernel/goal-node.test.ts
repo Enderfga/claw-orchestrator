@@ -1329,6 +1329,42 @@ describe('fan-out agents that run goals', () => {
   });
 });
 
+describe('what the goals of a fan-out spent', () => {
+  it('is counted once when the fan-out is tried or visited again', async () => {
+    const m = fakeManager((_c, n) => {
+      const s = new FakeGoalSession(`thread-${n}`);
+      s.onSet = (_p, self) => self.move('blocked');
+      return s;
+    });
+    Object.assign(m, { getStatus: () => ({ stats: { costUsd: 2 } }) });
+    const kernel = kernelWith(m);
+    const agents = [{ name: 'alpha', engine: 'codex', objective: 'build it' }];
+    const done = await kernel.wait(
+      (
+        await kernel.start({
+          name: 'f',
+          cwd: tmp,
+          nodes: [
+            {
+              id: 'f',
+              kind: 'fanout',
+              prompt: 'x',
+              agents,
+              retry: { max: 1, backoffMs: 1 },
+              onFailure: 'continue',
+            } as never,
+            { id: 'r', kind: 'router', routes: [{ when: { type: 'visits_lt', node: 'f', n: 2 }, to: 'f' }] },
+          ],
+        })
+      ).runId,
+    );
+    expect(done!.nodes.f.visits).toBe(2);
+    // One goal run, reattached by every later attempt.
+    expect(m.starts).toHaveLength(1);
+    expect(done!.costUsd).toBeCloseTo(2, 6);
+  });
+});
+
 describe("a goal under the run's spend cap", () => {
   it('stops, paused, once it has spent what was left of the cap', async () => {
     const m = fakeManager(() => new FakeGoalSession('thread-$'));

@@ -566,6 +566,20 @@ export interface StartOptions {
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
+/** What `work` settles to within `graceMs`; undefined when it has not by then. `work` never rejects. */
+async function settledWithin<T>(work: Promise<T>, graceMs: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const grace = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), graceMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([work, grace]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const GATE_REJECTED = 'rejected at human gate';
 const loopBoundError = (nodeId: string, maxVisits: number): string =>
   `node '${nodeId}' exceeded the ${maxVisits}-visit loop bound`;
@@ -2263,17 +2277,21 @@ export class RunKernel extends EventEmitter {
     timeoutMs: number | undefined,
     attemptSignal: { aborted: boolean },
     inflight: Set<Promise<unknown>>,
-    onTimeout?: () => void,
+    /** Stops the attempt's own work; true when it was asked to stop, so it can be waited for. */
+    stop: () => boolean,
+    /** What the attempt spent, when it ends only after the kernel stopped waiting for it. */
+    onLateCost: (costUsd: number) => void,
   ): Promise<NodeResult> {
     const executor = this.executors[node.kind];
     if (!executor) {
       return { ok: false, error: `no executor registered for node kind '${node.kind}'` };
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopping = false;
     const timeout =
       timeoutMs === undefined
         ? undefined
-        : new Promise<NodeResult>((resolve) => {
+        : new Promise<undefined>((resolve) => {
             timer = setTimeout(
               () => {
                 // Aborts this attempt only. A timeout is a node failure — it still gets
@@ -2285,11 +2303,11 @@ export class RunKernel extends EventEmitter {
                 // timed-out agent turn kept running beside its retry, in the same
                 // tree, and kept spending.
                 try {
-                  onTimeout?.();
+                  stopping = stop();
                 } catch {
                   // Best-effort, as for cancel.
                 }
-                resolve({ ok: false, error: `node timed out after ${timeoutMs}ms` });
+                resolve(undefined);
               },
               Math.min(timeoutMs, MAX_TIMER_MS),
             );
@@ -2304,13 +2322,31 @@ export class RunKernel extends EventEmitter {
       .finally(() => inflight.delete(running));
     inflight.add(running);
 
+    let settled: NodeResult | undefined;
     try {
-      return timeout ? await Promise.race([running, timeout]) : await running;
-    } catch (err) {
-      return { ok: false, error: (err as Error).message };
+      settled = timeout ? await Promise.race([running, timeout]) : await running;
     } finally {
       if (timer) clearTimeout(timer);
     }
+    if (settled) return settled;
+    // Timed out. What the attempt spent is known only once it has stopped: waited for briefly,
+    // so its retry's budget and a run that ends here count it, and taken whenever it comes after that.
+    const stopped = stopping ? await settledWithin(running, QUIESCE_GRACE_MS) : undefined;
+    if (!stopped) void running.then((late) => late.costUsd && onLateCost(late.costUsd));
+    return {
+      ok: false,
+      error: `node timed out after ${timeoutMs}ms`,
+      ...(stopped?.costUsd === undefined ? {} : { costUsd: stopped.costUsd }),
+    };
+  }
+
+  /** Add to the run's cost what an attempt spent whose result is not absorbed. */
+  private _addCost(txn: RunTxn, costUsd: number): void {
+    if (!(costUsd > 0) || isTerminalRunState(txn.record.state)) return;
+    txn.apply((draft) => {
+      draft.costUsd = (draft.costUsd ?? 0) + costUsd;
+      draft.updatedAt = new Date().toISOString();
+    });
   }
 
   /**
@@ -2324,17 +2360,7 @@ export class RunKernel extends EventEmitter {
    */
   private async _awaitQuiescence(handle: RunHandle, graceMs: number): Promise<boolean> {
     if (handle.inflight.size === 0) return true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const grace = new Promise<'timeout'>((resolve) => {
-      timer = setTimeout(() => resolve('timeout'), graceMs);
-      if (typeof timer.unref === 'function') timer.unref();
-    });
-    const settled = Promise.allSettled([...handle.inflight]).then(() => 'settled' as const);
-    try {
-      return (await Promise.race([settled, grace])) === 'settled';
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    return (await settledWithin(Promise.allSettled([...handle.inflight]), graceMs)) !== undefined;
   }
 
   private async _run(handle: RunHandle): Promise<RunRecord> {
@@ -2386,7 +2412,7 @@ export class RunKernel extends EventEmitter {
       }
       if (loopVisits(txn.record.nodes[nodeId]) > maxVisits) {
         this._setNodeState(handle, nodeId, 'failed', { error: `visit limit ${maxVisits} exceeded` });
-        this._setRunState(handle, 'failed', `node '${nodeId}' exceeded the ${maxVisits}-visit loop bound`);
+        this._setRunState(handle, 'failed', loopBoundError(nodeId, maxVisits));
         return txn.record;
       }
 
@@ -2489,6 +2515,12 @@ export class RunKernel extends EventEmitter {
                   memberTurnTimeoutMs(spec, this.nodeTimeoutMs)
                 : this.nodeTimeoutMs);
     let last: NodeResult = { ok: false, error: 'not attempted' };
+    // As before each node: a verifier runs on a spent budget.
+    const budgetSpent = (): boolean => {
+      const cap = txn.record.spec.maxBudgetUsd;
+      return cap !== undefined && (txn.record.costUsd ?? 0) >= cap && spec.kind !== 'verifier';
+    };
+    const visit = txn.record.nodes[spec.id]?.visits;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (handle.signal.aborted) return { ok: false, error: 'cancelled' };
@@ -2501,7 +2533,11 @@ export class RunKernel extends EventEmitter {
       // A node sees one signal that is the union of "this attempt gave up" and
       // "the whole run was cancelled"; the kernel keeps them apart.
       const attemptSignal = { aborted: false };
+      // The steers this attempt took went to its retry; it has no more say in them.
+      let requeued = false;
       const takeSteerEntries = (): SteerEntry[] => {
+        // An attempt the kernel gave up on would take what is for the next one.
+        if (attemptSignal.aborted) return [];
         const taken = handle.steer.splice(0, handle.steer.length);
         handle.steerTaken = (handle.steerTaken ?? 0) + taken.length;
         handle.steerTakenEntries = [...(handle.steerTakenEntries ?? []), ...taken];
@@ -2517,6 +2553,11 @@ export class RunKernel extends EventEmitter {
         spec.kind === 'agent' || spec.kind === 'goal'
           ? memberNameFor(runForumOf, spec.forumName ?? spec.id)
           : runForumOf.agent;
+      // Whether the node was tried or visited again since this attempt.
+      const wentOn = (): boolean => {
+        const node = txn.record.nodes[spec.id];
+        return node?.attempts !== attempt || node.visits !== visit;
+      };
       // What this attempt published to stop it, for its own timeout.
       let attemptHandle: unknown;
       const ctx: NodeContext = {
@@ -2546,6 +2587,7 @@ export class RunKernel extends EventEmitter {
         takeSteer: () => takeSteerEntries().map((e) => e.text),
         takeSteerEntries: () => takeSteerEntries(),
         untakeSteer: (texts) => {
+          if (requeued) return;
           const taken = handle.steerTakenEntries ?? [];
           // The latest taken entry with each text, put back in the order they were taken.
           const back = new Set<number>();
@@ -2587,6 +2629,8 @@ export class RunKernel extends EventEmitter {
           handle.handles.set(spec.id, h);
         },
         publish: (data) =>
+          // An attempt the kernel gave up on must not write over the one after it.
+          !wentOn() &&
           txn.apply((draft) => {
             const node = draft.nodes[spec.id];
             if (node) node.data = data;
@@ -2603,17 +2647,46 @@ export class RunKernel extends EventEmitter {
         },
       };
 
-      last = await this._executeNode(spec, ctx, timeoutMs, attemptSignal, handle.inflight, () =>
-        (attemptHandle as { abort?: () => void } | undefined)?.abort?.(),
+      last = await this._executeNode(
+        spec,
+        ctx,
+        timeoutMs,
+        attemptSignal,
+        handle.inflight,
+        () => {
+          const abort = (attemptHandle as { abort?: () => void } | undefined)?.abort;
+          abort?.call(attemptHandle);
+          return !!abort;
+        },
+        (costUsd) => {
+          // A goal's later attempt goes on on the same thread and reports the thread's whole spend.
+          const goal = spec.kind === 'goal' || (spec.kind === 'fanout' && spec.agents.some((a) => a.objective));
+          if (!(goal && wentOn())) this._addCost(txn, costUsd);
+        },
       );
       if (last.ok || handle.signal.aborted) return last;
 
       if (attempt < maxAttempts) {
+        // Only the last attempt's result is absorbed: what this one spent is added here, before the
+        // next one is given what is left of the cap.
+        this._addCost(txn, last.costUsd ?? 0);
+        last = { ...last, costUsd: undefined };
+        if (budgetSpent()) return last;
+        // A retry starts new sessions, which know nothing of the steers this attempt was given. A
+        // goal and an autoloop go on in the same ones, and give back what they did not deliver.
+        if (spec.kind !== 'goal' && spec.kind !== 'autoloop') {
+          requeued = true;
+          handle.steer.unshift(...(handle.steerTakenEntries ?? []));
+          handle.steerTakenEntries = [];
+          handle.steerTaken = 0;
+        }
         const backoff = (spec.retry?.backoffMs ?? 1000) * attempt;
         this.logger.warn?.(
           `[kernel] ${txn.guard.runId}/${spec.id} attempt ${attempt}/${maxAttempts} failed: ${last.error} — retrying in ${backoff}ms`,
         );
         await sleep(backoff);
+        // An abandoned attempt may have reported its spend meanwhile.
+        if (budgetSpent()) return last;
       }
     }
     return last;
