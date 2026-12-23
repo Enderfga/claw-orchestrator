@@ -61,11 +61,14 @@ Every agent must include `[CONSENSUS: YES]` or `[CONSENSUS: NO]` at the end of e
 
 - **All agents vote YES** — consensus reached; status becomes `awaiting_user` (ready for review / accept / reject)
 - **Max rounds reached** — status `max_rounds`
+- **Every agent failed in a round** — no login, no quota, an unknown model; status `error`, with each agent's
+  error. A round in which an agent ran out of time does not end the council this way
 - **Aborted** — user intervention; status `error`
 
-An agent that fails or errors in a round counts as a NO for that round. A loosely formatted vote (for example
-`CONSENSUS=YES`) is still read, and a missing vote counts as NO. Votes are read from each agent's own reply only;
-a vote shown in a forum post is a copy for readers and is never counted.
+An agent that fails or errors in a round counts as a NO for that round; a report it wrote before the error is kept
+and its vote read. A loosely formatted vote (for example `CONSENSUS=YES` or `**Consensus:** YES`) is still read, and
+a missing vote counts as NO. Votes are read from each agent's own reply only; a vote shown in a forum post is a copy
+for readers and is never counted.
 
 ### The run forum
 
@@ -105,7 +108,9 @@ workflow spec of your own with a forum, such a council is left off the forum and
 
 A council whose process stopped part-way carries on when its run is resumed (`workflow_resume`): the rounds
 every seat finished are on the run record, and the council starts again at the round after them, with the
-history built from the forum. A round some seats had not finished runs again in full.
+history built from the forum. Each seat carries on from its `council/<agent>` branch, in the worktree the stopped
+council left. A round some seats had not finished runs again in full: what they committed in it stays on their
+branches, uncommitted changes are discarded.
 
 ## Quick Start
 

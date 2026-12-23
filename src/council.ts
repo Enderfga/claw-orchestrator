@@ -66,6 +66,7 @@ import { mapBounded } from './concurrency.js';
 import { fenceForumText } from './kernel/forum.js';
 import { memberSendOptions, memberTurnTimeoutMs } from './member-run.js';
 import { heldPermissions, toolLimitsProblem } from './kernel/limits.js';
+import { isTurnTimeout } from './fanout.js';
 
 // Forward-declare SessionManager to avoid circular imports at the type level.
 // The actual instance is injected via constructor.
@@ -303,11 +304,15 @@ async function cleanupCreatedWorktrees(
   }
 }
 
-/** Set up git worktrees — one isolated directory per agent */
+/**
+ * Set up git worktrees — one isolated directory per agent. A `resume` keeps the
+ * branch of a seat whose worktree is gone: it holds the finished rounds' work.
+ */
 async function setupWorktrees(
   projectDir: string,
   agents: AgentPersona[],
   logger?: Logger,
+  resume = false,
 ): Promise<Map<string, string>> {
   const log = logger || createConsoleLogger('Council');
   const worktreeMap = new Map<string, string>();
@@ -371,8 +376,9 @@ async function setupWorktrees(
 
     if (fs.existsSync(wtDir)) {
       // A seat of an earlier council wrote this worktree: git runs here as in a seat's (`seatGit`).
-      const isValid = await seatGit(wtDir, ['rev-parse', '--git-dir'])
-        .then(() => true)
+      // In a plain directory git finds the project's own checkout, which must not be reset.
+      const isValid = await seatGit(wtDir, ['rev-parse', '--show-toplevel'])
+        .then((r) => fs.realpathSync(r.stdout.trim()) === fs.realpathSync(wtDir))
         .catch(() => false);
       if (isValid) {
         // Warn: hard reset discards uncommitted changes from any previous run
@@ -399,13 +405,26 @@ async function setupWorktrees(
       });
     }
 
-    await spawnAsync('git', ['-C', projectDir, 'branch', '-D', branch], { timeout: GIT_CMD_TIMEOUT_MS }).catch(
-      (err) => {
-        log.error(`Failed to delete branch ${branch}:`, err.message);
-      },
-    );
+    const keepBranch =
+      resume &&
+      (await spawnAsync('git', ['-C', projectDir, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], {
+        timeout: GIT_CMD_TIMEOUT_MS,
+      })
+        .then(() => true)
+        .catch(() => false));
+    if (keepBranch) {
+      // A worktree whose directory is gone still holds its branch until it is pruned.
+      await spawnAsync('git', ['-C', projectDir, 'worktree', 'prune'], { timeout: GIT_CMD_TIMEOUT_MS }).catch(() => {});
+    } else {
+      await spawnAsync('git', ['-C', projectDir, 'branch', '-D', branch], { timeout: GIT_CMD_TIMEOUT_MS }).catch(
+        (err) => {
+          log.error(`Failed to delete branch ${branch}:`, err.message);
+        },
+      );
+    }
     try {
-      await spawnAsync('git', ['-C', projectDir, 'worktree', 'add', wtDir, '-b', branch], {
+      const target = keepBranch ? [wtDir, branch] : [wtDir, '-b', branch];
+      await spawnAsync('git', ['-C', projectDir, 'worktree', 'add', ...target], {
         timeout: WORKTREE_CMD_TIMEOUT_MS,
       });
     } catch (err) {
@@ -680,9 +699,10 @@ export class Council extends EventEmitter {
   private manager: SessionManagerLike;
   private agentTimeoutMs: number;
   private _aborted = false;
+  private _suspended = false;
 
   private _stopped(): boolean {
-    return this._aborted || this.config.signal?.aborted === true;
+    return this._aborted || this._suspended || this.config.signal?.aborted === true;
   }
   private _activeSessions = new Set<string>();
   private _session: CouncilSession | null = null;
@@ -729,12 +749,22 @@ export class Council extends EventEmitter {
     this._pendingInjections.push(message);
   }
 
-  abort(): void {
-    this._aborted = true;
+  private _stopSessions(): void {
     for (const name of this._activeSessions) {
       this.manager.stopSession(name).catch(() => {});
     }
     this._activeSessions.clear();
+  }
+
+  /** Stop for a run that is resumed later: the seats' worktrees and branches stay for it. */
+  suspend(): void {
+    this._suspended = true;
+    this._stopSessions();
+  }
+
+  abort(): void {
+    this._aborted = true;
+    this._stopSessions();
     // Discard the run's worktrees — an aborted run has nothing to review.
     // Best-effort here: abort() is synchronous, and run() cleans up again on
     // its way out for the case where this fired before setup had finished.
@@ -798,6 +828,13 @@ export class Council extends EventEmitter {
     this._activeSessions.add(sessionName);
 
     let content = '';
+    // Why the seat's last send failed: `sendMessage` returns a failed turn's error, it does not throw it.
+    let turnError: string | undefined;
+    // Failed with nothing to show for it. A report that came before the error still counts.
+    const failed = (): boolean =>
+      turnError !== undefined &&
+      !hasConsensusMarker(content) &&
+      (!isSubstantive(content) || content.trim() === turnError.trim());
     // The message the seat is sent: its round prompt, after the preface (its forum brief).
     let message: string | undefined;
     let leave: (() => void) | undefined;
@@ -820,6 +857,8 @@ export class Council extends EventEmitter {
             content: `\n[Empty response, retry ${attempt}/${EMPTY_RESPONSE_MAX_RETRIES}]\n`,
           });
           await sleep(EMPTY_RESPONSE_RETRY_DELAY_MS);
+          // An abort meanwhile removed the worktree, and a start would make its directory again.
+          if (this._stopped()) throw new Error('Council aborted');
         }
 
         // Start a session for this agent, no further than the session the council runs for may go.
@@ -861,6 +900,14 @@ export class Council extends EventEmitter {
           // The run's own session: its messages go through the run's forum.
           ...(this.config.runId ? { ownerRunId: this.config.runId } : {}),
         });
+        // Stopped while it started, when no stop could reach the session: it gets no task (stopped below).
+        if (this._stopped()) {
+          if (this._aborted) {
+            // The start may have made the removed worktree's directory again, empty. Only that is removed.
+            await fs.promises.rmdir(workDir).catch(() => {});
+          }
+          throw new Error('Council aborted');
+        }
 
         if (message === undefined) {
           // On the forum for the length of its round; the brief is read once it is on.
@@ -886,15 +933,18 @@ export class Council extends EventEmitter {
         if (result.output) relay(result.output);
 
         content = result.output;
+        turnError = result.error;
 
         // Check if response is substantive
-        const stripped = content.replace(/^\[Agent completed[^\]]*\]\s*/i, '').trim();
-        if (stripped.length > 0 || hasConsensusMarker(content)) break;
+        if (isSubstantive(content) || hasConsensusMarker(content)) break;
 
         if (attempt === EMPTY_RESPONSE_MAX_RETRIES) {
           this.logger.info(`${agent.name}: empty after ${EMPTY_RESPONSE_MAX_RETRIES} retries`);
         }
       }
+
+      if (failed()) throw new Error(turnError);
+      if (turnError) this.logger.warn?.(`[council] ${agent.name} round ${round}: ${turnError}`);
 
       // Follow-up if response is too short and has no consensus marker
       const strippedContent = content.replace(/^\[Agent completed[^\]]*\]\s*/i, '').trim();
@@ -909,6 +959,12 @@ export class Council extends EventEmitter {
             );
             this._charge(followup);
             if (followup.output) relay(followup.output);
+            if (followup.error) {
+              // Asking again does not help, and an error is no report to put in place of the one there is.
+              turnError = followup.error;
+              if (!isSubstantive(content)) content = followup.output;
+              break;
+            }
             if (followup.output.trim().length > 0) {
               content = followup.output;
               if (hasConsensusMarker(content) || content.length >= MIN_COMPLETE_RESPONSE_LENGTH) break;
@@ -918,6 +974,7 @@ export class Council extends EventEmitter {
           }
           await sleep(EMPTY_RESPONSE_RETRY_DELAY_MS);
         }
+        if (failed()) throw new Error(turnError);
       }
     } finally {
       try {
@@ -1009,7 +1066,12 @@ export class Council extends EventEmitter {
     // Set up git worktrees
     let worktreeMap: Map<string, string>;
     try {
-      worktreeMap = await setupWorktrees(this.config.projectDir, this.config.agents, this.logger);
+      worktreeMap = await setupWorktrees(
+        this.config.projectDir,
+        this.config.agents,
+        this.logger,
+        session.responses.length > 0,
+      );
     } catch (err) {
       session.status = 'error';
       session.endTime = new Date().toISOString();
@@ -1134,6 +1196,15 @@ export class Council extends EventEmitter {
           this.logger.info(`Votes: ${yesCount}/${this.config.agents.length} YES`);
         }
 
+        // Another round would fail the same way (no login, no quota, an unknown model). Not so turns
+        // that ran out of time: the next round carries on with what they left in the worktrees.
+        const errors = roundResults.flatMap((r) => ('error' in r ? [`${r.agent}: ${r.error}`] : []));
+        if (errors.length === roundResults.length && !errors.some(isTurnTimeout)) {
+          session.status = 'error';
+          if (!this._stopped()) session.error = `every seat failed in round ${round}: ${errors.join('; ')}`;
+          break;
+        }
+
         if (round < this.config.maxRounds) {
           await sleep(INTER_ROUND_DELAY_MS);
         }
@@ -1174,7 +1245,7 @@ export class Council extends EventEmitter {
       this.emitEvent({ type: 'error', sessionId: session.id, error: (err as Error).message });
       // The run failed — there is nothing to review, so don't orphan the
       // worktrees on disk. (Successful runs keep them for the accept flow.)
-      await this._discardWorktrees();
+      if (!this._suspended || this._aborted) await this._discardWorktrees();
       throw err;
     }
   }
@@ -1184,7 +1255,11 @@ export class Council extends EventEmitter {
   private generateSummary(session: CouncilSession): string {
     const maxRound = session.responses.length > 0 ? Math.max(...session.responses.map((r) => r.round)) : 0;
     const statusText =
-      session.status === 'awaiting_user' || session.status === 'consensus' ? 'Consensus reached' : 'Max rounds reached';
+      session.status === 'awaiting_user' || session.status === 'consensus'
+        ? 'Consensus reached'
+        : session.status === 'error'
+          ? `Ended in error${session.error ? `: ${session.error}` : ''}`
+          : 'Max rounds reached';
     const lines = [
       `# Council Summary\n`,
       `- **Task**: ${session.task}`,
