@@ -1319,6 +1319,10 @@ interface PidEntry {
 /** How far apart two readings of one process's start may be: Linux works it out from the boot time, to the second. */
 const PROCESS_START_SLACK_MS = 2_000;
 
+function validateSendTimeoutIncrease(value: unknown, current: number): asserts value is number {
+  validateAutoloopTimeoutConfig({ sendTimeoutMs: value as number });
+  if ((value as number) <= current) {
+    throw new Error(`sendTimeoutMs must be strictly greater than the current effective value ${current}`);
   }
 }
 
@@ -6209,15 +6213,15 @@ export class SessionManager {
     if (deniedProblem) throw new CapabilityUnsupportedError(`cannot hand off session '${name}': ${deniedProblem}`);
     inherited.disallowedTools = source.config.disallowedTools;
     inherited.maxTurns = source.config.maxTurns;
-    // A session that reads only reads on the engine it hands off to too, whatever way its own
-    // engine had; skipping permission checks is a writer's setting and stays behind.
-    if (readsOnly(source.config)) {
-      delete inherited.sandboxMode;
     const ownTools = builtinToolLimit(source.config);
     if (opts.engine === 'claude') Object.assign(inherited, claudeToolLimits(source.config));
     else if (ownTools) {
       this.logger.warn(`[SessionManager] ${targetName}: ${opts.engine} does not hold ${ownTools}, which '${name}' has`);
     }
+    // A session that reads only reads on the engine it hands off to too, whatever way its own
+    // engine had; skipping permission checks is a writer's setting and stays behind.
+    if (readsOnly(source.config)) {
+      delete inherited.sandboxMode;
       delete inherited.dangerouslySkipPermissions;
       Object.assign(inherited, readOnlyOn(opts.engine));
     }
@@ -7290,17 +7294,17 @@ export class SessionManager {
   setEffort(name: string, level: EffortLevel): void {
     const managed = this._getSession(name);
     managed.session.setEffort(level);
-    managed.config.effort = level;
-  }
-
-  /**
     this._keepEffort(managed, level);
   }
 
   /** The effort is the session's on whatever engine it runs, those it may come back to included. */
   private _keepEffort(managed: ManagedSession, level: EffortLevel): void {
-   * Switch the session's effort: in place when the engine can (`live: true`),
+    managed.config.effort = level;
     for (const config of managed.failover?.configs.values() ?? []) config.effort = level;
+  }
+
+  /**
+   * Switch the session's effort: in place when the engine can (`live: true`),
    * else from its next turn on.
    */
   async switchEffort(name: string, level: EffortLevel): Promise<{ effort: EffortLevel; live: boolean }> {
@@ -8204,11 +8208,11 @@ export class SessionManager {
             retire(state.retired, old.getStats(), spent);
             old.stop();
             managed.session = fresh.session;
+            state.configs.set(leaving, managed.config);
             managed.config = fresh.config;
             managed.entryOfLeft = keepEntry;
             managed.claudeSessionId = fresh.claudeSessionId;
             managed.lastActivity = fresh.lastActivity;
-            state.configs.set(leaving, managed.config);
             managed.cannotCompact = undefined;
             // The ledger's `engineVersion` is the new engine's.
             if (fresh.versionCommand) managed.versionCommand = fresh.versionCommand;
@@ -8319,13 +8323,13 @@ export class SessionManager {
           { ...oldConfig, name, ...resume },
         ),
       );
+      // The same change on the engines a usage limit moved the session from, for when it comes back.
+      for (const config of managed.failover?.configs.values() ?? []) Object.assign(config, change(config));
+      return info;
     } catch (err) {
       this.logger.error(`updateTools failed for '${name}':`, err);
       throw new Error(`Failed to update tools for '${name}': ${(err as Error).message}`);
     }
-      // The same change on the engines a usage limit moved the session from, for when it comes back.
-      for (const config of managed.failover?.configs.values() ?? []) Object.assign(config, change(config));
-      return info;
   }
 
   /**
@@ -9935,6 +9939,7 @@ export class SessionManager {
         } else {
           continue;
         }
+        const name = entry.name ?? key;
         // Cross-process safety: if this PID has a known owner SessionManager
         // and that owner is still alive, the child is NOT an orphan — it's
         // owned by another live manager. Only kill if owner is dead or unknown
@@ -9951,7 +9956,6 @@ export class SessionManager {
             this.logger.info(`PID ${pid} (session: ${name}) owned by live SessionManager pid=${ownerPid} — skipping`);
             continue;
           }
-        const name = entry.name ?? key;
         } else if (ownerPid === null) {
           // Legacy format with no owner info — too risky to kill if a host
           // shares the file across managers. Skip; the entry will be cleaned

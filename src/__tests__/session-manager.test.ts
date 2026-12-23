@@ -378,7 +378,6 @@ describe('SessionManager', () => {
       expect(createdConfigs.at(-1)?.resumeSessionId).toBe('stayed-claude-id');
     });
 
-    // ── TTL cleanup must forget the PID it stopped.
     // The label a one-shot engine's session has before its first turn resumes nothing: a goal that kept it as its
     // conversation could not go on after its first visit.
     it.each(['cursor', 'opencode', 'grok'] as const)(
@@ -408,6 +407,7 @@ describe('SessionManager', () => {
       expect(internals._persistDirty.has('daily')).toBe(false);
     });
 
+    // ── TTL cleanup must forget the PID it stopped.
     //
     //    `stopSession` deletes from `_activePids` and saves; the TTL path did
     //    not, so the map only ever grew and the next save rewrote dead PIDs to
