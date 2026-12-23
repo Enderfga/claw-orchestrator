@@ -1298,7 +1298,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
     this._clearServerIdle();
     this._serverIdleTimer = setTimeout(() => {
       this._serverIdleTimer = null;
-      if (this._serverLeases === 0) this._dropServer();
+      if (this._serverLeases === 0) this._dropServer({ idle: true });
     }, this.serverIdleMs);
     this._serverIdleTimer.unref?.();
   }
@@ -1309,12 +1309,12 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
   }
 
   /** Stop the held server now, with whatever it is running. */
-  private _dropServer(): void {
+  private _dropServer(opts?: { idle?: boolean }): void {
     this._clearServerIdle();
     const server = this._server;
     this._server = null;
     this._engineCommands = undefined;
-    server?.stop();
+    server?.stop(opts);
   }
 
   /**
