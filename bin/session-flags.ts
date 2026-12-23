@@ -165,14 +165,16 @@ export function countArg(value: string): number {
   return n;
 }
 
-/**
- * commander parser of a spend cap. 0 is no cap, and said: a shell expands an unquoted or double-quoted
- * `$20` to `0` before clawo sees it.
- */
+/** 0 is no cap, and said: a shell expands an unquoted or double-quoted `$20` to `0` before clawo sees it. */
+function noteNoCap(usd: number): void {
+  if (usd === 0) console.error('Note: a budget of 0 is no spend cap');
+}
+
+/** commander parser of a spend cap. */
 export function budgetArg(value: string): number {
   const usd = numberOf(value);
   if (usd === undefined || usd < 0) throw new InvalidArgumentError('It takes a number of USD, e.g. 5 or 2.50.');
-  if (usd === 0) console.error('Note: a budget of 0 is no spend cap');
+  noteNoCap(usd);
   return usd;
 }
 
@@ -210,7 +212,9 @@ function parseValue(f: SessionFlag, value: unknown): unknown {
       throw new Error(`${f.spec.replace(/ .*/, '')} takes true or false, got ${String(value)}`);
     case 'number': {
       const n = numberOf(value);
-      if (n === undefined) throw new Error(`${f.spec.replace(/ .*/, '')} needs a number, got ${String(value)}`);
+      if (n === undefined || n < 0)
+        throw new Error(`${f.spec.replace(/ .*/, '')} needs a number, 0 or more, got ${String(value)}`);
+      if (f.field === 'maxBudgetUsd') noteNoCap(n);
       return n;
     }
     case 'list':

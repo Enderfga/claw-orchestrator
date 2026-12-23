@@ -244,6 +244,8 @@ describe('a number a command cannot read', () => {
       ['fanout', 'x', '--max-budget', '$5'],
       ['goal', 'x', '--max-budget', '-5'],
       ['session-start', 's', '--max-budget', ''],
+      ['session-start', 's', '--max-budget', '-5'],
+      ['session-start', 's', '--max-turns', '-1.5'],
       ['mode', 'best-of-n', 'x', '--n', 'three'],
       ['session-send', 's', 'x', '-t', 'abc'],
     ]) {
@@ -259,6 +261,9 @@ describe('a number a command cannot read', () => {
     expect(r.code).toBe(0);
     expect(requests[0].body.maxBudgetUsd).toBe(0);
     expect(r.stderr).toContain('a budget of 0 is no spend cap');
+    const session = await run(['session-start', 's', '--max-budget', '0']);
+    expect(session.code).toBe(0);
+    expect(session.stderr).toContain('a budget of 0 is no spend cap');
   }, 30_000);
 });
 
