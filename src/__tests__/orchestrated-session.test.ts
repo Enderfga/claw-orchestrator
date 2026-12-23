@@ -292,6 +292,51 @@ describe('an orchestrated session', () => {
     expect(live('d').config.dangerouslySkipPermissions).toBeUndefined();
   });
 
+  it('holds its executor to the tools the session denies', async () => {
+    await start({ engine: 'claude', executor: 'grok', disallowedTools: ['WebFetch'] });
+    expect(live('o-executor').config.disallowedTools).toEqual(['WebFetch']);
+  });
+
+  it('refuses an executor engine that cannot be held to the tools the session denies', async () => {
+    const denied = { engine: 'claude' as const, disallowedTools: ['WebFetch'] };
+    await expect(start({ ...denied, executor: 'codex' })).rejects.toThrow(
+      /executor: codex cannot be held to the tools the session denies \(WebFetch/,
+    );
+    await expect(start({ ...denied, executor: { engine: 'claude', engines: ['agy:x'] } })).rejects.toThrow(/agy:x/);
+    await expect(start({ ...denied, executor: { engine: 'grok', fallbackEngines: ['codex'] } })).rejects.toThrow(
+      /executor: codex/,
+    );
+    expect(byName.size).toBe(0);
+  });
+
+  it('keeps of an executor in the defaults file what can be held to the tools the session denies', async () => {
+    const saved = process.env.CLAWO_CONFIG;
+    process.env.CLAWO_CONFIG = path.join(tmpDir, 'config.json');
+    const withDefault = async (executor: unknown) => {
+      fs.writeFileSync(process.env.CLAWO_CONFIG!, JSON.stringify({ defaults: { executor } }));
+      await mgr.startSession({
+        name: 'f',
+        cwd: tmpDir,
+        engine: 'claude',
+        disallowedTools: ['Bash'],
+        noSessionPersistence: true,
+      });
+      const spec = live('f').config.executor;
+      await mgr.stopSession('f');
+      return spec;
+    };
+    try {
+      expect(await withDefault({ engine: 'claude', engines: ['codex', 'grok'] })).toEqual({
+        engine: 'claude',
+        engines: ['grok'],
+      });
+      expect(await withDefault('codex')).toBeUndefined();
+    } finally {
+      if (saved === undefined) delete process.env.CLAWO_CONFIG;
+      else process.env.CLAWO_CONFIG = saved;
+    }
+  });
+
   it('answers on the planner alone when it hands out no task', async () => {
     await start();
     live('o').replies.push('It is a TypeScript project.');

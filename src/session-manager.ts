@@ -338,6 +338,29 @@ function clipLog(args: unknown[]): unknown[] {
   );
 }
 
+/**
+ * An executor held to the tools its session denies: `problem` names the engines of the spec that take no tool
+ * list, and would run its tasks with those tools; `spec` is the spec without them, none when its own engine is one.
+ */
+function heldExecutor(spec: ExecutorSpec, denied: string[] | undefined): { spec?: ExecutorSpec; problem?: string } {
+  const holds = (target: string): boolean => TOOL_LIST_ENGINES.has(target.trim().split(':')[0]);
+  const bad = denied?.length
+    ? [spec.engine, ...(spec.engines ?? []), ...(spec.fallbackEngines ?? [])].filter((t) => !holds(t))
+    : [];
+  if (!bad.length) return { spec };
+  const problem =
+    `executor: ${[...new Set(bad)].join(', ')} cannot be held to the tools the session denies ` +
+    `(${denied!.join(', ')}; engines ${[...TOOL_LIST_ENGINES].join(', ')})`;
+  if (!holds(spec.engine)) return { problem };
+  const kept = { ...spec };
+  for (const k of ['engines', 'fallbackEngines'] as const) {
+    const list = spec[k]?.filter(holds);
+    if (list?.length) kept[k] = list;
+    else delete kept[k];
+  }
+  return { problem, spec: kept };
+}
+
 /** What a turn running when its session is stopped fails with. */
 function stoppedReason(name: string): string {
   return `Session '${name}' was stopped`;
@@ -2199,7 +2222,16 @@ export class SessionManager {
     if (fullConfig.executor === undefined) delete fullConfig.executor;
     else {
       if (fullConfig.executorOf) throw new Error('an executor session cannot have an executor of its own');
-      fullConfig.executor = normalizeExecutorSpec(fullConfig.executor);
+      const executor = heldExecutor(normalizeExecutorSpec(fullConfig.executor), fullConfig.disallowedTools);
+      if (executor.problem) {
+        // One the caller gave is refused; of one from the registry or the defaults file, what can hold them is kept.
+        if (config.executor !== undefined) throw new CapabilityUnsupportedError(executor.problem);
+        this.logger.warn(`[SessionManager] ${name}: ${executor.problem}; left out`);
+      }
+      if (executor.spec) fullConfig.executor = executor.spec;
+      else delete fullConfig.executor;
+    }
+    if (fullConfig.executor) {
       // The planner's turns hand out work in text blocks: a reply held to a schema cannot.
       if (fullConfig.jsonSchema !== undefined) {
         throw new Error('executor and jsonSchema cannot be combined: the planner hands out work in its reply text');
@@ -3430,6 +3462,7 @@ export class SessionManager {
       engine: on.engine,
       cwd: managed.cwd,
       ...(managed.config.addDir?.length ? { addDir: managed.config.addDir } : {}),
+      ...(managed.config.disallowedTools?.length ? { disallowedTools: managed.config.disallowedTools } : {}),
       ...(managed.config.mcpServers ? { mcpServers: managed.config.mcpServers } : {}),
       ...(on.model ? { model: on.model } : {}),
       ...(effort ? { effort } : {}),
