@@ -218,6 +218,70 @@ describe('codex_resume', () => {
     }, 10);
     await expect(p).rejects.toThrow(/no rollout found/);
   });
+
+  it('rejects with the reason codex reported on stdout, and counts as tool calls what the codex engine does', async () => {
+    const m = new SessionManager({}, nullLogger);
+    const limit = "You've hit your usage limit. Try again at 3:00 PM.";
+    const p = m.codexResume({ sessionId: 'thr-limit', message: 'x' });
+    setTimeout(() => {
+      proc.stderr.push('Reading prompt from stdin...\n');
+      finish(
+        proc,
+        [
+          { type: 'item.completed', item: { type: 'command_execution', exit_code: 0 } },
+          { type: 'item.completed', item: { type: 'error', message: 'a warning' } },
+          { type: 'item.completed', item: { type: 'hook_prompt' } },
+          { type: 'error', message: 'Reconnecting... 1/5' },
+          { type: 'turn.failed', error: { message: limit } },
+        ],
+        undefined,
+        1,
+      );
+    }, 10);
+    await expect(p).rejects.toThrow(`codex exited with code 1: ${limit}`);
+    expect(readRunLedger({ session: 'codex_resume' }).find((r) => r.error?.includes(limit))).toMatchObject({
+      ok: false,
+      toolCalls: 1,
+    });
+
+    // An `error` event the turn got over is not why it failed; one it did not is.
+    for (const [events, reason] of [
+      [[{ type: 'error', message: 'stream broke' }], /stream broke/],
+      [
+        [
+          { type: 'error', message: 'stream broke' },
+          { type: 'turn.completed', usage: {} },
+        ],
+        /from stderr/,
+      ],
+    ] as const) {
+      proc = createMockProcess();
+      mockSpawn.mockReturnValue(proc);
+      const q = m.codexResume({ sessionId: 'thr-limit', message: 'x' });
+      setTimeout(() => {
+        proc.stderr.push('from stderr\n');
+        finish(proc, [...events], undefined, 1);
+      }, 10);
+      await expect(q).rejects.toThrow(reason);
+    }
+  });
+
+  it('keeps a character whose bytes arrive in two chunks', async () => {
+    const m = new SessionManager({}, nullLogger);
+    const p = m.codexResume({ sessionId: 'thr-utf8', message: 'x' });
+    setTimeout(async () => {
+      const line = Buffer.from(
+        JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '中文' } }) + '\n',
+      );
+      const cut = line.indexOf(Buffer.from('中')) + 1;
+      proc.stdout.push(line.subarray(0, cut));
+      await new Promise((r) => setTimeout(r, 5));
+      proc.stdout.push(line.subarray(cut));
+      await new Promise((r) => setTimeout(r, 5));
+      finish(proc, [], undefined);
+    }, 10);
+    expect((await p).text).toBe('中文');
+  });
 });
 
 describe('codex_review', () => {

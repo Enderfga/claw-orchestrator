@@ -141,7 +141,7 @@ interface CodexError {
  * them — a non-fatal `error` item (a warning carries `severity: "warning"`), a hook's prompt, a sub-agent's
  * activity (its spawn is a `collab_tool_call`), and a named output handed to the thread with no new call.
  */
-const CODEX_NON_TOOL_ITEMS: ReadonlySet<string> = new Set([
+export const CODEX_NON_TOOL_ITEMS: ReadonlySet<string> = new Set([
   'agent_message',
   'reasoning',
   'todo_list',

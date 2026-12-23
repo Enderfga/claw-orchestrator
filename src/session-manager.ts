@@ -521,7 +521,7 @@ import {
   type Transcript,
 } from './handoff.js';
 import { PersistentGeminiSession } from './persistent-gemini-session.js';
-import { CODEX_EXEC_NO_APPROVALS, PersistentCodexSession } from './persistent-codex-session.js';
+import { CODEX_EXEC_NO_APPROVALS, CODEX_NON_TOOL_ITEMS, PersistentCodexSession } from './persistent-codex-session.js';
 import { PersistentCodexAppServerSession, type ThreadGoal } from './persistent-codex-app-session.js';
 import type { GoalSession } from './kernel/nodes/goal.js';
 import { ClaudeGoalSession, type ClaudeGoalOpen } from './claude-goal-session.js';
@@ -8851,6 +8851,8 @@ export class SessionManager {
     usage?: CodexUsage;
     toolCalls: number;
     toolErrors: number;
+    /** Why the turn failed, as codex said it. */
+    failure?: string;
     events: unknown[];
   } {
     let assistantText = '';
@@ -8858,6 +8860,8 @@ export class SessionManager {
     let usage: CodexUsage | undefined;
     let toolCalls = 0;
     let toolErrors = 0;
+    let turnFailure: string | undefined;
+    let streamError: string | undefined;
     const events: unknown[] = [];
     for (const line of stdout.split('\n')) {
       const trimmed = line.trim();
@@ -8877,9 +8881,7 @@ export class SessionManager {
         const item = (ev as { item?: { type?: string; text?: string; exit_code?: number } }).item;
         if (item?.type === 'agent_message' && typeof item.text === 'string') {
           assistantText += item.text;
-        } else if (item?.type && item.type !== 'reasoning' && item.type !== 'todo_list') {
-          // The same rule as the `codex` engine's: what is not a message,
-          // reasoning or the plan is a tool call.
+        } else if (item?.type && !CODEX_NON_TOOL_ITEMS.has(item.type)) {
           toolCalls++;
           if (item.type === 'command_execution' && typeof item.exit_code === 'number' && item.exit_code !== 0) {
             toolErrors++;
@@ -8888,9 +8890,16 @@ export class SessionManager {
       } else if (e.type === 'turn.completed') {
         const tc = ev as { usage?: CodexUsage };
         if (tc.usage) usage = tc.usage;
+        // An `error` before it was one the turn got over (a reconnect).
+        streamError = undefined;
+      } else if (e.type === 'turn.failed') {
+        turnFailure = (ev as { error?: { message?: string } }).error?.message || turnFailure;
+      } else if (e.type === 'error') {
+        streamError = (ev as { message?: string }).message || streamError;
       }
     }
-    return { assistantText, threadId, usage, toolCalls, toolErrors, events };
+    const failure = turnFailure ?? streamError;
+    return { assistantText, threadId, usage, toolCalls, toolErrors, ...(failure ? { failure } : {}), events };
   }
 
   /**
@@ -8951,16 +8960,19 @@ export class SessionManager {
         takeLastMessage();
         reject(Object.assign(new Error(message), { stdout, stderr }));
       };
-      const onData = (chunk: Buffer, stream: 'out' | 'err'): void => {
-        if (stream === 'out') stdout += chunk.toString('utf8');
-        else stderr += chunk.toString('utf8');
+      // Decoded by the streams, so a character split between two chunks stays whole.
+      proc.stdout?.setEncoding('utf8');
+      proc.stderr?.setEncoding('utf8');
+      const onData = (chunk: string, stream: 'out' | 'err'): void => {
+        if (stream === 'out') stdout += chunk;
+        else stderr += chunk;
         if (stdout.length + stderr.length > opts.maxBuffer) {
           killEngineTree(proc);
           fail(`codex output exceeded ${opts.maxBuffer} bytes`);
         }
       };
-      proc.stdout?.on('data', (d: Buffer) => onData(d, 'out'));
-      proc.stderr?.on('data', (d: Buffer) => onData(d, 'err'));
+      proc.stdout?.on('data', (d: string) => onData(d, 'out'));
+      proc.stderr?.on('data', (d: string) => onData(d, 'err'));
       // A process that dies before reading surfaces through 'close'.
       proc.stdin?.on('error', () => {});
       proc.stdin?.end(prompt ?? '');
@@ -8972,7 +8984,9 @@ export class SessionManager {
           return;
         }
         if (code !== 0) {
-          fail(`codex exited with code ${code}: ${sanitizeSecrets(stderr.trim()).slice(0, 500)}`);
+          // Codex reports why a turn failed (a usage limit, a bad model) on stdout; stderr may say nothing of it.
+          const reason = this._parseCodexJsonl(stdout).failure ?? stderr.trim();
+          fail(`codex exited with code ${code}: ${sanitizeSecrets(reason).slice(0, 500)}`);
           return;
         }
         settled = true;
@@ -9447,7 +9461,7 @@ export class SessionManager {
             return;
           }
         }
-        let body = '';
+        const chunks: Buffer[] = [];
         let size = 0;
         let aborted = false;
         req.on('data', (chunk: Buffer) => {
@@ -9459,7 +9473,7 @@ export class SessionManager {
             req.destroy();
             return;
           }
-          body += chunk.toString();
+          chunks.push(chunk);
         });
         req.on('end', () => {
           if (aborted) return;
@@ -9467,7 +9481,7 @@ export class SessionManager {
             method,
             url: rawUrl.slice(token.length + 1) || '/',
             headers: req.headers as Record<string, string>,
-            json: async () => JSON.parse(body),
+            json: async () => JSON.parse(Buffer.concat(chunks).toString('utf8')),
           };
           const httpRes = {
             status: (code: number) => {

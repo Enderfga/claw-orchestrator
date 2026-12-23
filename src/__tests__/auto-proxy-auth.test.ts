@@ -123,4 +123,14 @@ describe('auto-proxy caller authentication', () => {
     expect(status).toBe(413);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it('forwards a prompt whose characters are split between chunks as it was sent', async () => {
+    const base = new URL((mgr as unknown as { _proxyBaseUrl(p: number): string })._proxyBaseUrl(port));
+    const text = '中文'.repeat(60_000);
+    const body = JSON.stringify({ model: 'gw-model', max_tokens: 1, messages: [{ role: 'user', content: text }] });
+    expect((await send(`${base.pathname}/real/gw-model/v1/messages`, { body })).status).toBe(200);
+    const sent = String((fetchSpy.mock.calls[0] as [string, RequestInit])[1].body);
+    expect(sent.includes('\ufffd')).toBe(false);
+    expect(sent.includes(text)).toBe(true);
+  });
 });
