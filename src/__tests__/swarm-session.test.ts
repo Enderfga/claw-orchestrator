@@ -613,4 +613,34 @@ describe('a swarm', () => {
       fs.rmSync(file, { force: true });
     }
   }, 20_000);
+
+  it("refuses a worker whose session name the user's session has, and leaves that session alone", async () => {
+    await mgr.startSession({ name: 'c-tests', cwd: tmpDir, engine: 'codex' });
+    script.set('c', [ADD('tests'), 'I will name it otherwise']);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => live('c').sends.length >= 2);
+    expect(live('c').sends[1]).toContain("a session named 'c-tests' exists");
+    await mgr.stopSession('c');
+    expect(live('c-tests').stopped).toBe(false);
+    expect(live('c-tests').sends).toEqual([]);
+    expect(mgr.hasSession('c-tests')).toBe(true);
+  });
+
+  it("does not take a sleeping worker's name back from a session that has it since, nor stop that session", async () => {
+    script.set('c', [ADD('w')]);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go');
+    await until(() => live('c-w')?.sends.length === 1 && live('c').sends.length >= 2);
+    await mgr.stopSession('c', { keepPersisted: true });
+    await mgr.startSession({ name: 'c-w', cwd: tmpDir, engine: 'codex' });
+    script.set('c', ['<swarm-post to="w">more to do</swarm-post>']);
+    await startCoordinator();
+    await mgr.sendMessage('c', 'go on');
+    await new Promise((r) => setTimeout(r, 200));
+    expect(live('c-w').sends).toEqual([]);
+    await mgr.stopSession('c');
+    expect(mgr.hasSession('c-w')).toBe(true);
+    expect(live('c-w').stopped).toBe(false);
+  });
 });

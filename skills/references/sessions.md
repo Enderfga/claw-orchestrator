@@ -727,7 +727,8 @@ A user's message to the coordinator carries the posts for it too, except a send'
 is itself a command, whose turn leaves the posts for the next one; a swarm turn never starts while a send to the
 member is in flight or waiting.
 
-**Members.** A worker is the session `<coordinator>-<name>`, `swarmOf` the coordinator. It runs on the engine the add
+**Members.** A worker is the session `<coordinator>-<name>`, `swarmOf` the coordinator; the add fails when another
+session has that name. It runs on the engine the add
 names, else on the coordinator's engine and model, with the coordinator's `fallbackEngines`, so a worker at a usage
 limit moves engine as any session does. The add may also give it `model` and `effort`, and `mode` or `command` for each
 of its turns: `<swarm-add name="hardener" engine="agy" mode="boost">brief</swarm-add>`. A mode worker runs every turn as

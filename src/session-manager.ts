@@ -5305,7 +5305,7 @@ export class SessionManager {
   /** A coordinator leads the swarm it left open, or a new one. */
   private _attachSwarm(name: string, managed: ManagedSession): void {
     try {
-      const rt = SwarmRuntime.attach(this._swarmHost, name, managed.config.swarm as SwarmSpec, managed.cwd);
+      const rt = SwarmRuntime.attach(this._swarmHost(name), name, managed.config.swarm as SwarmSpec, managed.cwd);
       this._swarms.set(name, rt);
       this.logger.info(`[SessionManager] ${name}: coordinates swarm ${rt.id}`);
     } catch (err) {
@@ -5317,6 +5317,15 @@ export class SessionManager {
   private async _startSwarmWorker(state: SwarmState, member: SwarmMember): Promise<void> {
     const coordinator = this.sessions.get(state.coordinator);
     if (!coordinator) throw new Error(`the coordinator '${state.coordinator}' is not running`);
+    // A start under a name in use answers with the session that has it: checked before, and after for
+    // one that was starting.
+    const refuseForeign = (): void => {
+      const taken = this.sessions.get(member.session);
+      if (taken && taken.config.swarmOf !== state.coordinator) {
+        throw new Error(`a session named '${member.session}' exists; give the worker another name`);
+      }
+    };
+    refuseForeign();
     const cfg = coordinator.config;
     const target = member.target ? delegateTarget(member.target) : undefined;
     const engine = (target?.engine ?? member.engine) as EngineType;
@@ -5396,6 +5405,7 @@ export class SessionManager {
       swarmOf: state.coordinator,
     };
     await this.startSession(config);
+    refuseForeign();
     // A command the worker's engine does not have, or cannot run headless, fails the add rather than its turns.
     const started = member.command ? this.sessions.get(member.session) : undefined;
     if (started) {
@@ -5408,15 +5418,19 @@ export class SessionManager {
     }
   }
 
-  /** What a swarm needs of this manager. */
-  private get _swarmHost(): SwarmHost {
+  /** What the swarm `coordinator` leads needs of this manager. A session of another's that has a worker's name is none of its. */
+  private _swarmHost(coordinator: string): SwarmHost {
+    const own = (name: string): ManagedSession | undefined => {
+      const m = this.sessions.get(name);
+      return name === coordinator || m?.config.swarmOf === coordinator ? m : undefined;
+    };
     return {
       logger: { info: (m) => this.logger.info(m), warn: (m) => this.logger.warn(m) },
       startWorker: (state, member) => this._startSwarmWorker(state, member),
       stopSession: (name, opts) => this.stopSession(name, opts),
-      hasSession: (name) => this.sessions.has(name),
+      hasSession: (name) => !!own(name),
       isIdle: (name) => {
-        const m = this.sessions.get(name);
+        const m = own(name);
         if (!m) return true;
         const running = (m.session as { turnRunning?: boolean }).turnRunning;
         return !m.sendChain && !m.orchestration && !(running ?? m.session.isBusy);
@@ -5424,21 +5438,21 @@ export class SessionManager {
       startTurn: (name, timeoutMs) => this._startSwarmTurn(name, timeoutMs),
       deliverMidTurn: (name, text) => this.deliverMidTurn(name, text),
       interrupt: async (name, reason) => {
-        if (this.sessions.has(name)) await this.interruptSession(name, reason);
+        if (own(name)) await this.interruptSession(name, reason);
       },
       resumeIdOf: (name) => {
-        const m = this.sessions.get(name);
+        const m = own(name);
         return m ? this._managedResumeId(m) : undefined;
       },
       describe: (name) => {
-        const m = this.sessions.get(name);
+        const m = own(name);
         if (!m) return undefined;
         const model = m.config.resolvedModel || m.config.model;
         return { engine: this._engineOf(m), ...(model ? { model } : {}), readOnly: readsOnly(m.config), cwd: m.cwd };
       },
       freeSlots: () => this.freeSessionSlots(),
       usageLimit: (name, error) => {
-        const m = this.sessions.get(name);
+        const m = own(name);
         if (!m) return undefined;
         const limit = classifyUsageLimit(this._engineOf(m), { text: error, session: m.session });
         return limit ? { ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}) } : undefined;
@@ -5569,7 +5583,8 @@ export class SessionManager {
         })
       : undefined;
     const worker = this.sessions.get(member);
-    const releaseChain = worker ? await this._acquireSendChain(member, worker) : undefined;
+    const releaseChain =
+      worker?.config.swarmOf === coordinator ? await this._acquireSendChain(member, worker) : undefined;
     try {
       return await fn();
     } finally {
