@@ -196,6 +196,29 @@ describe('session cap', () => {
     );
     expect(mgr.freeSessionSlots()).toBe(1);
   });
+
+  it('gives it back when a start that hangs is stopped, by name or by a shutdown', async () => {
+    for (const shutdown of [false, true]) {
+      const mgr = makeManager(1);
+      let stops = 0;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any)._createSession = (): ISession => {
+        const s = new SlowStartSession();
+        s.start = () => new Promise(() => undefined);
+        s.stop = () => void stops++;
+        return s;
+      };
+      const start = expect(mgr.startSession({ name: 'hung', engine: 'codex', cwd: os.tmpdir() })).rejects.toThrow(
+        /'hung' was stopped while it was starting/,
+      );
+      await tick(20);
+      expect(mgr.freeSessionSlots()).toBe(0);
+      await (shutdown ? mgr.shutdown() : mgr.stopSession('hung'));
+      await start;
+      expect(stops).toBe(1);
+      expect(mgr.freeSessionSlots()).toBe(1);
+    }
+  });
 });
 
 describe('multi-agent runners wait for a slot', () => {

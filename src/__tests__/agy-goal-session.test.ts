@@ -43,6 +43,9 @@ class FakeHost extends EventEmitter implements AgyGoalHost {
   reply(text: string): void {
     this.pending.shift()?.resolve({ text, event: { type: 'result', result: text, stop_reason: 'end_turn' } });
   }
+  failWithReply(text: string, error: string): void {
+    this.pending.shift()?.resolve({ text, event: { type: 'result', result: error, is_error: true } });
+  }
   fail(err: Error): void {
     this.pending.shift()?.reject(err);
   }
@@ -137,6 +140,20 @@ describe('AgyGoalSession', () => {
       await tick();
     }
     expect(goal.goal?.status).toBe('blocked');
+  });
+
+  it('reads a run that came back failed as it reads one that threw', async () => {
+    const host = new FakeHost();
+    const goal = new AgyGoalSession(host);
+    await goal.setGoal({ objective: 'x' });
+    host.failWithReply('half', 'Timeout waiting for Antigravity response');
+    await tick();
+    expect(goal.goal?.status).toBe('active');
+    expect(host.sent).toHaveLength(2);
+    host.failWithReply('half', 'RESOURCE_EXHAUSTED: quota exceeded');
+    await tick();
+    expect(goal.goal?.status).toBe('usageLimited');
+    expect(goal.lastError?.message).toBe('RESOURCE_EXHAUSTED: quota exceeded');
   });
 
   it('steers by cutting the run and continuing the conversation; two steers go together', async () => {

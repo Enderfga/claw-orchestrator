@@ -12,8 +12,8 @@
  */
 
 import type { ChildProcess } from 'node:child_process';
+import { LineReader } from './line-reader.js';
 import { killEngineTree, spawnEngine } from './engine-spawn.js';
-import * as readline from 'node:readline';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -369,7 +369,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
   /** The build `applyEngineVersion` was given. */
   private _versionKind?: GrokCliKind;
 
-  private _currentRl: readline.Interface | null = null;
+  private _currentRl: LineReader | null = null;
   /** Throwaway dir holding the read-only `.cursor/cli.json`; removed on stop(). */
   private _roConfigDir?: string;
   /** The plugin directory the session's `agents` are written to, once; removed on stop(). */
@@ -857,9 +857,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
       };
 
       // Parse stream-json output line by line
-      const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
-      this._currentRl = rl;
-      rl.on('line', (line: string) => {
+      const rl = new LineReader(proc.stdout, (line) => {
         run.lastEventAt = Date.now();
         if (!line.trim()) return;
         let event: Record<string, unknown>;
@@ -884,6 +882,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
         });
         rearmSettle();
       });
+      this._currentRl = rl;
 
       proc.stderr?.on('data', (data: Buffer) => {
         const sanitized = sanitizeSecrets(data.toString());

@@ -16,9 +16,9 @@
  */
 
 import { ChildProcess } from 'node:child_process';
+import { LineReader } from './line-reader.js';
 import { EngineProcessSet, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { EventEmitter } from 'node:events';
-import * as readline from 'node:readline';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -46,6 +46,7 @@ import {
   FALLBACK_MODEL,
 } from './models.js';
 import { buildSanitizer } from './sanitize.js';
+import { StderrTail } from './stderr-tail.js';
 import { resolveCustomEngine } from './engine-presets.js';
 import { customPlanMode } from './workspace-lock.js';
 import { withPlanInstruction } from './capability-fallbacks.js';
@@ -129,7 +130,9 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
   // Persistent mode state
   private proc: ChildProcess | null = null;
-  private _rl: readline.Interface | null = null;
+  private _rl: LineReader | null = null;
+  /** The persistent process's last words on stderr. */
+  private _stderrTail?: StderrTail;
   private _streamCallbacks: StreamCallbacks | null = null;
   private _contextHighFired = false;
   /** Prompt of the turn in flight's latest request, from its `assistant` event (0 until one reports usage). */
@@ -141,12 +144,14 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   private currentProc: ChildProcess | null = null;
   /** One-shot processes until each closes; see `EngineProcessSet`. */
   private readonly oneShotProcs = new EngineProcessSet();
-  private _currentRl: readline.Interface | null = null;
+  private _currentRl: LineReader | null = null;
 
   // Shared state
   private _isReady = false;
   private _isPaused = false;
   private _isBusy = false;
+  /** Persistent mode: a message was written and its `result` has not come, whether or not anyone still waits. */
+  private _turnOpen = false;
   private currentRequestId = 0;
   private _startTime: string | null = null;
   private _history: Array<{ time: string; type: string; event: unknown }> = [];
@@ -227,6 +232,13 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     // A timed-out one-shot turn has returned, but its process may still be running.
     return this._isBusy || this.oneShotProcs.stopping;
   }
+  /**
+   * Persistent mode: a turn is running. A send that timed out only stopped waiting for it. Undefined for a
+   * one-shot engine, whose turn is its process (`isBusy`).
+   */
+  get turnRunning(): boolean | undefined {
+    return this.engineConfig.persistent ? this._isBusy || this._turnOpen : undefined;
+  }
   /** The engine's executable, as `binEnv` / `bin` name it. */
   get engineBinary(): string {
     return this.engineBin;
@@ -257,6 +269,8 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
    * OpenClaw plugin is the gateway's.
    */
   private _emitError(err: Error): void {
+    // It fails the send waiting, and the CLI may give no `result` after it.
+    this._turnOpen = false;
     if (this.listenerCount(SESSION_EVENT.ERROR) > 0) this.emit(SESSION_EVENT.ERROR, err);
     else this.emit(SESSION_EVENT.LOG, `[custom] ${err.message}`);
   }
@@ -354,8 +368,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     this.proc.unref();
 
     // Parse stdout line-by-line
-    this._rl = readline.createInterface({ input: this.proc.stdout!, crlfDelay: Infinity });
-    this._rl.on('line', (line) => {
+    const onLine = (line: string): void => {
       if (!line.trim()) return;
       try {
         const event = JSON.parse(line) as StreamEvent;
@@ -365,12 +378,15 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         // same way stderr is before logging.
         this.emit(SESSION_EVENT.LOG, `[${this.engineConfig.name}-stdout] ${this.sanitize(line)}`);
       }
-    });
-    this._rl.on('error', (err: Error) => {
-      this._emitError(new Error(`readline error: ${err.message}`));
-    });
+    };
+    this._rl = new LineReader(this.proc.stdout, onLine, (err) =>
+      this._emitError(new Error(`stdout error: ${err.message}`)),
+    );
 
+    const stderrTail = new StderrTail(this.sanitize);
+    this._stderrTail = stderrTail;
     this.proc.stderr?.on('data', (data: Buffer) => {
+      stderrTail.add(data);
       this.emit(SESSION_EVENT.LOG, `[${this.engineConfig.name}-stderr] ${this.sanitize(data.toString())}`);
     });
     // Writing to a CLI that has just died raises 'error' on stdin as well as in
@@ -379,6 +395,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
     this.proc.on('close', (code) => {
       this._isReady = false;
+      this._turnOpen = false;
       this.emit(SESSION_EVENT.CLOSE, code);
     });
 
@@ -415,7 +432,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
           clearTimeout(timeout);
           reject(
             new Error(
-              `${this.engineConfig.name} process exited prematurely with code ${code}. Session failed to start.`,
+              `${this.engineConfig.name} process exited prematurely with code ${code}. Session failed to start${stderrTail.suffix() || '.'}`,
             ),
           );
         }
@@ -437,7 +454,11 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         if (this.proc?.killed || this.proc?.exitCode !== null) {
           clearTimeout(timeout);
           this.removeListener(SESSION_EVENT.CLOSE, onCloseBeforeReady);
-          reject(new Error(`${this.engineConfig.name} CLI crashed on startup. Fallback timer aborted.`));
+          reject(
+            new Error(
+              `${this.engineConfig.name} CLI crashed on startup. Fallback timer aborted${stderrTail.suffix() || '.'}`,
+            ),
+          );
           return;
         }
         if (!this._isReady) {
@@ -516,6 +537,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     if (!stdin || stdin.writable === false) {
       throw new Error('Session stdin is not writable (process may have exited). Call start() first.');
     }
+    this._turnOpen = true;
     stdin.write(JSON.stringify(payload) + '\n', (err) => {
       if (err) this._emitError(new Error(`Failed to write to stdin: ${err.message}`));
     });
@@ -652,9 +674,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         }
       }, timeout);
 
-      const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
-      this._currentRl = rl;
-      rl.on('line', (line: string) => {
+      const rl = new LineReader(proc.stdout, (line) => {
         if (!line.trim()) return;
         try {
           const event = JSON.parse(line) as Record<string, unknown>;
@@ -672,6 +692,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
           this.emit(SESSION_EVENT.TEXT, line + '\n');
         }
       });
+      this._currentRl = rl;
 
       proc.stderr?.on('data', (data: Buffer) => {
         const sanitized = this.sanitize(data.toString());
@@ -849,6 +870,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         break;
 
       case 'result': {
+        this._turnOpen = false;
         const usage = (event as Record<string, unknown>).usage as Record<string, number> | undefined;
         if (usage) {
           this._stats.tokensIn += usage.input_tokens || 0;
@@ -1179,6 +1201,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
             result: text,
             stop_reason: 'process_exit',
             exit_code: code,
+            stderr_tail: this._stderrTail?.suffix() ?? '',
           } as StreamEvent,
         });
       };
@@ -1324,6 +1347,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     this.oneShotProcs.killAll();
 
     this._isReady = false;
+    this._turnOpen = false;
     this._isPaused = false;
     this.emit(SESSION_EVENT.CLOSE, 143);
   }

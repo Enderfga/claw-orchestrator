@@ -22,6 +22,7 @@ import {
 } from './engine-spawn.js';
 
 import * as http from 'node:http';
+import { StringDecoder } from 'node:string_decoder';
 import { createRequire } from 'node:module';
 
 const _require = createRequire(import.meta.url);
@@ -249,7 +250,7 @@ import {
   compactionSummaryPrompt,
   withPlanInstruction,
 } from './capability-fallbacks.js';
-import { knownEngineVersion, noteEngineVersion, pendingEngineVersion, versionCommandOf } from './provenance.js';
+import { engineVersionNow, readEngineVersion, versionCommandOf, type EngineVersionRead } from './provenance.js';
 import { describeCapabilities, probeEngineCapabilities, type EngineCapabilities } from './engine-capabilities.js';
 
 /**
@@ -917,8 +918,8 @@ interface ManagedSession {
    * `maxBudgetUsd` and in the session's `costUsd`, and each has its own ledger row.
    */
   sideSpendUsd?: number;
-  /** The executable whose `--version` is the session's `engineVersion` on its ledger rows. */
-  versionCommand?: string;
+  /** The `--version` read of the CLI its engine process runs: the `engineVersion` of its ledger rows. */
+  versionRead?: EngineVersionRead;
   /** The engines it moves between on usage limits (`fallbackEngines`), and the spend of those it left. */
   failover?: FailoverState;
   /**
@@ -1849,6 +1850,8 @@ export class SessionManager {
   /** Each session's goal surface, holding its workspace while the goal is active. */
   private _heldGoals = new Map<string, WorkspaceHeldGoal>();
   private _pendingSessions = new Map<string, Promise<SessionInfo>>();
+  /** What ends each engine start still running, by session name: not in `sessions`, it can hang there. */
+  private _startStops = new Map<string, () => void>();
   /**
    * Starts that passed the capacity check and are not in `sessions` yet. The
    * check runs before the first await and a session enters the map only after
@@ -2048,6 +2051,7 @@ export class SessionManager {
     // `noSessionPersistence`, so those sessions were written to the registry and
     // auto-resumed on the next start under the same name.
     const skipPersist = !!(config.skipPersistence || config.noSessionPersistence);
+    const replaced = adopt ? this.sessions.get(name) : undefined;
     const persisted = skipPersist ? undefined : this.persistedSessions.get(name);
     // Unified: only use resumeSessionId (claudeResumeId is an internal alias, not exposed)
     // The defaults file (src/clawo-config.ts) decides what a caller leaves out:
@@ -2342,8 +2346,7 @@ export class SessionManager {
       engine,
       delegates || memberTools ? await this._withSessionServer(name, briefed, memberTools, delegates) : briefed,
     );
-    const versionCommand = versionCommandOf(session, engine, fullConfig);
-    void noteEngineVersion(versionCommand, engine);
+    const versionRead = readEngineVersion(versionCommandOf(session, engine, fullConfig), engine);
     // Refused before anything spawns: a session whose engine takes no commands
     // would send `/boost …` to the model as text.
     if (turnCommandOf(fullConfig) && session.commandStyle !== 'text' && !session.applyTurnCommand) {
@@ -2370,12 +2373,34 @@ export class SessionManager {
     }
     // `clawo delegate` in its shell acts for the session with its endpoint and token, on the forum or not.
     if (!memberEnv && channels.includes('shell')) memberEnv = await this._delegateEnv(name);
+    let stopped = false;
     try {
-      await runInLineage(this._lineage(name, fullConfig), () => runWithSessionEnv(memberEnv, () => session.start()));
+      // Stopped before there was a process to stop: an engine started now would bring the session back.
+      if (adopt && (!replaced || this.sessions.get(name) !== replaced)) {
+        throw new Error(`session '${name}' was stopped while it was starting`);
+      }
+      const started = runInLineage(this._lineage(name, fullConfig), () =>
+        runWithSessionEnv(memberEnv, () => session.start()),
+      );
+      await new Promise<void>((resolve, reject) => {
+        this._startStops.set(name, () => {
+          stopped = true;
+          session.stop();
+          // A start that was not waiting on the process yet may still open one.
+          started.then(
+            () => session.stop(),
+            () => undefined,
+          );
+          reject(new Error(`session '${name}' was stopped while it was starting`));
+        });
+        started.then(() => resolve(), reject);
+      });
     } catch (err) {
-      this._circuitBreaker.recordFailure(engine);
+      if (!stopped) this._circuitBreaker.recordFailure(engine);
       if (plain) this._messaging.leave(name);
       throw err;
+    } finally {
+      this._startStops.delete(name);
     }
 
     // Engine started successfully — reset circuit breaker
@@ -2399,7 +2424,7 @@ export class SessionManager {
       claudeSessionId: this._sessionResumeId(engine, session),
       skipPersistence: skipPersist,
       ...(account ? { account: account.name } : {}),
-      ...(versionCommand ? { versionCommand } : {}),
+      ...(versionRead ? { versionRead } : {}),
       ...(fullConfig.fallbackEngines?.length ? { failover: this._failoverStateOf(fullConfig, persisted) } : {}),
     };
     const managed = adopt ? adopt(fresh) : fresh;
@@ -2885,6 +2910,10 @@ export class SessionManager {
       // openai-compat, MCP, CLI), so a single hook covers all of them.
       const ledgerBefore = this._statsSnapshot(managed);
       managed.ledgerMark = ledgerBefore;
+      // With no process between turns, this one runs the CLI as it is installed now.
+      if (managed.versionRead && managed.session.pid === undefined) {
+        managed.versionRead = engineVersionNow(managed.versionRead, this._engineOf(managed));
+      }
       let startedAt = Date.now();
       let turnError: string | undefined;
       let stopDetail: string | undefined;
@@ -3088,7 +3117,8 @@ export class SessionManager {
             const code = evt.exit_code;
             turnError =
               `the ${managed.config.engine || 'claude'} process exited` +
-              `${typeof code === 'number' ? ` with code ${code}` : ''} before the turn finished`;
+              `${typeof code === 'number' ? ` with code ${code}` : ''} before the turn finished` +
+              `${typeof evt.stderr_tail === 'string' ? evt.stderr_tail : ''}`;
           }
           if (typeof evt?.stop_detail === 'string') stopDetail = evt.stop_detail;
           // Stopped at a spend cap: the partial reply stays in `output`, the cap is the error.
@@ -3176,8 +3206,7 @@ export class SessionManager {
         // spend on past the cap with no turn to stop. Nobody waits for it.
         if (budgetWatch?.tripped) stoppedBackground = this._stopBackgroundWork(name, managed);
         // Started with the session; a row waits for it only on a first turn quicker than `--version`.
-        const versionRead = pendingEngineVersion(managed.versionCommand);
-        if (versionRead) await versionRead;
+        if (managed.versionRead && !managed.versionRead.done) await managed.versionRead.promise;
         if (localCommand) managed.ledgerMark = this._statsSnapshot(managed);
         else {
           const kept = moves.records.length ? { nodeKind: options.nodeKind, taskKind: options.taskKind } : dims;
@@ -5817,16 +5846,21 @@ export class SessionManager {
   /**
    * Let the workspace go once the session's engine is idle: a turn that timed
    * out leaves its process stopping, and it can still write until it exits
-   * (at most the stop grace and the kill wait). Work a turn left running in the
-   * background writes as the turn did, so the hold stays until it has reported
-   * back or the engine process has ended. A stopped session's holds are
+   * (at most the stop grace and the kill wait). On an engine whose one process
+   * runs every turn (claude, codex-app, a persistent custom engine), a send that timed out only stopped
+   * waiting: the turn goes on, and so does the hold until it ends. Work a turn
+   * left running in the background writes as the turn did, so the hold stays
+   * until it has reported back or the engine process has ended. A stopped session's holds are
    * released with it.
    */
   private _releaseWhenIdle(managed: ManagedSession, hold: WorkspaceHold): void {
-    const session = managed.session;
-    if ((session.pendingBackground?.() ?? 0) > 0 && session.isReady) {
+    const session = managed.session as ISession & { turnRunning?: boolean; turnActive?: boolean };
+    const working = (): boolean =>
+      session.isReady &&
+      ((session.pendingBackground?.() ?? 0) > 0 || (session.turnRunning ?? session.turnActive ?? false));
+    if (working()) {
       const poll = setInterval(() => {
-        if ((session.pendingBackground?.() ?? 0) > 0 && session.isReady) return;
+        if (working()) return;
         clearInterval(poll);
         this._releaseWhenIdle(managed, hold);
       }, BACKGROUND_POLL_MS);
@@ -6099,7 +6133,7 @@ export class SessionManager {
       ok: dims.ok ?? (!error && (after.turns > before.turns ? after.turnsSucceeded > before.turnsSucceeded : true)),
     };
     if (dims.origin) row.origin = dims.origin;
-    const engineVersion = knownEngineVersion(managed.versionCommand);
+    const engineVersion = managed.versionRead?.value;
     if (engineVersion) row.engineVersion = engineVersion;
     if (dims.limited) row.limited = dims.limited;
     const model = this._ranModelOf(managed, dims.model);
@@ -6700,6 +6734,15 @@ export class SessionManager {
   }
 
   async stopSession(name: string, opts: { keepPersisted?: boolean } = {}): Promise<void> {
+    if (!this.sessions.has(name)) {
+      const stopStart = this._startStops.get(name);
+      // The start fails with the stop; a conversation it was taking up stays resumable.
+      if (stopStart) {
+        stopStart();
+        await this._pendingSessions.get(name)?.catch(() => undefined);
+        return;
+      }
+    }
     const managed = this._getSession(name);
     // A coordinator's swarm: ended by a stop, or put to sleep by one that keeps the session resumable.
     const swarm = this._swarms.get(name);
@@ -6740,6 +6783,8 @@ export class SessionManager {
     // A turn still running ends with it: that is why it failed, not what the engine printed as its process ended.
     managed.halted ??= stoppedReason(name);
     managed.session.stop();
+    // The next engine a failover was starting for it.
+    this._startStops.get(name)?.();
     // Off the session forum. Its unread mail was for this conversation: a stop that ends it ends
     // the mail too, so a later session that takes the name does not receive it; a stop that keeps
     // the session resumable leaves the mail waiting for it.
@@ -6753,6 +6798,8 @@ export class SessionManager {
       // Callers that want the session resumable (autoloop terminate that
       // should still allow /autoloop/<id>/resume to reattach the Planner's
       // Claude conversation) pass keepPersisted: true.
+      // A send still ending would save it again.
+      managed.skipPersistence = true;
       this._forgetPersisted(name);
       this._savePersisted();
     }
@@ -7191,8 +7238,10 @@ export class SessionManager {
       const turn = 'text' in r ? r : undefined;
       const e = turn?.event as Record<string, unknown> | undefined;
       text = turn?.text.trim() ?? '';
-      if (e?.is_error || e?.stop_reason === 'process_exit') error = text || 'the turn failed';
-      else if (!text) error = 'the answer was empty';
+      if (e?.is_error || e?.stop_reason === 'process_exit') {
+        // The event names the failure where the text is a partial answer.
+        error = String(e.result || text || 'the turn failed');
+      } else if (!text) error = 'the answer was empty';
     } catch (err) {
       error = (err as Error).message;
     } finally {
@@ -7220,7 +7269,7 @@ export class SessionManager {
       // 'default' is getCost()'s placeholder for a model nobody named.
       const reported = cost.model && cost.model !== 'default' ? cost.model : undefined;
       const model = reported || managed.config.resolvedModel || managed.config.model;
-      const engineVersion = knownEngineVersion(managed.versionCommand);
+      const engineVersion = managed.versionRead?.value;
       const row: RunLedgerRow = {
         ts: new Date().toISOString(),
         session: name,
@@ -7324,7 +7373,7 @@ export class SessionManager {
               : IMAGE_ENGINES.has(engine),
           source: 'session',
           session: opts.name,
-          version: knownEngineVersion(managed.versionCommand) ?? (await noteEngineVersion(managed.versionCommand)),
+          version: await managed.versionRead?.promise,
           // As a send routes them: the session's denied tools, its spend cap and its ultracode setting count.
           modes: {
             target: view.target,
@@ -7742,52 +7791,51 @@ export class SessionManager {
         const saved = this.persistedSessions.get(name);
         if (saved) this.persistedSessions.delete(name);
         const oldPid = managed.session.pid;
-        try {
-          await this._startReservedSession(
-            name,
-            config,
-            () => undefined,
-            (fresh) => {
-              const old = managed.session;
-              // The refused turn's own row, on the engine that refused it, and its spend in the send's usage.
-              const before = managed.ledgerMark ?? this._statsSnapshot(managed);
-              const at = this._statsSnapshot(managed);
-              ctx.moves.tokensIn += Math.max(0, at.tokensIn - before.tokensIn);
-              ctx.moves.tokensOut += Math.max(0, at.tokensOut - before.tokensOut);
-              ctx.moves.costUsd += Math.max(0, at.costUsd - before.costUsd);
-              this._recordRunTurn(name, managed, before, ctx.startedAt, limit.message, ctx.parent, {
-                ...ctx.dims,
-                limited: limit.kind,
-              });
-              let spent = 0;
-              try {
-                const total = old.getCost()?.totalUsd;
-                spent = Number.isFinite(total) ? total : 0;
-              } catch {
-                // An engine that cannot price its turns has spent nothing we can count.
-              }
-              retire(state.retired, old.getStats(), spent);
-              old.stop();
-              managed.session = fresh.session;
-              managed.config = fresh.config;
-              managed.claudeSessionId = fresh.claudeSessionId;
-              managed.lastActivity = fresh.lastActivity;
-              managed.cannotCompact = undefined;
-              // The ledger's `engineVersion` is the new engine's.
-              if (fresh.versionCommand) managed.versionCommand = fresh.versionCommand;
-              else delete managed.versionCommand;
-              if (fresh.account) managed.account = fresh.account;
-              else delete managed.account;
-              return managed;
-            },
-          );
-        } catch (err) {
-          if (saved && !this.persistedSessions.has(name)) this.persistedSessions.set(name, saved);
-          throw err;
-        }
-        if (saved && !this.persistedSessions.has(name)) {
+        const moved = this._startReservedSession(
+          name,
+          config,
+          () => undefined,
+          (fresh) => {
+            const old = managed.session;
+            // The refused turn's own row, on the engine that refused it, and its spend in the send's usage.
+            const before = managed.ledgerMark ?? this._statsSnapshot(managed);
+            const at = this._statsSnapshot(managed);
+            ctx.moves.tokensIn += Math.max(0, at.tokensIn - before.tokensIn);
+            ctx.moves.tokensOut += Math.max(0, at.tokensOut - before.tokensOut);
+            ctx.moves.costUsd += Math.max(0, at.costUsd - before.costUsd);
+            this._recordRunTurn(name, managed, before, ctx.startedAt, limit.message, ctx.parent, {
+              ...ctx.dims,
+              limited: limit.kind,
+            });
+            let spent = 0;
+            try {
+              const total = old.getCost()?.totalUsd;
+              spent = Number.isFinite(total) ? total : 0;
+            } catch {
+              // An engine that cannot price its turns has spent nothing we can count.
+            }
+            retire(state.retired, old.getStats(), spent);
+            old.stop();
+            managed.session = fresh.session;
+            managed.config = fresh.config;
+            managed.claudeSessionId = fresh.claudeSessionId;
+            managed.lastActivity = fresh.lastActivity;
+            managed.cannotCompact = undefined;
+            // The ledger's `engineVersion` is the new engine's.
+            if (fresh.versionRead) managed.versionRead = fresh.versionRead;
+            else delete managed.versionRead;
+            if (fresh.account) managed.account = fresh.account;
+            else delete managed.account;
+            return managed;
+          },
+        );
+        // The start read the registry as it was called. The entry is back while it runs, so what
+        // stops the session meanwhile decides whether its conversation stays.
+        if (saved) this.persistedSessions.set(name, saved);
+        await moved;
+        if (saved && this.persistedSessions.get(name)?.claudeSessionId === saved.claudeSessionId) {
           // No entry for the new engine yet (it has no id before its first turn): the old one goes.
-          this._persistDirty.add(name);
+          this._forgetPersisted(name);
           this._debouncedSave();
         }
         if (oldPid !== undefined && oldPid !== managed.session.pid) this._pidCommands.delete(oldPid);
@@ -7822,6 +7870,8 @@ export class SessionManager {
         }
         return record;
       } catch (err) {
+        // Stopped while its next engine was starting.
+        if (this.sessions.get(name) !== managed) return undefined;
         setAside(state, next, undefined);
         this.logger.warn(`[SessionManager] ${name}: could not move to ${label}: ${(err as Error).message}`);
         next = nextTarget(state, ctx.moves.tried, Date.now());
@@ -8172,6 +8222,7 @@ export class SessionManager {
       this._swarms.delete(name);
       await swarm.detach(true).catch(() => undefined);
     }
+    for (const stopStart of this._startStops.values()) stopStart();
     // Stop all sessions
     for (const [name, managed] of this.sessions) {
       try {
@@ -8607,9 +8658,11 @@ export class SessionManager {
         takeLastMessage();
         reject(Object.assign(new Error(message), { stdout, stderr }));
       };
+      const outDecoder = new StringDecoder('utf8');
+      const errDecoder = new StringDecoder('utf8');
       const onData = (chunk: Buffer, stream: 'out' | 'err'): void => {
-        if (stream === 'out') stdout += chunk.toString('utf8');
-        else stderr += chunk.toString('utf8');
+        if (stream === 'out') stdout += outDecoder.write(chunk);
+        else stderr += errDecoder.write(chunk);
         if (stdout.length + stderr.length > opts.maxBuffer) {
           killEngineTree(proc);
           fail(`codex output exceeded ${opts.maxBuffer} bytes`);
@@ -8633,7 +8686,7 @@ export class SessionManager {
         }
         settled = true;
         clearTimeout(timer);
-        resolve({ stdout, stderr, lastMessage: takeLastMessage() });
+        resolve({ stdout: stdout + outDecoder.end(), stderr, lastMessage: takeLastMessage() });
       });
     });
   }
@@ -9049,7 +9102,7 @@ export class SessionManager {
             return;
           }
         }
-        let body = '';
+        const body: Buffer[] = [];
         let size = 0;
         let aborted = false;
         req.on('data', (chunk: Buffer) => {
@@ -9061,7 +9114,7 @@ export class SessionManager {
             req.destroy();
             return;
           }
-          body += chunk.toString();
+          body.push(chunk);
         });
         req.on('end', () => {
           if (aborted) return;
@@ -9069,7 +9122,7 @@ export class SessionManager {
             method,
             url: rawUrl.slice(token.length + 1) || '/',
             headers: req.headers as Record<string, string>,
-            json: async () => JSON.parse(body),
+            json: async () => JSON.parse(Buffer.concat(body).toString('utf8')),
           };
           const httpRes = {
             status: (code: number) => {
@@ -9190,7 +9243,8 @@ export class SessionManager {
    * and the new one resumes its conversation. What the old one counted stays the
    * session's (the spend its cap reads, its turns and tokens), as do its
    * conversation record, its executor and delegates, and its failover state. When
-   * the new start fails, the old configuration is started again the same way.
+   * the new start fails, the old configuration is started again the same way,
+   * unless it failed because the session was stopped.
    */
   private async _restartEngine(
     name: string,
@@ -9217,8 +9271,8 @@ export class SessionManager {
       managed.claudeSessionId = fresh.claudeSessionId;
       managed.lastActivity = fresh.lastActivity;
       managed.cannotCompact = undefined;
-      if (fresh.versionCommand) managed.versionCommand = fresh.versionCommand;
-      else delete managed.versionCommand;
+      if (fresh.versionRead) managed.versionRead = fresh.versionRead;
+      else delete managed.versionRead;
       if (fresh.account) managed.account = fresh.account;
       else delete managed.account;
       return managed;
@@ -9226,6 +9280,8 @@ export class SessionManager {
     try {
       return await this._startReservedSession(name, config, () => undefined, adopt);
     } catch (err) {
+      // Stopped while its engine was starting again: nothing to go back to.
+      if (this.sessions.get(name) !== managed) throw err;
       try {
         await this._startReservedSession(name, rollback, () => undefined, adopt);
       } catch (rollbackErr) {

@@ -1764,6 +1764,8 @@ export interface AgentResponse {
   consensus: boolean;
   sessionKey: string;
   timestamp: string;
+  /** Why the seat's turn failed, when it did after writing `content`; such a turn votes NO. */
+  error?: string;
 }
 
 export interface CouncilSession {

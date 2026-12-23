@@ -33,6 +33,7 @@
  * nothing on stderr. Treat a wrong model as a failed turn, not a quiet swap.
  */
 
+import { LineReader } from './line-reader.js';
 import { killEngineTree, spawnEngine } from './engine-spawn.js';
 import type { ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -68,6 +69,7 @@ import {
   agyInfoCommands,
   agyLeadingCommand,
   agySkillCommands,
+  agyStartsTurn,
   agyWithSkipInterview,
 } from './agy-commands.js';
 import {
@@ -185,6 +187,15 @@ export const AGY_MODEL_URL = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 /** agy models with a reasoning tier above `high`; `agy models` lists them with a `-xhigh` slug. */
 export const AGY_XHIGH_MODELS = /^gemini-(?:4-(?:hydrogen|neon)|helium)(?:-|$)/;
+
+/** Matched whole by the goal loops and autoloop, which do not retry a turn that reached its deadline. */
+const DEADLINE_ERROR = 'Timeout waiting for Antigravity response';
+
+/** agy's refusal of a `--model`, or of an `--effort` beside it. */
+const AGY_MODEL_REFUSED_RE = /invalid model selection|--effort is not supported/i;
+
+/** How long a turn that has already failed waits for `agy models` to say more about it. */
+const REFUSED_MODEL_LISTING_MS = 10_000;
 
 const EMPTY_RESPONSE_ERROR =
   'Antigravity returned an empty response; the turn failed but the session remains available for retry';
@@ -407,7 +418,8 @@ function agyJoinedTurn(parts: AgyTurnResult[], refused: ReadonlySet<string>, con
   const plan = [...parts].reverse().find((p) => p.event.plan !== undefined)?.event.plan;
   const event: StreamEvent = {
     ...last.event,
-    result: text,
+    // A part that came back failed has its error as the result.
+    result: last.event.is_error ? last.event.result : text,
     ...(refused.size ? { permission_denials: [...refused].map((tool_name) => ({ tool_name })) } : {}),
     ...(plan !== undefined ? { plan } : {}),
   };
@@ -543,8 +555,14 @@ export class PersistentAgySession extends BaseOneShotSession {
   /** The commands `listCommands` read, and when. */
   private _commands: { at: number; list: EngineCommand[] } | undefined;
 
-  /** Info-command processes, run beside the turns; stop() ends them. */
+  /** Info-command and `agy models` processes, which are no turn's; stop() ends them. */
   private readonly _infoProcs = new Set<ChildProcess>();
+
+  /** Ends the turn now waiting for `agy models` to say what its alias runs on: it has no process to stop yet. */
+  private _endAliasWait: ((why: Error) => void) | undefined;
+
+  /** The conversation was opened by a command that could not carry `appendSystemPrompt`: the next message does. */
+  private _instructionsOwed = false;
 
   /** Set only while `send()` builds its message for a turn that reads agy's commands whatever the session says. */
   private _commandsForced = false;
@@ -657,20 +675,22 @@ export class PersistentAgySession extends BaseOneShotSession {
     return { labels, ids };
   }
 
-  /** `agy models`: each model id with its label. */
-  private _listModels(): Promise<Map<string, string>> {
+  /** `agy models`: each model id with its label. stop() ends it. */
+  private _listModels(timeoutMs = 60_000): Promise<Map<string, string>> {
     return new Promise((resolve, reject) => {
       const proc = spawnEngine(this.engineBin, ['models'], {
         launcher: this.options.launcher,
         cwd: this.options.cwd || process.cwd(),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
+      this._infoProcs.add(proc);
+      proc.once('close', () => this._infoProcs.delete(proc));
       let out = '';
       let err = '';
       const timer = setTimeout(() => {
         killEngineTree(proc);
         reject(new Error('agy models did not answer in time'));
-      }, 60_000);
+      }, timeoutMs);
       timer.unref?.();
       proc.stdout?.on('data', (d: Buffer) => (out += d.toString()));
       proc.stderr?.on('data', (d: Buffer) => (err += d.toString()));
@@ -696,15 +716,20 @@ export class PersistentAgySession extends BaseOneShotSession {
     return !!this.agyConversationId;
   }
 
-  /** `appendSystemPrompt` on the first message, kept behind the command the message starts with. */
+  /**
+   * `appendSystemPrompt` on the first message, kept behind the command the message starts with. A bare
+   * command cannot carry it, so the first message that can does, on a conversation this session opened.
+   */
   protected override _withAppendedInstructions(message: string): string {
     const instructions = this.options.appendSystemPrompt?.trim();
-    if (!instructions || this._continuesConversation()) return message;
-    return agyPrefixPrompt(
+    if (!instructions || (this._continuesConversation() && !this._instructionsOwed)) return message;
+    const prefixed = agyPrefixPrompt(
       message,
       `${instructions}\n\n---`,
       this._commandsForced || !this.options.disableSlashCommands,
     );
+    this._instructionsOwed = prefixed === message;
+    return prefixed;
   }
 
   /** `send()` for a turn that reads a leading `/word` as agy's command, whatever the session's setting. */
@@ -792,6 +817,24 @@ export class PersistentAgySession extends BaseOneShotSession {
     // Nothing to read: no promise, so a turn without one spawns at once, as before.
     if (!alias || this._aliasModels.has(alias)) return undefined;
     return this._readAliasModel(alias);
+  }
+
+  /** Wait for a turn's alias to be read. A stop or an interrupt meanwhile ends the wait, and with it the turn. */
+  private async _awaitAliasModel(picking: Promise<void>): Promise<void> {
+    let end!: (why: Error) => void;
+    const ended = new Promise<never>((_resolve, reject) => (end = reject));
+    this._endAliasWait = end;
+    try {
+      await Promise.race([picking, ended]);
+    } finally {
+      if (this._endAliasWait === end) this._endAliasWait = undefined;
+    }
+  }
+
+  override interruptRun(): boolean {
+    if (!this._endAliasWait) return super.interruptRun();
+    this._endAliasWait(new Error('the Antigravity turn was interrupted before it started'));
+    return true;
   }
 
   private async _readAliasModel(alias: string): Promise<void> {
@@ -1046,12 +1089,16 @@ export class PersistentAgySession extends BaseOneShotSession {
    * reply so far (see `AGY_DENIAL_CONTINUATIONS`). The conversation is kept, so it
    * is told which tool was refused and continues from where it stopped — at most
    * `AGY_DENIAL_CONTINUATIONS` times, within the turn's own timeout. The reply is
-   * every part's text, in order. A compaction is not continued.
+   * every part's text, in order. A compaction is not continued. A continuation
+   * that fails leaves the parts before it as the reply, its error beside them.
    */
   protected async _run(message: string, options: AgyTurnOptions): Promise<TurnResult> {
     const deadline = Date.now() + (options.timeout || TURN_TIMEOUT_MS);
     const picking = this._pickAliasModel(options);
-    if (picking) await picking;
+    if (picking) await this._awaitAliasModel(picking);
+    // What was there before the turn's first process: a later one's own look would take an image an
+    // earlier one made for an old one.
+    const images = { before: this._generatedImages(), since: Date.now() };
     const parts: AgyTurnResult[] = [];
     const refused = new Set<string>();
     let next = message;
@@ -1061,7 +1108,7 @@ export class PersistentAgySession extends BaseOneShotSession {
       let denied: string[] | undefined;
       let failure: unknown;
       try {
-        const part = await this._runOnce(next, { ...turn, timeout: Math.max(1, deadline - Date.now()) });
+        const part = await this._runOnce(next, { ...turn, timeout: Math.max(1, deadline - Date.now()) }, images);
         parts.push(part);
         denied = part.agyToolDenial;
         for (const tool of agyRefusedTools(part.event)) refused.add(tool);
@@ -1077,14 +1124,47 @@ export class PersistentAgySession extends BaseOneShotSession {
         attempt < AGY_DENIAL_CONTINUATIONS &&
         deadline - Date.now() > 30_000;
       if (!continues) {
-        if (failure !== undefined) throw failure;
-        return agyJoinedTurn(parts, refused, attempt > 0);
+        if (failure === undefined) return agyJoinedTurn(parts, refused, attempt > 0);
+        const error = await this._explainModelRefusal(failure as Error, options);
+        if (!parts.some((p) => p.text.trim())) throw error;
+        const joined = agyJoinedTurn(parts, refused, true);
+        return {
+          ...joined,
+          event: { ...joined.event, is_error: true, stop_reason: 'error', result: error.message },
+        };
       }
       next = agyDenialContinuation(denied!, this.options.sandboxMode === 'read-only', this._allowedCommands());
     }
   }
 
-  private _runOnce(message: string, options: AgyTurnOptions): Promise<AgyTurnResult> {
+  /**
+   * agy's refusal of the turn's model, with what its text leaves out: an effort it calls unsupported may be
+   * the one clawo added, and the cause is usually a model this sign-in does not offer. agy's words come first.
+   */
+  private async _explainModelRefusal(error: Error, turn: AgyTurnOptions): Promise<Error> {
+    const model = this._turnModel(turn);
+    if (!model || !this.isReady || !AGY_MODEL_REFUSED_RE.test(error.message)) return error;
+    const notes: string[] = [];
+    const base = this._baseModel(model)!;
+    if ((turn.effort ?? this.options.effort ?? 'auto') === 'auto' && base === model && /--effort/.test(error.message)) {
+      notes.push('clawo added --effort high, since agy needs an effort for a model named without one');
+    }
+    const listed = AGY_MODEL_URL.test(model)
+      ? undefined
+      : await this._listModels(REFUSED_MODEL_LISTING_MS).catch(() => undefined);
+    if (listed) {
+      const bases = [...new Set([...listed.keys()].map((id) => this._baseModel(id)!))];
+      if (!bases.includes(base)) notes.push(`this agy sign-in does not list ${base}; it lists ${bases.join(', ')}`);
+    }
+    return notes.length ? new Error(`${error.message} (${notes.join('; ')})`) : error;
+  }
+
+  /** One agy process. `images`: the conversation's images when the turn began, and when that was. */
+  private _runOnce(
+    message: string,
+    options: AgyTurnOptions,
+    images: { before: ReadonlyMap<string, number>; since: number },
+  ): Promise<AgyTurnResult> {
     const timeout = options.timeout || TURN_TIMEOUT_MS;
     const text = this._turnPrompt(message, options);
     const args = this._buildArgs(text, timeout, options);
@@ -1144,7 +1224,6 @@ export class PersistentAgySession extends BaseOneShotSession {
       let firstOwnStep: number | undefined;
 
       const startedAt = Date.now();
-      const imagesBefore = this._generatedImages();
       const proc = spawnEngine(this.engineBin, args, {
         launcher: this.options.launcher,
         cwd: this.options.cwd,
@@ -1169,7 +1248,7 @@ export class PersistentAgySession extends BaseOneShotSession {
           // same `--conversation` still recalls what came before (verified on
           // agy 1.2.4). Dropping the id would cost an agy Planner its whole chat.
           this._cleanupProc();
-          reject(new Error('Timeout waiting for Antigravity response'));
+          reject(new Error(DEADLINE_ERROR));
         }
       }, timeout);
 
@@ -1178,7 +1257,6 @@ export class PersistentAgySession extends BaseOneShotSession {
       // carries the answer plus real usage. Anything unparseable is forwarded as
       // text so a format change degrades to the old plain-text behaviour instead
       // of losing the turn.
-      let pending = '';
       const handleLine = (line: string, hadNewline: boolean) => {
         const trimmed = line.trim();
         if (!trimmed) return;
@@ -1313,12 +1391,7 @@ export class PersistentAgySession extends BaseOneShotSession {
           if (r.finished_reason && finishedReason !== 'print_timeout') finishedReason = r.finished_reason;
         }
       };
-      proc.stdout?.on('data', (data: Buffer) => {
-        pending += data.toString();
-        const lines = pending.split('\n');
-        pending = lines.pop() ?? '';
-        for (const line of lines) handleLine(line, true);
-      });
+      const reader = new LineReader(proc.stdout, handleLine);
 
       proc.stderr?.on('data', (data: Buffer) => {
         const sanitized = sanitizeSecrets(data.toString());
@@ -1331,23 +1404,24 @@ export class PersistentAgySession extends BaseOneShotSession {
         this.currentProc = null;
         // What it spent is counted below, in the session's totals.
         if (this._liveTurn?.own === own) this._liveTurn = undefined;
-        if (pending) handleLine(pending, false);
+        reader.end();
 
         const text = resultText.replace(/\n$/, '');
 
         // An answer agy gave without a model turn: an info command, or a command it
         // refused (an interactive-only one, an argument an info command does not
         // take). No conversation, no usage, not a turn: the context figure and the
-        // turn counters stay as the last turn left them.
-        if (commandWord && !sawInit && (answer !== undefined || numTurns === 0)) {
+        // turn counters stay as the last turn left them. A command that starts a turn
+        // and was refused before it could (a model or an agent agy does not have) is a
+        // failed turn like any other.
+        const failed = !!turnError || !!turnStatus || code !== 0;
+        const refusedTurn = failed && answer === undefined && !!commandWord && agyStartsTurn(commandWord);
+        if (commandWord && !sawInit && (answer !== undefined || numTurns === 0) && !refusedTurn) {
           if (settled) return;
           settled = true;
           this._stats.lastActivity = new Date().toISOString();
           this._addHistory({ text, code });
-          const failure =
-            turnError || turnStatus || code !== 0
-              ? turnError || stderr.trim() || `/${commandWord} failed (exit ${code})`
-              : undefined;
+          const failure = failed ? turnError || stderr.trim() || `/${commandWord} failed (exit ${code})` : undefined;
           const command = {
             name: answer?.name ?? commandWord,
             ...(answer?.data !== undefined ? { data: answer.data } : {}),
@@ -1486,8 +1560,8 @@ export class PersistentAgySession extends BaseOneShotSession {
         const replyText = options.plan && plan?.text.trim() ? plan.text.replace(/\n$/, '') : text;
 
         // The images this turn generated: new in the conversation's folder since it started.
-        const images = [...this._generatedImages(brainDir)]
-          .filter(([file, mtime]) => !imagesBefore.has(file) && mtime >= startedAt - 1_000)
+        const generated = [...this._generatedImages(brainDir)]
+          .filter(([file, mtime]) => !images.before.has(file) && mtime >= images.since - 1_000)
           .sort((a, b) => a[1] - b[1])
           .map(([file]): GeneratedImage => ({ path: file }));
 
@@ -1508,7 +1582,7 @@ export class PersistentAgySession extends BaseOneShotSession {
           ...(expanded.length ? { expanded_commands: expanded } : {}),
           ...(this._reportedModel ? { model: this._reportedModel } : {}),
           ...(plan ? { plan } : {}),
-          ...(images.length ? { generated_images: images } : {}),
+          ...(generated.length ? { generated_images: generated } : {}),
           ...(members && members.conversations > 0
             ? {
                 member_usage: {
@@ -1529,7 +1603,9 @@ export class PersistentAgySession extends BaseOneShotSession {
         // A captured result error means the turn failed even when agy exits 0,
         // so surface it rather than resolving an empty string as a reply.
         if (hitDeadline) {
-          reject(new Error('Timeout waiting for Antigravity response'));
+          // Failed, but what agy had written is handed back beside the error.
+          if (emptyResponse || compact) reject(new Error(DEADLINE_ERROR));
+          else resolve({ text: replyText, event: { ...event, is_error: true, result: DEADLINE_ERROR } });
         } else if (turnError) {
           reject(new Error(turnError));
         } else if (code !== 0) {
@@ -1770,6 +1846,7 @@ export class PersistentAgySession extends BaseOneShotSession {
 
   /** Clean up the per-session log file along with the base teardown. */
   stop(): void {
+    this._endAliasWait?.(new Error('Session not ready: it was stopped before the turn started'));
     super.stop();
     for (const proc of this._infoProcs) killEngineTree(proc);
     this._infoProcs.clear();
@@ -1802,7 +1879,11 @@ export class PersistentAgySession extends BaseOneShotSession {
   /** Run one info command as a process of its own, beside any turn: no conversation, no log file. */
   private async _infoCommand(name: string, args?: string, timeoutMs?: number) {
     // The model it reports is the one the next turn runs on, an alias's included.
-    await this._pickAliasModel({});
+    const picking = this._pickAliasModel({});
+    if (picking) {
+      await picking;
+      if (!this.isReady) throw new Error('Session not ready: it was stopped before the command ran');
+    }
     return runAgyInfoCommand(`/${name}${args ? ` ${args}` : ''}`, {
       bin: this.engineBin,
       cwd: this.options.cwd,
@@ -1905,7 +1986,8 @@ export class PersistentAgySession extends BaseOneShotSession {
         text: r.text,
         ...(data !== undefined ? { data } : {}),
         startedTurn: !r.localCommand,
-        ...(failed ? { error: r.text || `/${cmd} failed` } : {}),
+        // A turn that failed with a partial reply has the failure in its event, not in its text.
+        ...(failed ? { error: String(r.event.result || r.text || `/${cmd} failed`) } : {}),
       };
     } catch (err) {
       return { name: cmd, ok: false, text: '', startedTurn: true, error: (err as Error).message };

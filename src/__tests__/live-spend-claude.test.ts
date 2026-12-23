@@ -255,4 +255,97 @@ describe('PersistentClaudeSession.liveSpend', () => {
     emit({ type: 'result', subtype: 'success', result: 'done' });
     await second;
   });
+
+  const streams = (id: string, input: number, output: number) => {
+    emit({
+      type: 'stream_event',
+      event: { type: 'message_start', message: { id, model: 'claude-sonnet-4-6', usage: { input_tokens: input } } },
+    });
+    emit({
+      type: 'stream_event',
+      event: { type: 'message_delta', usage: { input_tokens: input, output_tokens: output } },
+    });
+  };
+  const result = (input: number, output: number, total: number) =>
+    emit({
+      type: 'result',
+      subtype: 'success',
+      result: 'r',
+      usage: { input_tokens: input, output_tokens: output },
+      total_cost_usd: total,
+    });
+
+  it('counts a turn the CLI started once when a send comes before its result, and keeps its spend', async () => {
+    result(0, 0, 0.1);
+    emit({ type: 'system', subtype: 'init', session_id: 'sess_live' });
+    streams('msg_e', 1_000, 500);
+    // The caps measure a send from what the session has spent so far.
+    expect(session.stats.costUsd).toBeCloseTo(0.1 + usd('claude-sonnet-4-6', { in: 1_000, out: 500 }), 10);
+    await session.send('next');
+    expect(session.liveSpend()).toBe(0);
+    result(1_000, 500, 0.2);
+    expect(session.stats).toMatchObject({ tokensIn: 1_000, tokensOut: 500 });
+    expect(session.stats.costUsd).toBeCloseTo(0.2, 10);
+  });
+
+  it('prices turns that timed out until a total takes their place, and keeps that when the process ends', async () => {
+    result(5, 5, 0.01);
+    const each = usd('claude-sonnet-4-6', { in: 100_000, out: 50_000 });
+    const sub = usd('claude-haiku-4-5', { in: 50_000 });
+    for (const [n, id] of ['msg_1', 'msg_2'].entries()) {
+      const waiting = expect(session.send('go', { waitForComplete: true, timeout: 1_000 })).rejects.toThrow(/Timeout/);
+      expect(session.liveSpend()).toBe(0);
+      streams(id, 100_000, 50_000);
+      emit({
+        type: 'assistant',
+        parent_tool_use_id: 'toolu_task',
+        message: { id: `${id}_sub`, model: 'claude-haiku-4-5', content: [], usage: { input_tokens: 50_000 } },
+      });
+      expect(session.liveSpend()).toBeCloseTo(each + sub, 10);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await waiting;
+      expect(session.stats.costUsd).toBeCloseTo(0.01 + (n + 1) * (each + sub), 10);
+    }
+    // The first turn's result, late: its total stands for everything spent up to it.
+    result(100_000, 50_000, 5);
+    expect(session.stats.costUsd).toBeCloseTo(5, 10);
+    streams('msg_3', 1_000, 0);
+    session.stop();
+    expect(session.stats.costUsd).toBeCloseTo(5 + usd('claude-sonnet-4-6', { in: 1_000 }), 10);
+  });
+
+  it("bills a proxied turn's request once when its send timed out before the request ended", async () => {
+    vi.stubEnv('CLAWO_CLAUDE_GATEWAY', '1');
+    try {
+      session.stop();
+      session = new PersistentClaudeSession(config({ model: 'gpt-5.5' }));
+      const started = session.start();
+      emit({ type: 'system', subtype: 'init', session_id: 'sess_gw' });
+      await started;
+      const sub = usd('gpt-5.5', { in: 50_000 });
+      const waiting = expect(session.send('go', { waitForComplete: true, timeout: 1_000 })).rejects.toThrow(/Timeout/);
+      emit({
+        type: 'stream_event',
+        event: { type: 'message_start', message: { id: 'msg_1', model: 'gpt-5.5', usage: { input_tokens: 200_000 } } },
+      });
+      emit({
+        type: 'assistant',
+        parent_tool_use_id: 'toolu_task',
+        message: { id: 'msg_sub', model: 'gpt-5.5', content: [], usage: { input_tokens: 50_000 } },
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await waiting;
+      expect(session.stats.costUsd).toBeCloseTo(usd('gpt-5.5', { in: 200_000 }) + sub, 10);
+      emit({
+        type: 'stream_event',
+        event: { type: 'message_delta', usage: { input_tokens: 200_000, output_tokens: 1_000 } },
+      });
+      const whole = usd('gpt-5.5', { in: 200_000, out: 1_000 }) + sub;
+      expect(session.stats.costUsd).toBeCloseTo(whole, 10);
+      result(200_000, 1_000, 9);
+      expect(session.stats.costUsd).toBeCloseTo(whole, 10);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

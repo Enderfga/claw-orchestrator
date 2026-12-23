@@ -4,7 +4,7 @@
  * or `opencode acp` would be.
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -204,12 +204,53 @@ describe('acp engine', () => {
     await expect(open({ resumeSessionId: 'fx-old' }, { FIXTURE_LOAD: '0' })).rejects.toThrow(/cannot resume a session/);
   });
 
+  it('stops an agent whose start fails or is never answered, and names what it waited for', async () => {
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const s = new PersistentAcpSession({
+      name: 'acp-test',
+      cwd: os.tmpdir(),
+      acpAgent: { name: 'silent', command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'] },
+    } as SessionConfig);
+    live.push(s);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const failed = expect(s.start()).rejects.toThrow(/silent did not answer initialize within 300000 ms/);
+      const pid = s.pid!;
+      expect(alive(pid)).toBe(true);
+      await vi.advanceTimersByTimeAsync(300_000);
+      await failed;
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(alive(pid)).toBe(false), { timeout: 5_000 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('fails the turn when the agent process dies, and times a hung turn out', async () => {
     const crashing = await open();
     await expect(turn(crashing, 'CRASH')).rejects.toThrow(/exited/);
     expect(crashing.isReady).toBe(false);
     const slow = await open();
     await expect(turn(slow, 'SLOW', 300)).rejects.toThrow(/Timeout/);
+  });
+
+  it('ends the error of an agent that exits with its code and what it printed last', async () => {
+    const s = new PersistentAcpSession({
+      name: 'acp-test',
+      cwd: os.tmpdir(),
+      acpAgent: { name: 'broken', command: 'sh', args: ['-c', 'echo "bad option --acp" >&2; exit 2'] },
+    } as SessionConfig);
+    live.push(s);
+    await expect(s.start()).rejects.toThrow(/broken exited \(code 2\); its stderr ended: bad option --acp$/);
+    const crashing = await open({}, { FIXTURE_STDERR: 'FATAL heap' });
+    await expect(turn(crashing, 'CRASH')).rejects.toThrow(/exited \(code 3\); its stderr ended: FATAL heap$/);
   });
 
   it('interrupts the prompt in flight with session/cancel: it ends cancelled, and the session carries on', async () => {

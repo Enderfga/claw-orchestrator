@@ -36,6 +36,30 @@ describe('PersistentCustomSession tool events', () => {
     expect(mockSpawn.mock.lastCall?.[2]).not.toHaveProperty('detached');
   });
 
+  it('counts the turn a send timed out on as running until its result comes', async () => {
+    const proc = createMockProc();
+    mockSpawn.mockReturnValueOnce(proc);
+    const session = new PersistentCustomSession({
+      name: 'custom-timeout',
+      cwd: process.cwd(),
+      customEngine: { name: 'stream-json-cli', bin: 'node', persistent: true, args: {} },
+    });
+    const started = session.start();
+    proc.stdout.push(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's1' }) + '\n');
+    await started;
+    expect(session.turnRunning).toBe(false);
+    await expect(session.send('go', { waitForComplete: true, timeout: 20 })).rejects.toThrow(/Timeout/);
+    expect(session.isBusy).toBe(false);
+    expect(session.turnRunning).toBe(true);
+    proc.stdout.push(JSON.stringify({ type: 'result', result: 'late' }) + '\n');
+    await vi.waitFor(() => expect(session.turnRunning).toBe(false));
+    // A CLI that dies has no turn left.
+    await expect(session.send('go', { waitForComplete: true, timeout: 20 })).rejects.toThrow(/Timeout/);
+    expect(session.turnRunning).toBe(true);
+    proc.emit('close', 1);
+    expect(session.turnRunning).toBe(false);
+  });
+
   it('reports each tool call once, with its input', () => {
     const session = new PersistentCustomSession({
       name: 'custom-tools',

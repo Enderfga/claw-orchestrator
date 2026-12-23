@@ -98,6 +98,8 @@ interface Sent {
 function fakeManager(
   opts: {
     fail?: (seat: string, round: number, nth: number) => boolean;
+    /** The turn's error, beside the reply it had written. */
+    error?: (seat: string, round: number) => string | undefined;
     during?: (s: Sent) => void;
     vote?: (seat: string, round: number) => boolean;
     tag?: (nth: number) => string;
@@ -125,6 +127,7 @@ function fakeManager(
       const vote = opts.vote?.(seat, round) ?? false;
       return {
         output: `${seat} ${opts.tag?.(nth) ?? ''}round ${round} report. ${'Work done and checked. '.repeat(8)}\n[CONSENSUS: ${vote ? 'YES' : 'NO'}]`,
+        error: opts.error?.(seat, round),
         events: [],
       };
     },
@@ -184,6 +187,25 @@ describe('the history block', { timeout: 30_000 }, () => {
       reports.map((p) => `${(p.data as { node?: string }).node} ${p.from} R${(p.data as { round: number }).round}`),
     ).toEqual(['c1 alice R1', 'c1 bob R1', 'c1 alice R2', 'c1 bob R2', 'c2 bob R1', 'c2 alice R2', 'c2 bob R2']);
     expect(reports.every((p) => (p.data as { visit?: number }).visit === 1)).toBe(true);
+  });
+
+  it('keeps what a seat wrote before its turn failed, says it failed, and does not count its vote', async () => {
+    const fake = fakeManager({
+      vote: () => true,
+      error: (seat, round) => (seat === 'alice' && round === 1 ? 'Timeout waiting for the engine' : undefined),
+    });
+    const kernel = new RunKernel({ nodeTimeoutMs: 60_000, manager: fake.manager as never });
+    kernel.setExecutor('council', executeCouncilNode);
+    const started = await kernel.start(councilWorkflow({ task: TASK, cwd: repo, agents: seats, maxRounds: 2 }));
+    await kernel.wait(started.runId);
+
+    // Both voted YES in round 1; alice's turn had failed, so there is a second.
+    expect(fake.sent.filter((s) => s.round === 2)).toHaveLength(2);
+    expect(fake.sent.find((s) => s.round === 2)!.message).toContain('alice round 1 report');
+    const reports = forumPosts(started.runId, { via: 'round' });
+    expect(reports.map((p) => (p.data as { vote?: boolean }).vote)).toEqual([false, true, true, true]);
+    const failed = forumPosts(started.runId).filter((p) => p.title.startsWith('FAIL:'));
+    expect(failed.map((p) => p.title)).toEqual(['FAIL: R1 @alice errored: Timeout waiting for the engine']);
   });
 
   it('does not take a copy of a seat’s round report written into the spool under a new id', async () => {

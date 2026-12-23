@@ -17,9 +17,9 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import * as readline from 'node:readline';
 import type { ChildProcess } from 'node:child_process';
 
+import { LineReader } from './line-reader.js';
 import { killEngineTree, spawnEngine } from './engine-spawn.js';
 import { sanitizeSecrets } from './sanitize.js';
 
@@ -120,8 +120,9 @@ export class OpencodeServer {
         if (stderr.length < 4_000) stderr += text;
         this.opts.log?.(`[opencode-server] ${text.trimEnd()}`);
       });
-      const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
-      rl.once('line', (line: string) => {
+      const rl = new LineReader(proc.stdout, (line) => {
+        // The first line is the address; nothing after it matters.
+        rl.close();
         let url: unknown;
         try {
           url = (JSON.parse(line) as { url?: unknown }).url;

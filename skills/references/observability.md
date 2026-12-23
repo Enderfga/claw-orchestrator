@@ -53,7 +53,7 @@ every engine passes through, not only through Claude Code's `--max-budget-usd`.
 | `nodeKind`                                | The kind of work the row was, when it is not a plain send: the caller's (`fanout`, `council`, …), or `compaction` (the summary turn of a compaction on an engine that cannot compact) or `aside` (a side question answered on a throwaway session of its own)                                                                                                                                                                                                                                                                                                                               |
 | `turnNote`                                | `true` on a turn whose message carried its limits note — the clock, when its time limit ends, the spend left ([sessions.md](./sessions.md#turn-limits-note)); a turn refused at a usage limit and the turn sent again on the next engine each say so for their own message. Absent otherwise, and on rows written before the note existed. Comparing rows with and without it shows what the note changes                                                                                                                                                                                   |
 | `clawoVersion`                            | The claw-orchestrator version that recorded the row                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `engineVersion`                           | The engine CLI version the turn ran on, as its `--version` prints it (`2.1.332`, `0.172.0`, `2026.11.22-e9042b2`). Read once per executable per process, starting when a session is created; a first turn that ends before the read waits for it. Absent when it could not be read, and for a custom engine or ACP agent given inline rather than as a bundled preset (an arbitrary command may not take `--version`)                                                                                                                                                                       |
+| `engineVersion`                           | The engine CLI version the turn ran on, as its `--version` prints it (`2.1.332`, `0.172.0`, `2026.11.22-e9042b2`). Read when a session is created, and again when the executable has changed since the last read; a session whose engine process stays up keeps the version that process was started with. A turn that ends before the read waits for it. Absent when it could not be read, and for a custom engine or ACP agent given inline rather than as a bundled preset (an arbitrary command may not take `--version`)                                                                                                                                                                       |
 
 Deltas rather than totals means summing a query window gives that window's spend
 without double-counting.
@@ -272,7 +272,8 @@ no separate token or turn ceiling behind it.
 
 - `engine: 'claude'` is outside this: its cost is the CLI's own `total_cost_usd`, so an
   override neither zeroes a Claude row nor disables its cap. The registry rate is used only
-  for the first turn of a resumed process and for proxy sessions (see below), and the CLI's
+  for the first turn of a resumed process, a turn with no `result` yet and proxy sessions (see
+  below), and the CLI's
   own `--max-budget-usd` applies as well. `engine: 'grok'` is outside it for the same
   reason: it writes the engine's own `total_cost_usd` into `_stats.costUsd` and never
   consults the registry, so zeroing a model's pricing does not disable its cap.
@@ -332,6 +333,9 @@ How a `claude` row's cost is taken:
   restart) reports a total that includes the resumed history. Its first report is
   taken as a baseline, and that one turn is priced from the registry instead, so
   the history is not billed twice (`maxBudgetUsd` gates against this number).
+- What a turn spends before its `result` comes is priced from the registry until the
+  next report replaces it, so a turn that timed out is in its row and counts toward the
+  cap, also when the session is stopped before the CLI reports it.
 - Proxy sessions (a non-Claude `model` with `baseUrl` set) use the registry
   estimate instead: the CLI believes it is running `opus` while another provider
   serves the tokens, so its own figure would be Opus list price.

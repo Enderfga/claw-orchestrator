@@ -14,8 +14,8 @@
 
 import { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import * as readline from 'node:readline';
 
+import { LineReader } from './line-reader.js';
 import { killEngineTree, signalEngineGroup, spawnEngine, STOPPED_ENGINE_GRACE_MS } from './engine-spawn.js';
 import { sanitizeSecrets } from './sanitize.js';
 
@@ -66,7 +66,7 @@ const REQUEST_TIMEOUT_MS = 60_000;
 
 export class CodexAppClient extends EventEmitter implements CodexRpc {
   private proc: ChildProcess;
-  private rl: readline.Interface;
+  private rl: LineReader;
   private nextId = 1;
   private pending = new Map<number, Pending>();
   private closed = false;
@@ -75,9 +75,7 @@ export class CodexAppClient extends EventEmitter implements CodexRpc {
   private constructor(proc: ChildProcess) {
     super();
     this.proc = proc;
-    this.rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
-    this.rl.on('line', (line) => this.handleLine(line));
-    this.rl.on('error', () => {});
+    this.rl = new LineReader(proc.stdout, (line) => this.handleLine(line));
     proc.stderr?.on('data', (data: Buffer) => {
       this.stderrTail = (this.stderrTail + sanitizeSecrets(data.toString())).slice(-2000);
     });

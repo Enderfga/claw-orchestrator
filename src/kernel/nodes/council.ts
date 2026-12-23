@@ -381,6 +381,8 @@ export function councilForumHooks(
   const postRound = async (round: number, results: CouncilRoundResult[]): Promise<void> => {
     for (const r of results) {
       const member = memberOf(r.agent)!;
+      // Set beside a response too: a turn that failed after writing one.
+      const error = 'response' in r ? r.response.error : r.error;
       if ('response' in r) {
         const vote = r.response.consensus;
         const post = await ctx.forumPost({
@@ -393,16 +395,17 @@ export function councilForumHooks(
           data: { round, vote, node: opts.nodeId, visit },
         });
         if (post) (ledger.reports[r.agent] ??= {})[String(round)] = post.id;
-        opts.onRoundReport?.({ round, agent: r.agent, vote, ...(post ? { postId: post.id } : {}) });
-      } else {
-        const line = r.error.split('\n')[0].trim();
+        if (!error) opts.onRoundReport?.({ round, agent: r.agent, vote, ...(post ? { postId: post.id } : {}) });
+      }
+      if (error) {
+        const line = error.split('\n')[0].trim();
         const post = await ctx.forumPost({
           from: 'orchestrator',
           title: `FAIL: R${round} @${member} errored: ${line}`,
-          body: r.error,
-          data: { round, agent: member, error: r.error, node: opts.nodeId, visit },
+          body: error,
+          data: { round, agent: member, error, node: opts.nodeId, visit },
         });
-        opts.onRoundReport?.({ round, agent: r.agent, error: r.error, ...(post ? { postId: post.id } : {}) });
+        opts.onRoundReport?.({ round, agent: r.agent, error, ...(post ? { postId: post.id } : {}) });
       }
     }
   };

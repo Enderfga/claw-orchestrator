@@ -515,12 +515,14 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.6.1*
   the text of every part, in order; the refused tool names are exposed as
   `SendResult.permissionDenials`. Without a conversation id, or with less than 30
   seconds of the timeout left, the turn ends as agy ended it: empty, it fails as
-  above; with a reply, that is the reply.
+  above; with a reply, that is the reply. When a continuation fails, the text of the
+  parts before it comes back as `output` beside the failure in `error`.
 - `appendSystemPrompt`: agy has no system-prompt flag, so it is placed at the top
   of the first message of each new conversation — after the command, when that
   message is one (`/goal <instructions> --- <objective>`), since agy reads a command
-  only at the very start of the prompt. The read-only note goes the same way. An
-  info command takes neither.
+  only at the very start of the prompt. A first message that is a bare command (`/my-skill`)
+  cannot carry it, so the next message that can does. The read-only note goes the same way.
+  An info command takes neither.
 - **Reasoning effort**: session `effort` and per-turn `session_send` overrides map
   to `--effort`. agy accepts `low`, `medium` and `high`, and `xhigh` on
   `gemini-4-hydrogen` and `gemini-4-neon`; anything above a model's top tier (`xhigh`, `max`,
@@ -622,7 +624,8 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.6.1*
   do so before the send times out. Such a turn therefore returns at the deadline, about
   30 minutes in with the default send timeout, however soon its agent finished; pass a
   shorter `timeout` to a send that may leave a server running. A run that reaches the deadline while the agent
-  is still working fails as a timeout, partial reply or not. agy 1.4.11+ reports
+  is still working fails as a timeout, with the reply so far, if any, as `output` beside
+  the `error`. agy 1.4.11+ reports
   that as `finished_reason: print_timeout` on the result, which decides; for a
   result without the field, agy's stderr line and the elapsed time do. Any other
   `finished_reason` (`interrupted`, `error`) also marks the turn failed. Without
@@ -711,7 +714,9 @@ The session's `commandStyle` is `text`: a message `/name args` is a command.
   minutes after its coordinator handed the work to its workers); a tool refused to
   one of them ends the whole turn, and clawo continues it (see **Refused tools**). `/teamwork` gets
   `[skip-interview]`, since print mode cannot answer its interview — through `session_command`, a
-  `turnCommand`, a send's `command`, and a plain message written as `/teamwork …`. `/grill-me` is
+  `turnCommand`, a send's `command`, and a plain message written as `/teamwork …` — unless the message
+  starts with `[interview]` or a bracket naming `skip-interview`; any other bracket (`[P0] fix it`) is part of
+  the task. `/grill-me` is
   listed as needing a person: print mode skips its questions and the agent answers
   them itself. `/schedule` timers fire within the turn, which waits for them up to
   the send timeout; a recurring schedule therefore ends the turn at its timeout, and

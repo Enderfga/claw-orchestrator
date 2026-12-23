@@ -422,6 +422,26 @@ describe('a turn never leaves the workspace held or another turn waiting forever
     expect(s.busy).toBe(false);
   });
 
+  // A timed-out send only stops waiting on these engines: the turn goes on in the engine's own process.
+  it.each([
+    ['claude', 'turnRunning'],
+    ['codex-app', 'turnActive'],
+  ] as const)('not while the turn a send timed out on still runs (%s)', async (engine, flag) => {
+    await start('a', { engine });
+    await start('b');
+    const s = live('a') as ScriptedSession & { turnRunning?: boolean; turnActive?: boolean };
+    s.replies.push(async () => {
+      s[flag] = true;
+      throw new Error('Timeout waiting for response');
+    });
+    await expect(mgr.sendMessage('a', 'x')).rejects.toThrow(/Timeout waiting/);
+    const b = mgr.sendMessage('b', 'y');
+    await tick(300);
+    expect(live('b').sends).toHaveLength(0);
+    s[flag] = false;
+    expect((await b).output).toBe('ok');
+  });
+
   it('when the waiting session is stopped, or interrupted', async () => {
     await start('a');
     await start('b');

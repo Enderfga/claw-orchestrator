@@ -54,6 +54,8 @@ const result = await manager.sendMessage('my-task', 'Fix the auth bug', {
 console.log(result.output);
 ```
 
+A start that hangs, on an agent waiting for a login for example, can be ended with `stopSession()` under the session's name. `codex-app` gives its app-server 30 seconds to answer and 5 minutes to open the thread, and `acp` gives the agent 5 minutes for each step; under a `launcher`, which may queue the process, the first answer has no limit.
+
 Sends to one session run one at a time: a second `sendMessage()` waits for the first to finish. On the engines that start one process per message (Codex, Antigravity, Grok, Cursor, OpenCode and one-shot custom engines), a send that times out returns at once, but its process is only asked to stop: the session stays busy until that process has exited, and the next send waits for it. A process still running 5 seconds after the timeout gets SIGKILL; if it still has not exited 2 seconds later, the next send fails instead of starting a second process beside it. A process counts as running until its output closes, so one whose own children are still running keeps the session busy. SIGKILL goes to the engine's process group, so it reaches those children too, except a child that has left the group; on Windows it reaches the process itself only. `plan` runs the turn in the engine's plan mode where its sends take one (`ISession.planPerSend`), and is sent in clawo's session extension to an A2A agent that declares it; on every engine whose sends take no `plan` (`codex`, a custom engine, an ACP agent with no plan mode, an A2A agent without the extension), a plan-only instruction goes in front of the message and the permission mode is unchanged — on an engine that takes `sandboxMode: 'read-only'`, start the session with it to enforce read-only. The result carries `output`, the engine's resume id as `sessionId`, `error` when the engine reported the turn as failed, `permissionDenials` / `images` when the turn had any, and `workspaceWaitMs` when it waited for another session's writing turn in its workspace ([Workspace turns](#workspace-turns)).
 
 `SendOptions` also accepts `parentRunId`, `nodeKind` and `taskKind`, all stamped onto the turn's run ledger row ([observability.md](./observability.md)). `taskKind` is caller-declared and never inferred from the prompt.
@@ -85,8 +87,8 @@ Spend: about $1.84 is left under this session's spend cap.
 - The spend line is there only under a `maxBudgetUsd`: the least of what is left under the session's own cap and
   those of the sessions it works for (a delegating session, an orchestrated session, the session a run was started
   for).
-- The note says when the limit ends, not what happens then. The limits are enforced as before: on Claude Code and
-  `codex-app` a timeout ends the send's wait while the engine's turn goes on, and on an engine that reports no spend
+- The note says when the limit ends, not what happens then. The limits are enforced as before: on Claude Code,
+  `codex-app` and a persistent `custom` engine a timeout ends the send's wait while the engine's turn goes on, and on an engine that reports no spend
   mid-turn a cap refuses the next turn rather than stopping this one.
 
 The note follows the message and a `plan` instruction, and comes before the `jsonSchema` instruction, so "reply with
@@ -838,7 +840,7 @@ waiting. See [inbox.md](./inbox.md).
 
 Sessions that can write to the same workspace take turns, so two agents never edit the same files at once. A workspace is one git work tree — the top level of the session's directory, symlinks resolved — or, outside git, the directory itself. Separate worktrees of one repository are separate workspaces, so a council's members and a run with `isolation: "worktree"` never wait for each other.
 
-A writing turn holds its workspace from just before it is dispatched until it ends, failed or not. Another writing turn in that workspace waits for it, first come first served, and the waits are shared by every clawo process on the machine: the holds and the queue are a small file per workspace under `~/.claw-orchestrator/workspaces` (`CLAWO_WORKSPACES_DIR` to move it), changed under a file lock. A hold whose process is gone — not running, started under another boot, or a pid now running a process started at another time — is dropped by the next process that looks; a stopped session lets go of its holds and its waits at once. Where that directory cannot be written, the turns of one process still take turns among themselves.
+A writing turn holds its workspace from just before it is dispatched until it ends, failed or not. On Claude Code, `codex-app` and a persistent `custom` engine, where a send's timeout ends only its wait, that is when the engine's turn ends. Another writing turn in that workspace waits for it, first come first served, and the waits are shared by every clawo process on the machine: the holds and the queue are a small file per workspace under `~/.claw-orchestrator/workspaces` (`CLAWO_WORKSPACES_DIR` to move it), changed under a file lock. A hold whose process is gone — not running, started under another boot, or a pid now running a process started at another time — is dropped by the next process that looks; a stopped session lets go of its holds and its waits at once. Where that directory cannot be written, the turns of one process still take turns among themselves.
 
 What waits and what does not:
 

@@ -27,7 +27,7 @@ import {
   reviewRolloutUsage,
   subAgentThreadIds,
   subAgentTurnsStopped,
-  subAgentUsage,
+  CodexRolloutTail,
 } from '../codex-rollout.js';
 import type { CodexRpc } from '../codex-app-client.js';
 
@@ -527,7 +527,7 @@ describe('codex rollouts', () => {
     ]);
     write(C, [{ item: { agent_thread_id: B } }, total(30)]);
     expect(subAgentThreadIds(`{"agent_thread_id":"${B}"} {"agent_thread_id": "${B}"}`)).toEqual([B]);
-    const u = subAgentUsage([B], root);
+    const u = new CodexRolloutTail().subAgentUsage([B], root);
     expect(u.map((x) => [x.threadId, x.totals.input, x.model])).toEqual([
       [B, 20, 'gpt-5.4-mini'],
       [C, 30, undefined],

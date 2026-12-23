@@ -51,6 +51,7 @@
  * not a refusal.
  */
 
+import { STDERR_TAIL_MARK } from './stderr-tail.js';
 import type { EngineType } from './types.js';
 
 export interface UsageLimit {
@@ -124,6 +125,8 @@ const NOT_ACCOUNT_RE =
  * file watch limit reached" — is not one.
  */
 export function usageLimitKind(text: string): UsageLimit['kind'] | undefined {
+  // What a dead process printed is why it ended, not a refusal: its warnings may name limits.
+  text = text.split(STDERR_TAIL_MARK, 1)[0];
   if (!text) return undefined;
   if (USAGE_RE.test(text)) return 'usage';
   if (RATE_RE.test(text)) return NOT_ACCOUNT_RE.test(text) ? undefined : 'rate';
