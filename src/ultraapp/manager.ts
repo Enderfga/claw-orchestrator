@@ -482,7 +482,6 @@ export class UltraappManager {
     }
     emit({ type: 'build-start', runId });
     const runDir = this.opts.store.runDirAbsolute(runId);
-    const useDocker = this.opts.runtimeMode === 'docker';
 
     const kernelRunId = ultraappKernelRunId(runId);
     const previous = this.kernel.get(kernelRunId);
@@ -507,7 +506,7 @@ export class UltraappManager {
       codebasePath,
       // §4 of the conventions has always told the council that `npm run smoke`
       // is binding; this is where it actually runs.
-      buildContract: this.opts.buildContract ?? ultraappBuildContract({ useDocker }),
+      buildContract: this.buildContract(),
       deploy: Boolean(this.opts.router),
     });
 
@@ -554,6 +553,11 @@ export class UltraappManager {
     const stopping = narrator.stop();
     this.trackBackground(stopping);
     await stopping;
+  }
+
+  /** The checks a codebase must pass, whether the council built it or a patch changed it. */
+  private buildContract(): AcceptanceContract {
+    return this.opts.buildContract ?? ultraappBuildContract({ useDocker: this.opts.runtimeMode === 'docker' });
   }
 
   /** Best-effort narrator startup; its failure must not sink a build. */
@@ -1040,8 +1044,11 @@ export class UltraappManager {
     const patch = await runPatcher({
       worktreePath: fork.worktreePath,
       feedback,
-      llmCall: (p) => this.oneShot(`patcher-${runId}`, p, { model: 'opus' }),
-      validate: (a) => runFixOnFailure({ ...a, maxRounds: 3 }),
+      llmCall: (p) => this.oneShot(`patcher-${runId}`, p, { model: 'opus', cwd: fork.worktreePath }),
+      validate: async (a) => {
+        const v = await runFixOnFailure({ ...a, maxRounds: 0, contract: this.buildContract() });
+        return { ...v, reason: [v.failingCommand, v.lastError].filter(Boolean).join(': ') };
+      },
     });
     if (!patch.ok) {
       fs.rmSync(path.dirname(fork.worktreePath), { recursive: true, force: true });
@@ -1060,7 +1067,7 @@ export class UltraappManager {
   private async oneShot(
     name: string,
     prompt: string,
-    config: { model: string; turnNote?: boolean },
+    config: { model: string; cwd?: string; turnNote?: boolean },
   ): Promise<{ output: string }> {
     const sessionName = `${name}-${Date.now()}`;
     await this.opts.sessionManager.startSession({

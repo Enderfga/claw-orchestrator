@@ -1040,6 +1040,49 @@ describe('UltraappManager', () => {
       }
     });
 
+    it('a cosmetic patch is written in the copy and held to the build contract', async () => {
+      const contractMod = await import('../../ultraapp/contract.js');
+      const contract = vi.spyOn(contractMod, 'ultraappBuildContract');
+      try {
+        const diff = (to: string) => `\`\`\`diff\n--- a/app.css\n+++ b/app.css\n@@ -1,1 +1,1 @@\n-blue\n+${to}\n\`\`\``;
+        let to = 'green';
+        const sm = fakeSessionManager(cosmeticReply());
+        const classify = sm.sendMessage;
+        sm.sendMessage = async (name: string, msg: string) =>
+          name.startsWith('patcher-') ? { output: diff(to) } : classify(name, msg);
+        const isGreen = {
+          id: 'c',
+          checks: [
+            {
+              id: 'green',
+              required: true,
+              spec: { type: 'command' as const, cmd: 'grep', args: ['-q', 'green', 'app.css'] },
+            },
+          ],
+        };
+        contract.mockReturnValue(isGreen);
+        const mgr = new UltraappManager({ store, sessionManager: sm as never });
+        activeMgr = mgr;
+        const id = await mgr.createRun();
+        await store.setMode(id, 'done');
+        writeVersion(store, id, 'v1', { deployedAt: '2026-10-01T00:00:00.000Z', files: { 'app.css': 'blue\n' } });
+
+        await mgr.submitDoneModeMessage(id, 'make it green');
+        expect(contract).toHaveBeenCalledWith({ useDocker: false });
+        const v2 = listVersions(store.versionsDir(id)).find((v) => v.version === 'v2');
+        expect(v2).toBeDefined();
+        const patcher = sm.startSession.mock.calls.map((c) => c[0]).find((c) => c.name.startsWith('patcher-'));
+        expect(patcher.cwd).toBe(v2!.worktreePath);
+
+        to = 'red';
+        await store.setMode(id, 'done');
+        await mgr.submitDoneModeMessage(id, 'make it red');
+        expect((await store.readChat(id)).at(-1)?.text).toMatch(/^Patcher failed: validate failed: .*grep/);
+      } finally {
+        contract.mockRestore();
+      }
+    });
+
     it('a version whose deploy fails leaves the live one serving, on a port no earlier version holds', async () => {
       const rt = await stubRuntimes();
       try {

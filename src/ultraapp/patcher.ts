@@ -4,10 +4,10 @@
  * Single-shot LLM call (caller injects the model — production wires this to
  * Opus). Output: a unified diff. We:
  *   1. take an in-memory snapshot of the worktree (text files only)
- *   2. apply the diff
- *   3. ask the validator to drive `npm install/build/test/docker build` with
- *      a fix-on-failure budget
- *   4. on any failure, restore the snapshot exactly
+ *   2. ask the model, which works in the worktree, and undo any edit it made there itself
+ *   3. apply the diff
+ *   4. ask the validator to run the build contract on the result
+ *   5. on any failure, restore the snapshot exactly
  *
  * The `validate` collaborator is `runFixOnFailure` in production wiring (the
  * v0.2 helper); we keep the parameter name generic here so this module
@@ -39,6 +39,10 @@ wants a small change. Your task: produce a unified diff (the exact format git
 diff produces, with --- a/ and +++ b/ headers) that implements the user's
 request.
 
+Your working directory is the app's codebase. Read the files you will change
+there first: the diff's context lines must match them exactly. Do not edit
+anything yourself; the diff is applied for you.
+
 ## Constraints
 
 - DO NOT change the AppSpec or pipeline behaviour. If the request implies a
@@ -48,7 +52,7 @@ request.
   endpoints, BYOK, smoke test).
 - Output ONLY a fenced \`\`\`diff block. No commentary.
 
-## Codebase summary
+## Codebase files
 
 ${codebaseSummary}
 
@@ -63,6 +67,7 @@ const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.next', 'build']);
 
 export async function runPatcher(args: PatcherArgs): Promise<PatcherResult> {
   const summary = summariseCodebase(args.worktreePath);
+  const backup = snapshotDir(args.worktreePath);
   const r = await args.llmCall(PATCHER_PROMPT(summary, args.feedback));
   if (r.output.includes('[OUT OF SCOPE')) {
     return {
@@ -73,7 +78,8 @@ export async function runPatcher(args: PatcherArgs): Promise<PatcherResult> {
   const m = DIFF_RE.exec(r.output);
   if (!m) return { ok: false, reason: 'patcher did not return a diff' };
 
-  const backup = snapshotDir(args.worktreePath);
+  // An edit the model made itself would conflict with its own diff.
+  restoreSnapshot(args.worktreePath, backup);
   const apply = applyUnifiedDiff(m[1], args.worktreePath);
   if (!apply.ok) {
     restoreSnapshot(args.worktreePath, backup);
