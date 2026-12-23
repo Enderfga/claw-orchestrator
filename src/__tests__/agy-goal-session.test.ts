@@ -1,6 +1,6 @@
 // agy's own /goal loop behind the goal node's surface: one long process per goal, its markers read, steers cut
 // and continue the conversation, a spent budget cuts the process.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 
 import {
@@ -15,6 +15,7 @@ import {
   readAgyGoalReply,
   type AgyGoalHost,
 } from '../agy-goal-session.js';
+import { PersistentAgySession } from '../persistent-agy-session.js';
 import type { GoalSnapshot } from '../kernel/nodes/goal.js';
 
 const CONV = '9554728a-353a-4d06-8b64-6e05f0e9cc68';
@@ -158,6 +159,33 @@ describe('AgyGoalSession', () => {
     host.reply(`ok ${AGY_GOAL_COMPLETE_MARKER}`);
     await tick();
     expect(goal.goal?.status).toBe('complete');
+  });
+
+  it('sets the goal in the process that follows, when the steer came before one had started', async () => {
+    const session = new PersistentAgySession({ name: 'g', cwd: process.cwd(), resumeSessionId: CONV });
+    const sent: string[] = [];
+    let picked!: () => void;
+    Object.assign(session, {
+      _pickAliasModel: () => (sent.length ? undefined : new Promise<void>((r) => (picked = r))),
+      _runOnce: async (message: string) => {
+        sent.push(message);
+        return { text: AGY_GOAL_COMPLETE_MARKER, event: { type: 'result' } };
+      },
+    });
+    await session.start();
+    const goal = session.nativeGoalSession();
+    await goal.setGoal({ objective: 'BUILD IT' });
+    // Two in a row: the process that was to carry the first steer had not started either.
+    for (const text of ['Also do A.', 'And B.']) {
+      const waiting = picked;
+      expect(await goal.steer(text)).toEqual({ steered: true });
+      waiting();
+      await vi.waitFor(() => expect(picked).not.toBe(waiting));
+    }
+    picked();
+    await vi.waitFor(() => expect(goal.goal?.status).toBe('complete'));
+    expect(sent).toEqual(['/goal BUILD IT\n\nAlso do A.\n\nAnd B.']);
+    session.stop();
   });
 
   it('does not steer with no run in flight, or with no conversation yet', async () => {

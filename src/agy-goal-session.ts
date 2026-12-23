@@ -103,6 +103,9 @@ function queuedText(q: { text?: string; steers?: string[] }): string {
   return q.steers ? `${q.steers.join('\n\n')}\n\n${AGY_GOAL_CONTINUE}` : (q.text ?? AGY_GOAL_CONTINUE);
 }
 
+/** The host's error for a turn interrupted before its process existed (`BaseOneShotSession`). */
+const NOT_STARTED_RE = /interrupted before it started$/;
+
 /** Why the adapter itself cut the running process. */
 type Cut = 'pause' | 'budget' | 'steer' | 'clear' | 'interrupt';
 
@@ -117,6 +120,8 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
   private _cut: Cut | null = null;
   /** A process to start once the one being cut has ended: a prompt, or the steers to continue with. */
   private _queued: { text?: string; steers?: string[]; epoch: number; arming: boolean } | null = null;
+  /** What the process running now was started with. */
+  private _sent: { text: string; arming: boolean } = { text: '', arming: false };
   /** Settles once the process running now (if any) has ended. */
   private _settling: Promise<void> = Promise.resolve();
   private _unmarked = 0;
@@ -354,6 +359,7 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
     this._running = { tokensIn: 0, tokensOut: 0 };
     this._cut = null;
     if (arming) this._armed = true;
+    this._sent = { text, arming };
     this._settling = this.host.send(text, { waitForComplete: true, timeout: AGY_GOAL_SEGMENT_MS }).then(
       (r) => this._ended(epoch, r, undefined),
       (err: unknown) => this._ended(epoch, undefined, err),
@@ -388,6 +394,10 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
     }
     if (queued && this._goal.status === 'active') {
       this.emit('goal:updated', this._snapshot());
+      // agy never got the prompt this steer cut (the objective, or an earlier steer): it goes first.
+      if (queued.steers && err instanceof Error && NOT_STARTED_RE.test(err.message)) {
+        return this._start([this._sent.text, ...queued.steers].join('\n\n'), this._sent.arming);
+      }
       return this._start(queuedText(queued), queued.arming);
     }
     if (cut === 'budget') return this._setStatus('budgetLimited');

@@ -767,7 +767,8 @@ the text the node sees. The goal belongs to the conversation: a process cut shor
 leaves it set, and the next message on the conversation is driven by it again. So:
 
 - a **steer** cuts the running process and continues the conversation with the steer
-  text (steers that arrive meanwhile go together); the goal stays set;
+  text (steers that arrive meanwhile go together); the goal stays set (a steer that
+  comes before the process has started is sent with the objective instead);
 - a **budget** is checked against each step's usage as the run streams, and a spent
   one cuts the process (`budgetLimited`);
 - a **pause**, the node's cancel and an interrupt cut the process (`paused`);
