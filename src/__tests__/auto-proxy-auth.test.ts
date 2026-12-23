@@ -97,6 +97,28 @@ describe('auto-proxy caller authentication', () => {
     expect(probe.status).toBe(200);
   });
 
+  it('forwards a character split across two chunks of the body whole', async () => {
+    const base = new URL((mgr as unknown as { _proxyBaseUrl(p: number): string })._proxyBaseUrl(port));
+    const body = Buffer.from(messages.replace('hi', '\u5b8c\u6210'));
+    const cut = body.indexOf(Buffer.from('\u5b8c')) + 1;
+    await new Promise<void>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: `${base.pathname}/real/gw-model/v1/messages`,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+        },
+        (res) => res.resume().on('end', resolve),
+      );
+      req.on('error', reject);
+      req.write(body.subarray(0, cut));
+      setTimeout(() => req.end(body.subarray(cut)), 50);
+    });
+    expect(String((fetchSpy.mock.calls[0] as [string, RequestInit])[1].body)).toContain('\u5b8c\u6210');
+  });
+
   it('accepts only JSON POST bodies under the secret', async () => {
     const base = new URL((mgr as unknown as { _proxyBaseUrl(p: number): string })._proxyBaseUrl(port));
     const plain = await send(`${base.pathname}/v1/messages`, { body: messages, contentType: 'text/plain' });
