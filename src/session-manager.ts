@@ -2391,19 +2391,27 @@ export class SessionManager {
     // Starts a local proxy server that converts Anthropic → OpenAI format
     // and forwards to the OpenClaw gateway. Zero config required.
     // Not in gateway mode: there the caller's own gateway serves the model by name.
+    // Given to the engine only: in the session's own config it would read as the caller's, and stay
+    // when the session is restarted on a Claude model.
+    let proxyUrl: string | undefined;
     if (engine === 'claude' && fullConfig.resolvedModel && !fullConfig.baseUrl && !claudeGatewayMode()) {
       if (!isClaudeModel(fullConfig.resolvedModel!)) {
         const proxyPort = await this._ensureProxyServer();
-        if (proxyPort) {
-          fullConfig.baseUrl = this._proxyBaseUrl(proxyPort);
-        }
+        if (proxyPort) proxyUrl = this._proxyBaseUrl(proxyPort);
       }
     }
     // Read and compiled once here, so a schema that cannot be used fails the start, not every send.
     // The engine is given the schema itself: one named by its file's path is read here.
     const schema =
       fullConfig.jsonSchema === undefined ? undefined : loadJsonSchema(fullConfig.jsonSchema, fullConfig.cwd);
-    const forEngine = schema ? { ...fullConfig, jsonSchema: schema.text } : fullConfig;
+    const forEngine =
+      schema || proxyUrl
+        ? {
+            ...fullConfig,
+            ...(schema ? { jsonSchema: schema.text } : {}),
+            ...(proxyUrl ? { baseUrl: proxyUrl } : {}),
+          }
+        : fullConfig;
     // Only a session with tools of its own awaits here (the endpoint starts on first use), as with accounts above.
     const memberTools =
       typeof fullConfig.messaging === 'object' &&
