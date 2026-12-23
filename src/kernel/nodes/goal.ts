@@ -337,6 +337,11 @@ const KEPT_STEERS_CHARS = 8_000;
  */
 const MOVED_WORDS_CHARS = 1_500;
 const MOVED_NOTE_CHARS = 1_000;
+/** The heading, separators and notes around those messages. */
+const MOVED_FRAME_CHARS = 250;
+const MOVED_CUT = '\n[cut to fit; the whole message follows later]';
+/** A message is left out rather than shown by fewer characters than this. */
+const MOVED_START_CHARS = 100;
 /** The first words of a forum digest, which hands over titles rather than posts. */
 const DIGEST_HEAD = 'New on the team forum since the last digest';
 const MAX_BACKOFF_MS = 15 * 60_000;
@@ -1114,7 +1119,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   /**
    * Sets the goal with what the agent must hear first in front of it, and hands over the steers that went with
    * it. `moved`: on a thread new to a goal that was at work before, the user's messages come first, those the
-   * engine before was given too; what has no room is steered into the live turn.
+   * engine before was given too; one that has no room whole is shown by its start, and steered.
    */
   const beginGoal = async (p: {
     moved: boolean;
@@ -1144,15 +1149,40 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
           .map((post) => ({ text: post.text, item: { text: post.text, ids: [post.id], held: [] } })),
         ...prefaced.map((item) => ({ text: item.held.map((h) => taken[h].entry.text).join('\n\n'), item })),
       ];
+      const rest = [handedOver, p.interrupted, p.repair, p.intro].filter((part): part is string => !!part);
+      let room = claude
+        ? Number.POSITIVE_INFINITY
+        : Math.max(
+            MOVED_WORDS_CHARS,
+            GOAL_OBJECTIVE_MAX_CHARS - chars(spec.objective) - chars(rest.join('\n\n')) - MOVED_FRAME_CHARS,
+          );
+      // The newest first: an engine that takes nothing during a turn works its whole first one on what is here.
+      const shown = said
+        .map(({ text }, older) => ({ text, older }))
+        .reverse()
+        .map(({ text, older }) => {
+          const size = chars(text) + 2;
+          if (size <= room) {
+            room -= size;
+            return { text, whole: true };
+          }
+          // Half of the room to the start of one that does not fit, the rest to those before it.
+          const start = Math.floor(older ? room / 2 : room) - chars(MOVED_CUT) - 2;
+          if (start < MOVED_START_CHARS) return undefined;
+          room -= start + chars(MOVED_CUT) + 2;
+          return { text: `${[...text].slice(0, start).join('')}${MOVED_CUT}`, whole: false };
+        })
+        .reverse();
+      const missing = shown.filter((s) => !s).length;
       let front = 'What the user has said about this objective so far:';
-      let room = claude ? Number.POSITIVE_INFINITY : MOVED_WORDS_CHARS;
-      for (const { item, text } of said) {
-        room = text.length <= room ? room - text.length : 0;
-        if (room > 0) front += `\n\n${text}`;
-        words.push({ item, end: room > 0 ? front.length : Number.POSITIVE_INFINITY });
-      }
-      if (words.some((w) => Number.isFinite(w.end))) preface.push(front);
-      preface.push(...[handedOver, p.interrupted, p.repair, p.intro].filter((part): part is string => !!part));
+      if (missing) front += `\n\n[${missing} of the messages had no room here; they follow later]`;
+      said.forEach(({ item }, i) => {
+        const part = shown[i];
+        if (part) front += `\n\n${part.text}`;
+        words.push({ item, end: part?.whole ? front.length : Number.POSITIVE_INFINITY });
+      });
+      if (words.length) preface.push(front);
+      preface.push(...rest);
     } else {
       const parts = [handedOver, p.interrupted].filter((part): part is string => !!part);
       preface.push(...parts, ...(p.intro ? [p.intro] : []));
@@ -1187,19 +1217,19 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       pending.unshift(...prefaced);
       throw err;
     }
-    // Handed over with the objective: the messages whose text it kept, in their
-    // order, up to the first one the cut dropped. That one and those after it
-    // wait for the live turn, or go back to the run's queue when the goal ends,
-    // so what goes back stays the tail.
+    // Handed over with the objective: the messages it kept whole. The others are
+    // steered, or go back to the run's queue when the goal ends.
     const kept = claude ? Number.MAX_SAFE_INTEGER : (composed?.kept ?? 0);
-    const cutAt = words.findIndex((w) => w.end > kept);
-    const sent = cutAt < 0 ? words : words.slice(0, cutAt);
-    for (const { item } of sent) handOver(item, 'turn');
-    // A push of a post that is among them has nothing left to say.
+    for (const { item, end } of words) if (end <= kept) handOver(item, 'turn');
+    // A push of a post that is among them has nothing left to say, nor has a message told again that still
+    // waited on the engine before.
     const wordIds = new Set(words.flatMap((w) => w.item.ids));
-    const repeated = pending.filter((w) => !w.held.length && w.ids.length && w.ids.every((id) => wordIds.has(id)));
+    const wordTexts = new Set(words.map((w) => w.item.text));
+    const repeated = pending.filter(
+      (w) => !w.held.length && (w.ids.length ? w.ids.every((id) => wordIds.has(id)) : wordTexts.has(w.text)),
+    );
     for (const item of repeated) pending.splice(pending.indexOf(item), 1);
-    pending.unshift(...words.slice(sent.length).map((w) => w.item));
+    pending.unshift(...words.filter((w) => w.end > kept).map((w) => w.item));
     if (repeated.some((item) => item.inbox)) takeInbox();
     return goal;
   };

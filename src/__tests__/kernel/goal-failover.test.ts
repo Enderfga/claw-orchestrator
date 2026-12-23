@@ -504,6 +504,42 @@ describe('what a goal was told, when its engine or its process goes', () => {
     expect(vias()).toHaveLength(2);
   });
 
+  it('puts a long message of the user in front of the next engine, and says when one is cut', async () => {
+    const first = heldTurn();
+    const last = heldTurn();
+    const m = fakeManager({
+      grok: [[first.turn, 'Read them.', new Error(GROK_LIMIT)]],
+      agy: [[new Error('You have exhausted your quota on this model.')]],
+      cursor: [[last.turn, 'GOAL COMPLETE']],
+    });
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal({ fallbackEngines: ['agy', 'cursor'], ...retry }));
+    await until(() => m.order()[0]?.prompts.length === 1);
+    const long = `NEVER touch the schema. ${'x'.repeat(1_600)} END-LONG`;
+    const longer = `Write the notes. ${'y'.repeat(3_000)} END-LONGER`;
+    kernel.steer(run.runId, longer);
+    kernel.steer(run.runId, long);
+    const adapter = m.goalSession(String(m.starts[0].name)) as unknown as TurnGoalSession;
+    await until(() => adapter.undelivered().length === 2);
+    first.end('Wrote src/a.ts.');
+    await until(() => m.starts.length === 3);
+    const moved = m.goalSession(String(m.starts[2].name)) as unknown as TurnGoalSession;
+    await until(() => moved.undelivered().length > 0);
+    last.end('GOAL COMPLETE');
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    const [, agy, cursor] = m.order();
+    for (const host of [agy, cursor]) {
+      expect(host.prompts[0]).toContain('END-LONG');
+      expect(host.prompts[0]).toContain('Write the notes.');
+      expect(host.prompts[0]).toMatch(/y\n\[cut to fit; the whole message follows/);
+      expect(host.prompts[0]).toContain('make the tests pass');
+    }
+    // The cut one follows whole, once, on the engine that finishes the goal.
+    expect(cursor.prompts.join('\n').split('END-LONGER')).toHaveLength(2);
+    expect(cursor.prompts.join('\n').split('END-LONG\n')).toHaveLength(2);
+  });
+
   it('gives back every steer from the first one a failed turn left unread', async () => {
     const first = heldTurn();
     const second = heldTurn();

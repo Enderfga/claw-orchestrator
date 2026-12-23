@@ -747,7 +747,9 @@ what an unattended run needs around that loop.
   limit and why, its last reply (at most about 3,000 characters), and to check the workspace before relying
   on it. In front of that go the user's messages the goal has had: the steers (`steers` in the node's data)
   and, on a run with a forum, the user's posts. The failing checks of a red verdict in force and the forum brief
-  go with it; what has no room in the 4,000 characters of an objective is steered into the first turn. It is the same node: `tokensUsed`,
+  go with it. A message that has no room whole in the 4,000 characters of an objective, the newest first, is
+  shown by its start with a note that it is cut, and steered whole: into the first turn where the engine takes
+  input during a turn, in front of the next one elsewhere. It is the same node: `tokensUsed`,
   `timeUsedSeconds` and `costUsd` run on across engines (`carried` holds what the engines left used), a
   `tokenBudget` covers them all, and the run's ledger row splits the spend by engine (`spentBefore`). The
   node's data shows the engine it is on (`fallback`, the index into the goal's own engine then its
