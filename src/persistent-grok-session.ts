@@ -370,6 +370,8 @@ export class PersistentGrokSession extends BaseOneShotSession {
    * turn's `end` event. Later turns resume there; see `_buildArgs`.
    */
   private worktreePath?: string;
+  /** A turn was started with `--worktree`, and no `end` line has named the folder yet. */
+  private worktreeUnnamed = false;
   /** Set once the allowedTools entries grok has no rule for have been logged. */
   private loggedIgnoredAllow = false;
 
@@ -848,7 +850,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
 
     const newId = this._newConversationId();
     const args = this._buildArgs(options, prompt?.file, newId);
-    const creatingWorktree = !this.grokSessionId && !!this._worktreeFlag();
+    if (!this.grokSessionId && this._worktreeFlag()) this.worktreeUnnamed = true;
     const timeout = options.timeout || TURN_TIMEOUT_MS;
 
     return new Promise((resolve, reject) => {
@@ -981,9 +983,12 @@ export class PersistentGrokSession extends BaseOneShotSession {
           this.idUnconfirmed = false;
           turnError += ' (grok had not saved the turn that was cut short; the next message starts a new conversation)';
         }
-        // `cwd` on the turn that made the worktree is the worktree; the next
-        // turn resumes there.
-        if (creatingWorktree && turn.end?.cwd) this.worktreePath = turn.end.cwd;
+        // `cwd` on the turn that made the worktree is the worktree, and on the
+        // next one when that turn was cut short: grok resumes there by itself.
+        if (this.worktreeUnnamed && turn.end?.cwd) {
+          this.worktreePath = turn.end.cwd;
+          this.worktreeUnnamed = false;
+        }
 
         const text = parsed?.text ?? '';
         const ok = !turnError && code === 0 && parsed?.stopReason === SUCCESS_STOP_REASON;

@@ -1226,6 +1226,17 @@ describe('PersistentGrokSession — a first turn cut short', () => {
     expect((await turn(s, () => reply(OK_RESULT))).resume).toBeUndefined();
   });
 
+  it('learns the worktree it made from the next turn that ends', async () => {
+    const s = await started({ worktree: 'feat' });
+    const first = await turn(s, () => lines([working]), { timeout: 40 });
+    expect(s.getStats().grokWorktreePath).toBeUndefined();
+    await turn(s, () => reply({ ...OK_RESULT, sessionId: first.newId, cwd: '/wt/feat' }));
+    expect(s.getStats().grokWorktreePath).toBe('/wt/feat');
+    await turn(s, () => reply({ ...OK_RESULT, sessionId: first.newId, cwd: '/wt/feat' }));
+    const args = mockSpawn.mock.lastCall![1] as string[];
+    expect(args[args.indexOf('--cwd') + 1]).toBe('/wt/feat');
+  });
+
   it('counts the requests of a turn whose closing line leaves the cut-off turn out', async () => {
     const s = await started({ model: 'grok-4.6' });
     const usage = { input_tokens: 1_000_000, output_tokens: 0, cache_read_input_tokens: 0 };
