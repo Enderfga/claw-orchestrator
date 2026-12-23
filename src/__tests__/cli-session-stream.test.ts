@@ -292,8 +292,12 @@ describe('the plain send', () => {
 
   it('says when nothing answers, and when the answer is not the JSON it expects', async () => {
     const refused = await run(['session-send', 's', 'hello'], { CLAWO_API_URL: 'http://127.0.0.1:9' });
-    expect(refused.stderr).toBe('Failed: Cannot connect to http://127.0.0.1:9 — is the plugin running?\n');
+    const message =
+      'Failed: Cannot connect to http://127.0.0.1:9: start the server with `clawo serve`, or set CLAWO_API_URL if it runs elsewhere\n';
+    expect(refused.stderr).toBe(message);
     expect(refused.code).toBe(1);
+    const streamed = await run(['session-send', 's', 'hello', '--stream'], { CLAWO_API_URL: 'http://127.0.0.1:9' });
+    expect(streamed.stderr).toBe(message);
     const bad = await run(['session-send', 's', 'not-json']);
     expect(bad.stderr).toBe(`Failed: ${url}/session/send answered HTTP 502 with no JSON\n`);
     expect(bad.code).toBe(1);

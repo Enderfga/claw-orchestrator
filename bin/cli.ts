@@ -20,7 +20,7 @@ import {
   portArg,
   sessionBody,
 } from './session-flags.js';
-import { printSendResult, processOutput, streamSessionSend } from './session-send-output.js';
+import { noServerMessage, printSendResult, processOutput, streamSessionSend } from './session-send-output.js';
 import { Command, Option } from 'commander';
 import type { GoalArgs } from '../src/kernel/templates/index.js';
 import { MODE_VERBS, modeVerbOf } from '../src/modes.js';
@@ -117,7 +117,7 @@ async function call(
     resp = await request(`${base}${path}`, method, headers, body === undefined ? undefined : JSON.stringify(body));
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code && NO_SERVER.has(code)) throw new Error(`Cannot connect to ${base} — is the plugin running?`);
+    if (code && NO_SERVER.has(code)) throw new Error(noServerMessage(base));
     throw new Error(`The request to ${base}${path} failed: ${(err as Error).message}`);
   }
   try {
@@ -252,6 +252,10 @@ program
       process.exit(1);
     }
     console.log(`Standalone server running on http://127.0.0.1:${port}`);
+    if (port !== 18796) {
+      const host = opts.host && opts.host !== '0.0.0.0' ? opts.host : '127.0.0.1';
+      console.log(`Other clawo commands reach it with: export CLAWO_API_URL=http://${host}:${port}`);
+    }
     console.log('Press Ctrl+C to stop');
     const shutdown = async () => {
       await server.stop();
