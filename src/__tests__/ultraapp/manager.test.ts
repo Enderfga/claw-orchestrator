@@ -497,6 +497,107 @@ describe('UltraappManager', () => {
     expect(s.mode).toBe('interview');
   });
 
+  /** Sessions that are gone once stopped or unloaded, as in the session manager. */
+  function liveSessions(reply: (name: string, msg: string) => string) {
+    const live = new Set<string>();
+    return {
+      live,
+      startSession: vi.fn().mockImplementation(async (cfg: { name: string }) => {
+        live.add(cfg.name);
+        return { name: cfg.name };
+      }),
+      sendMessage: vi.fn().mockImplementation(async (name: string, msg: string) => {
+        if (!live.has(name)) throw new Error(`Session '${name}' not found`);
+        return { output: reply(name, msg) };
+      }),
+      stopSession: vi.fn().mockImplementation(async (name: string) => void live.delete(name)),
+    };
+  }
+  const classified = (c: string) => `\`\`\`classification\n{"class":"${c}","reason":"r","proposedAction":"p"}\n\`\`\``;
+
+  it("the interviewer's reply to spec-delta feedback is handled: its edits, its question, an immediate end", async () => {
+    const edit = '<tool name="update_spec">[{"op":"replace","path":"/meta/title","value":"Delta"}]</tool>\n';
+    let answer = edit + questionReply();
+    const sm = liveSessions((name, msg) => {
+      if (name.startsWith('classifier-')) return classified('spec-delta');
+      return msg.includes('previously-deployed') ? answer : questionReply();
+    });
+    const mgr = new UltraappManager({ store, sessionManager: sm as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    await mgr.waitForIdle();
+    await store.setMode(id, 'done');
+    const events: string[] = [];
+    mgr.subscribe(id, (ev) => events.push(ev.type));
+    await mgr.submitDoneModeMessage(id, 'also output a thumbnail');
+    await mgr.waitForIdle();
+    expect(events).toContain('question');
+    expect((await store.readSpec(id)).meta.title).toBe('Delta');
+    expect((await store.readState(id)).mode).toBe('interview');
+
+    answer = 'Nothing to ask.\n[INTERVIEW: COMPLETE]';
+    const build = vi.spyOn(mgr, 'startBuild').mockResolvedValue();
+    await store.setMode(id, 'done');
+    await mgr.submitDoneModeMessage(id, 'rename the output');
+    await mgr.waitForIdle();
+    expect(build).toHaveBeenCalledWith(id);
+  });
+
+  it('classifies each message on a session of its own, and stays done when that fails', async () => {
+    let broken = false;
+    const sm = liveSessions((name) => {
+      if (!name.startsWith('classifier-')) return questionReply();
+      if (broken) throw new Error('rate limited');
+      return classified('structural');
+    });
+    const mgr = new UltraappManager({ store, sessionManager: sm as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    await store.setMode(id, 'done');
+    await mgr.submitDoneModeMessage(id, 'one');
+    expect([...sm.live].filter((n) => n.startsWith('classifier-'))).toEqual([]);
+    broken = true;
+    await mgr.submitDoneModeMessage(id, 'two');
+    const last = (await store.readChat(id)).at(-1);
+    expect(last).toMatchObject({ kind: 'error', text: expect.stringMatching(/nothing was changed: rate limited/) });
+    expect((await store.readState(id)).mode).toBe('done');
+    expect([...sm.live].filter((n) => n.startsWith('classifier-'))).toEqual([]);
+  });
+
+  it('an interview session unloaded while idle is started again, once, and the answer reaches it', async () => {
+    const sm = liveSessions(() => questionReply());
+    const mgr = new UltraappManager({ store, sessionManager: sm as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    await mgr.waitForIdle();
+    sm.live.clear();
+    sm.startSession.mockClear();
+    await Promise.all([mgr.submitAnswer(id, { value: 'a' }), mgr.submitAnswer(id, { value: 'b' })]);
+    await mgr.waitForIdle();
+    expect(sm.startSession).toHaveBeenCalledTimes(1);
+    const chat = await store.readChat(id);
+    expect(chat.filter((e) => e.kind === 'question')).toHaveLength(3);
+    expect(chat.filter((e) => e.kind === 'error')).toEqual([]);
+  });
+
+  it('a failed interview turn is kept in the chat, and is not sent twice', async () => {
+    let broken = false;
+    const sm = liveSessions(() => {
+      if (broken) throw new Error('engine crashed');
+      return questionReply();
+    });
+    const mgr = new UltraappManager({ store, sessionManager: sm as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    await mgr.waitForIdle();
+    broken = true;
+    sm.sendMessage.mockClear();
+    await mgr.submitAnswer(id, { value: 'a' });
+    await mgr.waitForIdle();
+    expect(sm.sendMessage).toHaveBeenCalledTimes(1);
+    expect((await store.readChat(id)).at(-1)).toMatchObject({ kind: 'error', text: '[error] engine crashed' });
+  });
+
   it('submitDoneModeMessage structural branch posts a "start fresh" narrator note', async () => {
     const sm = fakeSessionManager(
       '```classification\n{"class":"structural","reason":"r","proposedAction":"new run"}\n```',

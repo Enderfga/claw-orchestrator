@@ -38,7 +38,7 @@ import { hostBuild, hostRm, hostRmi, hostRun, hostStart, hostStop } from './host
 import { startContainerAndRegister, stopContainerAndDeregister, deleteContainerAndDeregister } from './lifecycle.js';
 import type { UltraappRouter } from './router.js';
 import { Narrator } from './narrator.js';
-import { classifyFeedback, type FeedbackClass } from './feedback-classifier.js';
+import { classifyFeedback, type ClassifyResult, type FeedbackClass } from './feedback-classifier.js';
 import { runPatcher } from './patcher.js';
 import { startSpecDeltaInterview } from './spec-delta.js';
 import { forkVersion, listVersions, nextVersion, snapshotVersion, swapVersion } from './versions.js';
@@ -205,7 +205,6 @@ export class UltraappManager {
   private readonly kernel: RunKernel;
   /** Per-run serialisation for the mode projection. See {@link projectMode}. */
   private readonly projectChain = new Map<string, Promise<void>>();
-  private readonly classifierSessions = new Set<string>();
   // Tracks fire-and-forget background work (driveTurn chains, build-queue
   // enqueue, narrator finalisation) so tests (and dispose flows) can drain
   // it before tearing down state. Without this, an in-flight appendChat can
@@ -898,8 +897,9 @@ export class UltraappManager {
     // Stop & forget the active run if any
     const run = this.runs.get(runId);
     if (run) {
-      await this.opts.sessionManager.stopSession(run.sessionName).catch(() => {});
+      // Forgotten first, so a turn that finds its session gone does not start it again.
       this.runs.delete(runId);
+      await this.opts.sessionManager.stopSession(run.sessionName).catch(() => {});
     }
     await this.opts.store.deleteRunFiles(runId);
     return { ok: true };
@@ -924,12 +924,20 @@ export class UltraappManager {
 
     const spec = await this.opts.store.readSpec(runId);
     const language = detectLanguage(await this.opts.store.readChat(runId));
-    const cls = await classifyFeedback({
-      text,
-      currentSpec: spec,
-      language,
-      llmCall: (p) => this.classifierCall(runId, p),
-    });
+    let cls: ClassifyResult;
+    try {
+      cls = await classifyFeedback({
+        text,
+        currentSpec: spec,
+        language,
+        llmCall: (p) => this.oneShot(`classifier-${runId}`, p, { model: 'haiku', turnNote: false }),
+      });
+    } catch (e) {
+      const msg = `Could not classify this feedback, so nothing was changed: ${(e as Error).message}. Send it again.`;
+      await this.opts.store.appendChat(runId, { role: 'system', kind: 'error', text: msg });
+      this.emit(run, { type: 'chat', entry: { role: 'system', kind: 'error', text: msg } });
+      return;
+    }
 
     const announce = `I read this as a ${cls.class} change. ${cls.proposedAction}. Stop me if that's wrong.`;
     await this.opts.store.appendChat(runId, { role: 'system', kind: 'narrator', text: announce });
@@ -981,11 +989,9 @@ export class UltraappManager {
     return r;
   }
 
-  /** Used by spec-delta to push a system-style bootstrap into the run session. */
+  /** Used by spec-delta to open the focused interview: an interview turn like any other. */
   async injectSystemMessage(runId: string, text: string): Promise<void> {
-    const run = this.requireRun(runId);
-    await this.ensureSession(run);
-    await this.opts.sessionManager.sendMessage(run.sessionName, `[system] ${text}`);
+    this.fireDriveTurn(this.requireRun(runId), `[system] ${text}`);
   }
 
   /** Used by spec-delta to flip mode back to 'interview' for the focused
@@ -999,21 +1005,6 @@ export class UltraappManager {
       const spec = await this.opts.store.readSpec(runId);
       this.emit(run, { type: 'spec-updated', spec });
     }
-  }
-
-  private async classifierCall(runId: string, prompt: string): Promise<{ output: string }> {
-    const sessionName = `classifier-${runId}`;
-    if (!this.classifierSessions.has(runId)) {
-      await this.opts.sessionManager.startSession({
-        name: sessionName,
-        engine: 'claude',
-        model: 'haiku',
-        permissionMode: 'bypassPermissions',
-        turnNote: false,
-      });
-      this.classifierSessions.add(runId);
-    }
-    return this.opts.sessionManager.sendMessage(sessionName, prompt);
   }
 
   private async routeFeedback(runId: string, klass: FeedbackClass, text: string, spec: AppSpec): Promise<void> {
@@ -1049,7 +1040,7 @@ export class UltraappManager {
     const patch = await runPatcher({
       worktreePath: fork.worktreePath,
       feedback,
-      llmCall: (p) => this.patcherCall(runId, p),
+      llmCall: (p) => this.oneShot(`patcher-${runId}`, p, { model: 'opus' }),
       validate: (a) => runFixOnFailure({ ...a, maxRounds: 3 }),
     });
     if (!patch.ok) {
@@ -1065,13 +1056,18 @@ export class UltraappManager {
     this.emit(run, { type: 'chat', entry: { role: 'system', kind: 'narrator', text: msg } });
   }
 
-  private async patcherCall(runId: string, prompt: string): Promise<{ output: string }> {
-    const sessionName = `patcher-${runId}-${Date.now()}`;
+  /** One turn on a session of its own, stopped with it. */
+  private async oneShot(
+    name: string,
+    prompt: string,
+    config: { model: string; turnNote?: boolean },
+  ): Promise<{ output: string }> {
+    const sessionName = `${name}-${Date.now()}`;
     await this.opts.sessionManager.startSession({
       name: sessionName,
       engine: 'claude',
-      model: 'opus',
       permissionMode: 'bypassPermissions',
+      ...config,
     });
     try {
       return await this.opts.sessionManager.sendMessage(sessionName, prompt);
@@ -1120,8 +1116,7 @@ export class UltraappManager {
 
   private async driveTurn(run: ActiveRun, message: string): Promise<void> {
     try {
-      await this.ensureSession(run);
-      const { output } = await this.opts.sessionManager.sendMessage(run.sessionName, message);
+      const { output } = await this.sendInterview(run, message);
       // Debug capture for trace authoring: when UA_DEBUG_TURNS=<dir> is set,
       // append every turn's (in, out) pair to <dir>/<runId>.turns.jsonl. No
       // effect when unset. Used by scripts/ua-capture-trace.mjs to rebuild a
@@ -1237,9 +1232,37 @@ export class UltraappManager {
         return;
       }
 
-      this.emit(run, { type: 'error', message: parsed.reason });
+      await this.turnFailed(run, parsed.reason);
     } catch (e) {
-      this.emit(run, { type: 'error', message: (e as Error).message });
+      await this.turnFailed(run, (e as Error).message);
+    }
+  }
+
+  /** Kept in the chat as well as streamed, so it is still there after a reload. */
+  private async turnFailed(run: ActiveRun, message: string): Promise<void> {
+    this.emit(run, { type: 'error', message });
+    await this.opts.store.appendChat(run.runId, { role: 'system', kind: 'error', text: `[error] ${message}` });
+  }
+
+  /**
+   * One message to the interview session, started again if it is gone.
+   *
+   * The session manager unloads an idle session and keeps its conversation, and
+   * starting it by name resumes that. Only its "not found" is retried: the
+   * message was not delivered then, so no turn is run twice.
+   */
+  private async sendInterview(run: ActiveRun, message: string): Promise<{ output: string }> {
+    const session = this.ensureSession(run);
+    await session;
+    try {
+      return await this.opts.sessionManager.sendMessage(run.sessionName, message);
+    } catch (err) {
+      const gone = (err as Error).message === `Session '${run.sessionName}' not found`;
+      if (!gone || this.runs.get(run.runId) !== run) throw err;
+      // Another turn may have started it again already.
+      if (run.session === session) run.session = undefined;
+      await this.ensureSession(run);
+      return this.opts.sessionManager.sendMessage(run.sessionName, message);
     }
   }
 

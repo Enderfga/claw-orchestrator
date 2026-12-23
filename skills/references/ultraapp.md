@@ -173,7 +173,8 @@ Run ids have the form `ua-<timestamp>-<hex>`. The build queue
 directories, in `~/.claw-orchestrator/ultraapps/`. A run is read back from its
 directory on first use, so every route works on a run started before the
 orchestrator restarted; its interview session is restarted by name on the run's
-next turn, which resumes the persisted conversation.
+next turn, which resumes the persisted conversation. The same happens when the
+session was unloaded for being idle.
 
 ## HTTP routes (drive headlessly)
 
@@ -224,8 +225,9 @@ ultraapp_start_container ultraapp_stop_container ultraapp_delete
 
 ## Done-mode feedback classification
 
-After the run reaches `done`, chat input goes to a per-run Haiku
-classifier. Three classes:
+After the run reaches `done`, each chat message goes to a Haiku classifier
+session of its own. When that session fails, the chat says so and nothing is
+changed. Three classes:
 
 | Class        | Routes to         | Behaviour                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | ------------ | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
