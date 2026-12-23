@@ -157,7 +157,7 @@ describe('a run whose worktree was removed by hand', () => {
     const tip = git(isolation.worktree, 'rev-parse', 'HEAD');
     fs.rmSync(isolation.worktree, { recursive: true, force: true });
     expect(tip).not.toBe(isolation.baseSha);
-    expect(finalizeRunWorktree(isolation, 'end')).toBe(tip);
+    expect(finalizeRunWorktree(isolation, 'end')).toEqual({ commit: tip });
     // Nothing was written: the branch still points where the run left it.
     expect(git(repo, 'rev-parse', isolation.branch)).toBe(tip);
   });
@@ -167,6 +167,96 @@ describe('a run whose worktree was removed by hand', () => {
     fs.rmSync(isolation.worktree, { recursive: true, force: true });
     git(repo, 'worktree', 'prune');
     git(repo, 'branch', '-D', isolation.branch);
-    expect(finalizeRunWorktree(isolation, 'end')).toBe(isolation.baseSha);
+    expect(finalizeRunWorktree(isolation, 'end')).toEqual({ commit: isolation.baseSha });
+  });
+});
+
+describe('what a run leaves', () => {
+  /** A run whose agent does `work` in its worktree. */
+  const runDoing = async (work: (wt: string) => void) => {
+    const kernel = registerDefaultExecutors(new RunKernel({ nodeTimeoutMs: 20_000 }));
+    kernel.setExecutor('agent', async (_node, ctx) => {
+      work(ctx.cwd);
+      return { ok: true, output: 'edited' };
+    });
+    const run = await kernel.start(editRun());
+    return { kernel, runId: run.runId, iso: (await kernel.wait(run.runId))!.isolation! };
+  };
+  const commitFile = (wt: string, name: string) => {
+    fs.writeFileSync(path.join(wt, name), `${name}\n`);
+    git(wt, 'add', name);
+    git(wt, 'commit', '-qm', name);
+  };
+
+  it('is saved unsigned when the user signs commits', async () => {
+    git(repo, 'config', 'commit.gpgsign', 'true');
+    git(repo, 'config', 'gpg.program', '/usr/bin/false');
+    const { iso } = await runDoing((wt) => fs.writeFileSync(path.join(wt, 'NEW.md'), 'x\n'));
+    expect(iso.saveError).toBeUndefined();
+    expect(git(repo, 'show', `${iso.branch}:NEW.md`)).toBe('x');
+  });
+
+  it('is on clawo/<runId> when the agent committed on a branch of its own', async () => {
+    const { iso } = await runDoing((wt) => {
+      git(wt, 'checkout', '-qb', 'feature/x');
+      commitFile(wt, 'x.md');
+    });
+    expect(git(repo, 'rev-parse', iso.branch)).toBe(iso.commit);
+    expect(git(repo, 'rev-parse', 'feature/x')).toBe(iso.commit);
+    expect(iso.headBranch).toBeUndefined();
+  });
+
+  it('is on clawo/<runId> when the agent left a detached HEAD', async () => {
+    const { iso } = await runDoing((wt) => {
+      git(wt, 'checkout', '-q', '--detach');
+      commitFile(wt, 'x.md');
+    });
+    expect(git(repo, 'rev-parse', iso.branch)).toBe(iso.commit);
+  });
+
+  it('keeps the branch where it is when HEAD ends behind it', async () => {
+    const { iso } = await runDoing((wt) => {
+      commitFile(wt, 'x.md');
+      git(wt, 'checkout', '-q', '--detach', 'HEAD~1');
+    });
+    expect(git(repo, 'show', `${iso.branch}:x.md`)).toBe('x.md');
+    expect(iso.headBranch).toBeUndefined();
+  });
+
+  it('gets a branch of its own when it diverged from clawo/<runId>, and a restart goes on from there', async () => {
+    const { kernel, runId, iso } = await runDoing((wt) => {
+      if (fs.existsSync(path.join(wt, 'y.md'))) return commitFile(wt, 'z.md');
+      commitFile(wt, 'x.md');
+      git(wt, 'checkout', '-q', '--detach', 'HEAD~1');
+      commitFile(wt, 'y.md');
+    });
+    expect(iso.headBranch).toBe(`${iso.branch}-head`);
+    expect(git(repo, 'rev-parse', iso.headBranch!)).toBe(iso.commit);
+    expect(git(repo, 'show', `${iso.branch}:x.md`)).toBe('x.md');
+    await kernel.resume(runId, { restart: true });
+    const again = (await kernel.wait(runId))!.isolation!;
+    expect(git(repo, 'show', `${again.headBranch}:z.md`)).toBe('z.md');
+    expect(git(repo, 'rev-parse', again.headBranch!)).toBe(again.commit);
+  });
+
+  it('stays in a worktree that still has its dependencies when it cannot be saved', async () => {
+    const lock = (wt: string) => path.resolve(wt, git(wt, 'rev-parse', '--git-path', 'index.lock'));
+    const dep = (wt: string) => fs.existsSync(path.join(wt, 'node_modules', 'dep', 'index.js'));
+    const seen: boolean[] = [];
+    const { kernel, runId, iso } = await runDoing((wt) => {
+      seen.push(dep(wt));
+      if (seen.length === 1) fs.writeFileSync(lock(wt), '');
+      else fs.rmSync(lock(wt));
+      fs.writeFileSync(path.join(wt, 'NEW.md'), 'x\n');
+    });
+    expect(iso.saveError).toMatch(/index\.lock/);
+    expect(dep(iso.worktree)).toBe(true);
+    // As a process that died between the unlink and the commit leaves it.
+    fs.unlinkSync(path.join(iso.worktree, 'node_modules'));
+    await kernel.resume(runId, { restart: true });
+    const again = (await kernel.wait(runId))!.isolation!;
+    expect(seen).toEqual([true, true]);
+    expect(again.saveError).toBeUndefined();
+    expect(git(repo, 'show', `${again.branch}:NEW.md`)).toBe('x');
   });
 });

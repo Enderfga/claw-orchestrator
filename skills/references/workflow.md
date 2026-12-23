@@ -1204,10 +1204,13 @@ the project's tools run without an install; when git would list a link, `/<name>
 `.git/info/exclude`, which the checkout already ignores.
 
 When the run ends — verified, refuted, failed or cancelled — what it left is committed to `clawo/<runId>`
-(hooks skipped; the message names the outcome), and the worktree is removed. The branch is for you to merge,
-inspect or delete; nothing is pushed. `isolation` on the run record names the branch, the base and the commit.
-Resuming a finished run checks the branch out again and continues there. A directory not in a git repository
-with a commit is refused at start.
+(hooks and signing skipped; the message names the outcome), and the worktree is removed. The branch is for you
+to merge, inspect or delete; nothing is pushed. `isolation` on the run record names the branch, the base and the
+commit. An agent that committed on a branch of its own, or on a detached HEAD, has `clawo/<runId>` moved forward
+to that commit. When the commit does not follow from `clawo/<runId>` (the agent reset or rebased elsewhere), that
+branch stays and `clawo/<runId>-head`, named by `isolation.headBranch`, holds the commit. Resuming a finished run
+checks out the branch that holds the commit and continues there. A directory not in a git repository with a commit
+is refused at start.
 
 **`maxBudgetUsd`** (top level; `--max-budget <usd>` on `solve`, `goal` and `fanout`) caps the whole run's
 spend. Before each node the kernel compares what the run has spent with the cap and fails the run when it is

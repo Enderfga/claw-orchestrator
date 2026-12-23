@@ -1147,7 +1147,7 @@ export async function runAsWorkflow(
     ...judged,
     ...cut,
     ...(structured !== undefined ? { structured } : {}),
-    ...(iso?.branch ? { branch: iso.branch } : {}),
+    ...(iso?.branch ? { branch: iso.headBranch ?? iso.branch } : {}),
     ...(changedFiles ? { changedFiles } : {}),
     members,
     costUsd,

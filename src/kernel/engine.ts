@@ -1599,10 +1599,11 @@ export class RunKernel extends EventEmitter {
     const guard = acquireLease(runId, this.ownerId);
     // A run that ended in a worktree had it removed; it goes back on the branch.
     let restoredWorktree = false;
-    if (record.isolation && (record.isolation.removed || !fs.existsSync(record.isolation.worktree))) {
+    if (record.isolation) {
       try {
+        const gone = record.isolation.removed || !fs.existsSync(record.isolation.worktree);
         restoreRunWorktree(record.isolation);
-        restoredWorktree = true;
+        restoredWorktree = gone;
       } catch (err) {
         releaseLease(guard);
         throw new Error(`Run '${runId}' could not get its worktree back: ${(err as Error).message}`);
@@ -2054,12 +2055,10 @@ export class RunKernel extends EventEmitter {
     // A run in a worktree of its own saves what it left on its branch as it ends,
     // and the worktree goes. Once: a later terminal write finds it done.
     const iso = txn.record.isolation;
-    let saved: { commit?: string; error?: string } | undefined;
+    let saved: { commit?: string; headBranch?: string; error?: string } | undefined;
     if (terminal && iso && !iso.removed && !txn.lost) {
       try {
-        saved = {
-          commit: finalizeRunWorktree(iso, `clawo ${txn.record.workflow} ${txn.guard.runId}: ${state}, ${outcome}`),
-        };
+        saved = finalizeRunWorktree(iso, `clawo ${txn.record.workflow} ${txn.guard.runId}: ${state}, ${outcome}`);
       } catch (err) {
         saved = { error: (err as Error).message };
         this.logger.warn?.(`[kernel ${txn.guard.runId}] could not save the run's worktree: ${saved.error}`);
@@ -2072,7 +2071,13 @@ export class RunKernel extends EventEmitter {
         if (error) draft.error = error;
         if (saved && draft.isolation) {
           draft.isolation = saved.commit
-            ? { ...draft.isolation, commit: saved.commit, removed: true }
+            ? {
+                ...draft.isolation,
+                commit: saved.commit,
+                headBranch: saved.headBranch,
+                removed: true,
+                saveError: undefined,
+              }
             : { ...draft.isolation, saveError: saved.error };
         }
         // Terminal states carry `endedAt`; this is the one place that stamps it.
@@ -2163,7 +2168,7 @@ export class RunKernel extends EventEmitter {
           ...(record.error ? { error: record.error.slice(0, 500) } : {}),
           ...(record.spec.contract?.id ? { contractId: record.spec.contract.id } : {}),
           ...(record.evidenceId ? { evidenceId: record.evidenceId } : {}),
-          ...(record.isolation ? { branch: record.isolation.branch } : {}),
+          ...(record.isolation ? { branch: record.isolation.headBranch ?? record.isolation.branch } : {}),
           ...(record.parentSession ? { parentSession: record.parentSession } : {}),
         },
         this.logger,
