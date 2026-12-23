@@ -1342,7 +1342,9 @@ Apply RFC 6902 JSON Patch ops to the AppSpec mid-interview.
 
 ### `ultraapp_build_start`
 
-Validate the spec strictly (shape + cross-refs + DAG) and enqueue the build. Council picks it up FIFO.
+Validate the spec strictly (complete, shape + cross-refs + DAG) and enqueue the build. Council picks it up FIFO. A run
+already waiting is not queued twice; a run being built, or an app name another run has deployed, queued or building, is
+refused.
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |

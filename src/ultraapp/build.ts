@@ -104,9 +104,12 @@ export class UltraappBuildQueue {
   private readonly emitter = new EventEmitter();
   private readonly pending: PendingItem[] = [];
   private currentRunId: string | null = null;
+  /** The build in flight was cancelled and is winding down, so its run may be queued again behind it. */
+  private currentCancelled = false;
   private readonly worker: Worker;
   private readonly concurrency: number;
   private readonly statePath?: string;
+  private readonly onRestore?: (runIds: string[]) => void;
   private heartbeat?: ReturnType<typeof setInterval>;
   /** This queue instance's identity as an owner. Per instance, not per process. */
   readonly ownerId = `queue-${crypto.randomUUID()}`;
@@ -121,18 +124,32 @@ export class UltraappBuildQueue {
     this.worker = opts.worker;
     this.concurrency = opts.concurrency ?? 1;
     this.statePath = opts.statePath;
+    this.onRestore = opts.onRestore;
+    this.claim();
+    if (this.notOwner) opts.onNotOwner?.(this.notOwner);
+  }
+
+  /**
+   * Take the queue, with what the last owner left in it, or find out who has it.
+   *
+   * Runs at construction, and again on an enqueue while another queue owned it: that
+   * owner may be gone by now, and refusing on the old answer would outlive it.
+   */
+  private claim(): void {
+    this.notOwner = undefined;
     const restored = this.restore();
-    if (this.statePath && !this.notOwner) {
+    if (this.notOwner) return;
+    if (this.statePath) {
       // Independent of any build finishing: a worker that runs for ten minutes
       // makes no state writes, and must not look abandoned for it.
       this.heartbeat = setInterval(() => this.persist(), HEARTBEAT_MS);
       if (typeof this.heartbeat.unref === 'function') this.heartbeat.unref();
     }
-    if (this.notOwner) opts.onNotOwner?.(this.notOwner);
     if (restored.length > 0) {
-      opts.onRestore?.(restored);
+      this.onRestore?.(restored);
       this.markBusy();
-      void this.tryDispatch();
+      // After the caller's own synchronous work: an enqueue still has its build to add.
+      queueMicrotask(() => void this.tryDispatch());
     }
   }
 
@@ -238,7 +255,8 @@ export class UltraappBuildQueue {
     const ids = [
       ...(parsed.current ? [parsed.current] : []),
       ...(Array.isArray(parsed.pending) ? parsed.pending.filter((x) => typeof x === 'string') : []),
-    ];
+      // A build this queue still has in flight from before it was superseded is not run again.
+    ].filter((runId) => runId !== this.currentRunId);
     for (const runId of ids) this.pending.push({ runId });
     // Stake the claim before releasing the lock, so a racer that gets in next
     // sees an owner rather than an empty file.
@@ -316,13 +334,19 @@ export class UltraappBuildQueue {
   /**
    * Enqueue a build. Resolves immediately after the run is appended to the
    * pending list. Use {@link idle} to wait for the queue to drain.
+   *
+   * A run already waiting is not added twice: its spec is read when it is
+   * dispatched, so nothing would differ. A run being built is refused.
    */
   async enqueue(runId: string): Promise<void> {
+    if (this.notOwner) this.claim();
     // Refusing at construction is not enough: `ownsQueue()` returning false
     // while `enqueue` cheerfully ran the build — and rewrote the owner to
     // ourselves — is exactly the double execution the claim exists to stop.
     this.assertOwner('enqueue');
-    this.pending.push({ runId });
+    this.assertNotBuilding(runId);
+    const waiting = this.isWaiting(runId);
+    if (!waiting) this.pending.push({ runId });
     // The claim is re-checked inside the same critical section the write happens
     // in. Owning the queue at construction says nothing about owning it now: the
     // heartbeat can have lapsed and someone else can have taken over, and an
@@ -337,7 +361,7 @@ export class UltraappBuildQueue {
     const persisted = this.persist();
     if (persisted === 'superseded') this.assertOwner('enqueue');
     if (persisted === 'blocked') {
-      this.pending.pop();
+      if (!waiting) this.pending.pop();
       throw new Error(
         `Cannot enqueue: the build queue state file is locked by another process, so this build cannot be ` +
           `recorded. Retry in a moment.`,
@@ -351,7 +375,8 @@ export class UltraappBuildQueue {
     void this.tryDispatch();
   }
 
-  cancel(runId: string): void {
+  /** Returns whether the build was still waiting, and so will never run. */
+  cancel(runId: string): boolean {
     const idx = this.pending.findIndex((p) => p.runId === runId);
     if (idx >= 0) {
       this.pending.splice(idx, 1);
@@ -363,8 +388,19 @@ export class UltraappBuildQueue {
       // Cancellation of in-flight build is best-effort: the worker is
       // expected to honour its own cancellation signal. v0.2 just emits
       // the event; v0.3+ may add an AbortController.
+      this.currentCancelled = true;
       this.emit({ type: 'build-cancelled', runId });
     }
+    return idx >= 0;
+  }
+
+  isWaiting(runId: string): boolean {
+    return this.pending.some((p) => p.runId === runId);
+  }
+
+  assertNotBuilding(runId: string): void {
+    if (this.currentRunId !== runId || this.currentCancelled) return;
+    throw new Error(`a build of ${runId} is already in progress; wait for it to finish or cancel it first`);
   }
 
   position(runId: string): number {
@@ -393,6 +429,7 @@ export class UltraappBuildQueue {
       return;
     }
     this.currentRunId = next.runId;
+    this.currentCancelled = false;
     // Same check before starting work as before recording it, and with the same
     // three outcomes: only `committed` (or an ephemeral queue, which owns
     // nothing and persists nothing) may dispatch. Dispatching on `blocked` is

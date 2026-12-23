@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type AppSpec, validateAppSpec } from './spec.js';
+import { type AppSpec, isComplete, validateAppSpec } from './spec.js';
 import { type UltraappStore, type ChatEntry, type DeployInfo, type RunMode } from './store.js';
 import { parseInterviewReply, type QuestionEnvelope } from './interview-parser.js';
 import { runToolCalls } from './interview-tools.js';
@@ -200,6 +200,8 @@ export class UltraappManager {
   // race afterEach's tmp-dir cleanup and surface as an unhandled ENOENT
   // rejection that vitest treats as failure.
   private readonly inflightWork = new Set<Promise<unknown>>();
+  /** Build requests still being checked and queued; a repeat of one joins it. */
+  private readonly startingBuilds = new Map<string, Promise<void>>();
   /** The build-event emitter of each build in flight, so the council's rounds reach the narrator. */
   private readonly buildEmits = new Map<string, (e: BuildEvent) => void>();
 
@@ -333,7 +335,16 @@ export class UltraappManager {
     return () => run.emitter.off('event', listener);
   }
 
-  async startBuild(runId: string): Promise<void> {
+  startBuild(runId: string): Promise<void> {
+    let starting = this.startingBuilds.get(runId);
+    if (!starting) {
+      starting = this.queueBuild(runId).finally(() => this.startingBuilds.delete(runId));
+      this.startingBuilds.set(runId, starting);
+    }
+    return starting;
+  }
+
+  private async queueBuild(runId: string): Promise<void> {
     const run = this.requireRun(runId);
     // Strict validate before enqueueing — pipeline cross-refs + DAG must
     // resolve. writeSpec only does the lax shape check during interview
@@ -341,6 +352,8 @@ export class UltraappManager {
     const spec = await this.opts.store.readSpec(runId);
     try {
       validateAppSpec(spec);
+      const { ok, missing } = isComplete(spec);
+      if (!ok) throw new Error(`missing ${missing.join(', ')}`);
     } catch (e) {
       const reason = (e as Error).message;
       const msg = `Cannot start build: spec is invalid — ${reason}`;
@@ -349,19 +362,54 @@ export class UltraappManager {
       this.emit(run, { type: 'error', message: reason });
       throw new Error(reason);
     }
+    if (this.buildQueue.isWaiting(runId)) return;
+    this.buildQueue.assertNotBuilding(runId);
+    await this.assertSlugFree(runId, spec.meta.name, { orQueued: true });
+    // Written before the build is queued, because the queue may dispatch it at
+    // once and `building` must not be overwritten.
+    const { mode } = await this.opts.store.readState(runId);
     await this.opts.store.setMode(runId, 'queued');
+    try {
+      await this.buildQueue.enqueue(runId);
+    } catch (err) {
+      await this.opts.store.setMode(runId, mode);
+      throw err;
+    }
     const text = 'Build queued.';
     await this.opts.store.appendChat(runId, { role: 'system', kind: 'narrator', text });
     this.emit(run, { type: 'chat', entry: { role: 'system', kind: 'narrator', text } });
-    this.trackBackground(this.buildQueue.enqueue(runId));
   }
 
-  cancelBuild(runId: string): void {
-    this.buildQueue.cancel(runId);
+  /**
+   * Refuse an app name another run has deployed, or, with `orQueued`, is about to.
+   *
+   * The name is the app's route and part of its process or container name, so
+   * two runs sharing it would replace, and then stop, each other's app.
+   */
+  private async assertSlugFree(runId: string, slug: string, opts: { orQueued?: boolean } = {}): Promise<void> {
+    for (const { runId: other } of await this.opts.store.listRuns()) {
+      if (other === runId) continue;
+      const deployed = (await this.opts.store.readArtifacts(other)).some((a) =>
+        a.deploy?.url.endsWith(`/forge/${slug}/`),
+      );
+      const queued =
+        opts.orQueued &&
+        this.buildQueue.position(other) >= 0 &&
+        (await this.opts.store.readSpec(other)).meta.name === slug;
+      if (deployed || queued) {
+        throw new Error(`the app name '${slug}' is already used by run ${other}; rename this app or delete that run`);
+      }
+    }
+  }
+
+  async cancelBuild(runId: string): Promise<void> {
+    const wasWaiting = this.buildQueue.cancel(runId);
     // A queued item lives in the queue; a dispatched item lives in the kernel.
     // Cancelling only the former emitted a reassuring event while the workflow
     // continued through verification and deploy.
     this.kernel.cancel(ultraappKernelRunId(runId));
+    // A build that never ran has no kernel run to project its mode from.
+    if (wasWaiting) await this.opts.store.setMode(runId, 'cancelled');
   }
 
   buildPosition(runId: string): number {
@@ -593,6 +641,11 @@ export class UltraappManager {
     slug: string;
   }): Promise<UltraappDeployOutcome> {
     const router = this.opts.router!;
+    try {
+      await this.assertSlugFree(args.runId, args.slug);
+    } catch (e) {
+      return { ok: false, reason: `deploy: ${(e as Error).message}` };
+    }
     const arts = await this.opts.store.readArtifacts(args.runId);
     const live = liveVersion(arts);
     const replaced = live && live.version !== args.version ? live.deploy : undefined;
@@ -986,7 +1039,10 @@ export class UltraappManager {
   }
 
   private trackBackground<T>(p: Promise<T>): void {
-    const tracked = p.finally(() => this.inflightWork.delete(tracked));
+    // Nobody awaits this work, and a rejection no one handles would end the process.
+    const tracked = p
+      .catch((err: unknown) => console.warn(`[ultraapp] background work failed: ${(err as Error).message}`))
+      .finally(() => this.inflightWork.delete(tracked));
     this.inflightWork.add(tracked);
   }
 

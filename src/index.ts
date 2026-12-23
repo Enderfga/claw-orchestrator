@@ -3011,7 +3011,7 @@ const plugin = {
       },
       execute: async (_id, args) => {
         const ua = getManager().getUltraappManager();
-        ua.cancelBuild(args.runId as string);
+        await ua.cancelBuild(args.runId as string);
         return { ok: true };
       },
     });

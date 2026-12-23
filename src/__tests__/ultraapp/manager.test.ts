@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { UltraappManager } from '../../ultraapp/manager.js';
 import { UltraappStore } from '../../ultraapp/store.js';
 import { listVersions } from '../../ultraapp/versions.js';
+import { completeSpec } from './complete-spec.js';
 import { resolveAlias } from '../../models.js';
 
 interface FakeSession {
@@ -259,6 +260,7 @@ describe('UltraappManager', () => {
     const mgr = new UltraappManager({ store, sessionManager: sm as never, buildContract: PASSING_BUILD });
     activeMgr = mgr;
     const id = await mgr.createRun();
+    await completeSpec(store, id);
 
     const events: { type: string }[] = [];
     mgr.subscribe(id, (ev) => events.push(ev as { type: string }));
@@ -346,8 +348,7 @@ describe('UltraappManager', () => {
     activeMgr = mgr;
     const id = await mgr.createRun();
 
-    // Push a name onto the spec so the slug is set
-    await mgr.applySpecEdit(id, [{ op: 'replace', path: '/meta/name', value: 'demo' }]);
+    await completeSpec(store, id);
 
     const events: { type: string }[] = [];
     mgr.subscribe(id, (ev) => events.push(ev as { type: string }));
@@ -401,7 +402,7 @@ describe('UltraappManager', () => {
     });
     activeMgr = mgr;
     const id = await mgr.createRun();
-    await mgr.applySpecEdit(id, [{ op: 'replace', path: '/meta/name', value: 'demo' }]);
+    await completeSpec(store, id);
     await mgr.startBuild(id);
     for (let i = 0; i < 50; i++) {
       const s = await store.readState(id);
@@ -557,13 +558,7 @@ describe('UltraappManager', () => {
     // Wait for kickoff driveTurn to consume reply 1
     await new Promise((r) => setTimeout(r, 50));
     // Hand-write a strict-valid spec directly so startBuild won't reject
-    const spec = await store.readSpec(id);
-    spec.meta.name = 'demo';
-    spec.meta.title = 'Demo';
-    spec.meta.description = 'demo app';
-    spec.inputs.push({ name: 'doc', type: 'text', required: true, description: 'x' });
-    spec.outputs.push({ name: 'out', type: 'text', description: 'y' });
-    await store.writeSpec(id, spec);
+    await completeSpec(store, id);
     // Mark as done (post-deploy state) so setModeForDelta makes sense
     await store.setMode(id, 'done');
     await mgr.setModeForDelta(id);
@@ -624,6 +619,7 @@ describe('UltraappManager', () => {
     const mgr = new UltraappManager({ store, sessionManager: sm as never });
     activeMgr = mgr;
     const id = await mgr.createRun();
+    await completeSpec(store, id);
     await mgr.startBuild(id);
     for (let i = 0; i < 50; i++) {
       const s = await store.readState(id);
@@ -634,6 +630,127 @@ describe('UltraappManager', () => {
     expect(s.mode).toBe('failed');
     expect(s.failure).toMatch(/no consensus/);
     synth.mockRestore();
+  });
+
+  it('submitAnswer refuses an answer with neither value nor freeform', async () => {
+    const mgr = new UltraappManager({ store, sessionManager: fakeSessionManager(questionReply()) as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    for (const answer of [{}, { value: '' }, { value: ' ', freeform: ' ' }]) {
+      await expect(mgr.submitAnswer(id, answer as never)).rejects.toThrow(/requires value or freeform/);
+    }
+    expect((await store.readChat(id)).filter((e) => e.kind === 'answer')).toEqual([]);
+  });
+
+  describe('starting a build', () => {
+    let finish: Array<() => void>;
+    let synth: { mockRestore(): void; mock: { calls: unknown[][] } };
+    let mgr: UltraappManager;
+
+    beforeEach(async () => {
+      finish = [];
+      const councilMod = await import('../../ultraapp/council-adapter.js');
+      synth = vi.spyOn(councilMod, 'runCouncilSynth').mockImplementation(async () => {
+        await new Promise<void>((r) => finish.push(r));
+        return { ok: false, reason: 'stubbed', rounds: 1 };
+      });
+      mgr = newManager();
+      activeMgr = mgr;
+    });
+    afterEach(async () => {
+      const queue = (mgr as unknown as { buildQueue: { idle(): Promise<void>; stop(): void } }).buildQueue;
+      const drain = setInterval(() => finish.splice(0).forEach((f) => f()), 5);
+      await queue.idle();
+      clearInterval(drain);
+      queue.stop();
+      synth.mockRestore();
+    });
+
+    function newManager(opts: Partial<ConstructorParameters<typeof UltraappManager>[0]> = {}): UltraappManager {
+      return new UltraappManager({ store, sessionManager: fakeSessionManager(questionReply()) as never, ...opts });
+    }
+    async function readyRun(name: string): Promise<string> {
+      const id = await mgr.createRun();
+      await completeSpec(store, id, name);
+      return id;
+    }
+    const mode = async (id: string) => (await store.readState(id)).mode;
+
+    it('is refused for an unfinished spec, naming what is missing', async () => {
+      const id = await mgr.createRun();
+      await expect(mgr.startBuild(id)).rejects.toThrow(/missing meta\.name.*inputs\[0\].*pipeline\.steps\[0\]/);
+      expect(await mode(id)).toBe('interview');
+      expect(mgr.buildPosition(id)).toBe(-1);
+    });
+
+    it('queues a waiting run once, and refuses the run being built without touching its mode', async () => {
+      const a = await readyRun('app-a');
+      const b = await readyRun('app-b');
+      await mgr.startBuild(a);
+      await vi.waitFor(async () => expect(await mode(a)).toBe('building'));
+      await Promise.all([mgr.startBuild(b), mgr.startBuild(b)]);
+      await mgr.startBuild(b);
+      const queued = JSON.parse(fs.readFileSync(path.join(tmp, 'build-queue.json'), 'utf8'));
+      expect(queued).toMatchObject({ current: a, pending: [b] });
+      expect((await store.readChat(b)).filter((e) => e.text === 'Build queued.')).toHaveLength(1);
+
+      await expect(mgr.startBuild(a)).rejects.toThrow(/already in progress/);
+      expect(await mode(a)).toBe('building');
+    });
+
+    it('marks a cancelled waiting build cancelled', async () => {
+      const a = await readyRun('app-a');
+      const b = await readyRun('app-b');
+      await mgr.startBuild(a);
+      await mgr.startBuild(b);
+      expect(await mode(b)).toBe('queued');
+      await mgr.cancelBuild(b);
+      expect(await mode(b)).toBe('cancelled');
+    });
+
+    it('is refused, and leaves the mode alone, while another process owns the queue', async () => {
+      const id = await readyRun('app-a');
+      fs.writeFileSync(
+        path.join(tmp, 'build-queue.json'),
+        JSON.stringify({
+          pending: [],
+          current: null,
+          owner: { ownerId: 'other', pid: 1, renewedAt: new Date().toISOString() },
+        }),
+      );
+      await expect(newManager().startBuild(id)).rejects.toThrow(/owned by other/);
+      expect(await mode(id)).toBe('interview');
+      expect((await store.readChat(id)).some((e) => e.text === 'Build queued.')).toBe(false);
+    });
+
+    it('is refused when another run has the app name deployed or waiting to build', async () => {
+      const first = await readyRun('app-a');
+      const waiting = await readyRun('app-b');
+      await mgr.startBuild(first);
+      await mgr.startBuild(waiting);
+      const second = await readyRun('app-b');
+      await expect(mgr.startBuild(second)).rejects.toThrow(new RegExp(`'app-b' is already used by run ${waiting}`));
+
+      const deployed = await readyRun('demo');
+      writeVersion(store, deployed, 'v1', { deployedAt: '2026-10-01T00:00:00.000Z' });
+      const third = await readyRun('demo');
+      await expect(mgr.startBuild(third)).rejects.toThrow(new RegExp(`'demo' is already used by run ${deployed}`));
+      expect(await mode(third)).toBe('interview');
+      // The run that has the name can be rebuilt.
+      await mgr.startBuild(deployed);
+    });
+
+    it('a deploy is refused when another run took the name in the meantime', async () => {
+      const deployFn = vi.fn();
+      const withRouter = newManager({ router: fakeRouter() as never, deployFn });
+      const other = await readyRun('demo');
+      writeVersion(store, other, 'v1', { deployedAt: '2026-10-01T00:00:00.000Z' });
+      const id = await readyRun('demo');
+      writeVersion(store, id, 'v1');
+      const r = await withRouter.promoteVersion(id, 'v1');
+      expect(r).toMatchObject({ ok: false, error: expect.stringContaining(`already used by run ${other}`) });
+      expect(deployFn).not.toHaveBeenCalled();
+    });
   });
 
   describe('versions', () => {
@@ -824,11 +941,9 @@ describe('UltraappManager', () => {
         });
         activeMgr = mgr;
         const id = await mgr.createRun();
+        await completeSpec(store, id);
         const buildAs = async (title: string, deploys: number) => {
-          await mgr.applySpecEdit(id, [
-            { op: 'replace', path: '/meta/name', value: 'demo' },
-            { op: 'replace', path: '/meta/title', value: title },
-          ]);
+          await mgr.applySpecEdit(id, [{ op: 'replace', path: '/meta/title', value: title }]);
           await mgr.startBuild(id);
           for (let i = 0; i < 100; i++) {
             const s = await store.readState(id);

@@ -2173,7 +2173,7 @@ export class EmbeddedServer {
           return;
         }
         if (seg1 && seg2 === 'build' && seg3 === 'cancel') {
-          ua.cancelBuild(seg1);
+          await ua.cancelBuild(seg1);
           json(200, { ok: true });
           return;
         }

@@ -189,7 +189,7 @@ are JSON (`Content-Type: application/json`) and capped at 5 MB.
 | `POST /ultraapp/<id>/spec-edit`       | Body: `{ patch: [...] }` (RFC 6902 ops). Edit the spec mid-interview.                                                                  |
 | `POST /ultraapp/<id>/files`           | Add an example file: body `{ filename, dataB64 }` or `{ absolutePath }` (below).                                                       |
 | `GET /ultraapp/<id>/events`           | SSE stream of `ultraapp` events: questions, spec updates, chat, completeness, interview completion, build events, the app URL, errors. |
-| `POST /ultraapp/<id>/build`           | Validate spec strictly + enqueue.                                                                                                      |
+| `POST /ultraapp/<id>/build`           | Validate spec strictly + enqueue. Refused in the cases [below](#durable-build-queue).                                                  |
 | `POST /ultraapp/<id>/build/cancel`    | Cancel a queued or in-flight build.                                                                                                    |
 | `GET /ultraapp/<id>/artifacts`        | List `versions/vN/`.                                                                                                                   |
 | `POST /ultraapp/<id>/start`           | Start the deployed container/process of the live version and re-register its route.                                                    |
@@ -328,7 +328,16 @@ the usual macOS app paths, then `PATH`.
 The build queue is persisted to `~/.claw-orchestrator/ultraapps/build-queue.json`
 and restored on startup. Builds run one at a time, first in, first out. Only one
 process owns the queue: restoring it takes a lease, and a process that cannot
-take the lease starts with an empty queue.
+take the lease starts with an empty queue. A build started there is refused while
+the owner lives; once it is gone, the next build started takes the queue over, with
+the builds left in it.
+
+Starting a build is refused when the spec is invalid or incomplete, when the run is
+being built already (wait for it, or cancel it first), and when another run has an
+app of the same `meta.name` deployed, queued or building, since the name is the
+app's route: rename the app or delete the other run. The deploy checks the name
+again. A run already waiting in the queue is not added twice; its spec is read when
+its build starts.
 
 A build that was in flight when the process died, or when it stopped cleanly
 (SIGTERM, SIGINT: the build's run is suspended, not cancelled), goes back to the
