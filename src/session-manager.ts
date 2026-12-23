@@ -1292,6 +1292,33 @@ function validateSendTimeoutIncrease(value: unknown, current: number): asserts v
   validateAutoloopTimeoutConfig({ sendTimeoutMs: value as number });
   if ((value as number) <= current) {
     throw new Error(`sendTimeoutMs must be strictly greater than the current effective value ${current}`);
+/** When a process started, epoch ms, or undefined when `ps` cannot say. */
+function processStarted(pid: number): number | undefined {
+  try {
+    // In one locale and time zone, so every process that asks reads the same time.
+    const env = { ...process.env, LC_ALL: 'C', TZ: 'UTC' };
+    const out = execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 3_000, env });
+    const at = Date.parse(`${out.trim()} UTC`);
+    return Number.isFinite(at) ? at : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** What the pid file holds of an engine process, keyed `<ownerPid>:<session>` (by session name alone before that). */
+interface PidEntry {
+  name?: string;
+  pid: number;
+  ownerPid: number;
+  since?: string;
+  /** Its command line and start time as recorded, which tell it from another process that got its pid later. */
+  command?: string;
+  started?: number;
+}
+
+/** How far apart two readings of one process's start may be: Linux works it out from the boot time, to the second. */
+const PROCESS_START_SLACK_MS = 2_000;
+
   }
 }
 
@@ -1978,11 +2005,11 @@ export class SessionManager {
   private _proxyStartPromise: Promise<number | null> | null = null;
   private _activePids = new Map<string, number>();
   /**
-   * Each recorded pid's command line when it was recorded. An orphan is killed
-   * only if it is still that process: this is what lets cleanup recognise an
-   * ACP agent or a custom engine, whose binary is no fixed name.
+   * Each recorded pid's start time and command line when it was recorded. An
+   * orphan is killed only if it is still that process, whatever binary it runs
+   * (an ACP agent's or a custom engine's is no fixed name).
    */
-  private _pidCommands = new Map<number, string>();
+  private _pidMarks = new Map<number, Pick<PidEntry, 'command' | 'started'>>();
   private _circuitBreaker = new CircuitBreaker();
   /** Messages between plain sessions, on this manager's session forum (made by the first message). */
   private _messaging: Messaging;
@@ -2552,12 +2579,7 @@ export class SessionManager {
     this._circuitBreaker.reset(engine);
 
     // Track child process PID for orphan cleanup
-    if (session.pid) {
-      this._activePids.set(name, session.pid);
-      const command = processCommand(session.pid);
-      if (command) this._pidCommands.set(session.pid, command);
-      this._savePids();
-    }
+    this._trackPid(name, session);
 
     const fresh: ManagedSession = {
       session,
@@ -8048,8 +8070,10 @@ export class SessionManager {
   private _trackPid(name: string, session: ISession): void {
     if (!session.pid) return;
     this._activePids.set(name, session.pid);
-    const command = processCommand(session.pid);
-    if (command) this._pidCommands.set(session.pid, command);
+    this._pidMarks.set(session.pid, {
+      command: processCommand(session.pid) || undefined,
+      started: processStarted(session.pid),
+    });
     this._savePids();
   }
 
@@ -8177,7 +8201,7 @@ export class SessionManager {
             else delete managed.account;
           },
         });
-        if (oldPid !== undefined && oldPid !== managed.session.pid) this._pidCommands.delete(oldPid);
+        if (oldPid !== undefined && oldPid !== managed.session.pid) this._pidMarks.delete(oldPid);
         const record: FailoverRecord = {
           from: fallbackLabel(state.ring[leaving]),
           to: label,
@@ -8586,7 +8610,7 @@ export class SessionManager {
     this._delegation = undefined;
     // Clear PID tracking
     this._activePids.clear();
-    this._pidCommands.clear();
+    this._pidMarks.clear();
     this._savePids();
     // Stop proxy server
     if (this._proxyServer) {
@@ -9741,7 +9765,7 @@ export class SessionManager {
       }
       throw err;
     } finally {
-      if (oldPid !== undefined && oldPid !== managed.session.pid) this._pidCommands.delete(oldPid);
+      if (oldPid !== undefined && oldPid !== managed.session.pid) this._pidMarks.delete(oldPid);
     }
   }
 
@@ -9789,66 +9813,74 @@ export class SessionManager {
 
   private _forgetPid(name: string): void {
     const pid = this._activePids.get(name);
-    if (pid !== undefined) this._pidCommands.delete(pid);
+    if (pid !== undefined) this._pidMarks.delete(pid);
     this._activePids.delete(name);
   }
 
   private _savePids(): void {
     try {
-      const dir = path.dirname(SessionManager.PID_FILE);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      // The PID file is host-shared: any SessionManager (gateway, dashboard,
-      // standalone test runner) writes here. We MUST NOT overwrite entries
-      // owned by another live SessionManager process — that would erase its
-      // record of pids it spawned, and its next cleanup pass might decide
-      // they're orphans and kill them. Read-merge-write keyed by ownerPid.
-      let existing: Record<string, unknown> = {};
-      try {
-        existing = JSON.parse(fs.readFileSync(SessionManager.PID_FILE, 'utf8')) as Record<string, unknown>;
-      } catch {
-        /* missing or malformed — start fresh */
-      }
-      const merged: Record<string, { pid: number; ownerPid: number; since: string; command?: string }> = {};
-      const now = new Date().toISOString();
-      // Keep entries from OTHER LIVE owners untouched. Entries whose
-      // ownerPid is a dead process are stale bookkeeping — drop them so
-      // the file doesn't grow unboundedly across server restarts. The
-      // child processes those entries used to track were already reaped
-      // by _cleanupOrphanedPids (which runs at SessionManager init,
-      // before the first save).
-      for (const [name, raw] of Object.entries(existing)) {
-        if (typeof raw === 'number') continue; // legacy format — drop on first save
-        const entry = raw as { pid?: number; ownerPid?: number; since?: string; command?: string };
-        if (typeof entry.pid !== 'number' || typeof entry.ownerPid !== 'number') continue;
-        if (entry.ownerPid === process.pid) continue; // ours; we're about to rewrite
-        try {
-          process.kill(entry.ownerPid, 0);
-        } catch {
-          continue; // owner dead — stale entry, drop it
-        }
-        merged[name] = {
-          pid: entry.pid,
-          ownerPid: entry.ownerPid,
-          since: entry.since ?? now,
-          ...(typeof entry.command === 'string' ? { command: entry.command } : {}),
-        };
-      }
-      // Add OUR current entries
-      for (const [name, pid] of this._activePids) {
-        const command = this._pidCommands.get(pid);
-        merged[name] = { pid, ownerPid: process.pid, since: now, ...(command ? { command } : {}) };
-      }
-      fs.writeFileSync(SessionManager.PID_FILE, JSON.stringify(merged));
+      const file = SessionManager.PID_FILE;
+      const saved = withFileLock(
+        `${file}.lock`,
+        () => {
+          // The PID file is host-shared: any SessionManager (gateway, dashboard,
+          // standalone test runner) writes here. We MUST NOT overwrite entries
+          // owned by another live SessionManager process — that would erase its
+          // record of pids it spawned, and after a crash of that process no
+          // cleanup would find them.
+          let existing: Record<string, unknown> = {};
+          try {
+            existing = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
+          } catch {
+            /* missing or malformed — start fresh */
+          }
+          const merged: Record<string, unknown> = {};
+          // Keep entries from OTHER LIVE owners untouched. Entries whose
+          // ownerPid is a dead process are stale bookkeeping — drop them so
+          // the file doesn't grow unboundedly across server restarts. The
+          // child processes those entries used to track were already reaped
+          // by _cleanupOrphanedPids (which runs at SessionManager init,
+          // before the first save).
+          for (const [key, raw] of Object.entries(existing)) {
+            if (typeof raw === 'number') continue; // legacy format — drop on first save
+            const entry = raw as Partial<PidEntry>;
+            if (typeof entry.pid !== 'number' || typeof entry.ownerPid !== 'number') continue;
+            if (entry.ownerPid === process.pid) continue; // ours; we're about to rewrite
+            try {
+              process.kill(entry.ownerPid, 0);
+            } catch {
+              continue; // owner dead — stale entry, drop it
+            }
+            merged[key] = entry;
+          }
+          // Add OUR current entries
+          const now = new Date().toISOString();
+          for (const [name, pid] of this._activePids) {
+            const entry: PidEntry = { name, pid, ownerPid: process.pid, since: now, ...this._pidMarks.get(pid) };
+            merged[`${process.pid}:${name}`] = entry;
+          }
+          const tmp = `${file}.${process.pid}.tmp`;
+          fs.writeFileSync(tmp, JSON.stringify(merged));
+          fs.renameSync(tmp, file);
+        },
+        { createParent: true },
+      );
+      if (!saved.ok) this.logger.warn(`PID file not updated: ${saved.error}`);
     } catch {
       /* best effort */
     }
   }
 
   /**
-   * Verify that a PID belongs to a known coding CLI before killing it.
-   * Prevents killing unrelated processes if the OS recycled the PID.
+   * Verify that a PID still belongs to the recorded process before killing it, not to one that got the
+   * PID later. The start time decides where it was recorded: a CLI may change its command line, and the
+   * user's own agent in a terminal has one like it. Without it, the command line, or a known coding CLI.
    */
-  private _isKnownCliProcess(pid: number, recordedCommand?: string): boolean {
+  private _isRecordedProcess(pid: number, { command: recordedCommand, started }: Partial<PidEntry>): boolean {
+    const startedNow = started === undefined ? undefined : processStarted(pid);
+    if (started !== undefined && startedNow !== undefined) {
+      return Math.abs(startedNow - started) <= PROCESS_START_SLACK_MS;
+    }
     // Match known CLI binaries by basename to avoid false positives
     // (e.g., 'agent' must not match 'ssh-agent' or 'gpg-agent')
     // Anchor each name to executable/path position ((?:^|[/\s])name(?:[\s/]|$))
@@ -9875,20 +9907,19 @@ export class SessionManager {
     try {
       if (!fs.existsSync(SessionManager.PID_FILE)) return;
       const data = JSON.parse(fs.readFileSync(SessionManager.PID_FILE, 'utf8')) as Record<string, unknown>;
-      for (const [name, raw] of Object.entries(data)) {
-        // Resolve entry shape: legacy = number; current = { pid, ownerPid, since }.
+      for (const [key, raw] of Object.entries(data)) {
+        // Resolve entry shape: legacy = number; current = PidEntry.
         let pid: number;
         let ownerPid: number | null;
-        let recordedCommand: string | undefined;
+        let entry: Partial<PidEntry> = {};
         if (typeof raw === 'number') {
           pid = raw;
           ownerPid = null; // unknown owner — treat conservatively (skip kill)
         } else if (raw && typeof raw === 'object') {
-          const e = raw as { pid?: number; ownerPid?: number; command?: string };
-          if (typeof e.pid !== 'number') continue;
-          pid = e.pid;
-          ownerPid = typeof e.ownerPid === 'number' ? e.ownerPid : null;
-          recordedCommand = typeof e.command === 'string' ? e.command : undefined;
+          entry = raw as Partial<PidEntry>;
+          if (typeof entry.pid !== 'number') continue;
+          pid = entry.pid;
+          ownerPid = typeof entry.ownerPid === 'number' ? entry.ownerPid : null;
         } else {
           continue;
         }
@@ -9908,6 +9939,7 @@ export class SessionManager {
             this.logger.info(`PID ${pid} (session: ${name}) owned by live SessionManager pid=${ownerPid} — skipping`);
             continue;
           }
+        const name = entry.name ?? key;
         } else if (ownerPid === null) {
           // Legacy format with no owner info — too risky to kill if a host
           // shares the file across managers. Skip; the entry will be cleaned
@@ -9917,9 +9949,9 @@ export class SessionManager {
         }
         try {
           process.kill(pid, 0); // check if alive
-          // Alive — but verify it's actually a coding CLI, not a recycled PID
-          if (!this._isKnownCliProcess(pid, recordedCommand)) {
-            this.logger.info(`PID ${pid} (session: ${name}) is alive but not a known CLI — skipping kill`);
+          // Alive — but verify it's the recorded process, not a recycled PID
+          if (!this._isRecordedProcess(pid, entry)) {
+            this.logger.info(`PID ${pid} (session: ${name}) is alive but not the recorded process — skipping kill`);
             continue;
           }
           this.logger.info(`Killing orphaned process ${pid} (session: ${name})`);

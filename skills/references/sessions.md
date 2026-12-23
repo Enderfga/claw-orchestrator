@@ -1274,11 +1274,11 @@ If the process that owns the sessions exits without stopping them, their engine 
 1. Reads the PID file left by earlier runs
 2. Skips entries whose owning SessionManager is still alive, and old-format entries that name no owner
 3. For each remaining PID, checks if the process is alive (`kill -0`)
-4. Verifies the process command line names a known engine binary — `claude`, `codex`, `agy`, `grok`, `cursor-agent`, `opencode`, or the legacy `gemini` / `agent` — so a recycled PID is never killed
+4. Verifies the process started when the recorded one did, so another process that got its PID later, the user's own agent CLI included, is left alone. Without a recorded start time (an entry of an earlier version, or a system whose `ps` does not say), the command line must be the recorded one or name a known engine binary — `claude`, `codex`, `agy`, `grok`, `cursor-agent`, `opencode`, or the legacy `gemini` / `agent`
 5. Sends SIGTERM to the process group and the process, then SIGKILL after 3 seconds
 6. Rewrites the PID file without the stale entries
 
-The one-shot engines have no process running when a session starts, so they have no PID to record. ACP agents and persistent custom engines are recorded, but their binaries are not in the known list, so an orphaned one is left running.
+The one-shot engines have no process running when a session starts, so they have no PID to record. ACP agents and persistent custom engines are recorded and cleaned up like the others.
 
 ## Stats & Monitoring
 
