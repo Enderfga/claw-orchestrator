@@ -420,7 +420,7 @@ function refuseUnknownEngine(engine: string): void {
 }
 
 /** The defaults-file fields that widen what a session may do or where it may write. */
-const REACH_FIELDS = ['permissionMode', 'sandboxMode', 'allowedTools', 'addDir', 'instructionDirs'] as const;
+const REACH_FIELDS = ['permissionMode', 'acpMode', 'sandboxMode', 'allowedTools', 'addDir', 'instructionDirs'] as const;
 
 /** Session defaults without the fields that widen a session's reach (`REACH_FIELDS`). */
 function withoutReach(fields: Partial<SessionConfig>): Partial<SessionConfig> {

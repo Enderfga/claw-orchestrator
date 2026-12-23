@@ -420,7 +420,7 @@ the session (`RunRecord.permissionLimits`, [workflow.md](./workflow.md#runs-star
   engine, which would run with those tools all the same, and one whose `fallbackEngines` names such an engine; and
   `auto` calls no such engine.
 - The defaults file: an agent started for another session's work takes none of its `permissionMode`,
-  `sandboxMode`, `allowedTools`, `addDir` or `instructionDirs` (its instruction directories are its parent's), so a
+  `acpMode`, `sandboxMode`, `allowedTools`, `addDir` or `instructionDirs` (its instruction directories are its parent's), so a
   default cannot take it further than the session it works for.
 - Failover: an agent that writes and moves engine at a usage limit is held on the engine it moves to as it was held
   (a writer moving to OpenCode only reads there).

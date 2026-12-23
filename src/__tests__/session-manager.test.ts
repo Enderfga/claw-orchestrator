@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { asideSessionConfig } from '../capability-fallbacks.js';
 import { TURN_NOTE_RE } from '../turn-limits.js';
 import { EventEmitter } from 'node:events';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
@@ -2023,6 +2024,24 @@ describe('SessionManager', () => {
         expect(createdConfigs.at(-1)).toMatchObject({ engine: 'claude', model: undefined });
         await mgr.startSession({ name: 'cfg-gpt-codex', cwd: '/tmp', engine: 'codex', model: undefined });
         expect(createdConfigs.at(-1)).toMatchObject({ engine: 'codex', model: 'gpt-6.2-sol' });
+      } finally {
+        delete process.env.CLAWO_CONFIG;
+        fs.rmSync(cfgDir, { recursive: true, force: true });
+      }
+    });
+
+    it('takes no ACP mode from the defaults file for a session started for another, nor from the session for an aside', async () => {
+      const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-sm-config-'));
+      process.env.CLAWO_CONFIG = path.join(cfgDir, 'config.json');
+      try {
+        fs.writeFileSync(process.env.CLAWO_CONFIG, JSON.stringify({ engines: { acp: { acpMode: 'auto' } } }));
+        await mgr.startSession({ name: 'ro', cwd: '/tmp', engine: 'codex', sandboxMode: 'read-only' });
+        const acp = { cwd: '/tmp', engine: 'acp', acpAgent: 'agy-acp' } as const;
+        await mgr.startSession({ ...acp, name: 'ro-k', permissionMode: 'plan', delegatedBy: 'ro' });
+        expect(createdConfigs.at(-1)?.acpMode).toBeUndefined();
+        await mgr.startSession({ ...acp, name: 'own' });
+        expect(createdConfigs.at(-1)?.acpMode).toBe('auto');
+        expect(asideSessionConfig(createdConfigs.at(-1)!, 'acp')).not.toHaveProperty('acpMode');
       } finally {
         delete process.env.CLAWO_CONFIG;
         fs.rmSync(cfgDir, { recursive: true, force: true });
