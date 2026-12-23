@@ -259,6 +259,23 @@ describe('ClaudeGoalSession', () => {
     expect(seen.at(-1)?.status).toBe('budgetLimited');
   });
 
+  it('ends complete a goal met on the stretch that crossed its token budget, and only an unmet one budgetLimited', async () => {
+    for (const [probe, status] of [
+      ['No goal set. Usage: `/goal <condition>`', 'complete'],
+      ['Goal active: x (not yet evaluated)', 'budgetLimited'],
+    ] as const) {
+      const host = new FakeClaudeHost();
+      host.probe = probe;
+      const s = new ClaudeGoalSession(host);
+      const seen = updates(s);
+      await s.setGoal({ objective: 'x', tokenBudget: 1000 });
+      host.stats = { tokensIn: 1005, tokensOut: 0, cachedTokens: 0 };
+      host.end({ subtype: 'success', result: 'done' });
+      await tick();
+      expect(seen.map((g) => g.status)).toEqual([status]);
+    }
+  });
+
   it('takes the token budget the node hands back with a resume, counted from where the thread was', async () => {
     const host = new FakeClaudeHost();
     host.probe = 'Goal active: x (not yet evaluated)';

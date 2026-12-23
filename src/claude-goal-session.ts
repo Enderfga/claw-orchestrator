@@ -418,8 +418,11 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
     this._enforceBudget();
     if (this._goal?.status !== 'active') return;
     // Met: the goal was set when the turn started, the turn ended cleanly, and the CLI cleared it.
-    if (armed && probe && !probe.active) this._setStatus('complete');
-    else if (probe?.active && this._hookOverride) {
+    // A budget the last stretch went past does not undo that.
+    if (armed && probe && !probe.active) return this._setStatus('complete');
+    this._enforceBudget();
+    if (this._goal.status !== 'active') return;
+    if (probe?.active && this._hookOverride) {
       this._fail(this._hookOverride, null);
       this._setStatus('blocked');
     } else this._setStatus('paused');
