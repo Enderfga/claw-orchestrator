@@ -250,7 +250,7 @@ import {
   compactionSummaryPrompt,
   withPlanInstruction,
 } from './capability-fallbacks.js';
-import { knownEngineVersion, noteEngineVersion, pendingEngineVersion, versionCommandOf } from './provenance.js';
+import { engineVersionNow, readEngineVersion, versionCommandOf, type EngineVersionRead } from './provenance.js';
 import { describeCapabilities, probeEngineCapabilities, type EngineCapabilities } from './engine-capabilities.js';
 
 /**
@@ -918,8 +918,8 @@ interface ManagedSession {
    * `maxBudgetUsd` and in the session's `costUsd`, and each has its own ledger row.
    */
   sideSpendUsd?: number;
-  /** The executable whose `--version` is the session's `engineVersion` on its ledger rows. */
-  versionCommand?: string;
+  /** The `--version` read of the CLI its engine process runs: the `engineVersion` of its ledger rows. */
+  versionRead?: EngineVersionRead;
   /** The engines it moves between on usage limits (`fallbackEngines`), and the spend of those it left. */
   failover?: FailoverState;
   /**
@@ -2345,8 +2345,7 @@ export class SessionManager {
       engine,
       delegates || memberTools ? await this._withSessionServer(name, briefed, memberTools, delegates) : briefed,
     );
-    const versionCommand = versionCommandOf(session, engine, fullConfig);
-    void noteEngineVersion(versionCommand, engine);
+    const versionRead = readEngineVersion(versionCommandOf(session, engine, fullConfig), engine);
     // Refused before anything spawns: a session whose engine takes no commands
     // would send `/boost …` to the model as text.
     if (turnCommandOf(fullConfig) && session.commandStyle !== 'text' && !session.applyTurnCommand) {
@@ -2420,7 +2419,7 @@ export class SessionManager {
       claudeSessionId: this._sessionResumeId(engine, session),
       skipPersistence: skipPersist,
       ...(account ? { account: account.name } : {}),
-      ...(versionCommand ? { versionCommand } : {}),
+      ...(versionRead ? { versionRead } : {}),
       ...(fullConfig.fallbackEngines?.length ? { failover: this._failoverStateOf(fullConfig, persisted) } : {}),
     };
     const managed = adopt ? adopt(fresh) : fresh;
@@ -2906,6 +2905,10 @@ export class SessionManager {
       // openai-compat, MCP, CLI), so a single hook covers all of them.
       const ledgerBefore = this._statsSnapshot(managed);
       managed.ledgerMark = ledgerBefore;
+      // With no process between turns, this one runs the CLI as it is installed now.
+      if (managed.versionRead && managed.session.pid === undefined) {
+        managed.versionRead = engineVersionNow(managed.versionRead, this._engineOf(managed));
+      }
       let startedAt = Date.now();
       let turnError: string | undefined;
       let stopDetail: string | undefined;
@@ -3198,8 +3201,7 @@ export class SessionManager {
         // spend on past the cap with no turn to stop. Nobody waits for it.
         if (budgetWatch?.tripped) stoppedBackground = this._stopBackgroundWork(name, managed);
         // Started with the session; a row waits for it only on a first turn quicker than `--version`.
-        const versionRead = pendingEngineVersion(managed.versionCommand);
-        if (versionRead) await versionRead;
+        if (managed.versionRead && !managed.versionRead.done) await managed.versionRead.promise;
         if (localCommand) managed.ledgerMark = this._statsSnapshot(managed);
         else {
           const kept = moves.records.length ? { nodeKind: options.nodeKind, taskKind: options.taskKind } : dims;
@@ -6126,7 +6128,7 @@ export class SessionManager {
       ok: dims.ok ?? (!error && (after.turns > before.turns ? after.turnsSucceeded > before.turnsSucceeded : true)),
     };
     if (dims.origin) row.origin = dims.origin;
-    const engineVersion = knownEngineVersion(managed.versionCommand);
+    const engineVersion = managed.versionRead?.value;
     if (engineVersion) row.engineVersion = engineVersion;
     if (dims.limited) row.limited = dims.limited;
     const model = this._ranModelOf(managed, dims.model);
@@ -7258,7 +7260,7 @@ export class SessionManager {
       // 'default' is getCost()'s placeholder for a model nobody named.
       const reported = cost.model && cost.model !== 'default' ? cost.model : undefined;
       const model = reported || managed.config.resolvedModel || managed.config.model;
-      const engineVersion = knownEngineVersion(managed.versionCommand);
+      const engineVersion = managed.versionRead?.value;
       const row: RunLedgerRow = {
         ts: new Date().toISOString(),
         session: name,
@@ -7362,7 +7364,7 @@ export class SessionManager {
               : IMAGE_ENGINES.has(engine),
           source: 'session',
           session: opts.name,
-          version: knownEngineVersion(managed.versionCommand) ?? (await noteEngineVersion(managed.versionCommand)),
+          version: await managed.versionRead?.promise,
           // As a send routes them: the session's denied tools, its spend cap and its ultracode setting count.
           modes: {
             target: view.target,
@@ -7812,8 +7814,8 @@ export class SessionManager {
               managed.lastActivity = fresh.lastActivity;
               managed.cannotCompact = undefined;
               // The ledger's `engineVersion` is the new engine's.
-              if (fresh.versionCommand) managed.versionCommand = fresh.versionCommand;
-              else delete managed.versionCommand;
+              if (fresh.versionRead) managed.versionRead = fresh.versionRead;
+              else delete managed.versionRead;
               if (fresh.account) managed.account = fresh.account;
               else delete managed.account;
               return managed;
@@ -9260,8 +9262,8 @@ export class SessionManager {
       managed.claudeSessionId = fresh.claudeSessionId;
       managed.lastActivity = fresh.lastActivity;
       managed.cannotCompact = undefined;
-      if (fresh.versionCommand) managed.versionCommand = fresh.versionCommand;
-      else delete managed.versionCommand;
+      if (fresh.versionRead) managed.versionRead = fresh.versionRead;
+      else delete managed.versionRead;
       if (fresh.account) managed.account = fresh.account;
       else delete managed.account;
       return managed;

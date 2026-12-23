@@ -471,8 +471,8 @@ describe('a session with fallbackEngines', () => {
     behaviour.codex = () => ({ throw: CODEX_LIMIT });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const m = (mgr as any).sessions.get('s');
-    // The version command the ledger reads `engineVersion` from: the old engine's goes with it.
-    m.versionCommand = { command: 'codex', args: ['--version'] };
+    // The read the ledger takes `engineVersion` from: the old engine's goes with it.
+    m.versionRead = { command: 'codex', file: '', promise: Promise.resolve('1.0.0'), value: '1.0.0', done: true };
     await mgr.sendMessage('s', 'Plan the refactor', { plan: true });
     const codexSend = on('s', 'codex').sends[0];
     expect(codexSend.options?.plan).toBeUndefined();
@@ -481,7 +481,7 @@ describe('a session with fallbackEngines', () => {
     const claudeSend = on('s', 'claude').sends[0];
     expect(claudeSend.options?.plan).toBe(true);
     expect(claudeSend.message.endsWith('Plan the refactor')).toBe(true);
-    expect(m.versionCommand).toBeUndefined();
+    expect(m.versionRead).toBeUndefined();
   });
 
   it('holds a read-only session to reading on an ACP agent by plan, and names an A2A agent it moves to', async () => {
