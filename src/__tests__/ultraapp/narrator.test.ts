@@ -107,6 +107,17 @@ describe('Narrator', () => {
     await n.stop();
   });
 
+  it('falls back to raw event lines when the engine fails the turn', async () => {
+    const sm = fakeSessionManager([]);
+    sm.sendMessage.mockResolvedValue({ output: 'weekly limit reached', error: 'weekly limit reached' });
+    const out: string[] = [];
+    const n = new Narrator({ runId: 'r1', sessionManager: sm as never, language: 'en', onChat: (t) => out.push(t) });
+    await n.start();
+    n.push({ type: 'build-start', runId: 'r1' });
+    await n.stop();
+    expect(out).toEqual([expect.stringContaining('[build-start]')]);
+  });
+
   it('stop() flushes any remaining buffered events', async () => {
     const sm = fakeSessionManager(['final']);
     const out: string[] = [];
@@ -125,6 +136,39 @@ describe('Narrator', () => {
     expect(out.length).toBe(1);
   });
 
+  it('stop() waits for the update being written, then writes the rest, before it stops the session', async () => {
+    let live = true;
+    const batches: string[] = [];
+    const sm = {
+      startSession: vi.fn().mockResolvedValue({ name: 'n' }),
+      sendMessage: vi.fn().mockImplementation(async (_n: string, msg: string) => {
+        batches.push(msg);
+        await new Promise((r) => setTimeout(r, 20));
+        if (!live) throw new Error('stopped');
+        return { output: `update ${batches.length}` };
+      }),
+      stopSession: vi.fn().mockImplementation(async () => {
+        live = false;
+      }),
+    };
+    const out: string[] = [];
+    const n = new Narrator({
+      runId: 'r1',
+      sessionManager: sm as never,
+      language: 'en',
+      onChat: (text) => out.push(text),
+      flushIntervalMs: 999999,
+      eventCountThreshold: 1,
+    });
+    await n.start();
+    n.push({ type: 'fix-start', runId: 'r1' });
+    n.push({ type: 'build-failed', runId: 'r1', phase: 'council', reason: 'no consensus' });
+    await n.stop();
+    expect(out).toEqual(['update 1', 'update 2']);
+    expect(batches[1]).toContain('no consensus');
+    expect(sm.stopSession).toHaveBeenCalledTimes(1);
+  });
+
   it('stop() releases the session', async () => {
     const sm = fakeSessionManager(['x']);
     const n = new Narrator({
@@ -135,7 +179,7 @@ describe('Narrator', () => {
     });
     await n.start();
     await n.stop();
-    expect(sm.stopSession).toHaveBeenCalledWith('narrator-r1');
+    expect(sm.stopSession).toHaveBeenCalledWith(expect.stringMatching(/^narrator-r1-/));
   });
 
   it('start() spawns a Haiku session with the system prompt', async () => {
@@ -148,7 +192,7 @@ describe('Narrator', () => {
     });
     await n.start();
     const cfg = sm.startSession.mock.calls[0][0];
-    expect(cfg.name).toBe('narrator-r1');
+    expect(cfg.name).toMatch(/^narrator-r1-/);
     expect(cfg.model).toMatch(/haiku/);
     expect(cfg.systemPrompt).toMatch(/narrator/i);
     await n.stop();

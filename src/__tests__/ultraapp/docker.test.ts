@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { describe, it, expect, vi } from 'vitest';
 import { dockerBuild, dockerRun, dockerStop, dockerRm, dockerStart } from '../../ultraapp/docker.js';
 
@@ -25,6 +26,18 @@ function fakeChild(code: number, stdout: string, stderr: string = '') {
 }
 
 describe('docker wrapper', () => {
+  it('reports a docker CLI that cannot be started as a failed command', async () => {
+    const spawn = () => {
+      const child = new EventEmitter();
+      setImmediate(() => child.emit('error', Object.assign(new Error('spawn docker ENOENT'), { code: 'ENOENT' })));
+      return child as never;
+    };
+    const failed = { ok: false, error: expect.stringMatching(/docker could not be started.*ENOENT/) };
+    expect(await dockerStop('x', spawn)).toEqual(failed);
+    expect(await dockerRm('x', spawn)).toEqual(failed);
+    expect(await dockerBuild({ tag: 'x:v1', cwd: '/t', spawnFn: spawn })).toEqual(failed);
+  });
+
   it('dockerBuild composes the right args (legacy "Successfully built" output)', async () => {
     const spawn = vi.fn().mockReturnValue(fakeChild(0, 'Successfully built abc123\n'));
     const r = await dockerBuild({

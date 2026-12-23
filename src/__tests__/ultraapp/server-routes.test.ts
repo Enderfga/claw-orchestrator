@@ -128,6 +128,15 @@ describe('ultraapp routes', () => {
     expect(JSON.parse(r.body).ok).toBe(true);
   });
 
+  it('POST /ultraapp/<id>/answer rejects a body with neither value nor freeform', async () => {
+    for (const body of [{}, { text: 'PNG only' }, { value: ' ' }]) {
+      expect((await request(port, '/ultraapp/ua-test-1/answer', { body })).status).toBe(400);
+    }
+    expect(manager.getUltraappManager().submitAnswer).not.toHaveBeenCalled();
+    const r = await request(port, '/ultraapp/ua-test-1/answer', { body: { value: '', freeform: 'PNG only' } });
+    expect(r.status).toBe(200);
+  });
+
   it('POST /ultraapp/<id>/spec-edit accepts a JSON patch', async () => {
     const r = await request(port, '/ultraapp/ua-test-1/spec-edit', {
       body: { patch: [{ op: 'replace', path: '/meta/name', value: 'x' }] },

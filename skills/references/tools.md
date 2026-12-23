@@ -1342,7 +1342,9 @@ Apply RFC 6902 JSON Patch ops to the AppSpec mid-interview.
 
 ### `ultraapp_build_start`
 
-Validate the spec strictly (shape + cross-refs + DAG) and enqueue the build. Council picks it up FIFO.
+Validate the spec strictly (complete, shape + cross-refs + DAG) and enqueue the build. Council picks it up FIFO. A run
+already waiting is not queued twice; a run being built, or an app name another run has deployed, queued or building, is
+refused.
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |
@@ -1350,7 +1352,7 @@ Validate the spec strictly (shape + cross-refs + DAG) and enqueue the build. Cou
 
 ### `ultraapp_build_cancel`
 
-Abort an active build. Council sessions are stopped and the worktrees are left as-is for inspection.
+Cancel a queued or active build. The council's sessions are stopped in the middle of their round and its worktrees removed.
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |
@@ -1392,7 +1394,7 @@ Stop the container/process without deleting any state.
 
 ### `ultraapp_delete`
 
-Stop + remove the run completely (sessions, container, on-disk state, router entry).
+Stop + remove the run completely (sessions, container, on-disk state, router entry). A build of the run is cancelled first; if it has not stopped within 30 seconds the call fails, and can be repeated. A process, container or image that could not be removed (docker missing, say) does not keep the run: the result is `ok` with a `warning` naming what is left.
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |

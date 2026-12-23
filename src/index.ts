@@ -3003,7 +3003,7 @@ const plugin = {
     registerTool({
       name: 'ultraapp_build_cancel',
       description:
-        "Cancel a queued or in-flight build. A queued build leaves the queue; an in-flight build's workflow run is cancelled, and the build stops at its next cancellation check.",
+        "Cancel a queued or in-flight build. A queued build leaves the queue; an in-flight build's workflow run is cancelled and its agents are stopped.",
       parameters: {
         type: 'object',
         properties: { runId: { type: 'string' } },
@@ -3011,7 +3011,7 @@ const plugin = {
       },
       execute: async (_id, args) => {
         const ua = getManager().getUltraappManager();
-        ua.cancelBuild(args.runId as string);
+        await ua.cancelBuild(args.runId as string);
         return { ok: true };
       },
     });

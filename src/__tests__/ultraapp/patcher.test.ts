@@ -61,6 +61,24 @@ describe('runPatcher', () => {
     expect(validate).not.toHaveBeenCalled();
   });
 
+  it('undoes an edit the model made itself before applying its diff', async () => {
+    const llmCall = vi.fn().mockImplementation(async () => {
+      fs.writeFileSync(path.join(wt, 'app.css'), '.btn { color: green; }\n');
+      return {
+        output:
+          '```diff\n--- a/app.css\n+++ b/app.css\n@@ -1,1 +1,1 @@\n-.btn { color: blue; }\n+.btn { color: green; }\n```',
+      };
+    });
+    const r = await runPatcher({
+      worktreePath: wt,
+      feedback: 'make button green',
+      llmCall,
+      validate: vi.fn().mockResolvedValue({ ok: true, rounds: 0 }),
+    });
+    expect(r).toMatchObject({ ok: true });
+    expect(fs.readFileSync(path.join(wt, 'app.css'), 'utf8')).toBe('.btn { color: green; }\n');
+  });
+
   it('refuses when LLM declares OUT OF SCOPE', async () => {
     const llmCall = vi.fn().mockResolvedValue({
       output: '[OUT OF SCOPE: spec change required]',

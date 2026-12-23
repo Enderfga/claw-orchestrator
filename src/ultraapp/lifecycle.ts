@@ -22,6 +22,11 @@ export async function startContainerAndRegister(
   return r;
 }
 
+/** Remove the slug's route if it is this deploy's: another run may have taken the slug over since. */
+function deregisterRoute(router: UltraappRouter, slug: string, port: number): void {
+  if (router.list().some((r) => r.slug === slug && r.port === port)) router.deregister(slug);
+}
+
 export interface StopOpts {
   dockerStopFn?: typeof dockerStop;
 }
@@ -29,11 +34,12 @@ export interface StopOpts {
 export async function stopContainerAndDeregister(
   containerName: string,
   slug: string,
+  port: number,
   router: UltraappRouter,
   opts: StopOpts = {},
 ): Promise<{ ok: boolean; error?: string }> {
   const fn = opts.dockerStopFn ?? dockerStop;
-  router.deregister(slug);
+  deregisterRoute(router, slug, port);
   return fn(containerName);
 }
 
@@ -44,10 +50,11 @@ export interface DeleteOpts {
 export async function deleteContainerAndDeregister(
   containerName: string,
   slug: string,
+  port: number,
   router: UltraappRouter,
   opts: DeleteOpts = {},
 ): Promise<{ ok: boolean; error?: string }> {
   const fn = opts.dockerRmFn ?? dockerRm;
-  router.deregister(slug);
+  deregisterRoute(router, slug, port);
   return fn(containerName);
 }

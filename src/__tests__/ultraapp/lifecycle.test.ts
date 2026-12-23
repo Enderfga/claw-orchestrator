@@ -5,7 +5,7 @@ import {
   deleteContainerAndDeregister,
 } from '../../ultraapp/lifecycle.js';
 
-function fakeRouter() {
+function fakeRouter(routes: Array<{ slug: string; port: number }> = []) {
   const calls: Array<['register' | 'deregister', string, number?]> = [];
   return {
     register: (slug: string, port: number) => {
@@ -14,7 +14,7 @@ function fakeRouter() {
     deregister: (slug: string) => {
       calls.push(['deregister', slug]);
     },
-    list: () => [],
+    list: () => routes,
     port: () => 19000,
     calls,
   };
@@ -41,9 +41,9 @@ describe('startContainerAndRegister', () => {
 
 describe('stopContainerAndDeregister', () => {
   it('deregisters slug then stops container', async () => {
-    const router = fakeRouter();
+    const router = fakeRouter([{ slug: 'foo', port: 19101 }]);
     const stop = vi.fn().mockResolvedValue({ ok: true });
-    const r = await stopContainerAndDeregister('cont-a', 'foo', router as never, {
+    const r = await stopContainerAndDeregister('cont-a', 'foo', 19101, router as never, {
       dockerStopFn: stop,
     });
     expect(r.ok).toBe(true);
@@ -54,13 +54,21 @@ describe('stopContainerAndDeregister', () => {
 
 describe('deleteContainerAndDeregister', () => {
   it('deregisters slug then removes container', async () => {
-    const router = fakeRouter();
+    const router = fakeRouter([{ slug: 'foo', port: 19101 }]);
     const rm = vi.fn().mockResolvedValue({ ok: true });
-    const r = await deleteContainerAndDeregister('cont-a', 'foo', router as never, {
+    const r = await deleteContainerAndDeregister('cont-a', 'foo', 19101, router as never, {
       dockerRmFn: rm,
     });
     expect(r.ok).toBe(true);
     expect(rm).toHaveBeenCalledWith('cont-a');
     expect(router.calls).toEqual([['deregister', 'foo']]);
+  });
+
+  it("leaves the route alone when it points at another deploy's port", async () => {
+    const router = fakeRouter([{ slug: 'foo', port: 19102 }]);
+    const ok = vi.fn().mockResolvedValue({ ok: true });
+    await deleteContainerAndDeregister('cont-a', 'foo', 19101, router as never, { dockerRmFn: ok });
+    await stopContainerAndDeregister('cont-a', 'foo', 19101, router as never, { dockerStopFn: ok });
+    expect(router.calls).toEqual([]);
   });
 });

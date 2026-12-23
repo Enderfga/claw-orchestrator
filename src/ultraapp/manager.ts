@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type AppSpec, validateAppSpec } from './spec.js';
+import { type AppSpec, isComplete, validateAppSpec } from './spec.js';
 import { type UltraappStore, type ChatEntry, type DeployInfo, type RunMode } from './store.js';
 import { parseInterviewReply, type QuestionEnvelope } from './interview-parser.js';
 import { runToolCalls } from './interview-tools.js';
@@ -38,8 +38,8 @@ import { hostBuild, hostRm, hostRmi, hostRun, hostStart, hostStop } from './host
 import { startContainerAndRegister, stopContainerAndDeregister, deleteContainerAndDeregister } from './lifecycle.js';
 import type { UltraappRouter } from './router.js';
 import { Narrator } from './narrator.js';
-import { classifyFeedback, type FeedbackClass } from './feedback-classifier.js';
-import { runPatcher } from './patcher.js';
+import { classifyFeedback, type ClassifyResult, type FeedbackClass } from './feedback-classifier.js';
+import { runPatcher, type PatcherResult } from './patcher.js';
 import { startSpecDeltaInterview } from './spec-delta.js';
 import { forkVersion, listVersions, nextVersion, snapshotVersion, swapVersion } from './versions.js';
 
@@ -64,7 +64,8 @@ interface SessionManagerLike {
     /** Off for the interview and the classifier: their turns are a conversation and a label, not agent work. */
     turnNote?: boolean;
   }): Promise<{ name: string }>;
-  sendMessage(name: string, message: string): Promise<{ output: string }>;
+  /** A turn the engine failed resolves too: `error` says why, and `output` is no reply. */
+  sendMessage(name: string, message: string): Promise<{ output: string; error?: string }>;
   stopSession(name: string): Promise<void>;
 }
 
@@ -109,6 +110,18 @@ export interface UltraappManagerOptions {
       use this when you want shared-host hardening. */
   runtimeMode?: 'host' | 'docker';
 }
+
+/** A build between its dispatch and the end of its pipeline. */
+interface ActiveBuild {
+  emit: (e: BuildEvent) => void;
+  /** A cancel that comes before the kernel run exists has nothing else to reach. */
+  cancelled: boolean;
+  /** Resolves once the pipeline has ended and writes nothing more to the run's directory. */
+  settled: Promise<void>;
+}
+
+/** How long a delete waits for the run's cancelled build to stop. */
+const DELETE_WAIT_MS = 30_000;
 
 interface ActiveRun {
   runId: string;
@@ -178,23 +191,32 @@ function liveVersion<T extends { deploy?: DeployInfo; deployedAt?: string }>(
   return live;
 }
 
+/** The user's answer as the interviewer reads it; undefined when there is neither freeform text nor a picked value. */
+export function answerText(answer: { value?: unknown; freeform?: unknown }): string | undefined {
+  const { value, freeform } = answer;
+  if (typeof freeform === 'string' && freeform.trim()) return freeform;
+  return typeof value === 'string' && value.trim() ? `I picked: ${value}` : undefined;
+}
+
 export class UltraappManager {
   private readonly runs = new Map<string, ActiveRun>();
   private readonly skillContent: string;
   private readonly buildQueue: UltraappBuildQueue;
   private readonly narrators = new Map<string, Narrator>();
   private readonly kernel: RunKernel;
-  /** Per-run serialisation for the mode projection. See {@link projectMode}. */
+  /** Per-run serialisation of mode writes that depend on the queue or the kernel record. See {@link inModeOrder}. */
   private readonly projectChain = new Map<string, Promise<void>>();
-  private readonly classifierSessions = new Set<string>();
-  // Tracks fire-and-forget background work (driveTurn chains, build-queue
-  // enqueue, narrator finalisation) so tests (and dispose flows) can drain
+  // Tracks fire-and-forget background work (driveTurn chains, chat entries of
+  // a build, narrator finalisation) so tests (and dispose flows) can drain
   // it before tearing down state. Without this, an in-flight appendChat can
   // race afterEach's tmp-dir cleanup and surface as an unhandled ENOENT
   // rejection that vitest treats as failure.
   private readonly inflightWork = new Set<Promise<unknown>>();
-  /** The build-event emitter of each build in flight, so the council's rounds reach the narrator. */
-  private readonly buildEmits = new Map<string, (e: BuildEvent) => void>();
+  /** Build requests still being checked and queued; a repeat of one joins it. */
+  private readonly startingBuilds = new Map<string, Promise<void>>();
+  /** Settles once every build request so far is queued or refused. */
+  private lastStart: Promise<void> = Promise.resolve();
+  private readonly builds = new Map<string, ActiveBuild>();
 
   constructor(private readonly opts: UltraappManagerOptions) {
     this.skillContent = loadSkill(opts.skillPath);
@@ -221,7 +243,7 @@ export class UltraappManager {
 
   private ultraappNodeDeps(): UltraappNodeDeps {
     return {
-      synth: async ({ appRunId, runDir, codebasePath, signal, council }) =>
+      synth: async ({ appRunId, runDir, codebasePath, signal, council, onCouncil }) =>
         runCouncilSynth({
           spec: await this.opts.store.readSpec(appRunId),
           runId: appRunId,
@@ -229,13 +251,14 @@ export class UltraappManager {
           codebaseDir: codebasePath,
           sessionManager: this.opts.sessionManager,
           signal,
+          onCouncil,
           // Each seat's round report on the run forum becomes a `council-round`
           // build event; its vote is the one read from the seat's reply.
           ...(council
             ? {
                 council: council({
                   onRoundReport: (r) =>
-                    this.buildEmits.get(appRunId)?.({
+                    this.builds.get(appRunId)?.emit({
                       type: 'council-round',
                       runId: appRunId,
                       round: r.round,
@@ -266,7 +289,8 @@ export class UltraappManager {
 
   async submitAnswer(runId: string, answer: { value: string; freeform?: string }): Promise<void> {
     const run = this.requireRun(runId);
-    const text = answer.freeform ? answer.freeform : `I picked: ${answer.value}`;
+    const text = answerText(answer);
+    if (text === undefined) throw new Error('answer requires value or freeform');
     await this.opts.store.appendChat(runId, { role: 'user', kind: 'answer', text });
     this.emit(run, { type: 'chat', entry: { role: 'user', kind: 'answer', text } });
     this.fireDriveTurn(run, text);
@@ -325,7 +349,18 @@ export class UltraappManager {
     return () => run.emitter.off('event', listener);
   }
 
-  async startBuild(runId: string): Promise<void> {
+  startBuild(runId: string): Promise<void> {
+    let starting = this.startingBuilds.get(runId);
+    if (!starting) {
+      // One at a time over all runs: the app-name check has to see the builds queued before it.
+      starting = this.lastStart.then(() => this.queueBuild(runId)).finally(() => this.startingBuilds.delete(runId));
+      this.startingBuilds.set(runId, starting);
+      this.lastStart = starting.catch(() => undefined);
+    }
+    return starting;
+  }
+
+  private async queueBuild(runId: string): Promise<void> {
     const run = this.requireRun(runId);
     // Strict validate before enqueueing — pipeline cross-refs + DAG must
     // resolve. writeSpec only does the lax shape check during interview
@@ -333,6 +368,8 @@ export class UltraappManager {
     const spec = await this.opts.store.readSpec(runId);
     try {
       validateAppSpec(spec);
+      const { ok, missing } = isComplete(spec);
+      if (!ok) throw new Error(`missing ${missing.join(', ')}`);
     } catch (e) {
       const reason = (e as Error).message;
       const msg = `Cannot start build: spec is invalid — ${reason}`;
@@ -341,19 +378,58 @@ export class UltraappManager {
       this.emit(run, { type: 'error', message: reason });
       throw new Error(reason);
     }
-    await this.opts.store.setMode(runId, 'queued');
+    if (this.buildQueue.isWaiting(runId)) return;
+    this.buildQueue.assertNotBuilding(runId);
+    await this.assertSlugFree(runId, spec.meta.name, { orQueued: true });
+    // Written before the build is queued, because the queue may dispatch it at
+    // once and `building` must not be overwritten.
+    await this.inModeOrder(runId, async () => {
+      const { mode } = await this.opts.store.readState(runId);
+      await this.opts.store.setMode(runId, 'queued');
+      try {
+        await this.buildQueue.enqueue(runId);
+      } catch (err) {
+        await this.opts.store.setMode(runId, mode);
+        throw err;
+      }
+    });
     const text = 'Build queued.';
     await this.opts.store.appendChat(runId, { role: 'system', kind: 'narrator', text });
     this.emit(run, { type: 'chat', entry: { role: 'system', kind: 'narrator', text } });
-    this.trackBackground(this.buildQueue.enqueue(runId));
   }
 
-  cancelBuild(runId: string): void {
-    this.buildQueue.cancel(runId);
+  /**
+   * Refuse an app name another run has deployed, or, with `orQueued`, is about to.
+   *
+   * The name is the app's route and part of its process or container name, so
+   * two runs sharing it would replace, and then stop, each other's app.
+   */
+  private async assertSlugFree(runId: string, slug: string, opts: { orQueued?: boolean } = {}): Promise<void> {
+    for (const { runId: other } of await this.opts.store.listRuns()) {
+      if (other === runId) continue;
+      const deployed = (await this.opts.store.readArtifacts(other)).some((a) =>
+        a.deploy?.url.endsWith(`/forge/${slug}/`),
+      );
+      const queued =
+        opts.orQueued &&
+        this.buildQueue.position(other) >= 0 &&
+        (await this.opts.store.readSpec(other)).meta.name === slug;
+      if (deployed || queued) {
+        throw new Error(`the app name '${slug}' is already used by run ${other}; rename this app or delete that run`);
+      }
+    }
+  }
+
+  async cancelBuild(runId: string): Promise<void> {
+    const wasWaiting = this.buildQueue.cancel(runId);
+    const build = this.builds.get(runId);
+    if (build) build.cancelled = true;
     // A queued item lives in the queue; a dispatched item lives in the kernel.
     // Cancelling only the former emitted a reassuring event while the workflow
     // continued through verification and deploy.
     this.kernel.cancel(ultraappKernelRunId(runId));
+    // A build that never ran has no kernel run to project its mode from.
+    if (wasWaiting) await this.opts.store.setMode(runId, 'cancelled');
   }
 
   /**
@@ -378,13 +454,37 @@ export class UltraappManager {
    * state machine hidden inside it. That would be unification as theatre.
    */
   private async runBuild(runId: string, emit: (e: BuildEvent) => void): Promise<void | 'suspended'> {
+    const build: ActiveBuild = { emit, cancelled: false, settled: Promise.resolve() };
+    this.builds.set(runId, build);
+    const work = this.runPipeline(runId, build);
+    build.settled = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    let result: void | 'suspended' = undefined;
+    try {
+      result = await work;
+      return result;
+    } finally {
+      this.builds.delete(runId);
+      // Not awaited: its last updates take model turns, and the queue would count the build as running for as long.
+      // A suspended build is not over, and its process is going away.
+      if (result !== 'suspended') this.stopNarrator(runId);
+    }
+  }
+
+  private async runPipeline(runId: string, build: ActiveBuild): Promise<void | 'suspended'> {
+    const { emit } = build;
     await this.opts.store.setMode(runId, 'building');
     await this.startNarrator(runId);
-
-    emit({ type: 'build-start', runId });
     const spec = await this.opts.store.readSpec(runId);
+    // Nothing is awaited from here to the kernel run's start.
+    if (build.cancelled) {
+      await this.endMode(runId, 'cancelled');
+      return;
+    }
+    emit({ type: 'build-start', runId });
     const runDir = this.opts.store.runDirAbsolute(runId);
-    const useDocker = this.opts.runtimeMode === 'docker';
 
     const kernelRunId = ultraappKernelRunId(runId);
     const previous = this.kernel.get(kernelRunId);
@@ -409,12 +509,11 @@ export class UltraappManager {
       codebasePath,
       // §4 of the conventions has always told the council that `npm run smoke`
       // is binding; this is where it actually runs.
-      buildContract: this.opts.buildContract ?? ultraappBuildContract({ useDocker }),
+      buildContract: this.buildContract(),
       deploy: Boolean(this.opts.router),
     });
 
     const off = this.subscribeKernel(kernelRunId, runId, emit, { version, codebasePath });
-    this.buildEmits.set(runId, emit);
     try {
       if (resumable) {
         // The durable queue re-enqueues an in-flight build after a process dies.
@@ -429,11 +528,14 @@ export class UltraappManager {
         }
         await this.kernel.start(workflow, { runId: kernelRunId, cwd: runDir });
       }
+      // A cancel during the start did not find the run yet.
+      if (build.cancelled) this.kernel.cancel(kernelRunId);
       const record = await this.kernel.wait(kernelRunId);
       // Unsubscribed BEFORE settling. A handler is async and re-reads the record
       // itself, so one that started just before the terminal transition can
       // finish just after it — and write the state it saw over the newer one.
-      off();
+      // Those already started are waited for, so their events come before the end.
+      await off();
       // The process is stopping and the run was suspended, not ended: nothing
       // failed, and the next process resumes it from the queue.
       if (record?.suspended && !['completed', 'failed', 'cancelled'].includes(record.state)) return 'suspended';
@@ -441,11 +543,21 @@ export class UltraappManager {
     } catch (err) {
       const reason = (err as Error).message;
       emit({ type: 'build-failed', runId, phase: 'orchestrator', reason });
-      await this.opts.store.setMode(runId, 'failed', reason);
+      await this.endMode(runId, 'failed', reason);
     } finally {
-      off();
-      if (this.buildEmits.get(runId) === emit) this.buildEmits.delete(runId);
+      await off();
     }
+  }
+
+  private stopNarrator(runId: string): void {
+    const narrator = this.narrators.get(runId);
+    this.narrators.delete(runId);
+    if (narrator) this.trackBackground(narrator.stop());
+  }
+
+  /** The checks a codebase must pass, whether the council built it or a patch changed it. */
+  private buildContract(): AcceptanceContract {
+    return this.opts.buildContract ?? ultraappBuildContract({ useDocker: this.opts.runtimeMode === 'docker' });
   }
 
   /** Best-effort narrator startup; its failure must not sink a build. */
@@ -482,14 +594,20 @@ export class UltraappManager {
     runId: string,
     emit: (e: BuildEvent) => void,
     ctx: { version: string; codebasePath: string },
-  ): () => void {
+  ): () => Promise<void> {
+    const handled: Promise<void>[] = [];
     const onEvent = (event: KernelEvent): void => {
-      void this.onKernelEvent(event, runId, emit, ctx).catch(() => {
-        // Projection is best-effort: a failed mode write must not stop the run.
-      });
+      handled.push(
+        this.onKernelEvent(event, runId, emit, ctx).catch(() => {
+          // Projection is best-effort: a failed mode write must not stop the run.
+        }),
+      );
     };
     this.kernel.on(kernelRunId, onEvent);
-    return () => this.kernel.off(kernelRunId, onEvent);
+    return async () => {
+      this.kernel.off(kernelRunId, onEvent);
+      await Promise.all(handled);
+    };
   }
 
   private async onKernelEvent(
@@ -518,7 +636,7 @@ export class UltraappManager {
   /**
    * Write UltraApp's mode as it is implied by the kernel record, right now.
    *
-   * Serialised per run, and that is the whole mechanism. These are fired from
+   * Serialised per run (`inModeOrder`), and that is the whole mechanism. These are fired from
    * async event handlers, so two of them can read the record at different
    * moments and still write in the opposite order — which showed up as a run
    * that had already failed reverting to `building`. Chaining read-compute-write
@@ -526,13 +644,28 @@ export class UltraappManager {
    * moves forward, so the last computed value is the current one.
    */
   private projectMode(runId: string): Promise<void> {
-    const previous = this.projectChain.get(runId) ?? Promise.resolve();
-    const next = previous.then(() => this.projectModeNow(runId)).catch(() => undefined);
-    this.projectChain.set(runId, next);
+    return this.inModeOrder(runId, () => this.projectModeNow(runId)).catch(() => undefined);
+  }
+
+  private inModeOrder(runId: string, write: () => Promise<void>): Promise<void> {
+    const next = (this.projectChain.get(runId) ?? Promise.resolve()).then(write);
+    this.projectChain.set(
+      runId,
+      next.catch(() => undefined),
+    );
     return next;
   }
 
+  /** The mode a build ends with, unless the run was cancelled and is waiting for its next build already. */
+  private endMode(runId: string, mode: RunMode, failure?: string): Promise<void> {
+    return this.inModeOrder(runId, async () => {
+      if (!this.buildQueue.isWaiting(runId)) await this.opts.store.setMode(runId, mode, failure);
+    });
+  }
+
   private async projectModeNow(runId: string): Promise<void> {
+    // The record is a cancelled build's, winding down; the run is queued for its next one.
+    if (this.buildQueue.isWaiting(runId)) return;
     const record = this.kernel.get(ultraappKernelRunId(runId));
     if (!record) return;
     const mode = ultraappModeOf(record);
@@ -550,7 +683,9 @@ export class UltraappManager {
     emit: (e: BuildEvent) => void,
   ): Promise<void> {
     if (!record) {
-      await this.opts.store.setMode(runId, 'failed', 'the build run disappeared');
+      const reason = 'the build run disappeared';
+      emit({ type: 'build-failed', runId, phase: 'orchestrator', reason });
+      await this.endMode(runId, 'failed', reason);
       return;
     }
     if (record.state !== 'completed' && record.state !== 'cancelled') {
@@ -581,6 +716,11 @@ export class UltraappManager {
     slug: string;
   }): Promise<UltraappDeployOutcome> {
     const router = this.opts.router!;
+    try {
+      await this.assertSlugFree(args.runId, args.slug);
+    } catch (e) {
+      return { ok: false, reason: `deploy: ${(e as Error).message}` };
+    }
     const arts = await this.opts.store.readArtifacts(args.runId);
     const live = liveVersion(arts);
     const replaced = live && live.version !== args.version ? live.deploy : undefined;
@@ -592,12 +732,12 @@ export class UltraappManager {
       worktreePath: args.worktreePath,
       version: args.version,
     });
-    // Every port a version of this app was deployed on stays reserved, so a
-    // version promoted back later comes up on the port it was recorded with.
-    const taken = new Set([
-      ...router.list().map((r) => r.port),
-      ...arts.flatMap((a) => (a.deploy ? [a.deploy.port] : [])),
-    ]);
+    // Every port a version of any app was deployed on stays reserved, so a
+    // stopped app, or a version promoted back, comes up on its recorded port.
+    const taken = new Set(router.list().map((r) => r.port));
+    for (const { runId } of await this.opts.store.listRuns()) {
+      for (const a of await this.opts.store.readArtifacts(runId)) if (a.deploy) taken.add(a.deploy.port);
+    }
     const deploy = this.opts.deployFn ?? deployArtifact;
     const useDocker = this.opts.runtimeMode === 'docker';
     const dep = await deploy({
@@ -633,8 +773,15 @@ export class UltraappManager {
     });
     if (!dep.ok) {
       // The deploy registers its route before the health check, so a failed one
-      // would leave the app routed to a backend that never came up.
-      if (replaced) router.register(args.slug, replaced.port);
+      // would leave the app routed to a backend that never came up, and its
+      // process, which no version records, holding the port.
+      if (live) router.register(args.slug, live.deploy.port);
+      else router.deregister(args.slug);
+      if (dep.containerName && dep.port) {
+        await this.runtime()
+          .rm(dep.containerName, dep.port)
+          .catch(() => undefined);
+      }
       return { ok: false, reason: `deploy: ${dep.reason ?? 'unknown'}` };
     }
 
@@ -646,7 +793,7 @@ export class UltraappManager {
     });
     if (replaced) {
       await this.runtime()
-        .stop(replaced.containerName)
+        .stop(replaced.containerName, replaced.port)
         .catch(() => undefined);
     }
 
@@ -697,13 +844,16 @@ export class UltraappManager {
     return { ok: true, url: dep.url, evidenceId, passed: true };
   }
 
-  /** Start, stop and remove a deployed version's process under the configured runtime. */
+  /**
+   * Start, stop and remove a deployed version's process under the configured runtime.
+   * `port` is the version's own: a host process another deploy recorded under the same name is left alone.
+   */
   private runtime() {
     const docker = this.opts.runtimeMode === 'docker';
     return {
-      start: (name: string) => (docker ? dockerStart(name) : hostStart(name)),
-      stop: (name: string) => (docker ? dockerStop(name) : hostStop(name)),
-      rm: (name: string) => (docker ? dockerRm(name) : hostRm(name)),
+      start: (name: string, port: number) => (docker ? dockerStart(name) : hostStart(name, port)),
+      stop: (name: string, port: number) => (docker ? dockerStop(name) : hostStop(name, port)),
+      rm: (name: string, port: number) => (docker ? dockerRm(name) : hostRm(name, port)),
       rmi: (tag: string) => (docker ? dockerRmi(tag) : hostRmi(tag)),
     };
   }
@@ -714,7 +864,7 @@ export class UltraappManager {
     if (!live) return { ok: false, error: 'no deployed artifact' };
     const spec = await this.opts.store.readSpec(runId);
     return startContainerAndRegister(live.deploy.containerName, spec.meta.name, live.deploy.port, this.opts.router, {
-      dockerStartFn: this.runtime().start,
+      dockerStartFn: (name) => this.runtime().start(name, live.deploy.port),
     });
   }
 
@@ -723,12 +873,34 @@ export class UltraappManager {
     const live = liveVersion(await this.opts.store.readArtifacts(runId));
     if (!live) return { ok: false, error: 'no deployed artifact' };
     const spec = await this.opts.store.readSpec(runId);
-    return stopContainerAndDeregister(live.deploy.containerName, spec.meta.name, this.opts.router, {
-      dockerStopFn: this.runtime().stop,
+    return stopContainerAndDeregister(live.deploy.containerName, spec.meta.name, live.deploy.port, this.opts.router, {
+      dockerStopFn: (name) => this.runtime().stop(name, live.deploy.port),
     });
   }
 
-  async deleteRun(runId: string): Promise<{ ok: boolean; error?: string }> {
+  /** `warning` names what a deleted run left behind: with its files gone, nothing else records it. */
+  async deleteRun(runId: string): Promise<{ ok: boolean; error?: string; warning?: string }> {
+    const build = this.builds.get(runId);
+    await this.cancelBuild(runId).catch(() => {
+      /* run files already gone */
+    });
+    if (build) {
+      // A build still running would write into the directory again after its removal.
+      let timer: NodeJS.Timeout | undefined;
+      const stopped = await Promise.race([
+        build.settled.then(() => true),
+        new Promise<boolean>((r) => {
+          timer = setTimeout(() => r(false), DELETE_WAIT_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (!stopped) {
+        return {
+          ok: false,
+          error: `the build of ${runId} was cancelled but is still stopping; delete it again shortly`,
+        };
+      }
+    }
     const arts = await this.opts.store.readArtifacts(runId).catch(() => []);
     let spec: AppSpec | null = null;
     try {
@@ -737,25 +909,33 @@ export class UltraappManager {
       /* run already gone */
     }
     const rt = this.runtime();
+    const left: string[] = [];
+    const note = (what: string, r: { ok: boolean; error?: string }): void => {
+      // Removed by hand already, or never there.
+      if (!r.ok && !/no such (container|image)/i.test(r.error ?? '')) left.push(`${what}: ${(r.error ?? '').trim()}`);
+    };
     // Every deployed version, not only the live one: a stopped version still
     // holds its process record (host) or container and image (docker).
     for (const a of arts) {
       if (!a.deploy || !spec || !this.opts.router) continue;
-      await deleteContainerAndDeregister(a.deploy.containerName, spec.meta.name, this.opts.router, {
-        dockerRmFn: rt.rm,
-      });
-      await rt.rmi(a.deploy.imageTag).catch(() => {
-        /* image may not exist */
-      });
+      const { containerName, port, imageTag } = a.deploy;
+      note(
+        containerName,
+        await deleteContainerAndDeregister(containerName, spec.meta.name, port, this.opts.router, {
+          dockerRmFn: (name) => rt.rm(name, port),
+        }),
+      );
+      note(`image ${imageTag}`, await rt.rmi(imageTag));
     }
     // Stop & forget the active run if any
     const run = this.runs.get(runId);
     if (run) {
-      await this.opts.sessionManager.stopSession(run.sessionName).catch(() => {});
+      // Forgotten first, so a turn that finds its session gone does not start it again.
       this.runs.delete(runId);
+      await this.opts.sessionManager.stopSession(run.sessionName).catch(() => {});
     }
     await this.opts.store.deleteRunFiles(runId);
-    return { ok: true };
+    return left.length ? { ok: true, warning: `not removed: ${left.join('; ')}` } : { ok: true };
   }
 
   /**
@@ -777,12 +957,20 @@ export class UltraappManager {
 
     const spec = await this.opts.store.readSpec(runId);
     const language = detectLanguage(await this.opts.store.readChat(runId));
-    const cls = await classifyFeedback({
-      text,
-      currentSpec: spec,
-      language,
-      llmCall: (p) => this.classifierCall(runId, p),
-    });
+    let cls: ClassifyResult;
+    try {
+      cls = await classifyFeedback({
+        text,
+        currentSpec: spec,
+        language,
+        llmCall: (p) => this.oneShot(`classifier-${runId}`, p, { model: 'haiku', turnNote: false }),
+      });
+    } catch (e) {
+      const msg = `Could not classify this feedback, so nothing was changed: ${(e as Error).message}. Send it again.`;
+      await this.opts.store.appendChat(runId, { role: 'system', kind: 'error', text: msg });
+      this.emit(run, { type: 'chat', entry: { role: 'system', kind: 'error', text: msg } });
+      return;
+    }
 
     const announce = `I read this as a ${cls.class} change. ${cls.proposedAction}. Stop me if that's wrong.`;
     await this.opts.store.appendChat(runId, { role: 'system', kind: 'narrator', text: announce });
@@ -834,11 +1022,19 @@ export class UltraappManager {
     return r;
   }
 
-  /** Used by spec-delta to push a system-style bootstrap into the run session. */
+  /**
+   * Used by spec-delta to open the focused interview: an interview turn like any other,
+   * except that without it there is no focused interview, so when it fails the run goes
+   * back to `done` and the feedback can be sent again.
+   */
   async injectSystemMessage(runId: string, text: string): Promise<void> {
     const run = this.requireRun(runId);
-    await this.ensureSession(run);
-    await this.opts.sessionManager.sendMessage(run.sessionName, `[system] ${text}`);
+    this.fireDriveTurn(run, `[system] ${text}`, async () => {
+      if (!run.deltaPending) return;
+      run.deltaPending = false;
+      // A build the user started meanwhile keeps its mode.
+      if ((await this.opts.store.readState(runId)).mode === 'interview') await this.opts.store.setMode(runId, 'done');
+    });
   }
 
   /** Used by spec-delta to flip mode back to 'interview' for the focused
@@ -852,21 +1048,6 @@ export class UltraappManager {
       const spec = await this.opts.store.readSpec(runId);
       this.emit(run, { type: 'spec-updated', spec });
     }
-  }
-
-  private async classifierCall(runId: string, prompt: string): Promise<{ output: string }> {
-    const sessionName = `classifier-${runId}`;
-    if (!this.classifierSessions.has(runId)) {
-      await this.opts.sessionManager.startSession({
-        name: sessionName,
-        engine: 'claude',
-        model: 'haiku',
-        permissionMode: 'bypassPermissions',
-        turnNote: false,
-      });
-      this.classifierSessions.add(runId);
-    }
-    return this.opts.sessionManager.sendMessage(sessionName, prompt);
   }
 
   private async routeFeedback(runId: string, klass: FeedbackClass, text: string, spec: AppSpec): Promise<void> {
@@ -902,9 +1083,12 @@ export class UltraappManager {
     const patch = await runPatcher({
       worktreePath: fork.worktreePath,
       feedback,
-      llmCall: (p) => this.patcherCall(runId, p),
-      validate: (a) => runFixOnFailure({ ...a, maxRounds: 3 }),
-    });
+      llmCall: (p) => this.oneShot(`patcher-${runId}`, p, { model: 'opus', cwd: fork.worktreePath }),
+      validate: async (a) => {
+        const v = await runFixOnFailure({ ...a, maxRounds: 0, contract: this.buildContract() });
+        return { ...v, reason: [v.failingCommand, v.lastError].filter(Boolean).join(': ') };
+      },
+    }).catch((e: unknown): PatcherResult => ({ ok: false, reason: (e as Error).message }));
     if (!patch.ok) {
       fs.rmSync(path.dirname(fork.worktreePath), { recursive: true, force: true });
       const msg = `Patcher failed: ${patch.reason ?? 'unknown'}`;
@@ -918,16 +1102,23 @@ export class UltraappManager {
     this.emit(run, { type: 'chat', entry: { role: 'system', kind: 'narrator', text: msg } });
   }
 
-  private async patcherCall(runId: string, prompt: string): Promise<{ output: string }> {
-    const sessionName = `patcher-${runId}-${Date.now()}`;
+  /** One turn on a session of its own, stopped with it. */
+  private async oneShot(
+    name: string,
+    prompt: string,
+    config: { model: string; cwd?: string; turnNote?: boolean },
+  ): Promise<{ output: string }> {
+    const sessionName = `${name}-${Date.now()}`;
     await this.opts.sessionManager.startSession({
       name: sessionName,
       engine: 'claude',
-      model: 'opus',
       permissionMode: 'bypassPermissions',
+      ...config,
     });
     try {
-      return await this.opts.sessionManager.sendMessage(sessionName, prompt);
+      const r = await this.opts.sessionManager.sendMessage(sessionName, prompt);
+      if (r.error) throw new Error(r.error);
+      return r;
     } finally {
       await this.opts.sessionManager.stopSession(sessionName).catch(() => {});
     }
@@ -938,25 +1129,19 @@ export class UltraappManager {
     if (!run) return;
     // Always emit raw event for the dashboard mode pill.
     this.emit(run, { type: 'build-event', event: ev });
-    // Push to the narrator (started in runBuild). The narrator owns chat
-    // narration now — no raw-line writes from this handler.
-    const narrator = this.narrators.get(ev.runId);
-    if (narrator) narrator.push(ev);
-
-    // Tear down narrator on terminal events. push() above already triggered
-    // its urgent flush, so by the time we stop() any final summary is queued.
-    if (ev.type === 'build-complete' || ev.type === 'build-failed' || ev.type === 'build-cancelled') {
-      const n = this.narrators.get(ev.runId);
-      if (n) {
-        this.narrators.delete(ev.runId);
-        this.trackBackground(n.stop());
-      }
+    // The narrator (started and stopped in runBuild) writes the build's chat,
+    // except for why it failed, which must not depend on a model's reply.
+    if (ev.type === 'build-failed') {
+      const entry: ChatEntry = { role: 'system', kind: 'error', text: `Build failed (${ev.phase}): ${ev.reason}` };
+      this.trackBackground(this.opts.store.appendChat(ev.runId, entry));
+      this.emit(run, { type: 'chat', entry });
     }
+    this.narrators.get(ev.runId)?.push(ev);
   }
 
   /**
-   * Drain all in-flight background work (driveTurn chains, build-queue
-   * enqueue, narrator finalisation). Tests should await this in their
+   * Drain all in-flight background work (driveTurn chains, chat entries of
+   * a build, narrator finalisation). Tests should await this in their
    * cleanup hook before removing the per-run tmp directory.
    */
   async waitForIdle(): Promise<void> {
@@ -965,19 +1150,29 @@ export class UltraappManager {
     }
   }
 
-  private fireDriveTurn(run: ActiveRun, message: string): void {
-    this.trackBackground(this.driveTurn(run, message));
+  private fireDriveTurn(run: ActiveRun, message: string, onSendFailed?: () => Promise<void>): void {
+    this.trackBackground(this.driveTurn(run, message, onSendFailed));
   }
 
   private trackBackground<T>(p: Promise<T>): void {
-    const tracked = p.finally(() => this.inflightWork.delete(tracked));
+    // Nobody awaits this work, and a rejection no one handles would end the process.
+    const tracked = p
+      .catch((err: unknown) => console.warn(`[ultraapp] background work failed: ${(err as Error).message}`))
+      .finally(() => this.inflightWork.delete(tracked));
     this.inflightWork.add(tracked);
   }
 
-  private async driveTurn(run: ActiveRun, message: string): Promise<void> {
+  private async driveTurn(run: ActiveRun, message: string, onSendFailed?: () => Promise<void>): Promise<void> {
     try {
-      await this.ensureSession(run);
-      const { output } = await this.opts.sessionManager.sendMessage(run.sessionName, message);
+      let output: string;
+      try {
+        const r = await this.sendInterview(run, message);
+        if (r.error) throw new Error(r.error);
+        output = r.output;
+      } catch (e) {
+        await onSendFailed?.();
+        throw e;
+      }
       // Debug capture for trace authoring: when UA_DEBUG_TURNS=<dir> is set,
       // append every turn's (in, out) pair to <dir>/<runId>.turns.jsonl. No
       // effect when unset. Used by scripts/ua-capture-trace.mjs to rebuild a
@@ -1093,9 +1288,37 @@ export class UltraappManager {
         return;
       }
 
-      this.emit(run, { type: 'error', message: parsed.reason });
+      await this.turnFailed(run, parsed.reason);
     } catch (e) {
-      this.emit(run, { type: 'error', message: (e as Error).message });
+      await this.turnFailed(run, (e as Error).message);
+    }
+  }
+
+  /** Kept in the chat as well as streamed, so it is still there after a reload. */
+  private async turnFailed(run: ActiveRun, message: string): Promise<void> {
+    this.emit(run, { type: 'error', message });
+    await this.opts.store.appendChat(run.runId, { role: 'system', kind: 'error', text: `[error] ${message}` });
+  }
+
+  /**
+   * One message to the interview session, started again if it is gone.
+   *
+   * The session manager unloads an idle session and keeps its conversation, and
+   * starting it by name resumes that. Only its "not found" is retried: the
+   * message was not delivered then, so no turn is run twice.
+   */
+  private async sendInterview(run: ActiveRun, message: string): Promise<{ output: string; error?: string }> {
+    const session = this.ensureSession(run);
+    await session;
+    try {
+      return await this.opts.sessionManager.sendMessage(run.sessionName, message);
+    } catch (err) {
+      const gone = (err as Error).message === `Session '${run.sessionName}' not found`;
+      if (!gone || this.runs.get(run.runId) !== run) throw err;
+      // Another turn may have started it again already.
+      if (run.session === session) run.session = undefined;
+      await this.ensureSession(run);
+      return this.opts.sessionManager.sendMessage(run.sessionName, message);
     }
   }
 

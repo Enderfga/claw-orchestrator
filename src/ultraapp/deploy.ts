@@ -6,6 +6,7 @@
  * unit tests can drive the state machine without real docker.
  */
 
+import * as net from 'node:net';
 import * as path from 'node:path';
 import type { BuildResult, DockerRunResult } from './docker.js';
 
@@ -26,6 +27,7 @@ export interface DeployArgs {
   router: { register: (slug: string, port: number) => void; port: () => number };
   fetchFn: typeof fetch;
   takenPorts: Set<number>;
+  portFreeFn?: (port: number) => Promise<boolean>; // default portFree
   healthTimeoutMs?: number; // default 30000
   healthIntervalMs?: number; // default 2000
 }
@@ -39,9 +41,26 @@ export interface DeployResult {
   reason?: string;
 }
 
-export function allocatePort(taken: Set<number>): number {
+/** Whether nothing listens on `port`, on loopback or on every address. */
+export async function portFree(port: number): Promise<boolean> {
+  // Each address on its own: macOS lets a wildcard bind and a loopback bind share a port.
+  for (const host of ['127.0.0.1', '0.0.0.0', '::']) {
+    const inUse = await new Promise<boolean>((resolve) => {
+      const srv = net.createServer();
+      srv.once('error', (e: NodeJS.ErrnoException) => resolve(e.code === 'EADDRINUSE'));
+      srv.listen(port, host, () => srv.close(() => resolve(false)));
+    });
+    if (inUse) return false;
+  }
+  return true;
+}
+
+export async function allocatePort(
+  taken: Set<number>,
+  isFree: (port: number) => Promise<boolean> = portFree,
+): Promise<number> {
   for (let p = 19100; p <= 19999; p++) {
-    if (!taken.has(p)) return p;
+    if (!taken.has(p) && (await isFree(p))) return p;
   }
   throw new Error('no free port in [19100, 19999]');
 }
@@ -60,7 +79,7 @@ export async function deployArtifact(args: DeployArgs): Promise<DeployResult> {
 
   let hostPort: number;
   try {
-    hostPort = allocatePort(args.takenPorts);
+    hostPort = await allocatePort(args.takenPorts, args.portFreeFn);
   } catch (e) {
     return { ok: false, reason: (e as Error).message };
   }

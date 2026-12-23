@@ -27,6 +27,27 @@ describe('applyPatch', () => {
     expect(doc).toEqual({ a: { b: 1 }, list: [1, 3] });
   });
 
+  it('replaces an array element in place', () => {
+    expect(applyPatch({ list: ['old', 'b'] }, [{ op: 'replace', path: '/list/0', value: 'new' }])).toEqual({
+      list: ['new', 'b'],
+    });
+  });
+
+  it.each([
+    ['replace', '/list/2'],
+    ['replace', '/list/-'],
+    ['replace', '/list/x'],
+    ['add', '/list/3'],
+    ['add', '/list/x'],
+    ['add', '/list/-1'],
+    ['add', '/list/'],
+    ['remove', '/list/2'],
+    ['remove', '/list/-'],
+    ['remove', '/list/x'],
+  ])('refuses %s at %s, which is no element of a two-element array', (op, path) => {
+    expect(() => applyPatch({ list: [1, 2] }, [{ op, path, value: 0 }])).toThrow(/array index/);
+  });
+
   it.each([
     [`/__proto__/${probe}`],
     [`/a/__proto__/${probe}`],

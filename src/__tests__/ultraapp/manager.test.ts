@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { UltraappManager } from '../../ultraapp/manager.js';
 import { UltraappStore } from '../../ultraapp/store.js';
 import { listVersions } from '../../ultraapp/versions.js';
+import { completeSpec } from './complete-spec.js';
 import { resolveAlias } from '../../models.js';
 
 interface FakeSession {
@@ -259,6 +260,7 @@ describe('UltraappManager', () => {
     const mgr = new UltraappManager({ store, sessionManager: sm as never, buildContract: PASSING_BUILD });
     activeMgr = mgr;
     const id = await mgr.createRun();
+    await completeSpec(store, id);
 
     const events: { type: string }[] = [];
     mgr.subscribe(id, (ev) => events.push(ev as { type: string }));
@@ -299,11 +301,11 @@ describe('UltraappManager', () => {
     const startedSessions = (sm.startSession as ReturnType<typeof vi.fn>).mock.calls.map(
       (c: [{ name?: string }]) => c[0].name,
     );
-    expect(startedSessions).toContain(`narrator-${id}`);
+    expect(startedSessions).toContainEqual(expect.stringMatching(`^narrator-${id}-`));
     // Narrator stop is fire-and-forget on terminal events; allow a tick.
     await new Promise((r) => setTimeout(r, 50));
     const stoppedSessions = (sm.stopSession as ReturnType<typeof vi.fn>).mock.calls.map((c: [string]) => c[0]);
-    expect(stoppedSessions).toContain(`narrator-${id}`);
+    expect(stoppedSessions).toContainEqual(expect.stringMatching(`^narrator-${id}-`));
     const chat = await store.readChat(id);
     expect(chat.some((e) => e.kind === 'narrator')).toBe(true);
 
@@ -346,8 +348,7 @@ describe('UltraappManager', () => {
     activeMgr = mgr;
     const id = await mgr.createRun();
 
-    // Push a name onto the spec so the slug is set
-    await mgr.applySpecEdit(id, [{ op: 'replace', path: '/meta/name', value: 'demo' }]);
+    await completeSpec(store, id);
 
     const events: { type: string }[] = [];
     mgr.subscribe(id, (ev) => events.push(ev as { type: string }));
@@ -401,7 +402,7 @@ describe('UltraappManager', () => {
     });
     activeMgr = mgr;
     const id = await mgr.createRun();
-    await mgr.applySpecEdit(id, [{ op: 'replace', path: '/meta/name', value: 'demo' }]);
+    await completeSpec(store, id);
     await mgr.startBuild(id);
     for (let i = 0; i < 50; i++) {
       const s = await store.readState(id);
@@ -496,6 +497,184 @@ describe('UltraappManager', () => {
     expect(s.mode).toBe('interview');
   });
 
+  /** Sessions that are gone once stopped or unloaded, as in the session manager. */
+  function liveSessions(reply: (name: string, msg: string) => string) {
+    const live = new Set<string>();
+    return {
+      live,
+      startSession: vi.fn().mockImplementation(async (cfg: { name: string }) => {
+        live.add(cfg.name);
+        return { name: cfg.name };
+      }),
+      sendMessage: vi.fn().mockImplementation(async (name: string, msg: string) => {
+        if (!live.has(name)) throw new Error(`Session '${name}' not found`);
+        return { output: reply(name, msg) };
+      }),
+      stopSession: vi.fn().mockImplementation(async (name: string) => void live.delete(name)),
+    };
+  }
+  const classified = (c: string) => `\`\`\`classification\n{"class":"${c}","reason":"r","proposedAction":"p"}\n\`\`\``;
+
+  it("the interviewer's reply to spec-delta feedback is handled: its edits, its question, an immediate end", async () => {
+    const edit = '<tool name="update_spec">[{"op":"replace","path":"/meta/title","value":"Delta"}]</tool>\n';
+    let answer = edit + questionReply();
+    const sm = liveSessions((name, msg) => {
+      if (name.startsWith('classifier-')) return classified('spec-delta');
+      return msg.includes('previously-deployed') ? answer : questionReply();
+    });
+    const mgr = new UltraappManager({ store, sessionManager: sm as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    await mgr.waitForIdle();
+    await store.setMode(id, 'done');
+    const events: string[] = [];
+    mgr.subscribe(id, (ev) => events.push(ev.type));
+    await mgr.submitDoneModeMessage(id, 'also output a thumbnail');
+    await mgr.waitForIdle();
+    expect(events).toContain('question');
+    expect((await store.readSpec(id)).meta.title).toBe('Delta');
+    expect((await store.readState(id)).mode).toBe('interview');
+
+    answer = 'Nothing to ask.\n[INTERVIEW: COMPLETE]';
+    const build = vi.spyOn(mgr, 'startBuild').mockResolvedValue();
+    await store.setMode(id, 'done');
+    await mgr.submitDoneModeMessage(id, 'rename the output');
+    await mgr.waitForIdle();
+    expect(build).toHaveBeenCalledWith(id);
+  });
+
+  it('classifies each message on a session of its own, and stays done when that fails', async () => {
+    let broken = false;
+    const sm = liveSessions((name) => {
+      if (!name.startsWith('classifier-')) return questionReply();
+      if (broken) throw new Error('rate limited');
+      return classified('structural');
+    });
+    const mgr = new UltraappManager({ store, sessionManager: sm as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    await store.setMode(id, 'done');
+    await mgr.submitDoneModeMessage(id, 'one');
+    expect([...sm.live].filter((n) => n.startsWith('classifier-'))).toEqual([]);
+    broken = true;
+    await mgr.submitDoneModeMessage(id, 'two');
+    const last = (await store.readChat(id)).at(-1);
+    expect(last).toMatchObject({ kind: 'error', text: expect.stringMatching(/nothing was changed: rate limited/) });
+    expect((await store.readState(id)).mode).toBe('done');
+    expect([...sm.live].filter((n) => n.startsWith('classifier-'))).toEqual([]);
+  });
+
+  /** How the session manager reports a turn the engine failed: a resolved send with `error`. */
+  const engineFailure = { output: "You've hit your weekly limit", error: "You've hit your weekly limit" };
+
+  it('a classifier or patcher turn the engine failed changes nothing and says why', async () => {
+    let failing = 'classifier-';
+    const sm = liveSessions((name) => (name.startsWith('classifier-') ? classified('cosmetic') : questionReply()));
+    const send = sm.sendMessage.getMockImplementation()!;
+    sm.sendMessage.mockImplementation(async (name: string, msg: string) =>
+      name.startsWith(failing) ? engineFailure : send(name, msg),
+    );
+    const mgr = new UltraappManager({ store, sessionManager: sm as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    await mgr.waitForIdle();
+    await store.setMode(id, 'done');
+    writeVersion(store, id, 'v1', { deployedAt: '2026-10-01T00:00:00.000Z' });
+    for (const [name, text] of [
+      ['classifier-', /nothing was changed: You've hit/],
+      ['patcher-', /^Patcher failed: You've hit/],
+    ] as const) {
+      failing = name;
+      await mgr.submitDoneModeMessage(id, 'make it blue');
+      expect((await store.readChat(id)).at(-1)).toMatchObject({ kind: 'error', text: expect.stringMatching(text) });
+      expect((await store.readState(id)).mode).toBe('done');
+      expect(fs.readdirSync(store.versionsDir(id))).toEqual(['v1']);
+    }
+  });
+
+  it('spec-delta feedback whose interview turn fails leaves the run done, and can be sent again', async () => {
+    let fail: (() => { output: string; error?: string }) | undefined;
+    const sm = liveSessions((name) => (name.startsWith('classifier-') ? classified('spec-delta') : questionReply()));
+    const send = sm.sendMessage.getMockImplementation()!;
+    sm.sendMessage.mockImplementation(async (name: string, msg: string) =>
+      fail && name.startsWith('ultraapp-') ? fail() : send(name, msg),
+    );
+    const mgr = new UltraappManager({ store, sessionManager: sm as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    await mgr.waitForIdle();
+    await store.setMode(id, 'done');
+    for (const [how, text] of [
+      [
+        () => {
+          throw new Error('engine crashed');
+        },
+        '[error] engine crashed',
+      ],
+      [() => engineFailure, "[error] You've hit your weekly limit"],
+    ] as const) {
+      fail = how;
+      await mgr.submitDoneModeMessage(id, 'also output a thumbnail');
+      await mgr.waitForIdle();
+      expect((await store.readState(id)).mode).toBe('done');
+      expect((await store.readChat(id)).at(-1)).toMatchObject({ kind: 'error', text });
+    }
+    fail = undefined;
+    await mgr.submitDoneModeMessage(id, 'also output a thumbnail');
+    await mgr.waitForIdle();
+    expect(sm.sendMessage.mock.calls.at(-1)![1]).toMatch(/previously-deployed[\s\S]*also output a thumbnail/);
+    expect((await store.readState(id)).mode).toBe('interview');
+  });
+
+  it("an interview turn the engine failed is an error, not the interviewer's reply", async () => {
+    const sm = liveSessions(() => questionReply());
+    const mgr = new UltraappManager({ store, sessionManager: sm as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    await mgr.waitForIdle();
+    sm.sendMessage.mockResolvedValue(engineFailure);
+    await mgr.submitAnswer(id, { value: 'a' });
+    await mgr.waitForIdle();
+    expect((await store.readChat(id)).slice(-2)).toMatchObject([
+      { role: 'user' },
+      { role: 'system', kind: 'error', text: "[error] You've hit your weekly limit" },
+    ]);
+  });
+
+  it('an interview session unloaded while idle is started again, once, and the answer reaches it', async () => {
+    const sm = liveSessions(() => questionReply());
+    const mgr = new UltraappManager({ store, sessionManager: sm as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    await mgr.waitForIdle();
+    sm.live.clear();
+    sm.startSession.mockClear();
+    await Promise.all([mgr.submitAnswer(id, { value: 'a' }), mgr.submitAnswer(id, { value: 'b' })]);
+    await mgr.waitForIdle();
+    expect(sm.startSession).toHaveBeenCalledTimes(1);
+    const chat = await store.readChat(id);
+    expect(chat.filter((e) => e.kind === 'question')).toHaveLength(3);
+    expect(chat.filter((e) => e.kind === 'error')).toEqual([]);
+  });
+
+  it('a failed interview turn is kept in the chat, and is not sent twice', async () => {
+    let broken = false;
+    const sm = liveSessions(() => {
+      if (broken) throw new Error('engine crashed');
+      return questionReply();
+    });
+    const mgr = new UltraappManager({ store, sessionManager: sm as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    await mgr.waitForIdle();
+    broken = true;
+    sm.sendMessage.mockClear();
+    await mgr.submitAnswer(id, { value: 'a' });
+    await mgr.waitForIdle();
+    expect(sm.sendMessage).toHaveBeenCalledTimes(1);
+    expect((await store.readChat(id)).at(-1)).toMatchObject({ kind: 'error', text: '[error] engine crashed' });
+  });
+
   it('submitDoneModeMessage structural branch posts a "start fresh" narrator note', async () => {
     const sm = fakeSessionManager(
       '```classification\n{"class":"structural","reason":"r","proposedAction":"new run"}\n```',
@@ -557,13 +736,7 @@ describe('UltraappManager', () => {
     // Wait for kickoff driveTurn to consume reply 1
     await new Promise((r) => setTimeout(r, 50));
     // Hand-write a strict-valid spec directly so startBuild won't reject
-    const spec = await store.readSpec(id);
-    spec.meta.name = 'demo';
-    spec.meta.title = 'Demo';
-    spec.meta.description = 'demo app';
-    spec.inputs.push({ name: 'doc', type: 'text', required: true, description: 'x' });
-    spec.outputs.push({ name: 'out', type: 'text', description: 'y' });
-    await store.writeSpec(id, spec);
+    await completeSpec(store, id);
     // Mark as done (post-deploy state) so setModeForDelta makes sense
     await store.setMode(id, 'done');
     await mgr.setModeForDelta(id);
@@ -624,6 +797,7 @@ describe('UltraappManager', () => {
     const mgr = new UltraappManager({ store, sessionManager: sm as never });
     activeMgr = mgr;
     const id = await mgr.createRun();
+    await completeSpec(store, id);
     await mgr.startBuild(id);
     for (let i = 0; i < 50; i++) {
       const s = await store.readState(id);
@@ -634,6 +808,255 @@ describe('UltraappManager', () => {
     expect(s.mode).toBe('failed');
     expect(s.failure).toMatch(/no consensus/);
     synth.mockRestore();
+  });
+
+  it('submitAnswer refuses an answer with neither value nor freeform', async () => {
+    const mgr = new UltraappManager({ store, sessionManager: fakeSessionManager(questionReply()) as never });
+    activeMgr = mgr;
+    const id = await mgr.createRun();
+    for (const answer of [{}, { value: '' }, { value: ' ', freeform: ' ' }]) {
+      await expect(mgr.submitAnswer(id, answer as never)).rejects.toThrow(/requires value or freeform/);
+    }
+    expect((await store.readChat(id)).filter((e) => e.kind === 'answer')).toEqual([]);
+  });
+
+  describe('starting a build', () => {
+    let finish: Array<() => void>;
+    let synth: { mockRestore(): void; mock: { calls: unknown[][] } };
+    let mgr: UltraappManager;
+
+    beforeEach(async () => {
+      finish = [];
+      const councilMod = await import('../../ultraapp/council-adapter.js');
+      synth = vi.spyOn(councilMod, 'runCouncilSynth').mockImplementation(async () => {
+        await new Promise<void>((r) => finish.push(r));
+        return { ok: false, reason: 'stubbed', rounds: 1 };
+      });
+      mgr = newManager();
+      activeMgr = mgr;
+    });
+    afterEach(async () => {
+      const queue = (mgr as unknown as { buildQueue: { idle(): Promise<void>; stop(): void } }).buildQueue;
+      const drain = setInterval(() => finish.splice(0).forEach((f) => f()), 5);
+      await queue.idle();
+      clearInterval(drain);
+      queue.stop();
+      synth.mockRestore();
+    });
+
+    function newManager(opts: Partial<ConstructorParameters<typeof UltraappManager>[0]> = {}): UltraappManager {
+      return new UltraappManager({ store, sessionManager: fakeSessionManager(questionReply()) as never, ...opts });
+    }
+    /** The manager under test, with other options: the queue has one owner, so the first gives it up. */
+    function replaceManager(opts: Parameters<typeof newManager>[0]): void {
+      (mgr as unknown as { buildQueue: { stop(): void } }).buildQueue.stop();
+      fs.rmSync(path.join(tmp, 'build-queue.json'));
+      mgr = newManager(opts);
+      activeMgr = mgr;
+    }
+    async function readyRun(name: string): Promise<string> {
+      const id = await mgr.createRun();
+      await completeSpec(store, id, name);
+      return id;
+    }
+    const position = (id: string) =>
+      (mgr as unknown as { buildQueue: { position(runId: string): number } }).buildQueue.position(id);
+    const mode = async (id: string) => (await store.readState(id)).mode;
+
+    it('is refused for an unfinished spec, naming what is missing', async () => {
+      const id = await mgr.createRun();
+      await expect(mgr.startBuild(id)).rejects.toThrow(/missing meta\.name.*inputs\[0\].*pipeline\.steps\[0\]/);
+      expect(await mode(id)).toBe('interview');
+      expect(position(id)).toBe(-1);
+    });
+
+    it('queues a waiting run once, and refuses the run being built without touching its mode', async () => {
+      const a = await readyRun('app-a');
+      const b = await readyRun('app-b');
+      await mgr.startBuild(a);
+      await vi.waitFor(async () => expect(await mode(a)).toBe('building'));
+      await Promise.all([mgr.startBuild(b), mgr.startBuild(b)]);
+      await mgr.startBuild(b);
+      const queued = JSON.parse(fs.readFileSync(path.join(tmp, 'build-queue.json'), 'utf8'));
+      expect(queued).toMatchObject({ current: a, pending: [b] });
+      expect((await store.readChat(b)).filter((e) => e.text === 'Build queued.')).toHaveLength(1);
+
+      await expect(mgr.startBuild(a)).rejects.toThrow(/already in progress/);
+      expect(await mode(a)).toBe('building');
+    });
+
+    it('marks a cancelled waiting build cancelled', async () => {
+      const a = await readyRun('app-a');
+      const b = await readyRun('app-b');
+      await mgr.startBuild(a);
+      await mgr.startBuild(b);
+      expect(await mode(b)).toBe('queued');
+      await mgr.cancelBuild(b);
+      expect(await mode(b)).toBe('cancelled');
+    });
+
+    it('cancelled while running and started again, is shown as queued until its turn', async () => {
+      const a = await readyRun('app-a');
+      const b = await readyRun('app-b');
+      await mgr.startBuild(a);
+      await vi.waitFor(() => expect(finish).toHaveLength(1));
+      await mgr.startBuild(b);
+      await mgr.cancelBuild(a);
+      await mgr.startBuild(a);
+      finish.splice(0).forEach((f) => f());
+      await vi.waitFor(async () => expect(await mode(b)).toBe('building'));
+      expect(position(a)).toBe(1);
+      expect(await mode(a)).toBe('queued');
+    });
+
+    it('two runs of one name started together: the second is refused', async () => {
+      const a = await readyRun('same-app');
+      const b = await readyRun('same-app');
+      const r = await Promise.allSettled([mgr.startBuild(a), mgr.startBuild(b)]);
+      expect(r).toMatchObject([
+        { status: 'fulfilled' },
+        { status: 'rejected', reason: { message: expect.stringContaining(`already used by run ${a}`) } },
+      ]);
+    });
+
+    it('is over once its pipeline ends, however long the narrator writes', async () => {
+      const sm = fakeSessionManager(questionReply());
+      const reply = sm.sendMessage;
+      const narrating: Array<() => void> = [];
+      let slow = true;
+      sm.sendMessage = async (name: string, msg: string) => {
+        if (name.startsWith('narrator-') && slow) await new Promise<void>((r) => narrating.push(r));
+        return reply(name, msg);
+      };
+      replaceManager({ sessionManager: sm as never });
+      const id = await readyRun('app-a');
+      await mgr.startBuild(id);
+      await vi.waitFor(() => expect(finish).toHaveLength(1));
+      finish.splice(0).forEach((f) => f());
+      await vi.waitFor(() => expect(narrating).toHaveLength(1));
+      await vi.waitFor(() => expect(position(id)).toBe(-1));
+      expect(JSON.parse(fs.readFileSync(path.join(tmp, 'build-queue.json'), 'utf8')).current).toBeNull();
+      await mgr.startBuild(id);
+      await vi.waitFor(() => expect(finish).toHaveLength(1));
+      slow = false;
+      narrating.forEach((f) => f());
+      const names = sm.startSession.mock.calls.map((c) => c[0].name).filter((n) => n.startsWith('narrator-'));
+      expect(new Set(names).size).toBe(2);
+    });
+
+    it('cancelled before its workflow run exists, never starts one', async () => {
+      const sm = fakeSessionManager(questionReply());
+      let narratorUp!: () => void;
+      sm.startSession.mockImplementation(async (cfg: { name: string }) => {
+        if (cfg.name.startsWith('narrator-')) await new Promise<void>((r) => (narratorUp = r));
+        return { name: cfg.name };
+      });
+      replaceManager({ sessionManager: sm as never });
+      const id = await readyRun('app-a');
+      const events: string[] = [];
+      mgr.subscribe(id, (ev) => ev.type === 'build-event' && events.push(ev.event.type));
+      await mgr.startBuild(id);
+      await vi.waitFor(() => expect(narratorUp).toBeDefined());
+      await mgr.cancelBuild(id);
+      narratorUp();
+      await vi.waitFor(async () => expect(await mode(id)).toBe('cancelled'));
+      await vi.waitFor(() => expect(sm.stopSession).toHaveBeenCalledWith(expect.stringMatching(`^narrator-${id}-`)));
+      expect(events).toEqual(['build-cancelled']);
+      expect(synth.mock.calls).toEqual([]);
+    });
+
+    it('deleting the run stops the council in the middle of its round', async () => {
+      synth.mockRestore();
+      const turns = new Map<string, (e: Error) => void>();
+      const sm = fakeSessionManager(questionReply());
+      const seat = (name: string) => /-agent-[ABC]-r\d+$/.test(name);
+      const reply = sm.sendMessage;
+      sm.sendMessage = (name: string, msg: string) =>
+        seat(name) ? new Promise((_, reject) => turns.set(name, reject)) : reply(name, msg);
+      sm.stopSession.mockImplementation(async (name: string) => turns.get(name)?.(new Error('stopped')));
+      replaceManager({ sessionManager: sm as never });
+      const id = await readyRun('app-a');
+      await mgr.startBuild(id);
+      await vi.waitFor(() => expect(turns.size).toBe(3), { timeout: 10_000 });
+      expect(await mgr.deleteRun(id)).toEqual({ ok: true });
+      expect(position(id)).toBe(-1);
+      await mgr.waitForIdle();
+      expect(turns.size).toBe(3);
+      expect(fs.existsSync(store.runDirAbsolute(id))).toBe(false);
+    }, 30_000);
+
+    it('a failed deploy is narrated, and its reason is in the chat whatever the narrator does', async () => {
+      synth.mockRestore();
+      const councilMod = await import('../../ultraapp/council-adapter.js');
+      synth = vi.spyOn(councilMod, 'runCouncilSynth').mockImplementation(async (a) => {
+        fs.mkdirSync(a.codebaseDir!, { recursive: true });
+        return { ok: true, worktreePath: a.codebaseDir, rounds: 1 };
+      }) as never;
+      const sm = fakeSessionManager(questionReply());
+      const narrated: string[] = [];
+      const reply = sm.sendMessage;
+      sm.sendMessage = async (name: string, msg: string) => {
+        if (!name.startsWith('narrator-')) return reply(name, msg);
+        narrated.push(msg);
+        throw new Error('narrator down');
+      };
+      replaceManager({
+        sessionManager: sm as never,
+        router: fakeRouter() as never,
+        buildContract: PASSING_BUILD,
+        deployFn: async () => ({ ok: false, reason: 'app never came up' }),
+      });
+      const id = await readyRun('app-a');
+      await mgr.startBuild(id);
+      await vi.waitFor(() => expect(narrated.join()).toContain('app never came up'), { timeout: 5000 });
+      await mgr.waitForIdle();
+      const errors = (await store.readChat(id)).filter((e) => e.kind === 'error').map((e) => e.text);
+      expect(errors).toEqual([expect.stringMatching(/^Build failed \(orchestrator\): .*app never came up/)]);
+    });
+
+    it('is refused, and leaves the mode alone, while another process owns the queue', async () => {
+      const id = await readyRun('app-a');
+      fs.writeFileSync(
+        path.join(tmp, 'build-queue.json'),
+        JSON.stringify({
+          pending: [],
+          current: null,
+          owner: { ownerId: 'other', pid: 1, renewedAt: new Date().toISOString() },
+        }),
+      );
+      await expect(newManager().startBuild(id)).rejects.toThrow(/owned by other/);
+      expect(await mode(id)).toBe('interview');
+      expect((await store.readChat(id)).some((e) => e.text === 'Build queued.')).toBe(false);
+    });
+
+    it('is refused when another run has the app name deployed or waiting to build', async () => {
+      const first = await readyRun('app-a');
+      const waiting = await readyRun('app-b');
+      await mgr.startBuild(first);
+      await mgr.startBuild(waiting);
+      const second = await readyRun('app-b');
+      await expect(mgr.startBuild(second)).rejects.toThrow(new RegExp(`'app-b' is already used by run ${waiting}`));
+
+      const deployed = await readyRun('demo');
+      writeVersion(store, deployed, 'v1', { deployedAt: '2026-10-01T00:00:00.000Z' });
+      const third = await readyRun('demo');
+      await expect(mgr.startBuild(third)).rejects.toThrow(new RegExp(`'demo' is already used by run ${deployed}`));
+      expect(await mode(third)).toBe('interview');
+      // The run that has the name can be rebuilt.
+      await mgr.startBuild(deployed);
+    });
+
+    it('a deploy is refused when another run took the name in the meantime', async () => {
+      const deployFn = vi.fn();
+      const withRouter = newManager({ router: fakeRouter() as never, deployFn });
+      const other = await readyRun('demo');
+      writeVersion(store, other, 'v1', { deployedAt: '2026-10-01T00:00:00.000Z' });
+      const id = await readyRun('demo');
+      writeVersion(store, id, 'v1');
+      const r = await withRouter.promoteVersion(id, 'v1');
+      expect(r).toMatchObject({ ok: false, error: expect.stringContaining(`already used by run ${other}`) });
+      expect(deployFn).not.toHaveBeenCalled();
+    });
   });
 
   describe('versions', () => {
@@ -653,8 +1076,8 @@ describe('UltraappManager', () => {
         writeVersion(store, id, 'v2', { deployedAt: '2026-10-01T00:00:00.000Z', port: 19102 });
 
         expect(await mgr.promoteVersion(id, 'v2')).toEqual({ ok: true });
-        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v1');
-        expect(rt.hostStart).toHaveBeenCalledWith('ultraapp-demo-v2');
+        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v1', 19101);
+        expect(rt.hostStart).toHaveBeenCalledWith('ultraapp-demo-v2', 19102);
         expect(rt.dockerStart).not.toHaveBeenCalled();
         expect(rt.dockerStop).not.toHaveBeenCalled();
         expect(router.register).toHaveBeenLastCalledWith('demo', 19102);
@@ -680,13 +1103,13 @@ describe('UltraappManager', () => {
 
         // v2 is live; roll back to v1.
         expect(await mgr.promoteVersion(id, 'v1')).toEqual({ ok: true });
-        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v2');
-        expect(rt.hostStart).toHaveBeenCalledWith('ultraapp-demo-v1');
+        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v2', 19102);
+        expect(rt.hostStart).toHaveBeenCalledWith('ultraapp-demo-v1', 19101);
         expect(router.register).toHaveBeenLastCalledWith('demo', 19101);
 
         // v1 is the live version now, so it is the one a stop acts on.
         await mgr.stopContainer(id);
-        expect(rt.hostStop).toHaveBeenLastCalledWith('ultraapp-demo-v1');
+        expect(rt.hostStop).toHaveBeenLastCalledWith('ultraapp-demo-v1', 19101);
       } finally {
         rt.restore();
       }
@@ -736,12 +1159,55 @@ describe('UltraappManager', () => {
         expect(deployFn).toHaveBeenCalledWith(
           expect.objectContaining({ version: 'v2', worktreePath: v2!.worktreePath }),
         );
-        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v1');
+        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v1', 19101);
         const arts = await store.readArtifacts(id);
         expect(arts.find((a) => a.version === 'v2')?.deploy?.containerName).toBe('ultraapp-demo-v2');
       } finally {
         patcher.mockRestore();
         rt.restore();
+      }
+    });
+
+    it('a cosmetic patch is written in the copy and held to the build contract', async () => {
+      const contractMod = await import('../../ultraapp/contract.js');
+      const contract = vi.spyOn(contractMod, 'ultraappBuildContract');
+      try {
+        const diff = (to: string) => `\`\`\`diff\n--- a/app.css\n+++ b/app.css\n@@ -1,1 +1,1 @@\n-blue\n+${to}\n\`\`\``;
+        let to = 'green';
+        const sm = fakeSessionManager(cosmeticReply());
+        const classify = sm.sendMessage;
+        sm.sendMessage = async (name: string, msg: string) =>
+          name.startsWith('patcher-') ? { output: diff(to) } : classify(name, msg);
+        const isGreen = {
+          id: 'c',
+          checks: [
+            {
+              id: 'green',
+              required: true,
+              spec: { type: 'command' as const, cmd: 'grep', args: ['-q', 'green', 'app.css'] },
+            },
+          ],
+        };
+        contract.mockReturnValue(isGreen);
+        const mgr = new UltraappManager({ store, sessionManager: sm as never });
+        activeMgr = mgr;
+        const id = await mgr.createRun();
+        await store.setMode(id, 'done');
+        writeVersion(store, id, 'v1', { deployedAt: '2026-10-01T00:00:00.000Z', files: { 'app.css': 'blue\n' } });
+
+        await mgr.submitDoneModeMessage(id, 'make it green');
+        expect(contract).toHaveBeenCalledWith({ useDocker: false });
+        const v2 = listVersions(store.versionsDir(id)).find((v) => v.version === 'v2');
+        expect(v2).toBeDefined();
+        const patcher = sm.startSession.mock.calls.map((c) => c[0]).find((c) => c.name.startsWith('patcher-'));
+        expect(patcher.cwd).toBe(v2!.worktreePath);
+
+        to = 'red';
+        await store.setMode(id, 'done');
+        await mgr.submitDoneModeMessage(id, 'make it red');
+        expect((await store.readChat(id)).at(-1)?.text).toMatch(/^Patcher failed: validate failed: .*grep/);
+      } finally {
+        contract.mockRestore();
       }
     });
 
@@ -752,7 +1218,13 @@ describe('UltraappManager', () => {
         const deployFn = vi.fn().mockImplementation(async (a: { router: { register(s: string, p: number): void } }) => {
           // A real deploy routes to the new backend before its health check.
           a.router.register('demo', 19103);
-          return { ok: false, reason: 'health check timed out' };
+          return {
+            ok: false,
+            reason: 'health check timed out',
+            containerName: 'ultraapp-demo-v3',
+            port: 19103,
+            imageTag: 'ultraapp/demo:v3',
+          };
         });
         const mgr = new UltraappManager({
           store,
@@ -767,14 +1239,32 @@ describe('UltraappManager', () => {
         writeVersion(store, id, 'v1', { deployedAt: '2026-10-01T00:00:00.000Z', port: 19101 });
         writeVersion(store, id, 'v2', { deployedAt: '2026-10-02T00:00:00.000Z', port: 19102 });
         writeVersion(store, id, 'v3');
+        // Another app, stopped: it has no route, but starts on its recorded port.
+        const other = await store.createRun();
+        writeVersion(store, other, 'v1');
+        await store.recordDeploy(other, 'v1', {
+          url: 'http://localhost:19000/forge/other/',
+          port: 19150,
+          containerName: 'ultraapp-other-v1',
+          imageTag: 'ultraapp/other:v1',
+        });
 
         const r = await mgr.promoteVersion(id, 'v3');
         expect(r.ok).toBe(false);
         expect(r.error).toMatch(/health check timed out/);
         // v1 is stopped and unrouted, but a promote back would bring it up on 19101.
-        expect([...deployFn.mock.calls[0][0].takenPorts]).toEqual(expect.arrayContaining([19101, 19102]));
+        expect([...deployFn.mock.calls[0][0].takenPorts]).toEqual(expect.arrayContaining([19101, 19102, 19150]));
         expect(router.register).toHaveBeenLastCalledWith('demo', 19102);
         expect(rt.hostStop).not.toHaveBeenCalled();
+        // The process that did not come up is not left holding its port.
+        expect(rt.hostRm).toHaveBeenCalledWith('ultraapp-demo-v3', 19103);
+
+        // With no live version to go back to, the route goes too.
+        const first = await mgr.createRun();
+        await mgr.applySpecEdit(first, [{ op: 'replace', path: '/meta/name', value: 'first' }]);
+        writeVersion(store, first, 'v1');
+        expect((await mgr.promoteVersion(first, 'v1')).ok).toBe(false);
+        expect(router.deregister).toHaveBeenLastCalledWith('first');
       } finally {
         rt.restore();
       }
@@ -824,11 +1314,9 @@ describe('UltraappManager', () => {
         });
         activeMgr = mgr;
         const id = await mgr.createRun();
+        await completeSpec(store, id);
         const buildAs = async (title: string, deploys: number) => {
-          await mgr.applySpecEdit(id, [
-            { op: 'replace', path: '/meta/name', value: 'demo' },
-            { op: 'replace', path: '/meta/title', value: title },
-          ]);
+          await mgr.applySpecEdit(id, [{ op: 'replace', path: '/meta/title', value: title }]);
           await mgr.startBuild(id);
           for (let i = 0; i < 100; i++) {
             const s = await store.readState(id);
@@ -846,7 +1334,7 @@ describe('UltraappManager', () => {
         // v1 keeps its own tree and deploy record, so it can be promoted back.
         expect(fs.readFileSync(path.join(arts[0].worktreePath, 'built-for.txt'), 'utf8')).toBe('first');
         expect(arts[0].deploy?.containerName).toBe('ultraapp-demo-v1');
-        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v1');
+        expect(rt.hostStop).toHaveBeenCalledWith('ultraapp-demo-v1', 19101);
       } finally {
         synth.mockRestore();
         rt.restore();
@@ -870,6 +1358,30 @@ describe('UltraappManager', () => {
         await mgr.waitForIdle();
         await mgr.deleteRun(id);
         expect(rt.hostRm.mock.calls.map((c) => c[0]).sort()).toEqual(['ultraapp-demo-v1', 'ultraapp-demo-v2']);
+      } finally {
+        rt.restore();
+      }
+    });
+
+    it('deleteRun says which process it could not remove', async () => {
+      const rt = await stubRuntimes();
+      try {
+        const mgr = new UltraappManager({
+          store,
+          sessionManager: fakeSessionManager(questionReply()) as never,
+          router: fakeRouter() as never,
+        });
+        activeMgr = mgr;
+        const id = await mgr.createRun();
+        await mgr.applySpecEdit(id, [{ op: 'replace', path: '/meta/name', value: 'demo' }]);
+        writeVersion(store, id, 'v1', { deployedAt: '2026-10-01T00:00:00.000Z' });
+        await mgr.waitForIdle();
+        rt.hostRm.mockResolvedValue({ ok: false, error: 'its start time could not be read' });
+        expect(await mgr.deleteRun(id)).toEqual({
+          ok: true,
+          warning: 'not removed: ultraapp-demo-v1: its start time could not be read',
+        });
+        expect(fs.existsSync(store.runDirAbsolute(id))).toBe(false);
       } finally {
         rt.restore();
       }
