@@ -390,6 +390,26 @@ describe('createProxyHandler', () => {
       expect(res.written.length).toBeGreaterThan(0);
     });
 
+    const sentBodies = () =>
+      mockFetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)) as Record<string, unknown>);
+    const sse = () => new Response('data: [DONE]\n\n', { status: 200 });
+
+    it('asks a provider to report the usage of a stream', async () => {
+      mockFetch.mockResolvedValueOnce(sse());
+      await handler(makeReq({ body: makeAnthropicBody('gpt-5.4', true) }) as never, makeRes() as never);
+      expect(sentBodies()[0]).toMatchObject({ stream: true, stream_options: { include_usage: true } });
+    });
+
+    it('asks the gateway too, and does without where it refuses the field', async () => {
+      const gateway = createProxyHandler(undefined, { ...env, gatewayUrl: 'http://gw.test/v1', gatewayKey: 'k' });
+      mockFetch.mockResolvedValueOnce(new Response('unknown field', { status: 400 })).mockResolvedValueOnce(sse());
+      const res = makeRes();
+      await gateway(makeReq({ body: makeAnthropicBody('gpt-5.4', true) }) as never, res as never);
+      expect(sentBodies().map((b) => b.stream_options)).toEqual([{ include_usage: true }, undefined]);
+      expect(res.statusCode).toBe(200);
+      expect(res.ended).toBe(true);
+    });
+
     it('handles upstream streaming error', async () => {
       mockFetch.mockResolvedValueOnce(
         new Response('{"error": "bad request"}', {
