@@ -918,6 +918,42 @@ describe('a send to a peer reports what happened to it', () => {
     expect(noticesTo(alice, r.post.id)).toEqual([]);
   });
 
+  it('a message the peer took, whose first response was lost, is not posted there twice on the retry', async () => {
+    const bob = await side('bob');
+    await startSession(bob, 'reviewer');
+    bob.engines.get('reviewer')!.gate = new Promise(() => undefined);
+    const { token } = bob.store.invite('alice', { publish: ['reviewer'] });
+    await boot(bob);
+    let sends = 0;
+    const alice = await side('alice', async (url, init) => {
+      const res = await fetch(url, init);
+      if (String(init.body).includes('"SendStreamingMessage"') && ++sends === 1) {
+        await res.body?.cancel();
+        throw new TypeError('fetch failed');
+      }
+      return res;
+    });
+    await startSession(alice, 'writer');
+    alice.engines.get('writer')!.reply = () => '';
+    alice.store.add('bob', bob.url, { value: token });
+    // Sent by hand, for the retry not to wait out the deliverer's backoff.
+    alice.mgr.messaging.stopTtyDelivery();
+    const links = alice.mgr.messaging.peerLinks;
+    const send = (text: string) => {
+      const { post } = alice.mgr.messaging.send({ from: 'writer', to: ['bob.reviewer'], text });
+      return () => links.send('bob', 'reviewer', 'bob.reviewer', post, text);
+    };
+    const first = send('please check');
+    await expect(first()).rejects.toThrow(/fetch failed/);
+    // Another message takes the pair's context in between, so the retry goes to a further one.
+    await send('and this')();
+    await first();
+    await settle(100);
+    const got = posts(bob).filter((p) => p.from === 'alice.writer');
+    expect(got.map(textOf)).toEqual(['please check']);
+    expect(new Set(links.openOnRecord().map((t) => t.contextId)).size).toBe(1);
+  });
+
   it('a refusal is reported as one, to the caller and in the ledger, not as handed over', async () => {
     const alice = await side('alice');
     const bob = await side('bob');

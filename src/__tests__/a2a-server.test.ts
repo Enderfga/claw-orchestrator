@@ -600,6 +600,26 @@ describe('SendMessage', () => {
     expect(m.sends.at(-1)!.message).toBe('[file a.txt: https://example.com/a.txt]');
   });
 
+  it('answers a message sent again in its context with the task it started, unless that failed', async () => {
+    const msg = userMessage('build it', { contextId: 'retry' });
+    const first = (await rpc('SendMessage', msg)).body.result.task;
+    expect((await rpc('SendMessage', msg)).body.result.task).toEqual(first);
+    const { events } = await stream('SendStreamingMessage', msg);
+    expect(events.map((e) => e.result.task)).toEqual([first]);
+    expect(m.sends).toHaveLength(1);
+    // The same id with another text, or with no context, is another message.
+    await rpc('SendMessage', { message: { ...msg.message, parts: [{ text: 'and test it' }] } });
+    const open = userMessage('hello');
+    await rpc('SendMessage', open);
+    await rpc('SendMessage', open);
+    expect(m.sends.map((s) => s.message)).toEqual(['build it', 'and test it', 'hello', 'hello']);
+    m.send = async () => ({ output: '', error: 'out of quota' });
+    const failing = userMessage('deploy it', { contextId: 'retry' });
+    await rpc('SendMessage', failing);
+    await rpc('SendMessage', failing);
+    expect(m.sends).toHaveLength(6);
+  });
+
   it('with returnImmediately answers at once with the task in progress', async () => {
     m.send = hangingSend(m);
     const { body } = await rpc('SendMessage', { ...userMessage('x'), configuration: { returnImmediately: true } });
@@ -781,6 +801,9 @@ describe('a message to a task', () => {
     });
     expect(steer.body.result.task.history).toHaveLength(2);
     expect(m.mid).toEqual([{ name: `a2a-${task.contextId}`, text: 'also do y' }]);
+    const again = { message: steer.body.result.task.history[1], configuration: { returnImmediately: true } };
+    expect((await rpc('SendMessage', again)).body.result.task.history).toHaveLength(2);
+    expect(m.mid).toHaveLength(1);
     m.midResult = false;
     const refused = await rpc('SendMessage', userMessage('z', { taskId: task.id }));
     expect(refused.body.error.code).toBe(-32004);
@@ -790,6 +813,8 @@ describe('a message to a task', () => {
     await new Promise((r) => setTimeout(r, 30));
     const done = await rpc('SendMessage', userMessage('z', { taskId: task.id }));
     expect(done.body.error.code).toBe(-32004);
+    // Sent again after the task ended, it is still the message the task took.
+    expect((await rpc('SendMessage', again)).body.result.task.id).toBe(task.id);
   });
 });
 
