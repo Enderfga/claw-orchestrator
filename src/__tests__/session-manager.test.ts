@@ -1634,6 +1634,23 @@ describe('SessionManager', () => {
     });
   });
 
+  describe('a message that starts with an absolute path', () => {
+    it('runs through the turnCommand and is held to the jsonSchema, as any message', async () => {
+      await mgr.startSession({ name: 'tc', cwd: '/tmp' });
+      Object.assign(lastMock(), { commandStyle: 'text' });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any).sessions.get('tc').config.turnCommand = '/review';
+      await mgr.sendMessage('tc', '/repo/src/a.ts please');
+      await mgr.sendMessage('tc', '/compact');
+      expect(lastMock().sendCalls.map((c) => c.message)).toEqual(['/review /repo/src/a.ts please', '/compact']);
+
+      await mgr.startSession({ name: 'js', cwd: '/tmp', jsonSchema: '{"type":"object","required":["ok"]}' });
+      lastMock().sendImplementation = async () => ({ text: '{"ok":true}', event: { type: 'result' } });
+      const r = await mgr.sendMessage('js', '/repo/src/a.ts - is it fine?');
+      expect(r.structuredOutput).toEqual({ ok: true });
+    });
+  });
+
   // ─── Constructor Config ─────────────────────────────────────────────
 
   describe('constructor config', () => {

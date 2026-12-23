@@ -2507,7 +2507,7 @@ export class SessionManager {
     const managed = this._getSession(name);
     const mode =
       options.mode ??
-      (options.plan || options.command !== undefined || !message.trim() || message.trimStart().startsWith('/')
+      (options.plan || options.command !== undefined || !message.trim() || leadingCommandWord(message) !== undefined
         ? undefined
         : managed.config.mode);
     if (mode !== undefined) {
@@ -2761,7 +2761,7 @@ export class SessionManager {
           ? managed.session === checkedOn
             ? internal.command.command
             : undefined
-          : message.trimStart().startsWith('/')
+          : leadingCommandWord(message) !== undefined
             ? undefined
             : turnCommandOf(managed.config);
       const turnCommand = commandOf();
@@ -2866,7 +2866,7 @@ export class SessionManager {
         !options.plan &&
         internal.record !== false &&
         !internal.command &&
-        !message.trimStart().startsWith('/')
+        leadingCommandWord(message) === undefined
           ? loadJsonSchema(managed.config.jsonSchema, managed.cwd)
           : undefined;
       if (options.images !== undefined) {
