@@ -68,9 +68,11 @@ describe('which agents worked in a sandbox', () => {
           ],
         },
         { id: 'g', kind: 'verifier' },
+        { id: 'h', kind: 'autoloop', config: { coderEngine: 'codex' } },
+        { id: 'i', kind: 'autoloop', config: {} },
       ],
     };
-    expect(sandboxedAgents(spec)).toEqual(['a', 'd', 'e', 'f/y']);
+    expect(sandboxedAgents(spec)).toEqual(['a', 'd', 'e', 'f/y', 'h/coder']);
   });
 
   it('the contract decides when it says, either way', () => {

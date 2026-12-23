@@ -1174,8 +1174,8 @@ fail with `The forum is busy`.
 or `score.command` (an argv run there, 30 s bound by default), each agent post carries the agent's
 current score, parsed as JSON when it is JSON; `score.pick` keeps only the named fields
 (`"ok"`, `"summary.passed"`). The source is read from the run's record, never from the spool, and the command
-gets the environment the contract's checks get: a minimal one when an agent of the run is sandboxed, plus the
-contract's `passEnv`. A post keeps at most 2,000 characters of score; `read` shows one line of
+gets the environment the contract's checks get: a minimal one when an agent of the run (in an autoloop, the
+Coder) is sandboxed, plus the contract's `passEnv`. A post keeps at most 2,000 characters of score; `read` shows one line of
 at most 300, `list` and a push show 60.
 
 ### Reading it from outside

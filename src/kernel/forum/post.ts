@@ -8,6 +8,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { chooseCheckEnv } from '../../verify/check-env.js';
+import type { AcceptanceContract } from '../../verify/contract.js';
+import type { AutoloopNodeData } from '../nodes/autoloop.js';
+import type { RunRecord } from '../types.js';
 import { withoutServerCredential } from '../secrets.js';
 import { loadRun } from '../store.js';
 import { agentBlocks, BlockRelay, blockRecipients, type AgentBlock } from './grammar.js';
@@ -132,6 +135,23 @@ function joinedCwd(id: string, as: string): string | undefined {
 }
 
 /**
+ * The environment the checks of `run` get. An autoloop keeps its contract in its node's config, and
+ * its Coder may have moved to another engine since the start.
+ */
+function checkEnvOf(run: RunRecord | undefined): NodeJS.ProcessEnv {
+  let contract = run?.spec.contract;
+  const nodes = (run?.spec.nodes ?? []).map((node) => {
+    if (node.kind !== 'autoloop') return node;
+    contract ??= node.config.contract as AcceptanceContract | undefined;
+    const now = (run?.nodes[node.id]?.data as AutoloopNodeData | undefined)?.roleSelection?.coder as
+      | { engine?: string }
+      | undefined;
+    return { ...node, config: { ...node.config, ...(now?.engine ? { coderEngine: now.engine } : {}) } };
+  });
+  return chooseCheckEnv(contract ?? {}, { nodes }).env ?? withoutServerCredential(process.env);
+}
+
+/**
  * The score a post by `as` carries. Its source is the forum's as the runtime
  * recorded it, whoever posts: this runs in the server, or in an agent less
  * confined than the one that may have edited the spool. A command runs code from
@@ -148,8 +168,7 @@ function scoreFor(
     return spooled.score ? { error: 'score unavailable: the record of this run cannot be read from here' } : undefined;
   }
   if (!recorded.config.score) return undefined;
-  const env = chooseCheckEnv(recorded.spec?.contract ?? {}, recorded.spec).env ?? withoutServerCredential(process.env);
-  return readScore(recorded.config.score, joinedCwd(id, as) ?? cwd ?? process.cwd(), env);
+  return readScore(recorded.config.score, joinedCwd(id, as) ?? cwd ?? process.cwd(), checkEnvOf(recorded.run));
 }
 
 /**

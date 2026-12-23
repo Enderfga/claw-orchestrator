@@ -577,22 +577,23 @@ function runSpoolConfig(runId: string, config: ForumConfig, spec: WorkflowSpec |
 }
 
 /**
- * The config of the forum whose spool is `dir`, with its run's spec, as the
+ * The config of the forum whose spool is `dir`, with its run's record, as the
  * runtime keeps them: in the run record, or the store of a forum with no run.
  * The spool's own config is any agent's to edit, so what is run or read on its
  * word (a score's command or file) is taken from here. Undefined where that
  * record is not there or cannot be read.
  */
-export function recordedConfig(dir: string): { config: SpoolConfig; spec?: WorkflowSpec } | undefined {
+export function recordedConfig(dir: string): { config: SpoolConfig; run?: RunRecord } | undefined {
   const id = path.basename(dir);
   try {
     if (isStandaloneForumId(id)) {
       const config = tryReadJson<SpoolConfig>(path.join(forumLocation(id).store, CONFIG));
       return config ? { config } : undefined;
     }
-    const spec = loadRun(id)?.spec;
-    if (!spec) return undefined;
-    return { config: runSpoolConfig(id, (spec.forum && normalizeForumConfig(spec.forum)) || {}, spec), spec };
+    const run = loadRun(id);
+    if (!run) return undefined;
+    const { spec } = run;
+    return { config: runSpoolConfig(id, (spec.forum && normalizeForumConfig(spec.forum)) || {}, spec), run };
   } catch {
     return undefined;
   }

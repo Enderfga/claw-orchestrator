@@ -463,6 +463,39 @@ describe('a score written into the spool’s config', () => {
       delete process.env.SCORE_TEST_TOKEN;
     }
   });
+
+  it('is read in an autoloop with what its own contract passes, by the engine its Coder runs on now', () => {
+    const { id, dir } = teamForum(['a', 'b']);
+    const command = [
+      process.execPath,
+      '-e',
+      'console.log(process.env.SCORE_TEST_TOKEN + " " + process.env.SCORE_TEST_KEY)',
+    ];
+    const file = path.join(runDir(id), 'run.json');
+    const score = (config: object, coder?: string) => {
+      const run = JSON.parse(fs.readFileSync(file, 'utf8'));
+      run.spec.forum = { score: { command } };
+      run.spec.nodes = [{ id: 'loop', kind: 'autoloop', workspace: ROOT, config }];
+      run.nodes = {
+        loop: { state: 'running', ...(coder ? { data: { roleSelection: { coder: { engine: coder } } } } : {}) },
+      };
+      atomicWriteJson(file, run);
+      return forum.forumPost(dir, 'a', { title: 'INFO: hi' }).score;
+    };
+    process.env.SCORE_TEST_TOKEN = 'x';
+    process.env.SCORE_TEST_KEY = 'y';
+    try {
+      expect(score({ coderEngine: 'codex' })).toBe('undefined undefined');
+      expect(score({ coderEngine: 'codex', contract: { checks: [], passEnv: ['SCORE_TEST_KEY'] } })).toBe(
+        'undefined y',
+      );
+      expect(score({}, 'codex')).toBe('undefined undefined');
+      expect(score({ coderEngine: 'claude' })).toBe('x y');
+    } finally {
+      delete process.env.SCORE_TEST_TOKEN;
+      delete process.env.SCORE_TEST_KEY;
+    }
+  });
 });
 
 describe('a link put in place of a spool file', () => {
