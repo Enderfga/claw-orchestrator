@@ -6027,8 +6027,9 @@ export class SessionManager {
    * The source is left running and untouched — this is a fork, not a move: the
    * two go their separate ways from here, and the caller stops the source if it
    * is done with it. The new session inherits the source's working directory and
-   * its engine-neutral settings (permission and sandbox mode, effort, spend cap,
-   * system prompts, extra directories, `turnNote`), and nothing tied to the source engine
+   * its engine-neutral settings (permission and sandbox mode, effort, spend cap, turn limit,
+   * system prompts, extra directories, `turnNote`), the tools it denies (an engine that
+   * takes no tool list is refused), and nothing tied to the source engine
    * (model, tool allowlists written in its tool names, resume ids, profiles).
    *
    * The conversation travels as text in front of the new session's first message
@@ -6083,6 +6084,12 @@ export class SessionManager {
       // As set; unset, the target engine's default applies, as on failover.
       turnNote: source.config.turnNote,
     };
+    // The tools it denies and its turn limit hold on the new engine too; an engine that takes no tool
+    // list would run with those tools, so it is refused before anything starts.
+    const deniedProblem = toolLimitsProblem(opts.engine, { disallowedTools: source.config.disallowedTools });
+    if (deniedProblem) throw new CapabilityUnsupportedError(`cannot hand off session '${name}': ${deniedProblem}`);
+    inherited.disallowedTools = source.config.disallowedTools;
+    inherited.maxTurns = source.config.maxTurns;
     // A session that reads only reads on the engine it hands off to too, whatever way its own
     // engine had; skipping permission checks is a writer's setting and stays behind.
     if (readsOnly(source.config)) {
