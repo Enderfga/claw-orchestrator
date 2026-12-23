@@ -919,6 +919,10 @@ interface ManagedSession {
   delegateCount?: number;
   /** What the sessions that worked for it (its executor, its delegates) spent before they stopped, theirs included. */
   retiredWorkersUsd?: number;
+  /** Once it has left the session it worked for: that session, and how much of its own spend is counted there. */
+  retiredTo?: { owner: ManagedSession; ownUsd: number };
+  /** The stop in progress, which a second one joins; its registry entry goes unless every stop asked to keep it. */
+  stopping?: { done: Promise<void>; keepPersisted: boolean };
   /** On a delegating session: delegate calls starting a child now, held against `maxChildren`. */
   delegatesStarting?: number;
   /** On a delegating session: the jobs its agent delegated that run as workflow runs, by agent name. */
@@ -3070,6 +3074,8 @@ export class SessionManager {
           // Interrupted before it reached the engine (a swarm that ended as it was handed out): not sent.
           if (managed.halted) throw new Error(managed.halted);
           inFlight = true;
+          // A turn sent again is measured from what the send's earlier ones left spent.
+          if (budgetWatch) managed.liveSpendBase = this._spentUsd(managed);
           try {
             return await runInLineage(lineage, () =>
               runWithSessionEnv(managed.memberEnv, () => managed.session.send(text, sendOpts)),
@@ -5234,12 +5240,33 @@ export class SessionManager {
   /**
    * A session that worked for another (an executor, a delegate) is leaving: what
    * it and its own workers spent stays on the session it worked for, for that
-   * session's cap.
+   * session's cap. A turn in flight counts as far as its engine can say; the
+   * rest is added once the turn has ended (`_settleRetired`).
    */
   private _retireWorker(name: string, managed: ManagedSession): void {
     const owner = managed.config.executorOf ?? managed.config.delegatedBy ?? managed.config.swarmOf;
     const parent = owner === undefined ? undefined : this.sessions.get(owner);
-    if (parent) parent.retiredWorkersUsd = (parent.retiredWorkersUsd ?? 0) + this._treeSpentUsd(name, managed);
+    if (!parent) return;
+    parent.retiredWorkersUsd = (parent.retiredWorkersUsd ?? 0) + this._treeSpentUsd(name, managed, 0, true);
+    managed.retiredTo = { owner: parent, ownUsd: this._liveSpentUsd(managed) };
+  }
+
+  /**
+   * What a session that has left the one it worked for spent beyond what was counted there: most
+   * engines count a turn only as its process closes, after the stop. Added there, and to the sessions
+   * that one worked for where it has left too. Never taken back: a killed turn may never be counted.
+   */
+  private _settleRetired(managed: ManagedSession): void {
+    const counted = managed.retiredTo;
+    if (!counted) return;
+    const more = this._spentUsd(managed) - counted.ownUsd;
+    if (more <= 0) return;
+    counted.ownUsd += more;
+    let owner: ManagedSession | undefined = counted.owner;
+    for (let hops = 0; owner && hops < 16; hops++) {
+      owner.retiredWorkersUsd = (owner.retiredWorkersUsd ?? 0) + more;
+      owner = owner.retiredTo?.owner;
+    }
   }
 
   /**
@@ -6216,6 +6243,7 @@ export class SessionManager {
     if (isBudgetExceeded(this._spentUsd(managed), managed.config.maxBudgetUsd)) {
       managed.budgetExhausted = true;
     }
+    this._settleRetired(managed);
   }
 
   /**
