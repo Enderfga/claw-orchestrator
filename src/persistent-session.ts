@@ -376,6 +376,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private _engineContextWindow: number | null = null;
   /** Model id the CLI reported in its init event — what answers when no `model` was set. */
   private _engineModel: string | undefined;
+  /** The model the CLI last said it runs, which each turn's `init` names: a send's own model included. */
+  get engineModel(): string | undefined {
+    return this._engineModel;
+  }
   /** Ids of messages this session wrote whose result has not arrived yet. */
   private _unanswered = new Set<string>();
   /**

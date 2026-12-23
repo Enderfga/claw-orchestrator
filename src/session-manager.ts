@@ -2805,6 +2805,7 @@ export class SessionManager {
       // cannot take one per send, as images are: an answer from the session's own
       // model would read as the other model's.
       let sendModel: string | undefined;
+      let sendAlias: string | undefined;
       if (options.model !== undefined) {
         if (typeof options.model !== 'string' || !options.model.trim()) {
           throw new Error('model must name a model');
@@ -2816,10 +2817,20 @@ export class SessionManager {
           );
         }
         // An ACP agent names its own models (`default`, `opus`, `gpt-5.4[reasoning=medium]`): no registry aliases.
+        const named = options.model.trim();
         sendModel =
           managed.config.engine === 'acp'
-            ? (managed.config.modelOverrides?.[options.model.trim()] ?? options.model.trim())
-            : this._resolveModel(options.model.trim(), managed.config.modelOverrides, managed.config.engine);
+            ? (managed.config.modelOverrides?.[named] ?? named)
+            : this._resolveModel(named, managed.config.modelOverrides, managed.config.engine);
+        // An alias of Claude Code's own goes to it as named, as at the start of a session.
+        if (
+          (managed.config.engine ?? 'claude') === 'claude' &&
+          !managed.config.modelOverrides?.[named] &&
+          !/^claude-|\//.test(named) &&
+          sendModel.startsWith('claude-')
+        ) {
+          sendAlias = named;
+        }
       }
 
       // Compact before the send rather than after the previous reply, so the
@@ -2859,7 +2870,7 @@ export class SessionManager {
       };
 
       if (options.effort) sendOpts.effort = options.effort;
-      if (sendModel) sendOpts.model = sendModel;
+      if (sendModel) sendOpts.model = sendAlias ?? sendModel;
       // `jsonSchema`: a reply to a message is read for the value it carries (structured-output.ts).
       // A command, a plan and an orchestrated session's inner turns answer in other shapes.
       const schema =
@@ -2950,7 +2961,7 @@ export class SessionManager {
       let stopDetail: string | undefined;
       let localCommand = false;
       let budgetWatch: LiveBudgetWatch | undefined;
-      const dims = {
+      const dims: { nodeKind?: string; taskKind?: string; model?: string } = {
         nodeKind: options.nodeKind,
         taskKind: options.taskKind,
         ...(sendModel ? { model: sendModel } : {}),
@@ -3232,6 +3243,9 @@ export class SessionManager {
         throw thrown;
       } finally {
         budgetWatch?.stop();
+        // What the alias ran is the engine's to say; the registry's reading stands in until it has.
+        const ran = sendAlias && (managed.session as { engineModel?: string }).engineModel;
+        if (ran && !turnError) dims.model = ran;
         // A turn stopped at its spend cap: so is the background work it left running, which would
         // spend on past the cap with no turn to stop. Nobody waits for it.
         if (budgetWatch?.tripped) stoppedBackground = this._stopBackgroundWork(name, managed);

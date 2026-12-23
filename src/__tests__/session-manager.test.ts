@@ -1670,6 +1670,29 @@ describe('SessionManager', () => {
     });
   });
 
+  describe('a model for one send on Claude Code', () => {
+    it('goes to it as named when it is an alias, and the ledger row names the model that ran', async () => {
+      const runs = process.env.CLAWO_RUNS_DIR;
+      process.env.CLAWO_RUNS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-sm-alias-'));
+      try {
+        await mgr.startSession({ name: 'al', cwd: '/tmp', model: 'sonnet' });
+        Object.assign(lastMock(), { perSendModel: true });
+        await mgr.sendMessage('al', 'one', { model: 'opus' });
+        Object.assign(lastMock(), { engineModel: 'claude-opus-9' });
+        await mgr.sendMessage('al', 'two', { model: 'opus' });
+        await mgr.sendMessage('al', 'three', { model: 'claude-opus-4-8' });
+        expect(lastMock().sendCalls.map((c) => c.options?.model)).toEqual(['opus', 'opus', 'claude-opus-4-8']);
+        const { readRunLedger } = await import('../run-ledger.js');
+        const { resolveAlias } = await import('../models.js');
+        const rows = readRunLedger({ session: 'al' }).sort((a, b) => a.turn - b.turn);
+        expect(rows.map((r) => r.model)).toEqual([resolveAlias('opus'), 'claude-opus-9', 'claude-opus-4-8']);
+      } finally {
+        if (runs === undefined) delete process.env.CLAWO_RUNS_DIR;
+        else process.env.CLAWO_RUNS_DIR = runs;
+      }
+    });
+  });
+
   // ─── Constructor Config ─────────────────────────────────────────────
 
   describe('constructor config', () => {
