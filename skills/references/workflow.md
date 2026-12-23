@@ -297,7 +297,8 @@ fan-out agent's) is checked at start as a session's is, so a system or credentia
 
 On `fanout` and `council`, `timeoutMs` bounds the whole node and `agentTimeoutMs` one
 agent's send (30 minutes by default on both). A fan-out writes each agent's output, and the synthesis, to
-`outputs/<agent>.md` and `outputs/synthesis.md` in the run directory, and its results name them (`outputFile`,
+`outputs/<agent>.md` and `outputs/synthesis.md` in the run directory (`outputs/<node>/<agent>.md` and
+`outputs/<node>/synthesis.md` in a workflow with more than one fan-out), and its results name them (`outputFile`,
 `synthesisFile`); an agent whose send timed out is `timedOut: true`, with what it had streamed as its output. They differ because agents beyond the free session slots wait for one, and writing agents that share a workspace take turns, so
 the node can run several agents' worth of time. Without `agentTimeoutMs`, `timeoutMs`
 serves as both. A `fanout` node without `timeoutMs` is bounded for the worst case — each turn agent's

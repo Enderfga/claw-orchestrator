@@ -84,6 +84,48 @@ describe('fan-out output files', () => {
     }
   });
 
+  it('keeps the files of each fan-out of a workflow with more than one apart', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-fanout-two-'));
+    const manager = {
+      async startSession(config: { name?: string }) {
+        return { name: config.name } as never;
+      },
+      async sendMessage(name: string) {
+        const what = name.includes('synth') ? 'merged' : 'report';
+        return { output: `${name.includes('-triage-') ? 'triage' : 'review'} ${what}`, events: [] } as never;
+      },
+      async stopSession() {},
+    };
+    const kernel = registerDefaultExecutors(new RunKernel({ manager: manager as never, nodeTimeoutMs: 20_000 }));
+    const fan = (id: string) =>
+      ({
+        id,
+        kind: 'fanout',
+        prompt: 'look',
+        synthesize: true,
+        agents: ['claude', 'codex'].map((name) => ({ name, engine: name })),
+      }) as never;
+    try {
+      const run = await kernel.start({ name: 'two', cwd: tmp, nodes: [fan('triage'), fan('review')] });
+      const done = (await kernel.wait(run.runId))!;
+      for (const id of ['triage', 'review']) {
+        const data = done.nodes[id].data as {
+          results: Array<{ agent: string; outputFile: string }>;
+          synthesisFile: string;
+        };
+        const dir = path.join(runDir(run.runId), 'outputs', id);
+        expect(data.results.map((r) => r.outputFile)).toEqual([
+          path.join(dir, 'claude.md'),
+          path.join(dir, 'codex.md'),
+        ]);
+        for (const r of data.results) expect(fs.readFileSync(r.outputFile, 'utf8')).toBe(`${id} report`);
+        expect(fs.readFileSync(data.synthesisFile, 'utf8')).toMatch(new RegExp(`^${id} `));
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it('names the agents that failed and why in the error of the node and the run', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-fanout-err-'));
     const manager = {

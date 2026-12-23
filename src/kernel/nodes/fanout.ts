@@ -254,7 +254,7 @@ async function runAgents(
       r.error = `no structured output: ${settled.error}`;
     }
   }
-  const synthesisFile = writeOutputs(ctx, results, turns?.synthesis);
+  const synthesisFile = writeOutputs(ctx, spec.id, results, turns?.synthesis);
   const failures = results.filter((r) => !r.ok);
   const body =
     turns?.synthesis ??
@@ -335,9 +335,13 @@ function failureSummary(failures: FanoutAgentResult[], total: number): string {
   return `${failures.length}/${total} agent(s) failed: ${named.join('; ')}${more > 0 ? `; +${more} more` : ''}`;
 }
 
+const fileName = (s: string): string => s.replace(/[^A-Za-z0-9._-]/g, '_');
+
 /**
  * Every agent's output, and the synthesis, as files in the run directory
- * (`outputs/<agent>.md`, `outputs/synthesis.md`), each result naming its own.
+ * (`outputs/<agent>.md`, `outputs/synthesis.md`), each result naming its own;
+ * under `outputs/<node>/` in a workflow with more than one fan-out, whose agents
+ * may share names.
  * A caller reads a long report there whole: an MCP client may cut a large tool
  * result, and three full reviews in one status reply are large. A failed turn's
  * file holds the error and whatever the agent had written. Best effort: a file
@@ -345,18 +349,20 @@ function failureSummary(failures: FanoutAgentResult[], total: number): string {
  */
 function writeOutputs(
   ctx: NodeContext,
+  node: string,
   results: FanoutAgentResult[],
   synthesis: string | undefined,
 ): string | undefined {
   let dir: string;
   try {
-    dir = path.join(runDir(ctx.runId), 'outputs');
+    const shared = ctx.record.spec.nodes.filter((n) => n.kind === 'fanout').length > 1;
+    dir = path.join(runDir(ctx.runId), 'outputs', shared ? fileName(node) : '');
     fs.mkdirSync(dir, { recursive: true });
   } catch {
     return undefined;
   }
   const write = (name: string, text: string): string | undefined => {
-    const file = path.join(dir, `${name.replace(/[^A-Za-z0-9._-]/g, '_')}.md`);
+    const file = path.join(dir, `${fileName(name)}.md`);
     try {
       fs.writeFileSync(file, text);
       return file;
