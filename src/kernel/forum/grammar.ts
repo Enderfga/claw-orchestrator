@@ -164,6 +164,9 @@ export function blockRecipients(block: AgentBlock, opts: { lowercase?: boolean }
   ];
 }
 
+/** How much of the text before a chunk is read with it: more than any tag a chunk's edge can cut. */
+const RELAY_OVERLAP = 64;
+
 /**
  * Blocks as a reply streams in, each taken once: `take` is given the reply so
  * far — streamed text as it grows, or the turn's whole reply — and answers the
@@ -172,12 +175,19 @@ export function blockRecipients(block: AgentBlock, opts: { lowercase?: boolean }
 export class BlockRelay {
   private readonly seen = new Set<string>();
   private readonly closing: RegExp;
+  private readonly opening: RegExp;
+  /** The text last given: its length and its end. */
+  private length = 0;
+  private tail = '';
+  /** One of the tags has been opened in it. */
+  private opened = false;
 
   constructor(
     readonly tags: readonly string[],
     private readonly opts: AgentBlockOptions = {},
   ) {
     this.closing = new RegExp(`</(?:${tags.map(escapeRe).join('|')})\\s*>|/>`, 'i');
+    this.opening = new RegExp(`<(?:${tags.map(escapeRe).join('|')})`, 'i');
   }
 
   private static key(b: AgentBlock): string {
@@ -189,7 +199,18 @@ export class BlockRelay {
   }
 
   take(text: string): AgentBlock[] {
-    if (!text || !this.closing.test(text)) return [];
+    // Called for every chunk of a reply: only one that can complete a block is worth a scan of the
+    // whole text. A text that did not grow (the turn's whole reply) or is another one is read whole.
+    const grew = text.length > this.length && text.startsWith(this.tail, this.length - this.tail.length);
+    const fresh = grew ? text.slice(Math.max(0, this.length - RELAY_OVERLAP)) : text;
+    this.opened = (grew && this.opened) || this.opening.test(fresh);
+    this.length = text.length;
+    this.tail = text.slice(-RELAY_OVERLAP);
+    if (!this.opened || !this.closing.test(fresh)) return [];
+    return this.scan(text);
+  }
+
+  private scan(text: string): AgentBlock[] {
     const fresh: AgentBlock[] = [];
     for (const b of agentBlocks(text, this.tags, this.opts)) {
       const key = BlockRelay.key(b);

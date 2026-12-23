@@ -248,6 +248,17 @@ describe('round reports and the history block', () => {
     await run.finish();
   });
 
+  it('addresses a round report to nobody, whoever its text names', async () => {
+    const run = await heldCouncil(councilWorkflow({ task: TASK, cwd: repo, agents: seats }));
+    const plan = seats.map((s) => ({ ...s, permissionMode: 'plan' }));
+    const hooks = councilForumHooks(run.ctx, { nodeId: 'council', seats: plan });
+    const content = `@alice see WHOLE-REPORT-START ${'detail '.repeat(3_000)}\n[CONSENSUS: NO]`;
+    await hooks.onRoundEnd!(1, [{ agent: 'bob', response: response('bob', 1, content, false) }]);
+    expect(forumPosts(run.runId, { via: 'round' })[0].to).toEqual([]);
+    expect(hooks.agentPreface!('alice', 2)).not.toContain('WHOLE-REPORT-START');
+    await run.finish();
+  });
+
   it('takes the report text from the post, and the vote only from the reply', async () => {
     const run = await heldCouncil(councilWorkflow({ task: TASK, cwd: repo, agents: seats }));
     const hooks = councilForumHooks(run.ctx, { nodeId: 'council', seats });

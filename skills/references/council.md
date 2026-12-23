@@ -95,9 +95,10 @@ workflow spec of your own with a forum, such a council is left off the forum and
   `forumReviews`, alongside any `reviews/` files.
 - **The user's messages.** `council_inject` posts the message on the forum as the user. Every seat's next round
   prompt carries the user's posts it has not been given yet, under `## User Injection`; messages add up in the
-  order they came. A seat that is running when the post arrives is also handed it mid-turn where its engine
-  allows. Steers (`workflow_steer`) reach the next round the same way. User posts made before the run reached
-  the council node are left to the nodes they were for.
+  order they came. A seat whose round failed gets that round's messages again in its next one. A seat that is
+  running when the post arrives is also handed it mid-turn where its engine allows. Steers (`workflow_steer`)
+  reach the next round the same way. User posts made before the run reached the council node are left to the
+  nodes they were for.
 - **Sessions.** The seats' sessions belong to the run: they are marked with the run id, so the cross-session
   tools leave them to the run's forum.
 

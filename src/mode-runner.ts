@@ -945,7 +945,9 @@ function checkAgentOf(
   decision: ModeRouteDecision,
 ): ModeCheckAgent {
   if (!child) {
-    const sandboxMode = heldPermissions({}, view.engine, view.limits).sandboxMode ?? view.config.sandboxMode;
+    const sandboxMode = view.readOnly
+      ? 'read-only'
+      : (heldPermissions({}, view.engine, view.limits).sandboxMode ?? view.config.sandboxMode);
     return {
       name,
       engine: view.engine,
@@ -1147,7 +1149,7 @@ export async function runAsWorkflow(
     ...judged,
     ...cut,
     ...(structured !== undefined ? { structured } : {}),
-    ...(iso?.branch ? { branch: iso.branch } : {}),
+    ...(iso?.branch ? { branch: iso.headBranch ?? iso.branch } : {}),
     ...(changedFiles ? { changedFiles } : {}),
     members,
     costUsd,

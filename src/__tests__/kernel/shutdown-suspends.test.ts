@@ -165,8 +165,8 @@ describe('a run no process holds', () => {
   it("counts a goal's unreported spend in the run's cost when it is cancelled", async () => {
     const owner = registerDefaultExecutors(new RunKernel({ nodeTimeoutMs: 20_000 }));
     owner.setExecutor('goal', async (_node, ctx) => {
-      // What a goal checkpoints as it runs: its spend so far, none of it reported to the run yet.
-      ctx.publish?.({ costUsd: 1.5, reportedCostUsd: 0.25 });
+      // What a goal checkpoints as it runs: its and its judges' spend so far, part of it reported to the run.
+      ctx.publish?.({ costUsd: 1, judging: { costUsd: 0.5 }, reportedCostUsd: 0.25 });
       while (!ctx.signal.aborted) await new Promise((r) => setTimeout(r, 5));
       return { ok: false, error: 'cancelled' } as never;
     });
@@ -175,7 +175,7 @@ describe('a run no process holds', () => {
       cwd: tmp,
       nodes: [{ id: 'goal', kind: 'goal', objective: 'x' }],
     } as never);
-    for (let i = 0; i < 200 && (loadRun(run.runId)?.nodes.goal.data as { costUsd?: number })?.costUsd !== 1.5; i++) {
+    for (let i = 0; i < 200 && (loadRun(run.runId)?.nodes.goal.data as { costUsd?: number })?.costUsd !== 1; i++) {
       await new Promise((r) => setTimeout(r, 5));
     }
     const gone = spawnSync(process.execPath, ['-e', '']).pid;

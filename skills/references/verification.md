@@ -127,7 +127,9 @@ blocking.
 check, and 60 seconds per viewport for a `screenshot`. A command or browser that
 overruns is killed (its whole process group, with SIGKILL); an overrunning command,
 and an `http` check that never saw the expected status, are recorded as failed with
-`timedOut: true`. `diff_policy` and `file` take no `timeoutMs`.
+`timedOut: true`. `diff_policy` and `file` take no `timeoutMs`. A command ends when its
+own process does: what it leaves running with its output open is waited for two more
+seconds, then its process group is killed.
 
 ### What `screenshot` does and does not claim
 

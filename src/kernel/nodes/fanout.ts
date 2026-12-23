@@ -35,9 +35,10 @@ import { replyBlocksAsText } from '../projections.js';
 import type { GoalNodeData } from './goal.js';
 import { loadRun, runDir } from '../store.js';
 import { sanitizeCwd } from '../../validation.js';
+import { boundedErrorReason } from '../../sanitize.js';
 import type { EngineType } from '../../types.js';
 import { attemptScope, finishAgentWorktree, prepareAgentWorktree, type AgentWorktree } from '../candidates.js';
-import { deniedToolsProblem, heldPermissions } from '../limits.js';
+import { deniedToolsProblem, heldPermissions, limitsReadOnly } from '../limits.js';
 import { loadNodeSchema, settleStructured } from '../structured.js';
 import type { LoadedSchema } from '../../structured-output.js';
 
@@ -58,6 +59,29 @@ export function makeFanoutExecutor(kernel: RunKernel) {
 /** Checkpointed on the node so a resumed parent reattaches to its goal runs. */
 interface FanoutNodeData {
   goalRuns?: Record<string, string>;
+  /** The `attemptScope` of each goal agent's worktree, '' for none: a reattached goal goes on there. */
+  goalScopes?: Record<string, string>;
+  /** How much of each goal run's spend is in this run's cost already, by run id: a reattached run reports its total. */
+  goalReportedUsd?: Record<string, number>;
+}
+
+/**
+ * The goal runs of this node's last attempt that this one goes on with, by agent.
+ * Only an attempt the process died in left any: a retry, or a visit a red verdict
+ * asked for, wants the work done again. `interrupted` stays set through the
+ * retries of a resumed visit, so only its first attempt reattaches. A cancelled
+ * run has nothing to go on with.
+ */
+function heldGoalRuns(spec: FanoutNode, ctx: NodeContext): Record<string, string> {
+  const rec = ctx.record.nodes[spec.id];
+  if (!rec?.interrupted || ctx.attempt > 1) return {};
+  const recorded = Object.entries((rec.data as FanoutNodeData | undefined)?.goalRuns ?? {});
+  return Object.fromEntries(
+    recorded.filter(([, id]) => {
+      const run = loadRun(id);
+      return !!run && run.state !== 'cancelled';
+    }),
+  );
 }
 
 async function runFanout(node: NodeSpec, ctx: NodeContext, kernel: RunKernel | undefined): Promise<NodeResult> {
@@ -67,13 +91,18 @@ async function runFanout(node: NodeSpec, ctx: NodeContext, kernel: RunKernel | u
     return { ok: false, error: 'fanout goal agents need a kernel; register makeFanoutExecutor' };
   }
   const projectDir = spec.cwd || ctx.cwd;
+  const last = ctx.record.nodes[spec.id]?.data as FanoutNodeData | undefined;
+  const goals: GoalRuns = { runs: heldGoalRuns(spec, ctx), scopes: {}, reportedUsd: { ...last?.goalReportedUsd } };
+  for (const name of Object.keys(goals.runs)) goals.scopes[name] = last?.goalScopes?.[name] ?? '';
+  // What this attempt does not go on with is dropped before anything runs, or a resume of it would find that.
+  if (last?.goalRuns) publishGoals(ctx, goals);
   // Agents with a worktree of their own get it first, and those with a schema
   // have it read: an agent whose worktree or schema fails does not run.
-  const prepared = await prepareAgents(spec, ctx, projectDir);
+  const prepared = await prepareAgents(spec, ctx, projectDir, goals);
   const { worktrees, schemas, refused } = prepared;
   let result: NodeResult | undefined;
   try {
-    result = await runAgents(spec, ctx, kernel, projectDir, prepared.agents, refused, schemas);
+    result = await runAgents(spec, ctx, kernel, projectDir, prepared.agents, refused, schemas, goals);
   } finally {
     const saved = await saveWorktrees(spec, ctx, worktrees);
     const results = (result?.data as { results?: FanoutAgentResult[] } | undefined)?.results ?? [];
@@ -97,6 +126,21 @@ async function runFanout(node: NodeSpec, ctx: NodeContext, kernel: RunKernel | u
   return result;
 }
 
+/** The goal runs of the attempt, as `FanoutNodeData` keeps them. */
+interface GoalRuns {
+  runs: Record<string, string>;
+  scopes: Record<string, string>;
+  reportedUsd: Record<string, number>;
+}
+
+const goalData = (g: GoalRuns): FanoutNodeData => ({
+  goalRuns: { ...g.runs },
+  goalScopes: { ...g.scopes },
+  goalReportedUsd: { ...g.reportedUsd },
+});
+
+const publishGoals = (ctx: NodeContext, g: GoalRuns): boolean => ctx.publish(goalData(g));
+
 /** What `prepareAgents` hands on: the agents to run, placed, and what it made or refused. */
 interface PreparedAgents {
   agents: FanoutAgentSpec[];
@@ -105,7 +149,12 @@ interface PreparedAgents {
   refused: Map<string, string>;
 }
 
-async function prepareAgents(spec: FanoutNode, ctx: NodeContext, projectDir: string): Promise<PreparedAgents> {
+async function prepareAgents(
+  spec: FanoutNode,
+  ctx: NodeContext,
+  projectDir: string,
+  goals: GoalRuns,
+): Promise<PreparedAgents> {
   const worktrees = new Map<string, AgentWorktree>();
   const schemas = new Map<string, LoadedSchema>();
   const refused = new Map<string, string>();
@@ -113,9 +162,12 @@ async function prepareAgents(spec: FanoutNode, ctx: NodeContext, projectDir: str
   const scope = attemptScope(ctx.record.nodes[spec.id]?.visits ?? 1, ctx.attempt);
   for (const a of spec.agents) {
     if (ctx.signal.aborted) break;
+    // A goal run that is reattached works where it did: its spec names that worktree, and its branch has its work.
+    const own = goals.scopes[a.name] ?? scope;
+    if (a.objective?.trim()) goals.scopes[a.name] = own ?? '';
     if (a.workspace === 'worktree') {
       try {
-        worktrees.set(a.name, await prepareAgentWorktree(projectDir, ctx.runId, spec.id, a.name, scope));
+        worktrees.set(a.name, await prepareAgentWorktree(projectDir, ctx.runId, spec.id, a.name, own));
       } catch (err) {
         refused.set(a.name, (err as Error).message);
         continue;
@@ -175,11 +227,10 @@ async function runAgents(
   agents: FanoutAgentSpec[],
   refused: Map<string, string>,
   schemas: Map<string, LoadedSchema>,
+  held: GoalRuns,
 ): Promise<NodeResult> {
   const goalAgents = agents.filter((a) => !!a.objective?.trim());
   const turnAgents = agents.filter((a) => !a.objective?.trim());
-  const prior = ctx.record.nodes[spec.id]?.data as FanoutNodeData | undefined;
-  const goalRuns: Record<string, string> = { ...(prior?.goalRuns ?? {}) };
   const children = new Set<string>();
   let fanoutHandle: { abort?: () => void } | undefined;
   // One handle for the node: cancelling or timing it out stops the turn agents
@@ -195,14 +246,23 @@ async function runAgents(
     turnAgents.length > 0 ? runTurnAgents(spec, ctx, turnAgents, projectDir, (h) => (fanoutHandle = h)) : undefined,
     Promise.all(
       goalAgents.map((a) =>
-        runGoalAgent(kernel!, spec, ctx, a, projectDir, goalRuns, (id) => {
+        runGoalAgent(kernel!, spec, ctx, a, projectDir, held, (id) => {
           children.add(id);
           if (ctx.signal.aborted) kernel!.cancel(id);
         }),
       ),
     ),
   ]);
-  if (ctx.signal.aborted) return { ok: false, error: 'cancelled', data: { goalRuns } };
+  let costUsd = turns?.costUsd ?? 0;
+  for (const r of goals) {
+    if (!r.goal || r.costUsd === undefined) continue;
+    costUsd += Math.max(0, r.costUsd - (held.reportedUsd[r.goal.runId] ?? 0));
+    held.reportedUsd[r.goal.runId] = r.costUsd;
+  }
+  // Checkpointed before the result: a retry reads it, and a failed attempt's result keeps no data.
+  if (goalAgents.length > 0) publishGoals(ctx, held);
+  const goalFields = goalAgents.length > 0 ? goalData(held) : {};
+  if (ctx.signal.aborted) return { ok: false, error: 'cancelled', data: goalFields, costUsd };
 
   // Results in the order the spec lists the agents; an agent refused before it
   // ran (its worktree or schema) is a failed result of its own.
@@ -241,12 +301,11 @@ async function runAgents(
       r.error = `no structured output: ${settled.error}`;
     }
   }
-  const synthesisFile = writeOutputs(ctx, results, turns?.synthesis);
+  const synthesisFile = writeOutputs(ctx, spec.id, results, turns?.synthesis);
   const failures = results.filter((r) => !r.ok);
   const body =
     turns?.synthesis ??
     results.map((r) => `## ${r.agent}${r.ok ? '' : ' (failed)'}\n\n${r.output || r.error || ''}`).join('\n\n');
-  const costUsd = (turns?.costUsd ?? 0) + goals.reduce((sum, r) => sum + (r.costUsd ?? 0), 0);
 
   // Each answer, and the synthesis, handed over on the run's forum now that the
   // whole node has finished: the agents never saw each other's while they worked.
@@ -296,7 +355,7 @@ async function runAgents(
   return {
     ok: turns?.status !== 'error' && failures.length < results.length,
     output: body + forumNote,
-    error: failures.length > 0 ? `${failures.length}/${results.length} agent(s) failed` : undefined,
+    error: failures.length > 0 ? failureSummary(failures, results.length) : undefined,
     // What the agents and the synthesis spent, so the run's cost includes it.
     costUsd,
     data: {
@@ -306,15 +365,30 @@ async function runAgents(
       synthesis: turns?.synthesis,
       ...(synthesisFile ? { synthesisFile } : {}),
       synthesisError: turns?.synthesisError,
-      ...(goalAgents.length > 0 ? { goalRuns } : {}),
+      ...goalFields,
       ...(asks ? { forum: { openAsks: asks.openAsks } } : {}),
     },
   };
 }
 
+/** How many failed agents a node's error names with their reasons. */
+const NAMED_FAILURES = 3;
+
+function failureSummary(failures: FanoutAgentResult[], total: number): string {
+  const named = failures
+    .slice(0, NAMED_FAILURES)
+    .map((r) => `${r.agent}: ${boundedErrorReason(r.error ?? 'no reason given').slice(0, 200)}`);
+  const more = failures.length - named.length;
+  return `${failures.length}/${total} agent(s) failed: ${named.join('; ')}${more > 0 ? `; +${more} more` : ''}`;
+}
+
+const fileName = (s: string): string => s.replace(/[^A-Za-z0-9._-]/g, '_');
+
 /**
  * Every agent's output, and the synthesis, as files in the run directory
- * (`outputs/<agent>.md`, `outputs/synthesis.md`), each result naming its own.
+ * (`outputs/<agent>.md`, `outputs/synthesis.md`), each result naming its own;
+ * under `outputs/<node>/` in a workflow with more than one fan-out, whose agents
+ * may share names.
  * A caller reads a long report there whole: an MCP client may cut a large tool
  * result, and three full reviews in one status reply are large. A failed turn's
  * file holds the error and whatever the agent had written. Best effort: a file
@@ -322,18 +396,20 @@ async function runAgents(
  */
 function writeOutputs(
   ctx: NodeContext,
+  node: string,
   results: FanoutAgentResult[],
   synthesis: string | undefined,
 ): string | undefined {
   let dir: string;
   try {
-    dir = path.join(runDir(ctx.runId), 'outputs');
+    const shared = ctx.record.spec.nodes.filter((n) => n.kind === 'fanout').length > 1;
+    dir = path.join(runDir(ctx.runId), 'outputs', shared ? fileName(node) : '');
     fs.mkdirSync(dir, { recursive: true });
   } catch {
     return undefined;
   }
   const write = (name: string, text: string): string | undefined => {
-    const file = path.join(dir, `${name.replace(/[^A-Za-z0-9._-]/g, '_')}.md`);
+    const file = path.join(dir, `${fileName(name)}.md`);
     try {
       fs.writeFileSync(file, text);
       return file;
@@ -353,7 +429,7 @@ function writeOutputs(
 
 /**
  * One goal agent: a child run of one `goal` node in the agent's directory. A run
- * id already checkpointed for this agent is reattached, so a goal interrupted by
+ * held for this agent (`heldGoalRuns`) is reattached, so a goal interrupted by
  * the parent's process dying carries on instead of starting over.
  */
 async function runGoalAgent(
@@ -362,7 +438,7 @@ async function runGoalAgent(
   ctx: NodeContext,
   a: FanoutAgentSpec,
   projectDir: string,
-  goalRuns: Record<string, string>,
+  goals: GoalRuns,
   track: (runId: string) => void,
 ): Promise<FanoutAgentResult> {
   // The session engine the goal runs on: a Codex goal is a `codex-app` thread.
@@ -372,7 +448,7 @@ async function runGoalAgent(
   try {
     cwd = a.cwd ? sanitizeCwd(path.resolve(projectDir, a.cwd))! : projectDir;
     let record: RunRecord;
-    const existing = goalRuns[a.name];
+    const existing = goals.runs[a.name];
     const forum = resolveForum(ctx.record);
     // Its name on the forum: the agent's, after the prefix of a run bound under one (a subflow's).
     const member = forum ? memberNameFor(forum, a.name) : a.name;
@@ -408,7 +484,13 @@ async function runGoalAgent(
         cwd,
         ...(a.model ? { model: a.model } : {}),
         ...(a.effort ? { effort: a.effort } : {}),
-        ...(held.sandboxMode ? { sandboxMode: held.sandboxMode } : {}),
+        // A goal node takes no permission mode, so a goal asked to read only keeps saying so by its
+        // sandbox, even where its engine then refuses to start.
+        ...(a.sandboxMode === 'read-only'
+          ? { sandboxMode: a.sandboxMode }
+          : held.sandboxMode
+            ? { sandboxMode: held.sandboxMode }
+            : {}),
         ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
         ...(a.tokenBudget ? { tokenBudget: a.tokenBudget } : {}),
         ...(a.capacityRetry ? { capacityRetry: a.capacityRetry } : {}),
@@ -442,9 +524,9 @@ async function runGoalAgent(
           ...(ctx.record.permissionLimits ? { permissionLimits: ctx.record.permissionLimits } : {}),
         },
       );
-      goalRuns[a.name] = record.runId;
+      goals.runs[a.name] = record.runId;
       // Checkpointed at once: a parent that dies from here on must find this run.
-      ctx.publish({ goalRuns: { ...goalRuns } });
+      publishGoals(ctx, goals);
     }
     track(record.runId);
     const done = (await kernel.wait(record.runId)) ?? record;
@@ -498,7 +580,7 @@ async function runTurnAgents(
   const readOnly = (agent: string): boolean => {
     const a = agents.find((x) => x.name === agent);
     if (!a) return agent === synthesis;
-    return a.sandboxMode === 'read-only' || a.permissionMode === 'plan';
+    return a.sandboxMode === 'read-only' || a.permissionMode === 'plan' || limitsReadOnly(ctx.record.permissionLimits);
   };
   // Each agent's name on the forum; the synthesis is called by its member name already.
   const nameOf = (agent: string): string =>

@@ -42,6 +42,11 @@ export interface RunIsolation {
   linked: string[];
   /** The commit the run's work was saved as, once it ended. */
   commit?: string;
+  /**
+   * The branch that holds `commit` when HEAD ended on a line of commits apart from
+   * `branch` (the agent reset or rebased elsewhere); a resume goes on from it.
+   */
+  headBranch?: string;
   /** The worktree has been removed; the branch holds the work. */
   removed?: boolean;
   /** Why the work could not be saved when the run ended; the worktree is left as it was. */
@@ -116,7 +121,8 @@ export function linkDependencies(repo: string, worktree: string, names: string[]
     if (!/^[\w.-]+$/.test(name)) continue;
     const source = path.join(repo, name);
     const target = path.join(worktree, name);
-    if (!fs.existsSync(source) || fs.existsSync(target)) continue;
+    // `lstat`: a link of the run's own that leads nowhere is there too.
+    if (!fs.existsSync(source) || fs.lstatSync(target, { throwIfNoEntry: false })) continue;
     // A tracked directory is in the worktree already; only untracked ones are linked.
     try {
       if (git(repo, ['ls-files', '--', name])) continue;
@@ -213,14 +219,52 @@ export function discardRunWorktree(isolation: RunIsolation): void {
   }
 }
 
+/** The commit a local branch points at; undefined when there is no such branch. */
+function tipOf(repo: string, branch: string): string | undefined {
+  try {
+    return git(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+  } catch {
+    return undefined;
+  }
+}
+
+function isAncestor(repo: string, ancestor: string, commit: string): boolean {
+  try {
+    git(repo, ['merge-base', '--is-ancestor', ancestor, commit]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * See that a branch of the run holds `commit`: an agent may have committed on a
+ * branch of its own or on a detached HEAD. A branch only ever moves forward; a
+ * commit that diverged from the run's goes to the first of `<branch>-head`,
+ * `<branch>-head-2`, … it does not diverge from, which is returned.
+ */
+function keepOnBranch(isolation: RunIsolation, commit: string): string | undefined {
+  const { repo, branch } = isolation;
+  for (let n = 0; ; n++) {
+    const name = n === 0 ? branch : `${branch}-head${n === 1 ? '' : `-${n}`}`;
+    const tip = tipOf(repo, name);
+    if (tip === undefined || isAncestor(repo, tip, commit)) {
+      git(repo, ['update-ref', `refs/heads/${name}`, commit]);
+    } else if (!isAncestor(repo, commit, tip)) continue;
+    return n === 0 ? undefined : name;
+  }
+}
+
 /**
  * Save what the run left on its branch and remove the worktree. Returns the
- * commit (the base when there was nothing to save). Synchronous and bounded: it
- * runs as the run takes its terminal state.
+ * commit (the base when there was nothing to save), and the branch that holds it
+ * when that is not the run's. Synchronous and bounded: it runs as the run takes
+ * its terminal state. When it throws, the worktree is left usable.
  */
-export function finalizeRunWorktree(isolation: RunIsolation, message: string): string {
+export function finalizeRunWorktree(isolation: RunIsolation, message: string): { commit: string; headBranch?: string } {
   const wt = isolation.worktree;
   let commit = isolation.baseSha;
+  let headBranch: string | undefined;
   if (fs.existsSync(wt)) {
     // The links point into the checkout; they are not the run's work.
     for (const name of isolation.linked) {
@@ -230,27 +274,35 @@ export function finalizeRunWorktree(isolation: RunIsolation, message: string): s
         // Already gone.
       }
     }
-    git(wt, ['add', '-A']);
-    const staged = git(wt, ['diff', '--cached', '--name-only']);
-    if (staged) {
-      // The repository's own identity when it has one; hooks are skipped, as the
-      // run's agents could write them.
-      let identity: string[] = [];
-      try {
-        git(wt, ['config', 'user.email']);
-      } catch {
-        identity = ['-c', 'user.name=clawo', '-c', 'user.email=clawo@localhost'];
-      }
-      git(wt, [...identity, 'commit', '--quiet', '--no-verify', '-m', message]);
-    }
-    commit = git(wt, ['rev-parse', 'HEAD']);
-  } else {
-    // Removed by hand: what the run left is what its branch holds, which can be ahead of where it started.
     try {
-      commit = git(isolation.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${isolation.branch}`]);
-    } catch {
-      // The branch is gone too: the base is all that is known.
+      git(wt, ['add', '-A']);
+      const staged = git(wt, ['diff', '--cached', '--name-only']);
+      if (staged) {
+        // The repository's own identity when it has one; hooks are skipped, as the
+        // run's agents could write them, and so is signing, which may wait for a person.
+        let identity: string[] = [];
+        try {
+          git(wt, ['config', 'user.email']);
+        } catch {
+          identity = ['-c', 'user.name=clawo', '-c', 'user.email=clawo@localhost'];
+        }
+        git(wt, [...identity, 'commit', '--quiet', '--no-verify', '--no-gpg-sign', '-m', message]);
+      }
+      commit = git(wt, ['rev-parse', 'HEAD']);
+      headBranch = keepOnBranch(isolation, commit);
+    } catch (err) {
+      try {
+        linkDependencies(isolation.repo, wt, isolation.linked);
+      } catch {
+        // Best-effort: a resume links them again.
+      }
+      throw err;
     }
+  } else {
+    // Removed by hand: what the run left is what its branch holds, which can be ahead of where it
+    // started. With the branch gone too, the base is all that is known.
+    headBranch = isolation.headBranch;
+    commit = tipOf(isolation.repo, headBranch ?? isolation.branch) ?? commit;
   }
   try {
     git(isolation.repo, ['worktree', 'remove', '--force', wt]);
@@ -262,17 +314,19 @@ export function finalizeRunWorktree(isolation: RunIsolation, message: string): s
       // Best-effort.
     }
   }
-  return commit;
+  return { commit, ...(headBranch ? { headBranch } : {}) };
 }
 
-/** Check the run's branch out again for a resume, when its worktree is gone. */
+/** Make the run's worktree ready for a resume: its branch checked out again when it is gone, its links in place. */
 export function restoreRunWorktree(isolation: RunIsolation): void {
-  if (fs.existsSync(isolation.worktree)) return;
-  try {
-    git(isolation.repo, ['worktree', 'prune']);
-  } catch {
-    // Best-effort.
+  if (!fs.existsSync(isolation.worktree)) {
+    try {
+      git(isolation.repo, ['worktree', 'prune']);
+    } catch {
+      // Best-effort.
+    }
+    const branch = isolation.headBranch ?? isolation.branch;
+    git(isolation.repo, ['worktree', 'add', '--quiet', isolation.worktree, branch]);
   }
-  git(isolation.repo, ['worktree', 'add', '--quiet', isolation.worktree, isolation.branch]);
   linkDependencies(isolation.repo, isolation.worktree, isolation.linked);
 }

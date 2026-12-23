@@ -231,6 +231,98 @@ describe('normalizeAgentSpec: clamps', () => {
   });
 });
 
+describe('normalizeAgentSpec: every place an agent of the workflow is named', () => {
+  // A new object each time: a clone keeps a shared one shared, and one clamp would cover for the other.
+  const one = () => ({ checks: [{ type: 'file', path: 'x' }], fixOnFailureRounds: 2 });
+
+  it('refuses an engine the session may not use, and a map agent outside its directory', () => {
+    const engines = ['codex', 'claude'];
+    const refusals: Array<[Record<string, unknown>, RegExp]> = [
+      [
+        { id: 'm', kind: 'map', over: { node: 'm' }, agent: { prompt: 'x', engine: 'codex', cwd: '/etc' } },
+        /node 'm' agent: \/etc is outside the session's directory/,
+      ],
+      [
+        { id: 'g', kind: 'goal', objective: 'x', engine: 'codex', judge: ['grok'] },
+        /node 'g' judge: grok is not one the session may use/,
+      ],
+      [
+        { id: 'g', kind: 'goal', objective: 'x', engine: 'codex', judge: { engines: ['grok'] } },
+        /node 'g' judge: grok is not one the session may use/,
+      ],
+      [
+        { id: 's', kind: 'swarm', task: 't', coordinator: { engine: 'codex' }, swarm: { engines: ['grok'] } },
+        /node 's' swarm\.engines: grok is not one the session may use/,
+      ],
+      [
+        {
+          id: 'f',
+          kind: 'fanout',
+          prompt: 'x',
+          agents: [{ name: 'a', engine: 'codex', fallbackEngines: ['grok'] }],
+        },
+        /node 'f' agent 'a' fallbackEngines: grok is not one the session may use/,
+      ],
+      [
+        { id: 'c', kind: 'council', task: 't', agents: [{ name: 'a', engine: 'codex', fallbackEngines: ['grok'] }] },
+        /node 'c' agent 'a' fallbackEngines: grok is not one the session may use/,
+      ],
+      [
+        {
+          id: 'f',
+          kind: 'fanout',
+          prompt: 'x',
+          synthesize: true,
+          synthesisEngine: 'grok',
+          agents: [{ name: 'a', engine: 'codex' }],
+        },
+        /node 'f' synthesis: engine grok is not one the session may use/,
+      ],
+      [
+        { id: 'v', kind: 'verifier', contract: one(), fixer: { engine: 'grok' } },
+        /node 'v' fixer: engine grok is not one the session may use/,
+      ],
+    ];
+    for (const [node, why] of refusals) {
+      expect(() => normalizeAgentSpec(spec([node]), { cwd: tmp, engines }), String(why)).toThrow(why);
+    }
+  });
+
+  it('holds a named fixer to the permissions of the session', () => {
+    const out = normalizeAgentSpec(
+      spec([{ id: 'v', kind: 'verifier', contract: one(), fixer: { permissionMode: 'bypassPermissions' } }]),
+      { cwd: tmp, sandboxMode: 'workspace-write', permissionMode: 'acceptEdits' },
+    );
+    expect((out.nodes[0] as { fixer?: unknown }).fixer).toEqual({
+      sandboxMode: 'workspace-write',
+      permissionMode: 'acceptEdits',
+    });
+  });
+
+  it('marks and bounds the workflow of a subflow inside a subflow', () => {
+    const inner = { name: 'inner', maxNodeVisits: 500, nodes: [{ id: 'a', kind: 'agent', prompt: 'x' }] };
+    const middle = { name: 'middle', nodes: [{ id: 's', kind: 'subflow', workflow: inner }] };
+    const out = normalizeAgentSpec(spec([{ id: 's', kind: 'subflow', workflow: middle }]), { cwd: tmp });
+    const mid = (out.nodes[0] as unknown as { workflow: WorkflowSpec }).workflow;
+    const deep = (mid.nodes[0] as unknown as { workflow: WorkflowSpec }).workflow;
+    for (const wf of [mid, deep]) {
+      expect(wf).toMatchObject({ authoredBy: 'agent', maxNodeVisits: AGENT_SPEC_MAX_VISITS });
+    }
+  });
+
+  it('drops the repair rounds of every contract of a read-only session', () => {
+    const out = normalizeAgentSpec(
+      spec([{ id: 'a', kind: 'agent', prompt: 'x', mode: { verb: 'goal', contract: one() } }], { contract: one() }),
+      { cwd: tmp, readOnly: true },
+    );
+    expect(out.contract).toMatchObject({ fixOnFailureRounds: 0 });
+    expect((out.nodes[0] as { mode?: unknown }).mode).toMatchObject({
+      contract: { fixOnFailureRounds: 0 },
+      contractBy: 'agent',
+    });
+  });
+});
+
 describe('a run of an agent-written spec', () => {
   /** A kernel whose agents do nothing and whose verifiers pass. */
   function passingKernel(seen: NodeContext[] = []) {

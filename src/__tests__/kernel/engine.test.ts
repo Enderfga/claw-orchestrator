@@ -14,8 +14,16 @@ import path from 'node:path';
 import { prepareSpec, RunKernel, IMPLICIT_VERIFIER_ID } from '../../kernel/engine.js';
 import type { NodeExecutor, NodeResult } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
-import { loadRun, readEvents } from '../../kernel/store.js';
-import type { WorkflowSpec } from '../../kernel/types.js';
+import {
+  acquireLease,
+  commit,
+  createAndAcquire,
+  loadRun,
+  readEvents,
+  releaseLease,
+  replayRun,
+} from '../../kernel/store.js';
+import type { RunRecord, WorkflowSpec } from '../../kernel/types.js';
 
 let tmp: string;
 const saved = process.env.CLAWO_WF_DIR;
@@ -383,6 +391,29 @@ describe('retry and timeout', () => {
     expect(attempts).toBe(3);
     expect(done!.state).toBe('completed');
     expect(done!.nodes.a.attempts).toBe(3);
+  });
+
+  it('ends at once when cancelled between two attempts', async () => {
+    const kernel = new RunKernel();
+    let failed!: () => void;
+    const firstFailed = new Promise<void>((r) => (failed = r));
+    let attempts = 0;
+    kernel.setExecutor('agent', async () => {
+      attempts++;
+      failed();
+      return { ok: false, error: 'flaky' };
+    });
+    const run = await kernel.start({
+      name: 'retry',
+      nodes: [{ id: 'a', kind: 'agent', prompt: 'a', retry: { max: 3, backoffMs: 4000 } }],
+    });
+    await firstFailed;
+    await new Promise((r) => setTimeout(r, 100));
+    const at = Date.now();
+    kernel.cancel(run.runId);
+    expect((await kernel.wait(run.runId))!.state).toBe('cancelled');
+    expect(Date.now() - at).toBeLessThan(2000);
+    expect(attempts).toBe(1);
   });
 
   it('gives up after the retry limit', async () => {
@@ -992,5 +1023,380 @@ describe('amendFinishedNode', () => {
     release!();
     const done = await kernel.wait(started.runId);
     expect(done!.state).toBe('completed');
+  });
+});
+
+/** Rewrite a run's checkpoint to what a process that died left behind. */
+function leftBehind(runId: string, edit: (r: RunRecord) => void): void {
+  const record = loadRun(runId)!;
+  record.state = 'running';
+  record.endedAt = undefined;
+  record.error = undefined;
+  edit(record);
+  const crashed = acquireLease(runId, 'crashed-process');
+  commit(crashed, { record });
+  releaseLease(crashed);
+}
+
+describe('a start with the id of a run that exists', () => {
+  it('is refused and leaves the live run running', async () => {
+    const { kernel } = makeKernel({ human_gate: async () => ({ ok: true, awaitHuman: true }) });
+    const spec: WorkflowSpec = { name: 'gated', nodes: [{ id: 'g', kind: 'human_gate', prompt: 'ok?' }] };
+    await kernel.start(spec, { runId: 'dup', tag: 'first' });
+    await vi.waitFor(() => expect(loadRun('dup')!.state).toBe('awaiting_human'));
+
+    await expect(kernel.start(spec, { runId: 'dup', tag: 'second' })).rejects.toThrow(/'dup' already exists/);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(loadRun('dup')!.state).toBe('awaiting_human');
+    expect(kernel.approve('dup', true)).toBe(true);
+    expect((await kernel.wait('dup'))!.state).toBe('completed');
+    // The refused start did not take the run's tag over.
+    expect(kernel.delete('dup', { expectTag: 'second' })).toBe(false);
+  });
+});
+
+describe('the error of a node that runs again', () => {
+  it('is gone once a later visit passes, in the record and in its replay', async () => {
+    let checks = 0;
+    const { kernel } = makeKernel({
+      agent: async () => (++checks === 1 ? { ok: false, error: 'red' } : { ok: true }),
+      router: async (_n, ctx) => ({ ok: true, ...(ctx.record.nodes.v.state === 'failed' ? { goto: 'v' } : {}) }),
+    });
+    const spec: WorkflowSpec = {
+      name: 'again',
+      nodes: [
+        { id: 'v', kind: 'agent', prompt: 'v', onFailure: 'continue' },
+        { id: 'r', kind: 'router', routes: [] },
+      ],
+    };
+    const run = await kernel.start(spec);
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.v).toMatchObject({ state: 'succeeded', visits: 2 });
+    expect(done!.nodes.v.error).toBeUndefined();
+    expect(replayRun(run.runId, spec)!.nodes.v.error).toBeUndefined();
+  });
+});
+
+describe('a run whose process died after its last node ended it', () => {
+  /** Finish a run whose node `a` fails, put back the state between its two last commits, and resume it. */
+  async function resumed(spec: WorkflowSpec, fail: NodeResult, edit: (r: RunRecord) => void = () => undefined) {
+    const kind = spec.nodes[0].kind;
+    const { kernel } = makeKernel({ [kind]: async () => fail });
+    const run = await kernel.start(spec);
+    const live = await kernel.wait(run.runId);
+    leftBehind(run.runId, (r) => {
+      r.execution = undefined;
+      edit(r);
+    });
+    const { kernel: next, ran } = makeKernel({ [kind]: async (n) => (ran.push(n.id), { ok: true }) });
+    await next.resume(run.runId);
+    return { live: live!, done: (await next.wait(run.runId))!, ran };
+  }
+
+  it('ends as it would have, without running the node after the failed one', async () => {
+    const { live, done, ran } = await resumed(linear, { ok: false, error: 'nope' });
+    expect(ran).toEqual([]);
+    expect([done.state, done.error, done.execution]).toEqual([live.state, live.error, live.execution]);
+    expect(done.state).toBe('failed');
+  });
+
+  it('keeps apart a failed node and a failed verdict', async () => {
+    const spec: WorkflowSpec = {
+      name: 'v',
+      nodes: [
+        { id: 'v', kind: 'verifier', contract: { checks: [{ spec: { type: 'command', cmd: 'x' } }] } } as never,
+        { id: 'b', kind: 'agent', prompt: 'b' },
+      ],
+    };
+    const { done, ran } = await resumed(spec, { ok: false, error: 'red', evidenceId: 'ev-1', passed: false });
+    expect(ran).toEqual([]);
+    expect([done.state, done.outcome, done.execution]).toEqual(['failed', 'refuted', 'completed']);
+  });
+
+  it('ends cancelled when its node was cancelled', async () => {
+    const { done, ran } = await resumed(linear, { ok: false, error: 'x' }, (r) => {
+      r.nodes.a.state = 'cancelled';
+    });
+    expect(ran).toEqual([]);
+    expect(done.state).toBe('cancelled');
+  });
+
+  it('stays failed at a rejected gate and past the loop bound, whatever onFailure says', async () => {
+    const gated: WorkflowSpec = {
+      name: 'gated',
+      nodes: [
+        { id: 'a', kind: 'human_gate', prompt: '?', onFailure: 'continue' },
+        { id: 'b', kind: 'agent', prompt: 'b' },
+      ],
+    };
+    const gate = await resumed(gated, { ok: true }, (r) => {
+      r.currentNode = 'a';
+      r.nodes.a.state = 'failed';
+      r.nodes.a.error = 'rejected at human gate';
+      r.nodes.b.state = 'pending';
+    });
+    expect([gate.done.state, gate.done.error, gate.ran]).toEqual(['failed', 'rejected at human gate', []]);
+
+    const loop: WorkflowSpec = {
+      name: 'loop',
+      maxNodeVisits: 2,
+      nodes: [
+        { id: 'a', kind: 'agent', prompt: 'a', onFailure: 'continue', next: 'a' },
+        { id: 'b', kind: 'agent', prompt: 'b' },
+      ],
+    };
+    const { live, done, ran } = await resumed(loop, { ok: true });
+    expect(live.error).toBe("node 'a' exceeded the 2-visit loop bound");
+    expect([done.state, done.error, ran]).toEqual(['failed', live.error, []]);
+  });
+});
+
+describe('visits a resume adds', () => {
+  const loop = (over: Partial<WorkflowSpec> = {}): WorkflowSpec => ({
+    name: 'loop',
+    maxNodeVisits: 2,
+    nodes: [
+      { id: 'work', kind: 'agent', prompt: 'w' },
+      {
+        id: 'again',
+        kind: 'router',
+        routes: [{ when: { type: 'visits_lt', node: 'work', n: 2 }, to: 'work' }],
+      },
+    ],
+    ...over,
+  });
+
+  it('count against neither the loop bound nor visits_lt', async () => {
+    let hang = true;
+    let finished = 0;
+    const next = () => {
+      const k = registerDefaultExecutors(new RunKernel({ nodeTimeoutMs: 20_000 }));
+      k.setExecutor('agent', async (_n, ctx) => {
+        while (hang && !ctx.signal.aborted) await new Promise((r) => setTimeout(r, 5));
+        if (ctx.signal.aborted) return { ok: false, error: 'cancelled' };
+        finished++;
+        return { ok: true };
+      });
+      return k;
+    };
+    let kernel = next();
+    const { runId } = await kernel.start(loop());
+    for (let i = 0; i < 3; i++) {
+      await vi.waitFor(() => expect(loadRun(runId)!.nodes.work.state).toBe('running'));
+      await kernel.shutdown();
+      if (i === 2) hang = false;
+      kernel = next();
+      await kernel.resume(runId);
+    }
+    const done = await kernel.wait(runId);
+    expect(done!.state).toBe('completed');
+    // Two passes of the loop, as without the restarts; `visits` still names each entry apart.
+    expect(finished).toBe(2);
+    expect(done!.nodes.work).toMatchObject({ visits: 5, resumedVisits: 3 });
+    expect(replayRun(runId, loop())!.nodes.work).toMatchObject({ visits: 5, resumedVisits: 3 });
+  });
+
+  it('nor does a router evaluated again, a gate parked at again, or a restart from the top', async () => {
+    const { kernel } = makeKernel();
+    const run = await kernel.start({ name: 'r', nodes: [{ id: 'r', kind: 'router', routes: [] }] });
+    await kernel.wait(run.runId);
+    leftBehind(run.runId, () => undefined);
+    await kernel.resume(run.runId);
+    expect((await kernel.wait(run.runId))!.nodes.r).toMatchObject({ visits: 2, resumedVisits: 1 });
+
+    const { kernel: k2, ran } = makeKernel();
+    const again = await k2.start({ ...linear, maxNodeVisits: 1 });
+    await k2.wait(again.runId);
+    await k2.resume(again.runId, { restart: true });
+    expect((await k2.wait(again.runId))!.state).toBe('completed');
+    expect(ran).toEqual(['a', 'b', 'a', 'b']);
+  });
+});
+
+describe('a steer taken by an attempt that failed', () => {
+  it('goes to the retry, once, and is recorded as consumed once', async () => {
+    const got: string[][] = [];
+    const { kernel } = makeKernel({
+      agent: async (_n, ctx) => {
+        await new Promise((r) => setTimeout(r, 20));
+        got.push(ctx.takeSteer());
+        return got.length < 3 ? { ok: false, error: 'flaky' } : { ok: true };
+      },
+    });
+    const run = await kernel.start({
+      name: 'steered',
+      nodes: [{ id: 'a', kind: 'agent', prompt: 'a', retry: { max: 2, backoffMs: 1 } }],
+    });
+    kernel.steer(run.runId, 'use postgres');
+    await kernel.wait(run.runId);
+    expect(got).toEqual([['use postgres'], ['use postgres'], ['use postgres']]);
+    const consumed = readEvents(run.runId).filter((e) => e.type === 'steer_consumed');
+    expect(consumed.map((e) => (e as { count: number }).count)).toEqual([1]);
+  });
+
+  it('is not taken again by an attempt the kernel gave up on', async () => {
+    const got: Record<number, string[]> = {};
+    const { kernel } = makeKernel({
+      agent: async (_n, ctx) => {
+        if (ctx.attempt === 1) {
+          while (!ctx.signal.aborted) await new Promise((r) => setTimeout(r, 5));
+          got[1] = ctx.takeSteer();
+          return { ok: false, error: 'cancelled' };
+        }
+        got[2] = ctx.takeSteer();
+        return { ok: true };
+      },
+    });
+    const run = await kernel.start({
+      name: 'steered',
+      nodes: [{ id: 'a', kind: 'agent', prompt: 'a', timeoutMs: 60, retry: { max: 1, backoffMs: 40 } }],
+    });
+    kernel.steer(run.runId, 'use postgres');
+    await kernel.wait(run.runId);
+    expect(got).toEqual({ 1: [], 2: ['use postgres'] });
+  });
+
+  it('is not given back by that attempt once the retry has it', async () => {
+    let gaveBack: () => void;
+    const back = new Promise<void>((r) => (gaveBack = r));
+    const { kernel } = makeKernel({
+      agent: async (n, ctx) => {
+        if (n.id === 'b') return { ok: true, output: ctx.takeSteer().join() };
+        while (!ctx.takeSteer().length) await new Promise((r) => setTimeout(r, 5));
+        if (ctx.attempt === 2) {
+          await back;
+          return { ok: true };
+        }
+        while (ctx.record.nodes.a.attempts !== 2) await new Promise((r) => setTimeout(r, 5));
+        await new Promise((r) => setTimeout(r, 20));
+        ctx.untakeSteer(['use postgres']);
+        gaveBack();
+        return { ok: false, error: 'late' };
+      },
+    });
+    const run = await kernel.start({
+      name: 'steered',
+      nodes: [
+        { id: 'a', kind: 'agent', prompt: 'a', timeoutMs: 400, retry: { max: 1, backoffMs: 1 } },
+        { id: 'b', kind: 'agent', prompt: 'b' },
+      ],
+    });
+    kernel.steer(run.runId, 'use postgres');
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.a.state).toBe('succeeded');
+    expect(done!.nodes.b.output).toBe('');
+    const consumed = readEvents(run.runId).filter((e) => e.type === 'steer_consumed');
+    expect(consumed).toMatchObject([{ node: 'a', count: 1 }]);
+  });
+});
+
+describe('what failed attempts spent', () => {
+  const retried = (over: Record<string, unknown> = {}, max?: number): WorkflowSpec => ({
+    name: 'spend',
+    ...(max === undefined ? {} : { maxBudgetUsd: max }),
+    nodes: [{ id: 'a', kind: 'agent', prompt: 'a', retry: { max: 2, backoffMs: 1 }, ...over } as never],
+  });
+
+  it('is in the run cost, and out of what the next attempt may spend', async () => {
+    const left: Array<number | undefined> = [];
+    const { kernel } = makeKernel({
+      agent: async (_n, ctx) => {
+        left.push(ctx.budgetUsd);
+        return left.length < 3 ? { ok: false, error: 'flaky', costUsd: 4 } : { ok: true, costUsd: 1 };
+      },
+    });
+    const done = await kernel.wait((await kernel.start(retried({}, 20))).runId);
+    expect(left).toEqual([20, 16, 12]);
+    expect([done!.state, done!.costUsd]).toEqual(['completed', 9]);
+  });
+
+  it('ends the retries once the cap is reached', async () => {
+    let attempts = 0;
+    const { kernel } = makeKernel({
+      agent: async () => (attempts++, { ok: false, error: 'flaky', costUsd: 4 }),
+    });
+    const done = await kernel.wait((await kernel.start(retried({}, 5))).runId);
+    expect(attempts).toBe(2);
+    expect([done!.state, done!.costUsd]).toEqual(['failed', 8]);
+    expect(done!.error).toContain('flaky');
+  });
+
+  it('includes an attempt that timed out, once it has stopped', async () => {
+    const { kernel } = makeKernel({
+      agent: async (_n, ctx) => {
+        await new Promise<void>((resolve) => ctx.setHandle({ abort: () => setTimeout(resolve, 10) }));
+        return { ok: false, error: 'stopped', costUsd: 1.5 };
+      },
+    });
+    const done = await kernel.wait((await kernel.start(retried({ timeoutMs: 40 }))).runId);
+    expect(done!.nodes.a.error).toContain('timed out');
+    expect(done!.costUsd).toBe(4.5);
+  });
+
+  it('includes a timed-out attempt that stops only after the run moved on', async () => {
+    const { kernel } = makeKernel({
+      agent: async () => {
+        // It offers nothing to stop it by, so the kernel does not wait for it.
+        await new Promise((r) => setTimeout(r, 120));
+        return { ok: false, error: 'late', costUsd: 2 };
+      },
+    });
+    kernel.setExecutor('router', async () => (await new Promise((r) => setTimeout(r, 200)), { ok: true }));
+    const spec = retried({ timeoutMs: 60, retry: undefined, onFailure: 'continue' });
+    spec.nodes.push({ id: 'r', kind: 'router', routes: [] });
+    const done = await kernel.wait((await kernel.start(spec)).runId);
+    expect([done!.state, done!.costUsd]).toEqual(['completed', 2]);
+  });
+
+  it('includes what a goal attempt spent past the checkpoint its retry started from, and leaves the retry its data', async () => {
+    let ended: () => void;
+    const late = new Promise<void>((r) => (ended = r));
+    const { kernel } = makeKernel({
+      goal: async (_n, ctx) => {
+        if (ctx.attempt === 1) {
+          ctx.publish({ costUsd: 1, judging: { costUsd: 0.5 }, reportedCostUsd: 0 });
+          while (ctx.record.nodes.a.attempts !== 2) await new Promise((r) => setTimeout(r, 5));
+          await new Promise((r) => setTimeout(r, 20));
+          ctx.publish({ costUsd: 3, judging: { costUsd: 0.5 }, reportedCostUsd: 3.5 });
+          setTimeout(ended, 20);
+          return { ok: false, error: 'late', costUsd: 3.5 };
+        }
+        // It goes on from the checkpoint, and reports what that holds with its own.
+        expect(ctx.record.nodes.a.data).toMatchObject({ costUsd: 1, reportedCostUsd: 0 });
+        ctx.publish({ costUsd: 2, judging: { costUsd: 0.5 }, reportedCostUsd: 0 });
+        await late;
+        return { ok: true, costUsd: 2.5 };
+      },
+    });
+    const spec = retried({ kind: 'goal', objective: 'x', timeoutMs: 400, retry: { max: 1, backoffMs: 1 } });
+    const done = await kernel.wait((await kernel.start(spec)).runId);
+    // 3 and 0.5 by the first attempt, 1 by the second.
+    expect([done!.state, done!.costUsd]).toEqual(['completed', 4.5]);
+    expect(done!.nodes.a.data).toMatchObject({ costUsd: 2, reportedCostUsd: 0 });
+  });
+});
+
+describe('a run rebuilt from its event log', () => {
+  const plain: WorkflowSpec = { name: 'plain', nodes: [{ id: 'a', kind: 'agent', prompt: 'x' }] };
+
+  it('keeps the directory, session and limits it was started with', async () => {
+    const { kernel } = makeKernel();
+    const permissionLimits = { permissionMode: 'plan', sandboxMode: 'read-only' } as const;
+    const run = await kernel.start(plain, { cwd: tmp, permissionLimits, parentSession: 'p' });
+    const before = (await kernel.wait(run.runId))!;
+    fs.writeFileSync(path.join(process.env.CLAWO_WF_DIR!, run.runId, 'run.json'), '');
+    const rebuilt = loadRun(run.runId)!;
+    expect(rebuilt.cwd).toBe(tmp);
+    expect(rebuilt.parentSession).toBe('p');
+    expect(rebuilt.permissionLimits).toEqual(before.permissionLimits);
+  });
+
+  it('is not resumed when its log does not say where it ran', async () => {
+    const run = createAndAcquire('old-log', plain, 'gone');
+    const record = { runId: 'old-log', workflow: 'plain', spec: plain, nodes: {} } as unknown as RunRecord;
+    commit(run, { record, events: [{ ts: 't0', type: 'run_created', runId: 'old-log', workflow: 'plain' }] });
+    releaseLease(run);
+    fs.writeFileSync(path.join(process.env.CLAWO_WF_DIR!, 'old-log', 'run.json'), '');
+    await expect(new RunKernel().resume('old-log')).rejects.toThrow(/does not name the directory/);
   });
 });

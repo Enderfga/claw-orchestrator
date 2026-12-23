@@ -26,6 +26,7 @@ import {
   forumRoster,
   forumSpoolDir,
   forumStoreDir,
+  forumTurnInbox,
   ForumReplyRelay,
   normalizeForumConfig,
   postsInReply,
@@ -34,6 +35,7 @@ import {
   parseTags,
   unreadFor,
 } from '../../kernel/forum.js';
+import { BlockRelay } from '../../kernel/forum/grammar.js';
 import { RunKernel } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
 import type { WorkflowSpec } from '../../kernel/types.js';
@@ -602,6 +604,41 @@ describe('a member that cannot run the forum command', () => {
     // The whole reply at the end of the turn does not post it again.
     expect(relay.take(`${text} DONE`)).toEqual([]);
     expect(forumList(forumSpoolDir(RUN), 'other')).toMatch(/p00001 {2}reviewer .*WIN: tests pass/);
+  });
+
+  it('finds a block however the stream cuts it, without reading the whole reply again for other tags', () => {
+    const reply =
+      `${'<Row a={1} />\n'.repeat(20_000)}<new-forum-post title="WIN: one">body</new-forum-post>\n` +
+      'x <new-forum-post title="ASK: two" /> end';
+    for (const size of [1, 7, 12]) {
+      const relay = new BlockRelay(['new-forum-post'], { anywhere: true });
+      const from = 20_000 * 14 - 100;
+      const got: string[] = [];
+      const started = performance.now();
+      for (let i = size === 12 ? 0 : from; i < reply.length + size; i += size) {
+        got.push(...relay.take(reply.slice(0, i)).map((b) => b.attrs.title));
+      }
+      expect(got, `chunks of ${size}`).toEqual(['WIN: one', 'ASK: two']);
+      expect(performance.now() - started).toBeLessThan(5_000);
+    }
+    // A reply that is not the earlier one grown is read whole.
+    const relay = new BlockRelay(['new-forum-post'], { anywhere: true });
+    expect(relay.take('a much longer text that was streamed first, with nothing in it')).toEqual([]);
+    expect(relay.take('<new-forum-post title="WIN: x"/> short')).toHaveLength(1);
+    expect(relay.take(`<new-forum-post title="WIN: y"/> ${'other text '.repeat(20)}`)).toHaveLength(1);
+  });
+
+  it('is briefed with the last posts that name it whole, and handed the others with a later turn', () => {
+    const dir = forumSpoolDir(RUN);
+    ensureForumSpool(RUN, {});
+    for (let i = 1; i <= 7; i++) forumPost(dir, 'build', { title: `ASK @reviewer question ${i}`, body: `body-${i}` });
+    const brief = forumBrief(RUN, 'reviewer', ['reviewer', 'build'], {}, { readOnly: true });
+    expect(brief).not.toContain('body-2');
+    expect(brief).toContain('body-3');
+    const inbox = forumTurnInbox(RUN, 'reviewer', { readOnly: true });
+    expect(inbox).toContain('body-1');
+    expect(inbox).toContain('body-2');
+    expect(inbox).not.toContain('body-3');
   });
 
   it('gets a brief with the forum as it stands instead of commands, and its reply blocks reach the team', async () => {

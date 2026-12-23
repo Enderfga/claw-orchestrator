@@ -704,8 +704,13 @@ export interface NodeRecord {
   state: NodeState;
   /** Attempts of the current visit (retry counter). */
   attempts: number;
-  /** Times the router has sent control here (loop counter). */
+  /** Times control has entered the node, a resume's included; it keeps the names of each visit's sessions apart. */
   visits: number;
+  /**
+   * How many of `visits` were made again because the run was resumed or restarted.
+   * Loop bounds count the rest (`loopVisits`).
+   */
+  resumedVisits?: number;
   startedAt?: string;
   endedAt?: string;
   error?: string;
@@ -909,8 +914,15 @@ export interface RunRecord {
 
 // ─── Events ─────────────────────────────────────────────────────────────────
 
+/** The fields of a run fixed at its start that its spec does not say. */
+export type RunStartFacts = Pick<
+  RunRecord,
+  'cwd' | 'permissionLimits' | 'parentSession' | 'isolation' | 'forum' | 'contractHashes' | 'selfAssessed'
+>;
+
 export type KernelEvent =
-  | { ts: string; type: 'run_created'; runId: string; workflow: string }
+  /** `start`: what the run was started with besides its spec, for a replay; absent in logs from before it was kept. */
+  | { ts: string; type: 'run_created'; runId: string; workflow: string; start?: RunStartFacts }
   | { ts: string; type: 'run_state'; state: RunState; outcome?: RunOutcome; error?: string }
   | { ts: string; type: 'node_state'; node: string; state: NodeState; attempt?: number; error?: string }
   | { ts: string; type: 'node_output'; node: string; text: string }

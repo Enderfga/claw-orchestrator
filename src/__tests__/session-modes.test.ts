@@ -716,3 +716,28 @@ describe('a mode of a session working for a workflow an agent wrote', () => {
     }
   });
 });
+
+describe("a workflow's agent that runs as a mode", () => {
+  const nodes = (mode: string) =>
+    ['a', 'b', 'c'].map((id) => ({ id, kind: 'agent', engine: 'codex', prompt: 'speed it up', mode }));
+  const run = async (mode: string, maxBudgetUsd: number) => {
+    const started = await mgr.workflowStart({ name: 'modes', cwd: ROOT, maxBudgetUsd, nodes: nodes(mode) } as never);
+    return (await mgr.kernel.wait(started.runId))!;
+  };
+  const spent = () => [...made.values()].reduce((sum, s) => sum + s.cost, 0);
+
+  it("counts what the mode's child on another engine spent in the run, under its cap", async () => {
+    const done = await run('boost@agy', 0.8);
+    expect(spent()).toBeCloseTo(1, 6);
+    expect(done.costUsd).toBeCloseTo(1, 6);
+    expect(done.error).toMatch(/the run's budget is spent: .* before node 'c'/);
+  });
+
+  it("counts what the mode's own run spent, under its cap", async () => {
+    specs.set('engine:codex', { turnCost: 0.5 });
+    const done = await run('deep-research@clawo', 0.8);
+    expect(spent()).toBeGreaterThan(0);
+    expect(done.costUsd).toBeCloseTo(spent(), 4);
+    expect(done.nodes.c.state).toBe('pending');
+  });
+});

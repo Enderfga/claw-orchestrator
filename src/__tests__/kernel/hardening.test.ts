@@ -15,7 +15,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { RunKernel } from '../../kernel/engine.js';
+import { RunKernel, type NodeExecutor } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
 import { createAndAcquire, deleteRunDir, isValidRunId, listRunIds, loadRun, runDir } from '../../kernel/store.js';
 import { exec } from '../../kernel/exec.js';
@@ -513,6 +513,127 @@ describe('subflow', () => {
     expect(done.outcome).toBe('unverified');
     expect(done.state).toBe('completed');
   }, 30_000);
+
+  /** A kernel whose agent nodes run as `agent` says. */
+  const subKernel = (agent: NodeExecutor) => {
+    const kernel = registerDefaultExecutors(new RunKernel({ nodeTimeoutMs: 300 }));
+    kernel.setExecutor('agent', agent);
+    return kernel;
+  };
+  const oneAgent: WorkflowSpec = { name: 'child', nodes: [{ id: 'a', kind: 'agent', prompt: 'x' }] };
+
+  it('stops the child of an attempt that timed out before the next attempt starts one', async () => {
+    let live = 0;
+    let most = 0;
+    let started = 0;
+    const kernel = subKernel(async (_n, ctx) => {
+      started++;
+      most = Math.max(most, ++live);
+      while (!ctx.signal.aborted) await new Promise((r) => setTimeout(r, 5));
+      live--;
+      return { ok: false, error: 'cancelled', costUsd: 3 };
+    });
+    const child = { ...oneAgent, nodes: [{ ...oneAgent.nodes[0], timeoutMs: 60_000 }] };
+    const run = await kernel.start({
+      name: 'parent',
+      cwd: tmp,
+      nodes: [
+        { id: 'sub', kind: 'subflow', workflow: child, timeoutMs: 150, retry: { max: 1, backoffMs: 1 } } as never,
+      ],
+    });
+    const done = (await kernel.wait(run.runId))!;
+    expect(done.nodes.sub.error).toMatch(/timed out/);
+    expect([started, most, live]).toEqual([2, 1, 0]);
+    expect(done.costUsd).toBe(6);
+  });
+
+  it('is not cut by the default node timeout, which its own nodes have', async () => {
+    const kernel = subKernel(async () => {
+      await new Promise((r) => setTimeout(r, 200));
+      return { ok: true };
+    });
+    const child: WorkflowSpec = { name: 'child', nodes: ['a', 'b'].map((id) => ({ id, kind: 'agent', prompt: 'x' })) };
+    const run = await kernel.start({
+      name: 'parent',
+      cwd: tmp,
+      nodes: [{ id: 'sub', kind: 'subflow', workflow: child }],
+    });
+    expect((await kernel.wait(run.runId))!.state).toBe('completed');
+  });
+
+  it("holds the child to what is left of the parent's budget, or to its own lower cap", async () => {
+    const caps: Array<number | undefined> = [];
+    const kernel = subKernel(async (_n, ctx) => {
+      caps.push(ctx.budgetUsd);
+      return { ok: true, costUsd: 1 };
+    });
+    const run = await kernel.start({
+      name: 'parent',
+      cwd: tmp,
+      maxBudgetUsd: 5,
+      nodes: [
+        { id: 'one', kind: 'subflow', workflow: oneAgent },
+        { id: 'two', kind: 'subflow', workflow: { ...oneAgent, maxBudgetUsd: 2 } },
+        { id: 'three', kind: 'subflow', workflow: { ...oneAgent, maxBudgetUsd: 9 } },
+      ],
+    });
+    expect((await kernel.wait(run.runId))!.state).toBe('completed');
+    expect(caps).toEqual([5, 2, 3]);
+  });
+
+  it('is taken up again by a resumed parent, its finished nodes not run twice', async () => {
+    const ran: string[] = [];
+    const agent =
+      (hold: string): NodeExecutor =>
+      async (n, ctx) => {
+        ran.push(n.id);
+        while (n.id === hold && !ctx.signal.aborted) await new Promise((r) => setTimeout(r, 5));
+        return { ok: true, costUsd: 1 };
+      };
+    const child: WorkflowSpec = {
+      name: 'child',
+      nodes: ['one', 'two'].map((id) => ({ id, kind: 'agent', prompt: 'x', timeoutMs: 60_000 })),
+    };
+    const first = subKernel(agent('two'));
+    const run = await first.start({
+      name: 'parent',
+      cwd: tmp,
+      nodes: [{ id: 'sub', kind: 'subflow', workflow: child }],
+    });
+    while (!ran.includes('two')) await new Promise((r) => setTimeout(r, 5));
+    const childId = loadRun(run.runId)!.nodes.sub.childRunId!;
+    await first.shutdown();
+
+    const second = subKernel(agent('none'));
+    await second.resume(run.runId);
+    const done = (await second.wait(run.runId))!;
+    expect(done.state).toBe('completed');
+    expect(done.nodes.sub.childRunId).toBe(childId);
+    expect(ran).toEqual(['one', 'two', 'two']);
+    expect(done.costUsd).toBe(2);
+  });
+
+  it('starts a new child when the resumed parent was between attempts, the failed one already counted', async () => {
+    let fail = true;
+    const agent: NodeExecutor = async () => (fail ? { ok: false, error: 'no', costUsd: 1 } : { ok: true, costUsd: 1 });
+    const first = subKernel(agent);
+    const run = await first.start({
+      name: 'parent',
+      cwd: tmp,
+      nodes: [{ id: 'sub', kind: 'subflow', workflow: oneAgent, retry: { max: 1, backoffMs: 60_000 } }],
+    });
+    while (loadRun(run.runId)!.costUsd !== 1) await new Promise((r) => setTimeout(r, 5));
+    const failed = loadRun(run.runId)!.nodes.sub.childRunId;
+    await first.shutdown();
+
+    fail = false;
+    const second = subKernel(agent);
+    await second.resume(run.runId);
+    const done = (await second.wait(run.runId))!;
+    expect(done.state).toBe('completed');
+    expect(done.nodes.sub.childRunId).not.toBe(failed);
+    expect(done.costUsd).toBe(2);
+  });
 
   it('hands the parent secrets down to the child', async () => {
     // Secrets are the custom-engine configs the spec deliberately cannot carry;

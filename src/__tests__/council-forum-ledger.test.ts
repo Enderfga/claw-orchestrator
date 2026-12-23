@@ -247,6 +247,57 @@ describe('the user’s posts a seat is handed', { timeout: 30_000 }, () => {
     expect(nextBob).toEqual([]);
   });
 
+  it('are handed again next round to a seat whose turn failed, steers too, and to that seat only', async () => {
+    for (const forum of [undefined, false as const]) {
+      const ref: { kernel?: RunKernel } = {};
+      const runId = `council-failed-seat-${forum === false ? 'off' : 'on'}`;
+      const fake = fakeManager({
+        fail: (seat, round) => seat === 'bob' && (round === 2 || round === 3),
+        during: (s) => {
+          if (s.round !== 1 || s.seat !== 'alice') return;
+          councilInjectPost(loadRun(runId)!, `${'long '.repeat(500)}INJECT-END`);
+          ref.kernel!.steer(runId, 'STEER-TEXT');
+        },
+      });
+      const kernel = (ref.kernel = new RunKernel({ nodeTimeoutMs: 60_000, manager: fake.manager as never }));
+      kernel.setExecutor('council', executeCouncilNode);
+      const spec = councilWorkflow({
+        task: TASK,
+        cwd: repo,
+        agents: seats,
+        maxRounds: 5,
+        ...(forum === false ? { forum } : {}),
+      });
+      await kernel.start(spec, { runId });
+      await kernel.wait(runId);
+      const had = (seat: string, text: string) =>
+        fake.sent
+          .filter((s) => s.seat === seat && (s.message.split('## User Injection')[1] ?? '').includes(text))
+          .map((s) => s.round);
+      for (const text of ['INJECT-END', 'STEER-TEXT']) {
+        expect(had('alice', text), `${runId} ${text}`).toEqual([2]);
+        expect(had('bob', text), `${runId} ${text}`).toEqual([2, 3, 4]);
+      }
+    }
+  });
+
+  it('that are steers with no post are handed again too, on a council off the forum', async () => {
+    const run = await heldCouncil(councilWorkflow({ task: TASK, cwd: repo, agents: seats }));
+    const given = [[{ text: 'no post' }], []];
+    const ctx = { ...run.ctx, takeSteerEntries: () => given.shift() ?? [] } as NodeContext;
+    const hooks = councilForumHooks(ctx, { nodeId: 'council', seats: [{ name: '_alice' }, { name: '_bob' }] });
+    expect(hooks.takeInjections!(1, '_alice')).toEqual(['no post']);
+    expect(hooks.takeInjections!(1, '_bob')).toEqual(['no post']);
+    await hooks.onRoundEnd!(1, [
+      { agent: '_alice', response: response('_alice', 1, 'done', false) },
+      { agent: '_bob', error: 'usage limit' },
+    ]);
+    expect(hooks.takeInjections!(2, '_alice')).toEqual([]);
+    expect(hooks.takeInjections!(2, '_bob')).toEqual(['no post']);
+    expect(forumPosts(run.runId)).toEqual([]);
+    await run.finish();
+  });
+
   it('are kept with the node, so a resumed council does not hand a finished round’s posts again', async () => {
     let runId = '';
     const first = fakeManager({

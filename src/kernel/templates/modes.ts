@@ -342,9 +342,13 @@ function writer(p: Prepared, engine: string | undefined): AgentPermissions {
   };
 }
 
-/** The permissions of an agent that only reads (`READ_ONLY`), with the tools the session denies. */
+/**
+ * The permissions of an agent that only reads (`READ_ONLY`), with the tools the session denies.
+ * The pair stays in the spec on every engine: the checks' environment is chosen by it, and the
+ * node starts an ACP agent with `plan` alone.
+ */
 function reader(p: Prepared, engine: string | undefined): AgentPermissions {
-  return heldPermissions(READ_ONLY, engineOf(engine), p.limits);
+  return { ...heldPermissions(READ_ONLY, engineOf(engine), p.limits), ...READ_ONLY };
 }
 
 /**

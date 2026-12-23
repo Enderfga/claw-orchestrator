@@ -54,7 +54,7 @@ import path from 'node:path';
 import { configPath, defaultEngine, sessionDefaults } from '../clawo-config.js';
 import { normalizeFallbackEngines, normalizeFallbackTarget } from '../failover.js';
 import { normalizeSwarm } from '../swarm.js';
-import { isScalar } from './conditions.js';
+import { isScalar, loopVisits } from './conditions.js';
 import { agentSpecProblems } from './agent-spec.js';
 import { normalizePermissionLimits, type PermissionLimits } from './limits.js';
 import { sanitizeCwd } from '../validation.js';
@@ -118,6 +118,8 @@ import {
   nodeArtifactPath,
   readEvents,
   runDir,
+  runDirExists,
+  runExistsMessage,
   runIsDetached,
   summarize,
   type CommitBatch,
@@ -136,6 +138,7 @@ import {
   type RunOutcome,
   type RunRecord,
   type RunResume,
+  type RunStartFacts,
   type ContractDrift,
   type RouterCondition,
   type SubflowNode,
@@ -287,7 +290,7 @@ export interface NodeContext {
   attempt: number;
   /**
    * How long this attempt may run: the node's `timeoutMs`, or the kernel's node
-   * default; undefined for the kinds that own their timeout (autoloop, goal). A
+   * default; undefined for the kinds that own their timeout (autoloop, goal, subflow). A
    * node whose work is one engine turn gives the turn this long, so the turn is
    * not cut by a shorter default of its own.
    */
@@ -562,7 +565,31 @@ export interface StartOptions {
   permissionLimits?: PermissionLimits;
 }
 
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+/** Wait `ms`, or until `signal` is aborted: it is polled, since it carries no event. */
+async function sleep(ms: number, signal: { aborted: boolean }): Promise<void> {
+  const until = Date.now() + ms;
+  for (let left = ms; left > 0 && !signal.aborted; left = until - Date.now()) {
+    await new Promise((r) => setTimeout(r, Math.min(left, 200)));
+  }
+}
+
+/** What `work` settles to within `graceMs`; undefined when it has not by then. `work` never rejects. */
+async function settledWithin<T>(work: Promise<T>, graceMs: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const grace = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), graceMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([work, grace]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const GATE_REJECTED = 'rejected at human gate';
+const loopBoundError = (nodeId: string, maxVisits: number): string =>
+  `node '${nodeId}' exceeded the ${maxVisits}-visit loop bound`;
 
 /**
  * A binding to another run's forum: a valid run, and an agent name on it, or a
@@ -1244,6 +1271,12 @@ export function prepareSpec(spec: WorkflowSpec): WorkflowSpec {
   };
 }
 
+/** What a goal node's checkpoint says it spent, its judges included, that the run's cost does not have yet. */
+function unreportedGoalSpend(data: unknown): number {
+  const d = data as { costUsd?: number; reportedCostUsd?: number; judging?: { costUsd?: number } } | undefined;
+  return (d?.costUsd ?? 0) + (d?.judging?.costUsd ?? 0) - (d?.reportedCostUsd ?? 0);
+}
+
 export class RunKernel extends EventEmitter {
   private readonly manager?: SessionManagerLike;
   private readonly logger: Logger;
@@ -1405,6 +1438,9 @@ export class RunKernel extends EventEmitter {
     if (!isValidRunId(runId)) {
       throw new Error(`Invalid run id ${JSON.stringify(runId)}: must be a single path segment ([A-Za-z0-9._-])`);
     }
+    // Before anything is kept for the id or a live run of it is retired: a run
+    // that exists stays as it is. `createAndAcquire` decides between processes.
+    if (runDirExists(runId)) throw new Error(runExistsMessage(runId));
     let cwd = opts.cwd || spec.cwd || process.cwd();
     const now = new Date().toISOString();
 
@@ -1455,11 +1491,11 @@ export class RunKernel extends EventEmitter {
 
     if (opts.secrets) this._secrets.set(runId, opts.secrets);
     if (opts.tag) this._tags.set(runId, opts.tag);
-    // A run id may be reused once its previous run is gone — a failed start
-    // frees it. But two live runs with the same id in one process would write
-    // over each other's checkpoints, so the old one is stopped and waited for
-    // first. This is the in-process half of what the lease does across
-    // processes.
+    // A run id may be reused once its previous run is gone: a failed start or a
+    // delete frees it, while the old handle may still be stopping. Two live runs
+    // with the same id in one process would write over each other's checkpoints,
+    // so the old one is stopped and waited for first. This is the in-process half
+    // of what the lease does across processes.
     await this._retire(runId);
     // Creating and claiming are one step, and the directory creation is itself
     // the claim: two processes cannot both come away believing they made this
@@ -1482,7 +1518,18 @@ export class RunKernel extends EventEmitter {
     else if (needsTestSnapshot(spec))
       record.baseTests = await snapshotTests(cwd, protectedPathsFor(specContracts(spec), cwd));
     const { txn, signal } = this._open(guard, record);
-    if (!txn.apply(() => undefined, [{ ts: now, type: 'run_created', runId, workflow: spec.name }])) {
+    // The log is what a lost checkpoint is rebuilt from, so it says where the run works and what it may do.
+    const { parentSession, forum } = record;
+    const start: RunStartFacts = {
+      cwd,
+      permissionLimits,
+      parentSession,
+      isolation,
+      forum,
+      contractHashes,
+      selfAssessed,
+    };
+    if (!txn.apply(() => undefined, [{ ts: now, type: 'run_created', runId, workflow: spec.name, start }])) {
       throw new Error(`Run '${runId}' could not be checkpointed: the claim was lost before it started`);
     }
 
@@ -1531,6 +1578,11 @@ export class RunKernel extends EventEmitter {
     // polling `resume` on a completed run minted a lease nobody would ever
     // release, blocking the next process from restarting it.
     if (isTerminalRunState(record.state) && !opts.restart) return record;
+    if (!record.cwd) {
+      throw new Error(
+        `Run '${runId}' cannot be resumed: its checkpoint is lost and its event log does not name the directory it ran in`,
+      );
+    }
     // Claim it: two processes resuming the same run would each execute its
     // nodes, with every side effect happening twice.
     // A declared contract is checked before the run is claimed: one that cannot
@@ -1570,10 +1622,11 @@ export class RunKernel extends EventEmitter {
     const guard = acquireLease(runId, this.ownerId);
     // A run that ended in a worktree had it removed; it goes back on the branch.
     let restoredWorktree = false;
-    if (record.isolation && (record.isolation.removed || !fs.existsSync(record.isolation.worktree))) {
+    if (record.isolation) {
       try {
+        const gone = record.isolation.removed || !fs.existsSync(record.isolation.worktree);
         restoreRunWorktree(record.isolation);
-        restoredWorktree = true;
+        restoredWorktree = gone;
       } catch (err) {
         releaseLease(guard);
         throw new Error(`Run '${runId}' could not get its worktree back: ${(err as Error).message}`);
@@ -1589,6 +1642,17 @@ export class RunKernel extends EventEmitter {
         draft.suspended = undefined;
         if (opts.restart && wasTerminal) draft.execution = undefined;
         for (const n of Object.values(draft.nodes)) {
+          // The visit this resume makes again is not another pass of the workflow's loop. A
+          // router that finished is entered again too (`_resumePoint`), and a restart is a run
+          // from the top.
+          if (opts.restart && wasTerminal) n.resumedVisits = n.visits;
+          else if (
+            n.state === 'running' ||
+            n.state === 'awaiting_human' ||
+            (n.kind === 'router' && n.state !== 'pending' && n.id === draft.currentNode)
+          ) {
+            n.resumedVisits = (n.resumedVisits ?? 0) + 1;
+          }
           if (n.state === 'running' || (opts.restart && wasTerminal)) {
             // A node found running started and did not finish: whatever it did
             // outside the run directory may already have happened.
@@ -1710,15 +1774,15 @@ export class RunKernel extends EventEmitter {
     }
     txn.apply((draft) => {
       draft.suspended = undefined;
-      // A goal node reports its spend to the run when it returns, the part of its checkpoint's `costUsd` not yet
-      // in `reportedCostUsd`. One that will never return reports it here, or the run's cost leaves it out.
+      // A goal node reports its spend to the run when it returns. One that will never return reports it here, or
+      // the run's cost leaves it out.
       for (const node of Object.values(draft.nodes)) {
         if (draft.spec.nodes.find((n) => n.id === node.id)?.kind !== 'goal') continue;
-        const data = node.data as { costUsd?: number; reportedCostUsd?: number } | undefined;
-        const unreported = (data?.costUsd ?? 0) - (data?.reportedCostUsd ?? 0);
-        if (!data || !(unreported > 0)) continue;
+        const unreported = unreportedGoalSpend(node.data);
+        if (!(unreported > 0)) continue;
+        const data = node.data as { reportedCostUsd?: number };
         draft.costUsd = (draft.costUsd ?? 0) + unreported;
-        node.data = { ...data, reportedCostUsd: data.costUsd };
+        node.data = { ...data, reportedCostUsd: (data.reportedCostUsd ?? 0) + unreported };
       }
     });
     // Writes the terminal state, saves an isolated run's worktree, records the outcome and hands the claim back.
@@ -2014,12 +2078,10 @@ export class RunKernel extends EventEmitter {
     // A run in a worktree of its own saves what it left on its branch as it ends,
     // and the worktree goes. Once: a later terminal write finds it done.
     const iso = txn.record.isolation;
-    let saved: { commit?: string; error?: string } | undefined;
+    let saved: { commit?: string; headBranch?: string; error?: string } | undefined;
     if (terminal && iso && !iso.removed && !txn.lost) {
       try {
-        saved = {
-          commit: finalizeRunWorktree(iso, `clawo ${txn.record.workflow} ${txn.guard.runId}: ${state}, ${outcome}`),
-        };
+        saved = finalizeRunWorktree(iso, `clawo ${txn.record.workflow} ${txn.guard.runId}: ${state}, ${outcome}`);
       } catch (err) {
         saved = { error: (err as Error).message };
         this.logger.warn?.(`[kernel ${txn.guard.runId}] could not save the run's worktree: ${saved.error}`);
@@ -2032,7 +2094,13 @@ export class RunKernel extends EventEmitter {
         if (error) draft.error = error;
         if (saved && draft.isolation) {
           draft.isolation = saved.commit
-            ? { ...draft.isolation, commit: saved.commit, removed: true }
+            ? {
+                ...draft.isolation,
+                commit: saved.commit,
+                headBranch: saved.headBranch,
+                removed: true,
+                saveError: undefined,
+              }
             : { ...draft.isolation, saveError: saved.error };
         }
         // Terminal states carry `endedAt`; this is the one place that stamps it.
@@ -2123,7 +2191,7 @@ export class RunKernel extends EventEmitter {
           ...(record.error ? { error: record.error.slice(0, 500) } : {}),
           ...(record.spec.contract?.id ? { contractId: record.spec.contract.id } : {}),
           ...(record.evidenceId ? { evidenceId: record.evidenceId } : {}),
-          ...(record.isolation ? { branch: record.isolation.branch } : {}),
+          ...(record.isolation ? { branch: record.isolation.headBranch ?? record.isolation.branch } : {}),
           ...(record.parentSession ? { parentSession: record.parentSession } : {}),
         },
         this.logger,
@@ -2147,7 +2215,10 @@ export class RunKernel extends EventEmitter {
         node.state = state;
         if (extra.attempt !== undefined) node.attempts = extra.attempt;
         if (extra.error) node.error = extra.error;
-        if (state === 'running') node.startedAt = ts;
+        if (state === 'running') {
+          node.startedAt = ts;
+          node.error = undefined;
+        }
         if (state === 'succeeded' || state === 'failed' || state === 'skipped' || state === 'cancelled') {
           node.endedAt = ts;
           node.interrupted = undefined;
@@ -2195,6 +2266,37 @@ export class RunKernel extends EventEmitter {
     return this._firstPending(record);
   }
 
+  /**
+   * End a run whose last node had already ended it. The node's end and the run's
+   * are two commits; a process that died between them left the run non-terminal
+   * at a node nothing follows. True when it did.
+   */
+  private async _endedAtNode(handle: RunHandle): Promise<boolean> {
+    const record = handle.txn.record;
+    const id = record.currentNode;
+    const node = id ? record.nodes[id] : undefined;
+    const spec = id ? this._nodeSpec(record, id) : undefined;
+    if (!id || !node || !spec) return false;
+    if (node.state === 'cancelled') {
+      this._setRunState(handle, 'cancelled');
+      return true;
+    }
+    if (node.state !== 'failed') return false;
+    const maxVisits = record.spec.maxNodeVisits ?? DEFAULT_MAX_NODE_VISITS;
+    if (loopVisits(node) > maxVisits) {
+      this._setRunState(handle, 'failed', loopBoundError(id, maxVisits));
+      return true;
+    }
+    if (spec.kind === 'human_gate' && node.error === GATE_REJECTED) {
+      this._setRunState(handle, 'failed', GATE_REJECTED);
+      return true;
+    }
+    if ((spec.onFailure ?? 'fail') !== 'fail') return false;
+    const refuted = record.outcome === 'refuted' && record.verdict?.node === id;
+    await this._finish(handle, `node '${id}' failed: ${node.error ?? 'unknown'}`, refuted ? 'completed' : undefined);
+    return true;
+  }
+
   private _firstPending(record: RunRecord): string | undefined {
     for (const n of record.spec.nodes) {
       const rec = record.nodes[n.id];
@@ -2209,17 +2311,21 @@ export class RunKernel extends EventEmitter {
     timeoutMs: number | undefined,
     attemptSignal: { aborted: boolean },
     inflight: Set<Promise<unknown>>,
-    onTimeout?: () => void,
+    /** Stops the attempt's own work; true when it was asked to stop, so it can be waited for. */
+    stop: () => boolean,
+    /** What the attempt spent, when it ends only after the kernel stopped waiting for it. */
+    onLateCost: (costUsd: number) => void,
   ): Promise<NodeResult> {
     const executor = this.executors[node.kind];
     if (!executor) {
       return { ok: false, error: `no executor registered for node kind '${node.kind}'` };
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopping = false;
     const timeout =
       timeoutMs === undefined
         ? undefined
-        : new Promise<NodeResult>((resolve) => {
+        : new Promise<undefined>((resolve) => {
             timer = setTimeout(
               () => {
                 // Aborts this attempt only. A timeout is a node failure — it still gets
@@ -2231,11 +2337,11 @@ export class RunKernel extends EventEmitter {
                 // timed-out agent turn kept running beside its retry, in the same
                 // tree, and kept spending.
                 try {
-                  onTimeout?.();
+                  stopping = stop();
                 } catch {
                   // Best-effort, as for cancel.
                 }
-                resolve({ ok: false, error: `node timed out after ${timeoutMs}ms` });
+                resolve(undefined);
               },
               Math.min(timeoutMs, MAX_TIMER_MS),
             );
@@ -2250,13 +2356,31 @@ export class RunKernel extends EventEmitter {
       .finally(() => inflight.delete(running));
     inflight.add(running);
 
+    let settled: NodeResult | undefined;
     try {
-      return timeout ? await Promise.race([running, timeout]) : await running;
-    } catch (err) {
-      return { ok: false, error: (err as Error).message };
+      settled = timeout ? await Promise.race([running, timeout]) : await running;
     } finally {
       if (timer) clearTimeout(timer);
     }
+    if (settled) return settled;
+    // Timed out. What the attempt spent is known only once it has stopped: waited for briefly,
+    // so its retry's budget and a run that ends here count it, and taken whenever it comes after that.
+    const stopped = stopping ? await settledWithin(running, QUIESCE_GRACE_MS) : undefined;
+    if (!stopped) void running.then((late) => late.costUsd && onLateCost(late.costUsd));
+    return {
+      ok: false,
+      error: `node timed out after ${timeoutMs}ms`,
+      ...(stopped?.costUsd === undefined ? {} : { costUsd: stopped.costUsd }),
+    };
+  }
+
+  /** Add to the run's cost what an attempt spent whose result is not absorbed. */
+  private _addCost(txn: RunTxn, costUsd: number): void {
+    if (!(costUsd > 0) || isTerminalRunState(txn.record.state)) return;
+    txn.apply((draft) => {
+      draft.costUsd = (draft.costUsd ?? 0) + costUsd;
+      draft.updatedAt = new Date().toISOString();
+    });
   }
 
   /**
@@ -2270,23 +2394,14 @@ export class RunKernel extends EventEmitter {
    */
   private async _awaitQuiescence(handle: RunHandle, graceMs: number): Promise<boolean> {
     if (handle.inflight.size === 0) return true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const grace = new Promise<'timeout'>((resolve) => {
-      timer = setTimeout(() => resolve('timeout'), graceMs);
-      if (typeof timer.unref === 'function') timer.unref();
-    });
-    const settled = Promise.allSettled([...handle.inflight]).then(() => 'settled' as const);
-    try {
-      return (await Promise.race([settled, grace])) === 'settled';
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    return (await settledWithin(Promise.allSettled([...handle.inflight]), graceMs)) !== undefined;
   }
 
   private async _run(handle: RunHandle): Promise<RunRecord> {
     const txn = handle.txn;
     const maxVisits = txn.record.spec.maxNodeVisits ?? DEFAULT_MAX_NODE_VISITS;
     this._setRunState(handle, 'running');
+    if (await this._endedAtNode(handle)) return txn.record;
 
     let cursor = this._resumePoint(txn.record);
 
@@ -2329,9 +2444,9 @@ export class RunKernel extends EventEmitter {
       ) {
         return txn.record;
       }
-      if ((txn.record.nodes[nodeId]?.visits ?? 0) > maxVisits) {
+      if (loopVisits(txn.record.nodes[nodeId]) > maxVisits) {
         this._setNodeState(handle, nodeId, 'failed', { error: `visit limit ${maxVisits} exceeded` });
-        this._setRunState(handle, 'failed', `node '${nodeId}' exceeded the ${maxVisits}-visit loop bound`);
+        this._setRunState(handle, 'failed', loopBoundError(nodeId, maxVisits));
         return txn.record;
       }
 
@@ -2370,8 +2485,8 @@ export class RunKernel extends EventEmitter {
         const approved = await this._park(handle, nodeId);
         if (txn.finished) return txn.record;
         if (!approved) {
-          this._setNodeState(handle, nodeId, 'failed', { error: 'rejected at human gate' });
-          this._setRunState(handle, handle.signal.aborted ? 'cancelled' : 'failed', 'rejected at human gate');
+          this._setNodeState(handle, nodeId, 'failed', { error: GATE_REJECTED });
+          this._setRunState(handle, handle.signal.aborted ? 'cancelled' : 'failed', GATE_REJECTED);
           return txn.record;
         }
         this._setNodeState(handle, nodeId, 'succeeded');
@@ -2415,13 +2530,14 @@ export class RunKernel extends EventEmitter {
   private async _runWithRetry(handle: RunHandle, spec: NodeSpec): Promise<NodeResult> {
     const txn = handle.txn;
     const maxAttempts = (spec.retry?.max ?? 0) + 1;
-    // Autoloops and goals own their long-lived timeout policy. An explicit node
-    // timeout is still honoured, but the kernel's generic 30-minute default must
-    // not end a healthy loop merely because it is still running. A fan-out's
+    // Autoloops and goals own their long-lived timeout policy, and each node of a
+    // subflow has its own. An explicit node timeout is still honoured, but the
+    // kernel's generic 30-minute default must not end a healthy loop, or a child
+    // that holds one, merely because it is still running. A fan-out's
     // default is its agents' worst case, one after another.
     const timeoutMs =
       spec.timeoutMs ??
-      (spec.kind === 'autoloop' || spec.kind === 'goal'
+      (spec.kind === 'autoloop' || spec.kind === 'goal' || spec.kind === 'subflow'
         ? undefined
         : spec.kind === 'fanout'
           ? fanoutAgentsBudget(spec.agents, spec.synthesize, spec.agentTimeoutMs)
@@ -2434,6 +2550,12 @@ export class RunKernel extends EventEmitter {
                   memberTurnTimeoutMs(spec, this.nodeTimeoutMs)
                 : this.nodeTimeoutMs);
     let last: NodeResult = { ok: false, error: 'not attempted' };
+    // As before each node: a verifier runs on a spent budget.
+    const budgetSpent = (): boolean => {
+      const cap = txn.record.spec.maxBudgetUsd;
+      return cap !== undefined && (txn.record.costUsd ?? 0) >= cap && spec.kind !== 'verifier';
+    };
+    const visit = txn.record.nodes[spec.id]?.visits;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (handle.signal.aborted) return { ok: false, error: 'cancelled' };
@@ -2446,7 +2568,11 @@ export class RunKernel extends EventEmitter {
       // A node sees one signal that is the union of "this attempt gave up" and
       // "the whole run was cancelled"; the kernel keeps them apart.
       const attemptSignal = { aborted: false };
+      // The steers this attempt took went to its retry; it has no more say in them.
+      let requeued = false;
       const takeSteerEntries = (): SteerEntry[] => {
+        // An attempt the kernel gave up on would take what is for the next one.
+        if (attemptSignal.aborted) return [];
         const taken = handle.steer.splice(0, handle.steer.length);
         handle.steerTaken = (handle.steerTaken ?? 0) + taken.length;
         handle.steerTakenEntries = [...(handle.steerTakenEntries ?? []), ...taken];
@@ -2462,6 +2588,13 @@ export class RunKernel extends EventEmitter {
         spec.kind === 'agent' || spec.kind === 'goal'
           ? memberNameFor(runForumOf, spec.forumName ?? spec.id)
           : runForumOf.agent;
+      // Whether the node was tried or visited again since this attempt.
+      const wentOn = (): boolean => {
+        const node = txn.record.nodes[spec.id];
+        return node?.attempts !== attempt || node.visits !== visit;
+      };
+      // The checkpointed spend a goal's next attempt starts from, and reports itself.
+      let inCheckpoint = spec.kind === 'goal' ? unreportedGoalSpend(txn.record.nodes[spec.id]?.data) : 0;
       // What this attempt published to stop it, for its own timeout.
       let attemptHandle: unknown;
       const ctx: NodeContext = {
@@ -2491,6 +2624,7 @@ export class RunKernel extends EventEmitter {
         takeSteer: () => takeSteerEntries().map((e) => e.text),
         takeSteerEntries: () => takeSteerEntries(),
         untakeSteer: (texts) => {
+          if (requeued) return;
           const taken = handle.steerTakenEntries ?? [];
           // The latest taken entry with each text, put back in the order they were taken.
           const back = new Set<number>();
@@ -2531,12 +2665,17 @@ export class RunKernel extends EventEmitter {
           attemptHandle = h;
           handle.handles.set(spec.id, h);
         },
-        publish: (data) =>
-          txn.apply((draft) => {
+        publish: (data) => {
+          // An attempt the kernel gave up on must not write over the one after it.
+          if (wentOn()) return false;
+          const ok = txn.apply((draft) => {
             const node = draft.nodes[spec.id];
             if (node) node.data = data;
             draft.updatedAt = new Date().toISOString();
-          }),
+          });
+          if (ok && spec.kind === 'goal') inCheckpoint = unreportedGoalSpend(data);
+          return ok;
+        },
         secrets: handle.secrets,
         tag: handle.tag,
         setChild: (childRunId) => {
@@ -2548,17 +2687,45 @@ export class RunKernel extends EventEmitter {
         },
       };
 
-      last = await this._executeNode(spec, ctx, timeoutMs, attemptSignal, handle.inflight, () =>
-        (attemptHandle as { abort?: () => void } | undefined)?.abort?.(),
+      last = await this._executeNode(
+        spec,
+        ctx,
+        timeoutMs,
+        attemptSignal,
+        handle.inflight,
+        () => {
+          const abort = (attemptHandle as { abort?: () => void } | undefined)?.abort;
+          abort?.call(attemptHandle);
+          return !!abort;
+        },
+        (costUsd) => {
+          this._addCost(txn, wentOn() ? costUsd - inCheckpoint : costUsd);
+        },
       );
       if (last.ok || handle.signal.aborted) return last;
 
       if (attempt < maxAttempts) {
+        // Only the last attempt's result is absorbed: what this one spent is added here, before the
+        // next one is given what is left of the cap.
+        this._addCost(txn, last.costUsd ?? 0);
+        last = { ...last, costUsd: undefined };
+        if (budgetSpent()) return last;
+        // A retry's new sessions know nothing of the steers this attempt was given; an agent with a
+        // `sessionName` goes on in its session and may see them twice. A goal and an autoloop go on
+        // where they were, and give back what they did not deliver.
+        if (spec.kind !== 'goal' && spec.kind !== 'autoloop') {
+          requeued = true;
+          handle.steer.unshift(...(handle.steerTakenEntries ?? []));
+          handle.steerTakenEntries = [];
+          handle.steerTaken = 0;
+        }
         const backoff = (spec.retry?.backoffMs ?? 1000) * attempt;
         this.logger.warn?.(
           `[kernel] ${txn.guard.runId}/${spec.id} attempt ${attempt}/${maxAttempts} failed: ${last.error} — retrying in ${backoff}ms`,
         );
-        await sleep(backoff);
+        await sleep(backoff, handle.signal);
+        // An abandoned attempt may have reported its spend meanwhile.
+        if (budgetSpent()) return last;
       }
     }
     return last;

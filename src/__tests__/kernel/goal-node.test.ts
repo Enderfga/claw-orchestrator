@@ -9,6 +9,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1326,6 +1327,92 @@ describe('fan-out agents that run goals', () => {
     expect(m2.starts.filter((c) => c.engine === 'codex-app')).toHaveLength(0);
     const data = done!.nodes.impl.data as { goalRuns: Record<string, string> };
     expect(data.goalRuns).toEqual((record.nodes.impl.data as { goalRuns: Record<string, string> }).goalRuns);
+  });
+});
+
+describe('a goal agent in a worktree of its own', () => {
+  const git = (...a: string[]) =>
+    execFileSync('git', ['-C', tmp, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], {
+      encoding: 'utf8',
+    }).trim();
+
+  it('goes on in that worktree, on its branch, after the parent process stopped', async () => {
+    git('init', '-q', '-b', 'main');
+    fs.writeFileSync(path.join(tmp, '.gitignore'), 'wf/\nspool/\n');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'init');
+    const writes = (file: string, then: (s: FakeGoalSession) => void) =>
+      fakeManager((config) => {
+        const s = new FakeGoalSession('thread-W');
+        s.onSet = (_p, self) => {
+          fs.writeFileSync(path.join(String(config.cwd), file), 'x\n');
+          then(self);
+        };
+        return s;
+      });
+    let working = () => {};
+    const atWork = new Promise<void>((r) => (working = r));
+    const kernel = kernelWith(writes('first.txt', () => working()));
+    const run = await kernel.start({
+      name: 'wt-goal',
+      cwd: tmp,
+      nodes: [
+        {
+          id: 'f',
+          kind: 'fanout',
+          prompt: 'x',
+          agents: [{ name: 'a', engine: 'codex', objective: 'build it', workspace: 'worktree' }],
+        } as never,
+      ],
+    });
+    await atWork;
+    await kernel.shutdown();
+
+    const kernel2 = kernelWith(writes('second.txt', (s) => s.move('complete')));
+    await kernel2.resume(run.runId);
+    const done = (await kernel2.wait(run.runId))!;
+    expect(done.error).toBeUndefined();
+    const [r] = (done.nodes.f.data as { results: Array<{ branch: string }> }).results;
+    expect(git('ls-tree', '--name-only', r.branch).split('\n')).toEqual(
+      expect.arrayContaining(['first.txt', 'second.txt']),
+    );
+    expect(git('branch', '--list', 'clawo/*', '--format=%(refname:short)')).toBe(r.branch);
+  });
+});
+
+describe('what the goals of a fan-out spent', () => {
+  it('is that of every goal run a retry or another visit starts, each counted once', async () => {
+    const m = fakeManager((_c, n) => {
+      const s = new FakeGoalSession(`thread-${n}`);
+      s.onSet = (_p, self) => self.move('blocked');
+      return s;
+    });
+    Object.assign(m, { getStatus: () => ({ stats: { costUsd: 2 } }) });
+    const kernel = kernelWith(m);
+    const agents = [{ name: 'alpha', engine: 'codex', objective: 'build it' }];
+    const done = await kernel.wait(
+      (
+        await kernel.start({
+          name: 'f',
+          cwd: tmp,
+          nodes: [
+            {
+              id: 'f',
+              kind: 'fanout',
+              prompt: 'x',
+              agents,
+              retry: { max: 1, backoffMs: 1 },
+              onFailure: 'continue',
+            } as never,
+            { id: 'r', kind: 'router', routes: [{ when: { type: 'visits_lt', node: 'f', n: 2 }, to: 'f' }] },
+          ],
+        })
+      ).runId,
+    );
+    expect(done!.nodes.f.visits).toBe(2);
+    // Two visits of two attempts, each with a goal run of its own.
+    expect(m.starts).toHaveLength(4);
+    expect(done!.costUsd).toBeCloseTo(8, 6);
   });
 });
 
