@@ -20,6 +20,7 @@ import * as readline from 'node:readline';
 import { randomUUID } from 'node:crypto';
 
 import { CursorConfigMirror, withCursorConfigMirror } from './cursor-config-dir.js';
+import { holdTempDir, removeTempDir } from './mcp-servers.js';
 import { execEngine, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { registerQuotaReader } from './engine-quota.js';
 import { readGrokCliKind } from './grok-cli.js';
@@ -79,6 +80,7 @@ export async function listCursorCommands(
     isolate: ['acp-sessions'],
   });
   const configDir = mirror.prepare();
+  holdTempDir(mirror.dir);
   // `--trust`: since 2026.12.15 `cursor-agent acp` refuses `session/new` in a folder not yet trusted, as print
   // mode does without it; the print-mode turns of the cursor engine pass it too.
   const proc = spawnEngine(bin, ['--trust', 'acp'], {
@@ -133,8 +135,8 @@ export async function listCursorCommands(
     proc.stdin?.end();
     killEngineTree(proc);
     // The directory goes once the server has exited, so nothing it still writes lands in the user's.
-    if (proc.exitCode != null || proc.signalCode != null) mirror.remove();
-    else proc.once('close', () => mirror.remove());
+    if (proc.exitCode != null || proc.signalCode != null) removeTempDir(mirror.dir);
+    else proc.once('close', () => removeTempDir(mirror.dir));
   }
 }
 

@@ -20,6 +20,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+import { holdTempDir, removeTempDir } from './mcp-servers.js';
+
 /** The config file Cursor writes its model selection into. */
 export const CURSOR_CONFIG_FILE = 'cli-config.json';
 
@@ -74,7 +76,11 @@ export class CursorConfigMirror {
     try {
       fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
       // Chats must land in the user's directory: create it where Cursor would, so the link has a target.
-      fs.mkdirSync(path.join(this.source, 'chats'), { recursive: true });
+      try {
+        fs.mkdirSync(path.join(this.source, 'chats'), { recursive: true });
+      } catch {
+        // A link that leads nowhere: skipped below like any other.
+      }
       for (const name of fs.readdirSync(this.source)) {
         if (this.copies.includes(name)) continue;
         const at = path.join(this.dir, name);
@@ -84,7 +90,13 @@ export class CursorConfigMirror {
         }
         if (exists(at)) continue;
         const target = path.join(this.source, name);
-        const dir = fs.statSync(target).isDirectory();
+        let dir: boolean;
+        try {
+          dir = fs.statSync(target).isDirectory();
+        } catch {
+          // A link that leads nowhere, or a file deleted since the listing: nothing for Cursor to see.
+          continue;
+        }
         fs.symlinkSync(target, at, dir && process.platform === 'win32' ? 'junction' : dir ? 'dir' : 'file');
       }
       for (const name of this.copies) {
@@ -130,10 +142,11 @@ export class CursorConfigMirror {
 export async function withCursorConfigMirror<T>(fn: (env: NodeJS.ProcessEnv) => Promise<T>): Promise<T> {
   const mirror = new CursorConfigMirror(path.join(os.tmpdir(), `claw-cursor-cfg-${randomUUID()}`));
   const dir = mirror.prepare();
+  holdTempDir(mirror.dir);
   try {
     return await fn({ ...process.env, ...(dir ? { CURSOR_CONFIG_DIR: dir } : {}) });
   } finally {
-    mirror.remove();
+    removeTempDir(mirror.dir);
   }
 }
 

@@ -203,13 +203,13 @@ export function mcpServersUnsupported(engine: EngineType, servers: McpServers): 
   return undefined;
 }
 
-// ─── The directories that hold a session's secrets ──────────────────────────
+// ─── Temporary directories that hold what is the user's own ─────────────────
 
-/** Directories holding MCP server secrets that no session stop has removed yet. */
-const liveSecretDirs = new Set<string>();
+/** Directories `holdTempDir` noted that nothing has removed yet. */
+const liveTempDirs = new Set<string>();
 
-function removeLiveSecretDirs(): void {
-  for (const dir of liveSecretDirs) {
+function removeLiveTempDirs(): void {
+  for (const dir of liveTempDirs) {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
     } catch {
@@ -219,18 +219,19 @@ function removeLiveSecretDirs(): void {
 }
 
 /**
- * Note a directory that holds a session's MCP server secrets. One still here
- * when this process exits (no session stop removed it) is removed then.
+ * Note a temporary directory of a session's: its MCP server secrets, or a copy of
+ * the user's Cursor config. One still here when this process exits (no session
+ * stop removed it) is removed then.
  */
-export function holdMcpSecretDir(dir: string): void {
-  if (liveSecretDirs.size === 0) process.once('exit', removeLiveSecretDirs);
-  liveSecretDirs.add(dir);
+export function holdTempDir(dir: string): void {
+  if (liveTempDirs.size === 0) process.once('exit', removeLiveTempDirs);
+  liveTempDirs.add(dir);
 }
 
-/** Remove a directory `holdMcpSecretDir` noted. */
-export function removeMcpSecretDir(dir: string): void {
-  liveSecretDirs.delete(dir);
-  if (liveSecretDirs.size === 0) process.removeListener('exit', removeLiveSecretDirs);
+/** Remove a directory `holdTempDir` noted. */
+export function removeTempDir(dir: string): void {
+  liveTempDirs.delete(dir);
+  if (liveTempDirs.size === 0) process.removeListener('exit', removeLiveTempDirs);
   try {
     fs.rmSync(dir, { recursive: true, force: true });
   } catch {
@@ -260,7 +261,7 @@ export function claudeMcpConfig(servers: McpServers): string {
 export function writeClaudeMcpConfigFile(servers: McpServers): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claw-claude-mcp-'));
   fs.chmodSync(dir, 0o700);
-  holdMcpSecretDir(dir);
+  holdTempDir(dir);
   const file = path.join(dir, 'mcp.json');
   fs.writeFileSync(file, claudeMcpConfig(servers), { mode: 0o600 });
   return file;
@@ -268,7 +269,7 @@ export function writeClaudeMcpConfigFile(servers: McpServers): string {
 
 /** Remove a file `writeClaudeMcpConfigFile` made, with its directory. */
 export function removeMcpConfigFile(file: string | undefined): void {
-  if (file) removeMcpSecretDir(path.dirname(file));
+  if (file) removeTempDir(path.dirname(file));
 }
 
 /**
@@ -314,7 +315,7 @@ export class McpSecretFiles {
     if (!this.dir) {
       this.dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claw-mcp-'));
       fs.chmodSync(this.dir, 0o700);
-      holdMcpSecretDir(this.dir);
+      holdTempDir(this.dir);
     }
     const script = path.join(this.dir, 'launch.mjs');
     if (!fs.existsSync(script)) fs.writeFileSync(script, mcpLauncher(), { mode: 0o600 });
@@ -326,7 +327,7 @@ export class McpSecretFiles {
   }
 
   dispose(): void {
-    if (this.dir) removeMcpSecretDir(this.dir);
+    if (this.dir) removeTempDir(this.dir);
     this.dir = undefined;
   }
 }
@@ -447,13 +448,13 @@ export function cursorMcpJson(servers: McpServers): string {
  * Write the plugin that carries the servers under `root` (a directory of the
  * session's own, owner-only: the file can hold credentials) and return its
  * directory, for `--plugin-dir`. The session removes `root` with
- * `removeMcpSecretDir`; this process removes it as it exits if no stop did.
+ * `removeTempDir`; this process removes it as it exits if no stop did.
  */
 export function writeCursorMcpPlugin(root: string, servers: McpServers): string {
   const dir = path.join(root, CURSOR_MCP_PLUGIN);
   fs.mkdirSync(path.join(dir, '.cursor-plugin'), { recursive: true, mode: 0o700 });
   fs.chmodSync(root, 0o700);
-  holdMcpSecretDir(root);
+  holdTempDir(root);
   fs.writeFileSync(path.join(dir, '.cursor-plugin', 'plugin.json'), JSON.stringify({ name: CURSOR_MCP_PLUGIN }));
   fs.writeFileSync(path.join(dir, 'mcp.json'), cursorMcpJson(servers), { mode: 0o600 });
   return dir;

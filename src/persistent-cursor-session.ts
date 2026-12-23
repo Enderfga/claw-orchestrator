@@ -33,8 +33,8 @@ import { estimateTokens, getContextWindow, getModelPricing } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
-import { CursorConfigMirror } from './cursor-config-dir.js';
-import { cursorMcpAllowRules, removeMcpSecretDir, writeCursorMcpPlugin } from './mcp-servers.js';
+import { CursorConfigMirror, cursorConfigHome } from './cursor-config-dir.js';
+import { cursorMcpAllowRules, holdTempDir, removeTempDir, writeCursorMcpPlugin } from './mcp-servers.js';
 import { cursorModelForEffort, cursorModelIds, cursorPricingModel } from './cursor-models.js';
 
 export { cursorPricingModel };
@@ -563,18 +563,14 @@ export class PersistentCursorSession extends BaseOneShotSession {
   override stop(): void {
     super.stop();
     this._loop = undefined;
-    // Removed once every process signalled above has exited, so nothing it still writes is lost.
-    const dirs = [this._mirror, this._agentsDir];
-    const mcpDir = this._mcpDir;
+    // Removed once every process signalled above has exited, so nothing it still writes is lost;
+    // or as this process exits, if it does first.
+    const dirs = [this._mirror?.dir, this._agentsDir, this._mcpDir];
     this._mirror = undefined;
     this._agentsDir = undefined;
     this._mcpDir = undefined;
     const remove = () => {
-      for (const dir of dirs) {
-        if (dir instanceof CursorConfigMirror) dir.remove();
-        else if (dir) fs.rmSync(dir, { recursive: true, force: true });
-      }
-      if (mcpDir) removeMcpSecretDir(mcpDir);
+      for (const dir of dirs) if (dir) removeTempDir(dir);
     };
     if (this._liveProcs.size === 0) remove();
     else for (const proc of this._liveProcs) proc.once('close', () => this._liveProcs.size === 0 && remove());
@@ -721,6 +717,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
     if (this.options.agents && Object.keys(this.options.agents).length > 0) {
       if (!this._agentsDir) {
         this._agentsDir = path.join(os.tmpdir(), `claw-cursor-agents-${this.sessionId}`);
+        holdTempDir(this._agentsDir);
         writeCursorAgentsPlugin(this._agentsDir, this.options.agents);
       }
       args.push('--plugin-dir', this._agentsDir);
@@ -761,6 +758,13 @@ export class PersistentCursorSession extends BaseOneShotSession {
       allow: cursorMcpAllowRules(this.options.mcpServers),
     });
     const configDir = this._mirror.prepare();
+    holdTempDir(this._mirror.dir);
+    if (!configDir && fs.existsSync(cursorConfigHome())) {
+      this.emit(
+        SESSION_EVENT.LOG,
+        "[cursor] no config directory of the session's own could be made: this turn's model becomes the user's Cursor default",
+      );
+    }
     this._turnModel = model;
 
     return new Promise<TurnResult>((resolve, reject) => {
