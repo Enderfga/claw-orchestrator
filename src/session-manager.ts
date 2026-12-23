@@ -2734,6 +2734,7 @@ export class SessionManager {
   ): Promise<SendResult> {
     const managed = this._getSession(name);
     const releaseChain = await this._acquireSendChain(name, managed);
+    const interrupts = managed.interrupts ?? 0;
     let workspaceHold: WorkspaceHold | undefined;
     let msgInbox: TurnInbox | undefined;
     let msgDispatched = false;
@@ -2892,6 +2893,8 @@ export class SessionManager {
         'turn',
         turnWritesWorkspace(managed.config, { plan: options.plan }),
       );
+      // Interrupted since the send took its turn in the chain (its compaction, an account change): not sent.
+      if ((managed.interrupts ?? 0) !== interrupts) throw new Error(managed.halted ?? interruptedReason(name));
       const waited = workspaceHold?.waitedMs ? { workspaceWaitMs: workspaceHold.waitedMs } : {};
 
       // A plain session answers a message by writing a `<new-forum-post>` block: it goes back to

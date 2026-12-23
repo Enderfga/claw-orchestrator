@@ -1000,6 +1000,25 @@ describe('SessionManager', () => {
       expect(mock.sendCalls.map((c) => c.message)).toEqual(['hello']);
     });
 
+    it('does not send a message interrupted while the compact runs, and sends the next', async () => {
+      await mgr.startSession({ name: 'ac-int', cwd: '/tmp', autoCompactPercent: 50 });
+      const mock = lastMock();
+      mock.contextPercentOverride = 90;
+      Object.assign(mock, { interruptTurn: () => true });
+      let compacted!: () => void;
+      mock.compact = () => new Promise((r) => (compacted = () => r({ text: '', event: { type: 'result' } })));
+      const sent = mgr.sendMessage('ac-int', 'the wrong one');
+      const failed = expect(sent).rejects.toThrow(/interrupted/);
+      await vi.waitFor(() => expect(compacted).toBeDefined());
+      await mgr.interruptSession('ac-int');
+      compacted();
+      await failed;
+      expect(mock.sendCalls).toEqual([]);
+      mock.contextPercentOverride = 5;
+      await mgr.sendMessage('ac-int', 'the right one');
+      expect(mock.sendCalls.map((c) => c.message)).toEqual(['the right one']);
+    });
+
     it.each([0, 100, Number.NaN])('rejects an out-of-range threshold (%s)', async (value) => {
       await expect(mgr.startSession({ name: 'ac-bad', cwd: '/tmp', autoCompactPercent: value })).rejects.toThrow(
         'autoCompactPercent must be a number from 1 to 99',
