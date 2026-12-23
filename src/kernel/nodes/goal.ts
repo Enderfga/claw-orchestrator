@@ -342,8 +342,11 @@ const MAX_BACKOFF_MS = 15 * 60_000;
 const MAX_LIMIT_BACKOFF_MS = 30 * 60_000;
 /** Waited past a reset time, which engines give to the minute. */
 const RESET_MARGIN_MS = 60_000;
-/** The engine's command could not be spawned at all: not installed, or not executable. */
-const NOT_SPAWNED_RE = /\bspawn \S.* (?:ENOENT|EACCES)\b/;
+/**
+ * The engine's command could not be spawned at all: not installed, or not executable. Node's message whole: an
+ * engine's error output quotes the same of a tool or an MCP server of its own.
+ */
+const NOT_SPAWNED_RE = /^spawn .+ (?:ENOENT|EACCES)$/;
 /** The most of the agent's last message a blocked goal's error quotes. */
 const BLOCKED_REASON_CHARS = 500;
 const DEFAULT_STALL_MS = 5 * 60_000;
@@ -1224,8 +1227,10 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     // ── Wait for the goal to finish ────────────────────────────────────────
     let lastPoll = Date.now();
     let retryAt: number | null = null;
-    // Engines set aside after a usage limit, until it lifts (an hour when the engine did not say).
+    // Engines set aside after a usage limit, until it lifts (an hour when the engine did not say), and of
+    // those the ones that said.
     const setAside = new Map<number, number>();
+    const resetKnown = new Set<number>();
     // Engines of the ring whose command could not be spawned.
     const missing = new Set<number>();
     // One counter for every kind of recovery: counted when scheduled, not when
@@ -1248,10 +1253,19 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         retry.backoffMs * 2 ** Math.min(data.resumes - 1, 10),
       );
       const resets = limited && error?.resetsAt ? Date.parse(error.resetsAt) : Number.NaN;
-      if (resets > now) {
-        // Or until another engine of the ring can take the goal again, when that is sooner.
-        const others = [...setAside].filter(([i, until]) => i !== at && until > now).map(([, until]) => until);
-        backoff = Math.max(backoff, Math.min(resets + RESET_MARGIN_MS, ...others) - now);
+      const last = data.resumes >= retry.max;
+      if (resets > now || notSpawned || (limited && last)) {
+        // Until this engine or another of the ring can take the goal again, whichever is sooner. A limit that
+        // names no reset may lift any time, so it is asked again after each backoff until the last attempt.
+        const others = [...setAside].filter(([i, until]) => i !== at && !missing.has(i) && until > now);
+        const known = [
+          ...(resets > now ? [resets + RESET_MARGIN_MS] : []),
+          ...others.filter(([i]) => resetKnown.has(i)).map(([, until]) => until + RESET_MARGIN_MS),
+        ];
+        // The last attempt is for a time an engine gave, not for the hour assumed of one that gave none.
+        const any = resets > now || notSpawned ? [...known, ...others.map(([, until]) => until)] : [];
+        const until = last && known.length ? known : any;
+        if (until.length) backoff = Math.max(backoff, Math.min(...until) - now);
       }
       retryAt = now + backoff;
       ctx.logger.info(`[goal ${ctx.runId}/${spec.id}] ${why}; resuming in ${backoff}ms`);
@@ -1276,7 +1290,10 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       const now = Date.now();
       const resetsAt = currentError()?.resetsAt ?? limit.resetsAt;
       const resets = resetsAt ? Date.parse(resetsAt) : Number.NaN;
-      setAside.set(at, Number.isFinite(resets) && resets > now ? resets : now + SET_ASIDE_MS);
+      const known = resets > now;
+      setAside.set(at, known ? resets : now + SET_ASIDE_MS);
+      if (known) resetKnown.add(at);
+      else resetKnown.delete(at);
       readCost();
       const back = {
         index: at,
@@ -1344,6 +1361,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         }
         if (!goal) {
           setAside.set(next, Date.now() + SET_ASIDE_MS);
+          resetKnown.delete(next);
           continue;
         }
         const record: FailoverRecord = {

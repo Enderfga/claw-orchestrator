@@ -729,8 +729,8 @@ what an unattended run needs around that loop.
   app-server included; past `capacityRetry.max` the node fails. The count is part
   of the checkpoint, so it carries across process restarts and repair visits.
 - **An engine that is not installed fails the node.** When the engine's command cannot be spawned and the
-  goal has run no turn there, the goal moves to the next of its `fallbackEngines`, and fails at once when it
-  has none left to try.
+  goal has run no turn there, the goal moves to the next of its `fallbackEngines`, and fails at once when
+  none of them can be started either.
 - **A Claude Code goal under a rotation of accounts moves on instead of waiting.** With `claudeAccount`
   (`auto`, or an account in the accounts file's `rotation`), a turn the account refuses for its usage moves
   the session to the next available account, continuing the same conversation, and the goal resumes at once
@@ -756,7 +756,9 @@ resetsAt? }]`; `clawo workflow show` prints them. An engine left is set aside un
   reset time it gave, or an hour), so a later limit moves on to the next engine, wrapping around to the
   goal's own once it is no longer set aside; an engine that does not start or does not take the goal is set
   aside too. With every engine set aside the goal is back on the thread it had and waits out the limit as
-  above. A failover is not a resume attempt. A resumed run reattaches the thread of the engine it was on.
+  above. On an engine that is not installed it waits until another engine's limit lifts, as one attempt; on one
+  whose limit names no reset it is resumed after each backoff, and the last attempt waits for the reset
+  another engine gave. A failover is not a resume attempt. A resumed run reattaches the thread of the engine it was on.
   `disallowedTools` refuses a fallback engine that cannot hold it (only `claude` and `grok` can). A goal
   keeps its `sandboxMode` on the engine it moves to, and a Codex goal that names none keeps Codex's default,
   `workspace-write`, on Claude Code, Grok and Cursor.

@@ -5,7 +5,7 @@
  * loop is the real `TurnGoalSession`; the engines are fake one-shot hosts that
  * answer from a script, grok's with its refusal as grok 1.0.92 words it.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -65,6 +65,8 @@ class FakeHost extends EventEmitter {
     await new Promise((r) => setTimeout(r, 1));
     const scripted = this.script.shift() ?? 'still working';
     const next = typeof scripted === 'function' ? await scripted() : scripted;
+    // A command that could not be spawned spends nothing.
+    if (next instanceof Error && next.message.startsWith('spawn ')) throw next;
     this.tokensIn += 100;
     this.tokensOut += 10;
     this.costUsd += 0.1;
@@ -287,6 +289,56 @@ describe('a goal with fallbackEngines', () => {
     done = await kernel.wait((await kernel.start(oneGoal({ capacityRetry: { max: 3, backoffMs: 5 } }))).runId);
     expect(done!.nodes.goal.state).toBe('succeeded');
     expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(1);
+  });
+
+  it('retries a turn whose error output only quotes a program that could not be started', async () => {
+    const stderr = 'Grok exited with code 1: MCP server docs failed: spawn npx ENOENT\nerror: connection reset';
+    const m = fakeManager({ grok: [[new Error(stderr), new Error('spawn npx ENOENT\nreset'), 'GOAL COMPLETE']] });
+    const kernel = kernelWith(m);
+    const done = await kernel.wait((await kernel.start(oneGoal({ capacityRetry: { max: 3, backoffMs: 5 } }))).runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(2);
+  });
+
+  it('waits for the reset the first engine gave when the one it moved to cannot run, or gives none', async () => {
+    const always = (message: string) => Array.from({ length: 30 }, () => new Error(message));
+    for (const [agy, max, resumes] of [
+      ['spawn agy ENOENT', 20, 1],
+      // It may be back any time, so it is asked again until the last attempt, which waits for grok.
+      ['You have exhausted your quota on this model.', 3, 3],
+    ] as const) {
+      const real = Date.now;
+      let skew = 0;
+      // Every pause is taken at once: the clock jumps to the end of each announced wait.
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + skew);
+      try {
+        const resets = real() + 360 * 60_000;
+        const grok = async () =>
+          Date.now() < resets
+            ? new Error('You have hit your usage limit. Try again in 360 minutes')
+            : 'Done.\nGOAL COMPLETE';
+        const m = fakeManager({ grok: [[grok], [grok]], agy: [always(agy), always(agy)] });
+        const logger = {
+          info: (msg: string) => void (skew += Number(/resuming in (\d+)ms/.exec(msg)?.[1] ?? 0)),
+          warn: () => {},
+          error: () => {},
+          debug: () => {},
+        };
+        const kernel = registerDefaultExecutors(
+          new RunKernel({ manager: m as never, nodeTimeoutMs: 1e9, logger: logger as never }),
+        );
+        const run = await kernel.start(
+          oneGoal({ fallbackEngines: ['agy'], capacityRetry: { max, backoffMs: 60_000 } }),
+        );
+        const done = await kernel.wait(run.runId);
+        expect(done!.nodes.goal.error).toBeUndefined();
+        expect(m.starts.map((s) => s.engine)).toEqual(['grok', 'agy', 'grok']);
+        expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(resumes);
+        expect(skew).toBeLessThan(6.2 * 3_600_000);
+      } finally {
+        clock.mockRestore();
+      }
+    }
   });
 
   it('is set from the goal template, and only to goal engines that hold what the goal asks', () => {
