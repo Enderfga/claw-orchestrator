@@ -29,6 +29,7 @@
  *    Cursor and reports no cost at all — no `total_cost_usd` on `end`, no
  *    `costUsdTicks` in `grok usage <id>`: its turns are priced from the models
  *    they ran on, as the cursor engine prices them (`grokRegistryCost`).
+ *    So is a turn that ended before its `end` line (`_countUnfinished`).
  * 2. **The binary is `grok`, never `agent`.** xAI's installer also symlinks the
  *    generic `agent` name, which Cursor's CLI already used; whichever installer
  *    ran last wins. Both wrappers now name the vendor-specific binary so the
@@ -168,6 +169,8 @@ interface TurnState {
   error?: GrokJsonResult;
   /** The usage of the turn's last request: the context size. */
   lastRequest?: GrokUsage;
+  /** The requests' usage summed: all there is of a turn that ends without its `end` line. */
+  spent: Required<GrokUsage>;
   /** Requests that reported usage, and whether the model thought: either means a model call. */
   requests: number;
   thought: boolean;
@@ -323,9 +326,27 @@ function notify<T>(fn: ((value: T) => void) | undefined, value: T): void {
   }
 }
 
+/**
+ * Why a grok process gave no result: what it said on stderr, without the
+ * warnings it prints on every start (the macOS sandbox notice), and how it ended.
+ */
+function grokExitReason(stderr: string, code: number | null, signal: NodeJS.Signals | null): string {
+  const said = stderr
+    .split('\n')
+    .filter((line) => !/^\s*warning:/i.test(line))
+    .join('\n')
+    .trim();
+  if (said) return `${said} (${signal ? `ended by ${signal}` : `exit code ${code}`})`;
+  return signal
+    ? `Grok was ended by ${signal} and gave no JSON result`
+    : `Grok exited with code ${code} and no JSON result`;
+}
+
 export class PersistentGrokSession extends BaseOneShotSession {
   /** Grok's own session UUID, captured from turn 1 and replayed via `--resume`. */
   private grokSessionId?: string;
+  /** The resumed conversation is still to be forked (`forkSession`): every turn after the fork resumes the fork. */
+  private forkPending = false;
   /** The model grok reports under `modelUsage`; it moves when grok's default does. */
   private grokModel?: string;
   /**
@@ -384,6 +405,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
     // (`grok-<ts>-<rand>`) must never be handed to `--resume`.
     if (config.resumeSessionId && !/^grok-\d+-/.test(config.resumeSessionId)) {
       this.grokSessionId = config.resumeSessionId.replace(/^grok-live-/, '');
+      this.forkPending = config.forkSession === true;
     }
   }
 
@@ -506,8 +528,8 @@ export class PersistentGrokSession extends BaseOneShotSession {
     // `--session-id` names a NEW conversation, so it is only valid on a first
     // turn — or on a resumed one that is being forked, which is what grok's own
     // help says and what `--fork-session` is for.
-    if (this.options.forkSession && this.grokSessionId) args.push('--fork-session');
-    if (this.options.customSessionId && (!this.grokSessionId || this.options.forkSession)) {
+    if (this.forkPending) args.push('--fork-session');
+    if (this.options.customSessionId && (!this.grokSessionId || this.forkPending)) {
       args.push('--session-id', this.options.customSessionId);
     }
 
@@ -668,7 +690,10 @@ export class PersistentGrokSession extends BaseOneShotSession {
       }
       case 'usage':
         turn.requests += 1;
-        if (evt.usage) turn.lastRequest = evt.usage;
+        if (evt.usage) {
+          turn.lastRequest = evt.usage;
+          for (const key of Object.keys(turn.spent) as Array<keyof GrokUsage>) turn.spent[key] += evt.usage[key] ?? 0;
+        }
         break;
       case 'thought':
         turn.thought = true;
@@ -693,6 +718,41 @@ export class PersistentGrokSession extends BaseOneShotSession {
         turn.error = evt;
         break;
     }
+  }
+
+  /**
+   * Count a turn that ended without its `end` line (its timeout, a kill, an
+   * error) by the usage its requests reported, priced at the registry's rate for
+   * the model asked for. The request cut short reported none, so it is a lower
+   * bound, marked as an estimate.
+   */
+  private _countUnfinished(turn: TurnState, options: GrokSendOptions): void {
+    if (!turn.lastRequest) return;
+    const { spent, lastRequest } = turn;
+    this._stats.tokensIn += spent.input_tokens;
+    this._stats.tokensOut += spent.output_tokens;
+    this._stats.cachedTokens += spent.cache_read_input_tokens;
+    this._stats.cacheCreationTokens += spent.cache_creation_input_tokens;
+    this._reportContext(lastRequest);
+    const asked = options.model || this.options.resolvedModel || this.options.model;
+    const model = asked ? this.resolveModel(asked.replace(/^grok\//, '')) : this.grokModel;
+    this._stats.costUsd +=
+      grokRegistryCost({
+        [model ?? this.engineCfg.defaultModel]: {
+          inputTokens: spent.input_tokens,
+          outputTokens: spent.output_tokens,
+          cacheReadInputTokens: spent.cache_read_input_tokens,
+          cacheCreationInputTokens: spent.cache_creation_input_tokens,
+        },
+      }) ?? 0;
+    this._markTurnEstimated();
+  }
+
+  /** Report a request's prompt, every input-side token of it, as the context's size. */
+  private _reportContext(usage: GrokUsage): void {
+    this._reportTurnInputTokens(
+      (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0),
+    );
   }
 
   protected async _run(message: string, options: GrokSendOptions): Promise<TurnResult> {
@@ -755,6 +815,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
     return new Promise((resolve, reject) => {
       const turn: TurnState = {
         text: '',
+        spent: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
         requests: 0,
         thought: false,
         compacted: false,
@@ -795,6 +856,10 @@ export class PersistentGrokSession extends BaseOneShotSession {
           settled = true;
           killEngineTree(proc);
           removePrompt();
+          this._recordTurnComplete(false);
+          this._stats.toolCalls += turn.started.size;
+          this._stats.toolErrors += turn.failed.size;
+          this._countUnfinished(turn, options);
           reject(new Error('Timeout waiting for Grok response'));
         }
       }, timeout);
@@ -839,7 +904,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
         }
       });
 
-      proc.on('close', (code) => {
+      proc.on('close', (code, signal) => {
         clearTimeout(timer);
         removePrompt();
         this.currentProc = null;
@@ -861,13 +926,13 @@ export class PersistentGrokSession extends BaseOneShotSession {
         // exit code says: there is no reply to hand back.
         const refusal = parsed?.type === 'error' ? parsed.message?.trim() || 'Grok reported an error' : undefined;
         const turnError =
-          parsed?.error?.trim() ||
-          refusal ||
-          (!parsed ? stderr.trim() || `Grok exited with code ${code} and no JSON result` : undefined);
+          parsed?.error?.trim() || refusal || (!parsed ? grokExitReason(stderr, code, signal) : undefined);
 
         if (parsed?.sessionId) {
+          // A fork answers under an id of its own; the parent's means none was made.
+          if (parsed.sessionId !== this.grokSessionId) this.forkPending = false;
           this.grokSessionId = parsed.sessionId;
-          if (!this.sessionId?.startsWith('grok-live-')) this.sessionId = `grok-live-${parsed.sessionId}`;
+          this.sessionId = `grok-live-${parsed.sessionId}`;
         }
         // `cwd` on the turn that made the worktree is the worktree; the next
         // turn resumes there.
@@ -910,6 +975,8 @@ export class PersistentGrokSession extends BaseOneShotSession {
           this._stats.tokensOut += usage.output_tokens ?? 0;
           this._stats.cachedTokens += cacheRead;
           this._stats.cacheCreationTokens += cacheWrite;
+        } else if (!turn.end) {
+          this._countUnfinished(turn, options);
         }
         // The context is the prompt of the turn's last request — every
         // input-side token, not just the uncached remainder, since on a resumed
@@ -917,13 +984,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
         // the context that has to fit. The turn's sum stands in only when no
         // request reported its own usage.
         const promptUsage = lastRequest ?? usage;
-        if (promptUsage) {
-          this._reportTurnInputTokens(
-            (promptUsage.input_tokens ?? 0) +
-              (promptUsage.cache_read_input_tokens ?? 0) +
-              (promptUsage.cache_creation_input_tokens ?? 0),
-          );
-        }
+        if (promptUsage) this._reportContext(promptUsage);
         const reported = parsed?.modelUsage && Object.keys(parsed.modelUsage)[0];
         if (reported) this.grokModel = reported;
         // Engine-reported spend, not a registry lookup — see the file header.
@@ -1399,7 +1460,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
       if (this.options.trustProject) args.push('--trust');
       if (!opts.slashCommands) args.push('--verbatim');
       args.push('--no-wait-for-background');
-      const { stdout, stderr, code } = await this._spawnSide(args, message, timeoutMs);
+      const { stdout, stderr, code, signal } = await this._spawnSide(args, message, timeoutMs);
       let text = '';
       let end: GrokStreamEvent | undefined;
       let error: string | undefined;
@@ -1416,7 +1477,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
         else if (evt.type === 'end') end = evt;
         else if (evt.type === 'error') error = evt.message?.trim() || 'Grok reported an error';
       }
-      if (!end && !error) error = stderr.trim() || `Grok exited with code ${code} and no JSON result`;
+      if (!end && !error) error = grokExitReason(stderr, code, signal);
       if (end?.error) error = end.error;
       return { text, ...(end ? { end } : {}), ...(error ? { error } : {}) };
     });
@@ -1435,7 +1496,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
     args: string[],
     input: string | undefined,
     timeoutMs: number,
-  ): Promise<{ stdout: string; stderr: string; code: number | null }> {
+  ): Promise<{ stdout: string; stderr: string; code: number | null; signal: NodeJS.Signals | null }> {
     return new Promise((resolve, reject) => {
       let proc: ChildProcess;
       try {
@@ -1471,12 +1532,12 @@ export class PersistentGrokSession extends BaseOneShotSession {
         this.sideProcs.delete(proc);
         reject(err);
       });
-      proc.on('close', (code) => {
+      proc.on('close', (code, signal) => {
         this.sideProcs.delete(proc);
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve({ stdout, stderr, code });
+        resolve({ stdout, stderr, code, signal });
       });
     });
   }

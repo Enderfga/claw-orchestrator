@@ -882,8 +882,8 @@ name of the former Cursor desktop app, and this CLI is its terminal product.
   unlike `systemPrompt` → `--system-prompt-override`, which replaces), `maxTurns` → `--max-turns`,
   `jsonSchema` → `--json-schema` (inline, and it implies the JSON output format already asked for),
   `agent` → `--agent`, `agents` → `--agents`, `dangerouslySkipPermissions` → `--always-approve` (not in plan mode, the session's or a plan send's: grok keeps it armed under plan mode, where shell commands still run unasked),
-  `forkSession` → `--fork-session` (on a resumed turn), `customSessionId` → `--session-id` (on a
-  first turn, or a forked one), `trustProject` → `--trust`, `debug` → `--debug`, `debugFile` →
+  `forkSession` → `--fork-session` (with `resumeSessionId`, on the first turn: later turns resume the
+  fork), `customSessionId` → `--session-id` (on a first turn, or the forking one), `trustProject` → `--trust`, `debug` → `--debug`, `debugFile` →
   `--debug-file`.
 - **Tool control.** `allowedTools` and `disallowedTools` are permission rules, as on Claude Code:
   - `allowedTools` → one `--allow <rule>` per entry. An allow rule only auto-approves.

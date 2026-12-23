@@ -1053,3 +1053,101 @@ describe('PersistentGrokSession — worktree', () => {
     expect(valuesOf(mockSpawn.mock.calls[1][1] as string[], '--cwd')).toEqual(['/tmp']);
   });
 });
+
+describe('PersistentGrokSession — forks once', () => {
+  it('forks on the first turn only, and keeps the id of the latest conversation', async () => {
+    const s = new PersistentGrokSession({
+      name: 't',
+      cwd: '/tmp',
+      resumeSessionId: 'orig',
+      forkSession: true,
+      customSessionId: 'mine',
+    });
+    await s.start();
+    const turn = async (sessionId: string | undefined, code = 0) => {
+      mockProc = createMockProcess();
+      mockSpawn.mockReturnValue(mockProc);
+      const p = s.send('hi', { waitForComplete: true });
+      setTimeout(() => (sessionId ? reply({ ...OK_RESULT, sessionId }, code) : reply({ error: 'down' }, 1)), 5);
+      await p.catch(() => undefined);
+      return (mockSpawn.mock.lastCall![1] as string[]).join(' ');
+    };
+    // A first turn that failed before it made the fork leaves it to the next one.
+    expect(await turn(undefined)).toContain('--resume orig --');
+    const first = await turn('mine');
+    expect(first).toContain('--resume orig');
+    expect(first).toContain('--fork-session --session-id mine');
+    const second = await turn('later');
+    expect(second).toContain('--resume mine');
+    expect(second).not.toMatch(/--fork-session|--session-id/);
+    expect(s.sessionId).toBe('grok-live-later');
+  });
+});
+
+describe('PersistentGrokSession — turns with no result', () => {
+  const request = {
+    type: 'usage',
+    usage: { input_tokens: 100_000, output_tokens: 1000, cache_read_input_tokens: 50_000 },
+  };
+  const stream = (lines: unknown[]) => mockProc.stdout.push(lines.map((l) => JSON.stringify(l) + '\n').join(''));
+  const started = async () => {
+    const s = new PersistentGrokSession({ name: 't', cwd: '/tmp', model: 'grok-4.6' });
+    await s.start();
+    return s;
+  };
+  const spent = {
+    turns: 1,
+    turnsSucceeded: 0,
+    toolCalls: 1,
+    tokensIn: 200_000,
+    tokensOut: 2000,
+    cachedTokens: 100_000,
+    tokensEstimated: true,
+  };
+  const price = getModelPricing('grok-4.6');
+  const cost = (200_000 * price.input + 100_000 * (price.cached ?? price.input) + 2000 * price.output) / 1e6;
+
+  it('records what the requests of a timed-out turn used', async () => {
+    const s = await started();
+    const p = s.send('hi', { waitForComplete: true, timeout: 40 });
+    setTimeout(() => stream([{ type: 'tool_call', toolCallId: 'c1', status: 'pending' }, request, request]), 5);
+    await expect(p).rejects.toThrow(/Timeout waiting for Grok/);
+    expect(s.getStats()).toMatchObject(spent);
+    expect(s.getStats().costUsd).toBeCloseTo(cost, 3);
+    mockProc.stdout.push(null);
+    mockProc.emit('close', null, 'SIGTERM');
+    expect(s.getStats()).toMatchObject(spent);
+  });
+
+  it('records what the requests of a killed turn used, and names the signal', async () => {
+    const s = await started();
+    const p = s.send('hi', { waitForComplete: true });
+    setTimeout(() => {
+      stream([{ type: 'tool_call', toolCallId: 'c1', status: 'pending' }, request, request]);
+      setTimeout(() => mockProc.emit('close', null, 'SIGTERM'), 5);
+    }, 5);
+    await expect(p).rejects.toThrow('Grok was ended by SIGTERM and gave no JSON result');
+    expect(s.getStats()).toMatchObject(spent);
+    expect(s.getStats().costUsd).toBeCloseTo(cost, 3);
+  });
+
+  it('gives the exit code, not a startup warning, as the reason', async () => {
+    const fail = async (stderr: string) => {
+      mockProc = createMockProcess();
+      mockSpawn.mockReturnValue(mockProc);
+      const s = await started();
+      const p = s.send('hi', { waitForComplete: true });
+      setTimeout(() => {
+        mockProc.stderr.emit('data', Buffer.from(stderr));
+        mockProc.emit('close', 1, null);
+      }, 5);
+      return p.then(
+        () => '',
+        (err: Error) => err.message,
+      );
+    };
+    const warning = "warning: on macOS the 'read-only' sandbox profile does not block a command's network\n";
+    expect(await fail(warning)).toBe('Grok exited with code 1 and no JSON result');
+    expect(await fail(`${warning}panic: out of memory\n`)).toBe('panic: out of memory (exit code 1)');
+  });
+});
