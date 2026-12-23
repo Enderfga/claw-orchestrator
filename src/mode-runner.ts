@@ -460,13 +460,8 @@ function partialAnswer(
 
 /** The files a run's branch changed since the commit it started from. */
 async function branchChanges(repo: string, base: string, head: string): Promise<string[]> {
-  const r = await exec('git', ['-C', repo, 'diff', '--name-only', base, head], { timeoutMs: 60_000 });
-  return r.code === 0
-    ? r.out
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean)
-    : [];
+  const r = await exec('git', ['-C', repo, 'diff', '--name-only', '-z', base, head], { timeoutMs: 60_000 });
+  return r.code === 0 ? r.out.split('\0').filter(Boolean) : [];
 }
 
 /**

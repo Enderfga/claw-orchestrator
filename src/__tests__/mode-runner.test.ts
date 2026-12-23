@@ -603,7 +603,7 @@ describe("clawo's route", () => {
     git('add', '.');
     git('commit', '-qm', 'base');
     const base = git('rev-parse', 'HEAD');
-    fs.writeFileSync(path.join(repo, 'b.txt'), 'b');
+    fs.writeFileSync(path.join(repo, '图表.md'), 'b');
     git('add', '.');
     git('commit', '-qm', 'work');
     const head = git('rev-parse', 'HEAD');
@@ -616,7 +616,7 @@ describe("clawo's route", () => {
     };
     const out = await runMode(host, 'a', 'x', {}, { verb: 'boost', worktree: true });
     expect(host.started.at(-1)!.isolation).toBe('worktree');
-    expect(out.mode).toMatchObject({ branch: 'clawo/run-1', changedFiles: ['b.txt'] });
+    expect(out.mode).toMatchObject({ branch: 'clawo/run-1', changedFiles: ['图表.md'] });
   });
 
   it('cuts a long answer and writes the whole of it beside', async () => {
