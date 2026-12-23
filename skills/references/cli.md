@@ -380,7 +380,7 @@ each of its `clawo msg` commands.
 
 ```bash
 clawo msg who [--json]                            # who is on the forum, idle or busy, what waits for each
-clawo msg send <name...> <text|->                 # --summary, --re pNNNNN; - reads the text from stdin
+clawo msg send <name...> <text|->                 # --summary, --re pNNNNN (repeatable); - reads the text from stdin
 clawo msg send --as <script> <name...> <text|->   # from a script no agent runs (a monitor, a cron job)
 clawo msg reply <id> <text|->
 clawo msg inbox [--all] [--json]

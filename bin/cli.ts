@@ -21,7 +21,7 @@ import {
   sessionBody,
 } from './session-flags.js';
 import { noServerMessage, printSendResult, processOutput, streamSessionSend } from './session-send-output.js';
-import { Command, Option } from 'commander';
+import { Command, InvalidArgumentError, Option } from 'commander';
 import type { GoalArgs } from '../src/kernel/templates/index.js';
 import { MODE_VERBS, modeVerbOf } from '../src/modes.js';
 import { createRequire } from 'node:module';
@@ -1655,6 +1655,19 @@ function collect(value: string, previous: string[]): string[] {
   return [...previous, value];
 }
 
+const POST_ID = /^p\d+$/;
+
+/** commander parser of a repeatable post id flag, each value one id or several with commas. */
+function postIdArg(value: string, previous: string[] = []): string[] {
+  const ids = value
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+  if (!ids.length || !ids.every((id) => POST_ID.test(id)))
+    throw new InvalidArgumentError('It takes a message id, e.g. p00012.');
+  return [...previous, ...ids];
+}
+
 /**
  * `--check "node --test"` → a command check. Split on whitespace and run as
  * argv, never through a shell; anything that needs quoting goes in `--contract`.
@@ -2504,7 +2517,7 @@ msg
   )
   .argument('<to-and-text...>', 'recipients, then the text')
   .option('--summary <text>', 'A one-line summary')
-  .option('--re <ids...>', 'The messages this answers (pNNNNN)')
+  .option('--re <id>', 'The message this answers (pNNNNN; repeatable, or comma-separated)', postIdArg)
   .option(
     '--as <name>',
     "A script's name, when no agent runs the command (a monitor, a cron job): its message is marked as a script's and takes no answer. An agent is always itself",
@@ -2512,6 +2525,10 @@ msg
   .option('--json', 'JSON output')
   .action(async (args: string[], opts) => {
     if (args.length < 2) return usage('clawo msg send <name...> <text>');
+    if (opts.re && POST_ID.test(args[args.length - 1]))
+      return usage(
+        `the text would be '${args[args.length - 1]}': each message answered takes its own --re, and the text comes last`,
+      );
     const text = await messageText(args.slice(-1));
     if (!text.trim()) return usage('the message is empty');
     const caller = await msgCaller(opts.as);
