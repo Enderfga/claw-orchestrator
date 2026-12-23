@@ -265,6 +265,14 @@ describe('a 429 in a failure text', () => {
       '{"statusCode":429}',
       'last status: 429 Too Many Requests',
       'the server responded with 429',
+      'warning: x\n429 {"error":{}}',
+      'warning: x\n  429: Client Error',
+      'Unexpected server response: 429',
+      'Request failed: 429',
+      'API returned a 429',
+      'the endpoint returned 429',
+      'got 429 from upstream',
+      'received a 429 response',
     ]) {
       expect(usageLimitKind(text), text).toBe('rate');
     }
@@ -272,6 +280,10 @@ describe('a 429 in a failure text', () => {
       'Process exited with code 1: TypeError at foo.js:429:12',
       'max_tokens: 429 > 128',
       'request id 429',
+      'Error: unexpected token\n  428 | const a = {\n> 429 | }',
+      'Tests: 3 failed | 429 passed',
+      '1 failing\n  429 passing (3s)',
+      'the query returned 429 rows',
     ]) {
       expect(usageLimitKind(text), text).toBeUndefined();
     }

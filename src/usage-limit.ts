@@ -97,11 +97,17 @@ export function isUsageLimitCode(code: string | null | undefined): boolean {
 const RATE_RE = new RegExp(
   [
     'rate[ _-]?limit|rate_limited|too many requests|resource[ _-]?exhausted',
-    // 429 as a status: a stack frame, a token count or a request id can hold the number too.
-    '(?:^|status|http(?:\\/[\\d.]+)?|code|error|(?:responded|failed) with|returned)\\W{0,12}429\\b',
-    '\\b429\\b\\W{0,3}(?:too many|status)',
+    // 429 as a status: a stack frame, a token count, a test count or a request id can hold the number too.
+    '(?<![\\s\\S])\\W{0,12}429\\b',
+    '(?:status|http(?:\\/[\\d.]+)?|code|error|response|responded with)[^\\w\\n]{0,12}429\\b',
+    'failed(?: with)?:? ?429\\b',
+    // Opening a later line: the status alone, or with its body or reason. A quoted source line has its number there.
+    '^[^\\w\\n]{0,12}429(?:[ :.]*$|[ :-]{0,3}\\{|[ :-]{1,3}(?:client|error|rate|request|quota|resource|usage|your?)\\b)',
+    // "got 429 from", "returned a 429", not "got 429 rows".
+    '\\b(?:got|received|returned|hit)[^\\w\\n]{1,3}(?:an? )?(?:http )?429\\b(?!-|[ \\t]+[a-z]{3,}s\\b)',
+    '\\b429\\b\\W{0,3}(?:too many|status|response\\b)',
   ].join('|'),
-  'i',
+  'im',
 );
 
 /** Words that say an allowance is spent. */
