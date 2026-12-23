@@ -83,4 +83,41 @@ describe('fan-out output files', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('names the agents that failed and why in the error of the node and the run', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-fanout-err-'));
+    const manager = {
+      async startSession(config: { name?: string }) {
+        if (config.name?.endsWith('-a1')) throw new Error('spawn grok ENOENT');
+        return { name: config.name } as never;
+      },
+      async sendMessage() {
+        throw new Error(`at capacity\n${'x'.repeat(1000)}`);
+      },
+      async stopSession() {},
+    };
+    const kernel = registerDefaultExecutors(new RunKernel({ manager: manager as never, nodeTimeoutMs: 20_000 }));
+    try {
+      const run = await kernel.start({
+        name: 'review',
+        cwd: tmp,
+        nodes: [
+          {
+            id: 'triage',
+            kind: 'fanout',
+            prompt: 'review it',
+            agents: ['a1', 'a2', 'a3', 'a4', 'a5'].map((name) => ({ name, engine: 'grok' })),
+          } as never,
+        ],
+      });
+      const done = (await kernel.wait(run.runId))!;
+      expect(done.error).toMatch(
+        /^node 'triage' failed: 5\/5 agent\(s\) failed: a1: spawn grok ENOENT; a2: at capacity x/,
+      );
+      expect(done.error).toMatch(/; \+2 more$/);
+      expect(done.error!.length).toBeLessThan(700);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

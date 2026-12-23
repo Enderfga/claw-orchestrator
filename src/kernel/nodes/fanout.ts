@@ -35,6 +35,7 @@ import { replyBlocksAsText } from '../projections.js';
 import type { GoalNodeData } from './goal.js';
 import { loadRun, runDir } from '../store.js';
 import { sanitizeCwd } from '../../validation.js';
+import { boundedErrorReason } from '../../sanitize.js';
 import type { EngineType } from '../../types.js';
 import { attemptScope, finishAgentWorktree, prepareAgentWorktree, type AgentWorktree } from '../candidates.js';
 import { deniedToolsProblem, heldPermissions } from '../limits.js';
@@ -307,7 +308,7 @@ async function runAgents(
   return {
     ok: turns?.status !== 'error' && failures.length < results.length,
     output: body + forumNote,
-    error: failures.length > 0 ? `${failures.length}/${results.length} agent(s) failed` : undefined,
+    error: failures.length > 0 ? failureSummary(failures, results.length) : undefined,
     // What the agents and the synthesis spent, so the run's cost includes it.
     costUsd,
     data: {
@@ -321,6 +322,17 @@ async function runAgents(
       ...(asks ? { forum: { openAsks: asks.openAsks } } : {}),
     },
   };
+}
+
+/** How many failed agents a node's error names with their reasons. */
+const NAMED_FAILURES = 3;
+
+function failureSummary(failures: FanoutAgentResult[], total: number): string {
+  const named = failures
+    .slice(0, NAMED_FAILURES)
+    .map((r) => `${r.agent}: ${boundedErrorReason(r.error ?? 'no reason given').slice(0, 200)}`);
+  const more = failures.length - named.length;
+  return `${failures.length}/${total} agent(s) failed: ${named.join('; ')}${more > 0 ? `; +${more} more` : ''}`;
 }
 
 /**
