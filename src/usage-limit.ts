@@ -94,8 +94,15 @@ export function isUsageLimitCode(code: string | null | undefined): boolean {
 }
 
 /** Words that say requests are throttled. */
-const RATE_RE =
-  /rate[ _-]?limit|too many requests|\b429\b|resource[ _-]?exhausted|RATE_LIMIT_EXCEEDED|rate_limited|ratelimited/i;
+const RATE_RE = new RegExp(
+  [
+    'rate[ _-]?limit|rate_limited|too many requests|resource[ _-]?exhausted',
+    // 429 as a status: a stack frame, a token count or a request id can hold the number too.
+    '(?:^|status|http(?:\\/[\\d.]+)?|code|error|(?:responded|failed) with|returned)\\W{0,12}429\\b',
+    '\\b429\\b\\W{0,3}(?:too many|status)',
+  ].join('|'),
+  'i',
+);
 
 /** Words that say an allowance is spent. */
 const USAGE_RE = new RegExp(
@@ -217,14 +224,10 @@ export function parseResetTime(text: string, now = Date.now()): string | undefin
   return undefined;
 }
 
-/** The first line, without the noise around it, at most 500 characters. */
+/** The first line that says the limit (an engine's stderr can start with warnings), else the first, at most 500 characters. */
 function brief(text: string): string {
-  const line =
-    text
-      .trim()
-      .split(/\r?\n/)
-      .find((l) => l.trim()) ?? '';
-  return line.trim().slice(0, 500);
+  const lines = text.split(/\r?\n/).filter((l) => l.trim());
+  return (lines.find((l) => usageLimitKind(l)) ?? lines[0] ?? '').trim().slice(0, 500);
 }
 
 type ClaudeSignal = { accountUsage?: { limited?: boolean; resetsAt?: number } };
