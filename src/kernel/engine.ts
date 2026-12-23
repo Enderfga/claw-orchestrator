@@ -564,7 +564,13 @@ export interface StartOptions {
   permissionLimits?: PermissionLimits;
 }
 
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+/** Wait `ms`, or until `signal` is aborted: it is polled, since it carries no event. */
+async function sleep(ms: number, signal: { aborted: boolean }): Promise<void> {
+  const until = Date.now() + ms;
+  for (let left = ms; left > 0 && !signal.aborted; left = until - Date.now()) {
+    await new Promise((r) => setTimeout(r, Math.min(left, 200)));
+  }
+}
 
 /** What `work` settles to within `graceMs`; undefined when it has not by then. `work` never rejects. */
 async function settledWithin<T>(work: Promise<T>, graceMs: number): Promise<T | undefined> {
@@ -2684,7 +2690,7 @@ export class RunKernel extends EventEmitter {
         this.logger.warn?.(
           `[kernel] ${txn.guard.runId}/${spec.id} attempt ${attempt}/${maxAttempts} failed: ${last.error} — retrying in ${backoff}ms`,
         );
-        await sleep(backoff);
+        await sleep(backoff, handle.signal);
         // An abandoned attempt may have reported its spend meanwhile.
         if (budgetSpent()) return last;
       }

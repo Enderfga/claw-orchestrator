@@ -385,6 +385,29 @@ describe('retry and timeout', () => {
     expect(done!.nodes.a.attempts).toBe(3);
   });
 
+  it('ends at once when cancelled between two attempts', async () => {
+    const kernel = new RunKernel();
+    let failed!: () => void;
+    const firstFailed = new Promise<void>((r) => (failed = r));
+    let attempts = 0;
+    kernel.setExecutor('agent', async () => {
+      attempts++;
+      failed();
+      return { ok: false, error: 'flaky' };
+    });
+    const run = await kernel.start({
+      name: 'retry',
+      nodes: [{ id: 'a', kind: 'agent', prompt: 'a', retry: { max: 3, backoffMs: 4000 } }],
+    });
+    await firstFailed;
+    await new Promise((r) => setTimeout(r, 100));
+    const at = Date.now();
+    kernel.cancel(run.runId);
+    expect((await kernel.wait(run.runId))!.state).toBe('cancelled');
+    expect(Date.now() - at).toBeLessThan(2000);
+    expect(attempts).toBe(1);
+  });
+
   it('gives up after the retry limit', async () => {
     let attempts = 0;
     const kernel = new RunKernel();
