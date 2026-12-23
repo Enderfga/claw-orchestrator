@@ -383,6 +383,9 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
     }
     if (epoch !== this._epoch || !this._goal) return;
     const text = typeof (result as { text?: unknown })?.text === 'string' ? (result as { text: string }).text : '';
+    // A turn that came back failed with a partial reply failed all the same.
+    const event = (result as { event?: Record<string, unknown> } | undefined)?.event;
+    if (err === undefined && event?.is_error) err = new Error(String(event.result || 'the turn failed'));
     if (err !== undefined) {
       const message = err instanceof Error ? err.message : String(err);
       const code = classifyTurnError(message);

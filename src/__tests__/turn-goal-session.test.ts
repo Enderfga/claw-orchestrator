@@ -92,6 +92,20 @@ describe('parseGoalDeclaration', () => {
 });
 
 describe('TurnGoalSession', () => {
+  it('takes a turn that came back failed with a partial reply as failed', async () => {
+    const host = new FakeTurnHost([]);
+    host.send = async () =>
+      ({
+        text: 'half done\nGOAL COMPLETE',
+        event: { type: 'result', is_error: true, result: 'Timeout waiting for Antigravity response' },
+      }) as never;
+    const g = adapter(host);
+    await g.setGoal({ objective: 'x' });
+    await until(() => g.goal?.status !== 'active');
+    expect(g.goal?.status).toBe('paused');
+    expect(g.lastError?.message).toBe('Timeout waiting for Antigravity response');
+  });
+
   it('sends the objective with the protocol, continues the turns that declare nothing, and ends on GOAL COMPLETE', async () => {
     const host = new FakeTurnHost(['wrote half', 'wrote the rest', 'all checks pass\nGOAL COMPLETE'], {
       conversation: 'conv-1',

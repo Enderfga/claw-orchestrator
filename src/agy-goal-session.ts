@@ -397,6 +397,9 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
       return;
     }
 
+    // A run that came back failed with a partial reply failed all the same.
+    const event = (result as { event?: Record<string, unknown> } | undefined)?.event;
+    if (err === undefined && event?.is_error) err = new Error(String(event.result || 'the goal run failed'));
     if (err !== undefined) {
       const message = err instanceof Error ? err.message : String(err);
       if (/^Timeout waiting for Antigravity/.test(message) && this._goal.status === 'active') {

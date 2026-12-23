@@ -637,6 +637,116 @@ describe('a stop or an interrupt while an alias is being resolved', () => {
   });
 });
 
+describe('a turn that fails with something to return', () => {
+  type Returned = { text: string; event: Record<string, unknown> };
+  const usage = { input_tokens: 10, output_tokens: 5, cache_read_tokens: 0 };
+  const refusedPart = (text: string) => ({
+    lines: [
+      init(),
+      step(1, 'agent_response', usage),
+      result(text, usage, { denied_actions: [{ action: 'command', display_name: 'Bash' }] }),
+    ],
+  });
+  const failedPart = (error: string) => ({
+    lines: [{ event: 'result', result: { conversation_id: CONV, status: 'ERROR', response: '', error, num_turns: 1 } }],
+    code: 1,
+  });
+
+  it('keeps the reply agy gave before a refused tool when the continuation fails, with the failure as its error', async () => {
+    const s = await started();
+    script(refusedPart('FULL REVIEW: 3 bugs'), failedPart('RESOURCE_EXHAUSTED: 503 overloaded'));
+    const r = (await s.send('review', { waitForComplete: true, timeout: 120_000 })) as Returned;
+    expect(r.text).toBe('FULL REVIEW: 3 bugs');
+    expect(r.event).toMatchObject({ is_error: true, result: 'RESOURCE_EXHAUSTED: 503 overloaded' });
+    expect(r.event.permission_denials).toEqual([{ tool_name: 'Bash' }]);
+  });
+
+  it('throws the failure when no part replied', async () => {
+    const s = await started();
+    script(refusedPart(''), failedPart('RESOURCE_EXHAUSTED: 503 overloaded'));
+    await expect(s.send('review', { waitForComplete: true, timeout: 120_000 })).rejects.toThrow(/503 overloaded/);
+  });
+
+  it('keeps both parts when the continuation reaches its deadline with a partial reply', async () => {
+    const s = await started();
+    script(refusedPart('part one'), { lines: [result('part two', usage, { finished_reason: 'print_timeout' })] });
+    const r = (await s.send('review', { waitForComplete: true, timeout: 120_000 })) as Returned;
+    expect(r.text).toBe('part one\n\npart two');
+    expect(r.event).toMatchObject({ is_error: true, result: 'Timeout waiting for Antigravity response' });
+  });
+
+  it('lists the images of every part of a continued turn', async () => {
+    const s = await started();
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-parts-'));
+    vi.stubEnv('HOME', home);
+    try {
+      const { agyBrainDir } = await import('../agy-transcripts.js');
+      const dir = path.join(agyBrainDir(), CONV);
+      expect(dir.startsWith(home)).toBe(true);
+      fs.mkdirSync(dir, { recursive: true });
+      const made = path.join(dir, 'cat_1.jpg');
+      script(refusedPart('Generated the image.'), turn('Done; could not copy it.'));
+      const play = mockSpawn.getMockImplementation()!;
+      mockSpawn.mockImplementationOnce((...args: unknown[]) => {
+        fs.writeFileSync(made, 'jpg');
+        return play(...args);
+      });
+      const r = (await s.send('draw a cat', { waitForComplete: true, timeout: 120_000 })) as Returned;
+      expect(r.event.generated_images).toEqual([{ path: made }]);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a turn command agy refused at startup, as any turn, and still answers for the others', async () => {
+    const s = await started();
+    const refusal = (error: string) => ({
+      lines: [{ event: 'result', result: { conversation_id: '', status: 'ERROR', response: '', error, num_turns: 0 } }],
+      code: 1,
+    });
+    script(refusal('unknown agent "zz"'), refusal('unknown agent "zz"'), refusal('/btw is interactive-only'));
+    await expect(s.send('/boost fix it', { waitForComplete: true })).rejects.toThrow('unknown agent "zz"');
+    await expect(s.send('/run-workflow w', { waitForComplete: true })).rejects.toThrow('unknown agent "zz"');
+    const r = (await s.send('/btw hi', { waitForComplete: true })) as Returned & { localCommand?: boolean };
+    expect(r).toMatchObject({ localCommand: true, event: { is_error: true, result: '/btw is interactive-only' } });
+  });
+
+  it('says that clawo added the effort, and what the sign-in lists, when agy refuses the model', async () => {
+    const said =
+      'invalid model selection (--model "gemini-3.8-flash" --effort "high"): --effort is not supported for model "gemini-3.8-flash"';
+    const listing = {
+      lines: ['gemini-4-neon-high\tNeon (High)', 'gemini-4-neon-low\tNeon (Low)', 'gemini-4-carbon-high\tC'],
+    };
+    const s = await started();
+    script(failedPart(said), listing);
+    const err = (await s.send('hi', { waitForComplete: true }).catch((e: Error) => e)) as Error;
+    expect(err.message.startsWith(said)).toBe(true);
+    expect(err.message).toContain('clawo added --effort high');
+    expect(err.message).toContain('does not list gemini-3.8-flash; it lists gemini-4-neon, gemini-4-carbon');
+    // A listing that cannot be read adds nothing, and an effort the caller set is not clawo's.
+    script(failedPart(said), { lines: [], code: 1 });
+    const own = (await s.send('hi', { waitForComplete: true, effort: 'high' }).catch((e: Error) => e)) as Error;
+    expect(own.message).toBe(said);
+  });
+
+  it('keeps a character split across two chunks of the reply', async () => {
+    const s = await started();
+    const proc = mockProcess();
+    mockSpawn.mockReturnValue(proc);
+    const sent = s.send('hi', { waitForComplete: true });
+    const line = Buffer.from(`${JSON.stringify(result('你好', usage))}`);
+    const cut = line.indexOf(Buffer.from('你')) + 1;
+    proc.stdout.push(line.subarray(0, cut));
+    await new Promise((r) => setTimeout(r, 5));
+    proc.stdout.push(line.subarray(cut));
+    await new Promise((r) => setTimeout(r, 5));
+    proc.stdout.push(null);
+    proc.emit('close', 0);
+    expect(((await sent) as Returned).text).toBe('你好');
+  });
+});
+
 describe('models', () => {
   it('passes no --effort for an orchestrator model, and says so once', async () => {
     const s = await started({ model: 'gemini-pro-orchestrator-argon', effort: 'high' });

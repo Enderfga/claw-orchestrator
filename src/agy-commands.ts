@@ -178,6 +178,11 @@ export function agyCommandTiming(name: string): Pick<EngineCommand, 'defaultTime
   return AGY_SYSTEM_COMMANDS.find((c) => c.name === name) ?? AGY_SKILL_TIMINGS.get(name);
 }
 
+/** Whether `/name` is a command or skill known to start a model turn: one agy ended without a turn did not run. */
+export function agyStartsTurn(name: string): boolean {
+  return AGY_SYSTEM_COMMANDS.some((c) => c.name === name) || AGY_SKILL_TIMINGS.has(name);
+}
+
 /**
  * The skills `/skills` lists (`command.data.skills`: name, description, path,
  * builtin, model_invocable), as commands. A skill under a plugin's directory is
