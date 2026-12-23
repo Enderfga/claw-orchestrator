@@ -130,7 +130,8 @@ http://127.0.0.1:18796/dash?token=$(cat ~/.openclaw/server-token)
 ```
 
 The server sets a `clawo_auth` cookie on the first query-token request, so a
-bookmarked `/dash` works for the next 24 hours (the cookie's lifetime).
+bookmarked `/dash` works for the next 24 hours (the cookie's lifetime). An open page then says
+`signed out` in its header and keeps the runs it last read; open the URL with the token again.
 
 ### Hosted access via reverse proxy (recommended)
 
