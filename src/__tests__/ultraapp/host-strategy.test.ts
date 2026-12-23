@@ -12,7 +12,15 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as net from 'node:net';
 import * as http from 'node:http';
-import { hostBuild, hostRun, hostStop, hostStart, hostRm, hostPs } from '../../ultraapp/host-strategy.js';
+import {
+  hostBuild,
+  hostRun,
+  hostStop,
+  hostStart,
+  hostRm,
+  hostPs,
+  linuxStartedAt,
+} from '../../ultraapp/host-strategy.js';
 
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -50,6 +58,17 @@ async function waitForUp(port: number, deadlineMs = 5000): Promise<boolean> {
   }
   return false;
 }
+
+describe('linuxStartedAt', () => {
+  it('counts from boot, so time the system was suspended does not move a start', () => {
+    const boot = Date.parse('2026-12-01T00:00:00.000Z');
+    const started = boot + 600_000; // ten minutes after boot, in ticks of 10 ms
+    for (const later of [0, 8 * 3_600_000]) {
+      const now = started + later;
+      expect(linuxStartedAt('60000', (now - boot) / 1000, now)).toBeCloseTo(started, 0);
+    }
+  });
+});
 
 describe('host-strategy end-to-end', () => {
   let cwd: string;
@@ -264,6 +283,19 @@ http.createServer((req, res) => {
       expect(await waitForUp(port)).toBe(true);
       expect(other.signalCode).toBeNull();
     });
+  });
+
+  it('still knows its process after the wall clock was stepped', async () => {
+    await hostRun({ image: cwd, name: testName, hostPort: port, env: { HOST_CWD: cwd } });
+    expect(await waitForUp(port)).toBe(true);
+    // The clock was an hour behind when the app was started.
+    const stateFile = path.join(os.homedir(), '.claw-orchestrator', 'host-procs.json');
+    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    state[testName].since = new Date(Date.now() - 3_600_000).toISOString();
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+    expect((await hostPs()).containers).toEqual([expect.objectContaining({ name: testName, state: 'running' })]);
+    expect(await hostStop(testName)).toEqual({ ok: true });
+    await expect(get(port, '/')).rejects.toThrow();
   });
 
   it('acts only on the process deployed on the port it was asked about', async () => {

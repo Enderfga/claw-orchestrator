@@ -9,7 +9,7 @@
  *
  * State persistence:
  *   ~/.claw-orchestrator/host-procs.json keyed by container-name (we keep
- *   the term to match the rest of the API) → { pid, port, cwd, env, since }.
+ *   the term to match the rest of the API) → { pid, port, cwd, env, since, pidStart }.
  *   Survives orchestrator restarts: hostStart re-spawns from the saved
  *   metadata, hostStop kills the recorded pid + child group.
  */
@@ -31,6 +31,8 @@ interface HostProcEntry {
   cwd: string;
   env: Record<string, string>;
   since: string;
+  /** The process's start as the system tells it, untouched by a clock step or a suspend. Absent in older records. */
+  pidStart?: string;
 }
 
 function readState(): Record<string, HostProcEntry> {
@@ -55,30 +57,36 @@ function isAlive(pid: number): boolean {
   }
 }
 
+/**
+ * Epoch ms of a start time given as Linux gives it: clock ticks since boot, 100 a second.
+ * The system's uptime counts suspended time as those ticks do; a process's own uptime does not.
+ */
+export function linuxStartedAt(ticks: string, uptimeSec: number, now: number): number {
+  return now - uptimeSec * 1000 + Number(ticks) * 10;
+}
+
 /** When `pid` was started, in epoch ms; undefined where the system does not tell. */
 function startedAt(pid: number): number | undefined {
   const start = pidStart(pid);
   if (start === undefined) return undefined;
-  // Linux gives clock ticks since boot, 100 a second: counted from this process, whose wall-clock start is known.
-  const ms =
-    process.platform === 'linux'
-      ? Date.now() - process.uptime() * 1000 + (Number(start) - Number(pidStart(process.pid))) * 10
-      : Date.parse(`${start} UTC`);
+  const ms = process.platform === 'linux' ? linuxStartedAt(start, os.uptime(), Date.now()) : Date.parse(`${start} UTC`);
   return Number.isNaN(ms) ? undefined : ms;
 }
 
-/** Start times are read to the second or worked out from this process's own. */
+/** Start times are read to the second or worked out from the uptime. */
 const START_SLACK_MS = 2_000;
 
 /**
  * Whether the recorded process is still the one running under its pid.
  *
  * Entries outlive their processes, across reboots too, and the pid may since have
- * been given to something else. `since` is written right after the spawn, so a
- * process that started later than that is not the app.
+ * been given to something else. A record without `pidStart` is judged by `since`,
+ * written right after the spawn: a process that started later is not the app.
  */
 function procState(entry: HostProcEntry): 'running' | 'gone' | 'unknown' {
   if (!isAlive(entry.pid)) return 'gone';
+  const start = entry.pidStart ? pidStart(entry.pid) : undefined;
+  if (start !== undefined) return start === entry.pidStart ? 'running' : 'gone';
   const started = startedAt(entry.pid);
   if (started === undefined) return isAlive(entry.pid) ? 'unknown' : 'gone';
   return started > Date.parse(entry.since) + START_SLACK_MS ? 'gone' : 'running';
@@ -205,6 +213,7 @@ export async function hostRun(args: HostRunArgs): Promise<DockerRunResult> {
     cwd,
     env: args.env,
     since: new Date().toISOString(),
+    pidStart: pidStart(pid),
   };
   writeState(state);
   return { ok: true, containerName: args.name };
