@@ -663,6 +663,7 @@ import {
   normalizeSwarm,
   swarmsOf,
   workerCharter,
+  SWARM_ENDED,
   type SwarmMember,
   type SwarmSpec,
   type SwarmState,
@@ -5467,12 +5468,16 @@ export class SessionManager {
     }
   }
 
-  /** A coordinator's swarm as `coding_session_status` and `clawo swarm status` show it: live, or the last one it led. */
+  /**
+   * A coordinator's swarm as `coding_session_status` and `clawo swarm status` show it: live, or the last one it led.
+   * `asleep`: one that has not ended and does not run here, until its coordinator is started again.
+   */
   swarmStatus(name: string): Record<string, unknown> | undefined {
     const rt = this._swarms.get(name);
     if (rt) return rt.status();
     const last = swarmsOf(name)[0];
-    return last ? SwarmRuntime.statusOf(last) : undefined;
+    if (!last) return undefined;
+    return { ...SwarmRuntime.statusOf(last), ...(SWARM_ENDED.has(last.state) ? {} : { asleep: true }) };
   }
 
   /** A coordinator's swarm board, oldest first: its posts after `since` (a post id). */

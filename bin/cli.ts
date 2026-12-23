@@ -80,13 +80,18 @@ function request(
   method: string,
   headers: Record<string, string>,
   body?: string,
+  signal?: AbortSignal,
 ): Promise<{ status: number; text: string }> {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const lib = u.protocol === 'https:' ? https : http;
     const req = lib.request(
       u,
-      { method, headers: body === undefined ? headers : { ...headers, 'Content-Length': Buffer.byteLength(body) } },
+      {
+        method,
+        headers: body === undefined ? headers : { ...headers, 'Content-Length': Buffer.byteLength(body) },
+        ...(signal ? { signal } : {}),
+      },
       (res) => {
         const chunks: Buffer[] = [];
         res.on('data', (c: Buffer) => chunks.push(c));
@@ -107,6 +112,7 @@ async function call(
   path: string,
   method = 'GET',
   body?: unknown,
+  signal?: AbortSignal,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   const token = getAuthToken();
@@ -114,7 +120,13 @@ async function call(
   const base = getBaseUrl();
   let resp: { status: number; text: string };
   try {
-    resp = await request(`${base}${path}`, method, headers, body === undefined ? undefined : JSON.stringify(body));
+    resp = await request(
+      `${base}${path}`,
+      method,
+      headers,
+      body === undefined ? undefined : JSON.stringify(body),
+      signal,
+    );
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code && NO_SERVER.has(code)) throw new Error(noServerMessage(base));
@@ -127,9 +139,14 @@ async function call(
   }
 }
 
-async function api(path: string, method = 'GET', body?: unknown): Promise<Record<string, unknown>> {
+async function api(
+  path: string,
+  method = 'GET',
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
   try {
-    return (await call(path, method, body)).body;
+    return (await call(path, method, body, signal)).body;
   } catch (err) {
     return { ok: false, error: (err as Error).message };
   }
@@ -2090,6 +2107,9 @@ addAgentFlags(
 
 // ─── swarm ───────────────────────────────────────────────────────────────────
 
+/** How long `clawo swarm` goes on asking a server that does not say how its swarm is: a short restart is waited out. */
+const SWARM_LOST_MS = 30_000;
+
 const swarmCmd = program
   .command('swarm')
   .description(
@@ -2163,28 +2183,50 @@ addAgentFlags(
     if (!opts.json) console.error(`swarm coordinator: ${name}`);
     // The coordinator's first turn, sent while the board is followed: it answers when that turn ends.
     let sendDone = false;
-    const send = api('/session/send', 'POST', { name, message: task, timeout: 30 * 60_000 }).then((r) => {
-      sendDone = true;
-      if (r.ok === false) console.error(`The coordinator's first turn failed: ${String(r.error)}`);
-      return r;
-    });
+    const stopFollowing = new AbortController();
+    const send = api('/session/send', 'POST', { name, message: task, timeout: 30 * 60_000 }, stopFollowing.signal).then(
+      (r) => {
+        sendDone = true;
+        if (r.ok === false && !stopFollowing.signal.aborted)
+          console.error(`The coordinator's first turn failed: ${String(r.error)}`);
+        return r;
+      },
+    );
     const deadline = opts.timeout !== undefined ? Date.now() + opts.timeout * 60_000 : Infinity;
     let since: string | undefined;
     let status: Record<string, unknown> | undefined;
+    // The send still open would keep this process alive until the coordinator's turn ends. The turn goes on without it.
+    const leave = (): void => {
+      stopFollowing.abort();
+      process.exitCode = 1;
+    };
+    const poll = (route: string) => api(route, 'GET', undefined, AbortSignal.timeout(SWARM_LOST_MS));
+    let answeredAt = Date.now();
     for (;;) {
-      const board = await api(`/swarm/board?name=${encodeURIComponent(name)}${since ? `&since=${since}` : ''}`);
+      const board = await poll(`/swarm/board?name=${encodeURIComponent(name)}${since ? `&since=${since}` : ''}`);
       for (const p of (board.posts as Array<{ id: string; from: string; to: string[]; body: string }>) ?? []) {
         since = p.id;
         if (!opts.json) console.log(`\n${p.id} ${p.from} → ${p.to.length ? p.to.join(', ') : '(board)'}\n${p.body}`);
       }
-      const s = await api(`/swarm/status?name=${encodeURIComponent(name)}`);
+      const s = await poll(`/swarm/status?name=${encodeURIComponent(name)}`);
       status = s.swarm as Record<string, unknown> | undefined;
       const state = status?.state as string | undefined;
       if (state && ['done', 'stalled', 'failed', 'budget', 'stopped'].includes(state) && sendDone) break;
+      if (status) answeredAt = Date.now();
+      if (status?.asleep) {
+        fail(
+          `the swarm is asleep: its coordinator is not running (the server restarted?). ` +
+            `It goes on when the coordinator is started again: clawo session-start ${name}`,
+        );
+        return leave();
+      }
+      if (Date.now() - answeredAt >= SWARM_LOST_MS) {
+        fail(`${String(s.error)}\nStopped following; to see the swarm: clawo swarm status ${name}`);
+        return leave();
+      }
       if (Date.now() > deadline) {
         console.error(`Stopped following after ${opts.timeout} minutes; the swarm goes on: clawo swarm status ${name}`);
-        process.exitCode = 1;
-        return;
+        return leave();
       }
       await new Promise((r) => setTimeout(r, 3000));
     }

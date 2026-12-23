@@ -809,7 +809,8 @@ effort, mode or command, state, workspace, branch, landed commits, waiting posts
 board's last post — and
 `swarmOf` on a worker. `clawo swarm status` and `clawo swarm board` read them over HTTP (`/swarm/status`,
 `/swarm/board`). The swarm is kept in `~/.claw-orchestrator/swarms/<id>.json`. A coordinator stopped to be resumed
-(an idle cleanup, a server shutdown, `keepPersisted`) puts its swarm to sleep with the workers' worktrees; started
+(an idle cleanup, a server shutdown, `keepPersisted`) puts its swarm to sleep with the workers' worktrees
+(`asleep: true` in its status); started
 again by name, it goes on, and a worker starts again on its own conversation when a post names it. A post handed in
 a turn that never ended is handed again, once. A swarm with work in flight is not idled out.
 

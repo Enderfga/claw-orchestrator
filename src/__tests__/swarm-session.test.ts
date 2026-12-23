@@ -412,12 +412,14 @@ describe('a swarm', () => {
     const id = runtime(mgr).id;
     await mgr.stopSession('c', { keepPersisted: true });
     expect(live('c-w').stopped).toBe(true);
+    expect(mgr.swarmStatus('c')).toMatchObject({ asleep: true });
     await mgr.shutdown();
 
     mgr = newManager();
     script.set('c-w', ['[done] part two']);
     await mgr.startSession({ name: 'c', cwd: tmpDir, engine: 'claude' });
     expect(runtime(mgr).id).toBe(id);
+    expect(mgr.swarmStatus('c')).not.toHaveProperty('asleep');
     runtime(mgr).post('coordinator', ['w'], 'now part two');
     await until(() => live('c').sends.some((s) => s.includes('[done] part two')));
     expect(live('c-w').config.resumeSessionId).toBe('conv-c-w');

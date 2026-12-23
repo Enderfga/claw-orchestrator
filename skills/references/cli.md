@@ -521,7 +521,9 @@ before it (`clawo swarm list`) is refused as an unknown command; a one-word task
 The coordinator runs unattended (`swarm.unattended`): when every member is idle with nothing to read it is told
 once, and a swarm it then leaves as it is ends `stalled`. The command prints each post as it lands and returns when
 the swarm ends: exit 0 for `done`, 1 otherwise (`stalled`, `failed`, `budget`, `stopped`, or `--timeout` passed,
-which leaves the swarm running). `--budget` (default 10) is the coordinator's `maxBudgetUsd`, which covers every
+which leaves the swarm running). It also exits 1 when the server has not answered for 30 seconds, and when the
+server restarted under it: the swarm is then asleep until its coordinator is started again
+(`clawo session-start <name>`). `--budget` (default 10) is the coordinator's `maxBudgetUsd`, which covers every
 worker. Its members run tests and commits with nobody there to approve them, so without `--permission-mode` or
 `--sandbox` the coordinator runs with `bypassPermissions`, which its writing workers take on their engines. The coordinator is a session like any other (`--name`, default `swarm-<time>`): `clawo session-send` talks
 to it, `clawo session-stop` ends the swarm.
@@ -783,7 +785,8 @@ clawo config unset defaults.engine
 
 A key is `defaults.<field>` or `engines.<engine>.<field>`, with the field named as a `session_start` parameter
 (`clawo session-start --help` lists them). A value is read as its field's type: `true`/`false`, a number, a
-comma list, or JSON. Unknown fields, engines and values are refused. The file is
+comma list, or JSON. Unknown fields, engines and values are refused, and `set` and `unset` refuse a file that is not
+valid JSON. The file is
 `~/.claw-orchestrator/config.json` (`CLAWO_CONFIG` to move it), written readable by its owner only, and read on
 every session start by the server on this host, so a change applies to the next session without a restart.
 
