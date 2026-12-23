@@ -378,6 +378,35 @@ describe('SessionManager', () => {
     });
 
     // ── TTL cleanup must forget the PID it stopped.
+    // The label a one-shot engine's session has before its first turn resumes nothing: a goal that kept it as its
+    // conversation could not go on after its first visit.
+    it.each(['cursor', 'opencode', 'grok'] as const)(
+      'gives a goal no conversation id on %s before its turn',
+      async (engine) => {
+        await mgr.startSession({ name: 'g', cwd: '/tmp', engine });
+        lastMock().sessionId = `${engine}-1798049596656-dz84`;
+        const goal = mgr.goalSession('g')!;
+        expect(goal.codexThreadId).toBeUndefined();
+        lastMock().sessionId = `${engine}-live-abc`;
+        expect(goal.codexThreadId).toBe(`${engine}-live-abc`);
+      },
+    );
+
+    // Another process may have used the session since this one read its entry.
+    it('drops an entry past its time from its own view only, not from the shared file', async () => {
+      const internals = mgr as unknown as {
+        persistedSessions: Map<string, Record<string, unknown>>;
+        _persistDirty: Set<string>;
+        _refreshPersisted(): void;
+        _cleanupIdleSessions(): void;
+      };
+      internals._refreshPersisted = () => undefined;
+      internals.persistedSessions.set('daily', { name: 'daily', lastActivity: Date.now() - 8 * 24 * 3_600_000 });
+      internals._cleanupIdleSessions();
+      expect(internals.persistedSessions.has('daily')).toBe(false);
+      expect(internals._persistDirty.has('daily')).toBe(false);
+    });
+
     //
     //    `stopSession` deletes from `_activePids` and saves; the TTL path did
     //    not, so the map only ever grew and the next save rewrote dead PIDs to

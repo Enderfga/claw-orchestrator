@@ -532,6 +532,7 @@ import { CODEX_EXEC_NO_APPROVALS, CODEX_NON_TOOL_ITEMS, PersistentCodexSession }
 import { PersistentCodexAppServerSession, type ThreadGoal } from './persistent-codex-app-session.js';
 import type { GoalSession } from './kernel/nodes/goal.js';
 import { ClaudeGoalSession, type ClaudeGoalOpen } from './claude-goal-session.js';
+import { isOneShotLabel } from './base-oneshot-session.js';
 import { TURN_GOAL_ENGINES, TurnGoalSession, type TurnGoalHost } from './turn-goal-session.js';
 import { turnNoteOn, withTurnLimitsNote, type TurnLimits } from './turn-limits.js';
 import {
@@ -10125,8 +10126,10 @@ export class SessionManager {
 
   private _storedResumeId(engine: EngineType | undefined, id: string | undefined): string | undefined {
     if (engine === 'agy') return isAgyConversationId(id) ? id : undefined;
-    if (engine === 'codex') return id && !/^codex-\d+-/.test(id) ? id : undefined;
-    if (engine === 'grok') return id && !/^grok-\d+-/.test(id) ? id : undefined;
+    if (engine === 'codex') return isOneShotLabel(id) ? undefined : id;
+    if (engine === 'grok' || engine === 'cursor' || engine === 'opencode') {
+      return isOneShotLabel(id) ? undefined : id;
+    }
     if (engine === 'codex-app') return id && !id.startsWith('codex-app-') ? id : undefined;
     if (engine === 'acp') return id && !id.startsWith('acp-') ? id : undefined;
     if (engine === 'a2a') return id && !id.startsWith('a2a-') ? id : undefined;
