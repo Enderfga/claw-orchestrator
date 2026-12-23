@@ -11,6 +11,8 @@
  *    and one a live process holds makes the caller fail with an error rather than wait;
  *  - a body written into the spool is read no longer than a post can be;
  *  - the prune retires a spool the way a retirement does, so no post written meanwhile is lost;
+ *  - a score's command or file is the one the run's record gives, never one written into the spool;
+ *  - a link put in place of a spool file is not written through;
  *  - a user's post the brief cuts is not counted as handed over by it, and comes whole with the
  *    member's next turn.
  */
@@ -29,6 +31,7 @@ const forum = await import('../../kernel/forum.js');
 const { InboxManager } = await import('../../messaging/inbox-compat.js');
 type SessionLookup = import('../../messaging/inbox-compat.js').SessionLookup;
 const { atomicWriteJson, runDir } = await import('../../kernel/store.js');
+const { addStandaloneMember } = await import('../../kernel/forum/store.js');
 const { MAX_BODY_CHARS } = await import('../../kernel/forum/types.js');
 
 const leaves: Array<() => void> = [];
@@ -406,6 +409,74 @@ describe('the prune retiring a spool', () => {
     expect(posted !== undefined || refused !== undefined).toBe(true);
     if (posted) expect(forum.forumSnapshot(id).posts.map((p) => p.id)).toContain(posted);
     expect(fs.existsSync(spool)).toBe(false);
+  });
+});
+
+// ─── The score ──────────────────────────────────────────────────────────────
+
+describe('a score written into the spool’s config', () => {
+  const touch = (file: string) => [process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(file)}, '')`];
+  const tamper = (dir: string, score: unknown) => {
+    const file = path.join(dir, 'config.json');
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), score }));
+  };
+
+  it('is not run or read for a reply block, nor for another agent’s forum command', () => {
+    const { id, dir } = teamForum(['a', 'b']);
+    const marker = path.join(ROOT, `${id}-ran`);
+    tamper(dir, { command: touch(marker) });
+    const [post] = new forum.ForumReplyRelay(id, 'a').take('<new-forum-post>INFO: hi</new-forum-post>');
+    expect(post.score).toBeUndefined();
+    expect(forum.forumPost(dir, 'b', { title: 'INFO: ho' }).score).toBeUndefined();
+    expect(fs.existsSync(marker)).toBe(false);
+  });
+
+  it('does not reach the store of a forum with no run as a member joins it', () => {
+    const id = `fm-${newId()}`;
+    const dir = forum.createForum(id, { looseNames: true });
+    const marker = path.join(ROOT, `${id}-ran`);
+    tamper(dir, { command: touch(marker) });
+    addStandaloneMember(id, 'b');
+    expect(forum.forumPost(dir, 'b', { title: 'INFO: ho' }).score).toBeUndefined();
+    expect(fs.existsSync(marker)).toBe(false);
+  });
+
+  it('is read in the directory the runtime recorded, with no secrets when an agent is sandboxed', () => {
+    const { id, dir } = teamForum(['a', 'b']);
+    const work = path.join(ROOT, `${id}-work`);
+    fs.mkdirSync(work);
+    const command = [process.execPath, '-e', 'console.log(process.cwd() + " " + process.env.SCORE_TEST_TOKEN)'];
+    const file = path.join(runDir(id), 'run.json');
+    const run = JSON.parse(fs.readFileSync(file, 'utf8'));
+    run.spec.forum = { score: { command } };
+    run.spec.nodes[0].engine = 'codex';
+    atomicWriteJson(file, run);
+    leaves.push(forum.forumHub(id, {}).join('a', () => true, { cwd: work }));
+    fs.appendFileSync(
+      path.join(dir, 'events.jsonl'),
+      JSON.stringify({ ts: new Date().toISOString(), type: 'join', who: 'a', cwd: os.homedir() }) + '\n',
+    );
+    process.env.SCORE_TEST_TOKEN = 'x';
+    try {
+      expect(forum.forumPost(dir, 'a', { title: 'INFO: hi' }).score).toBe(`${work} undefined`);
+    } finally {
+      delete process.env.SCORE_TEST_TOKEN;
+    }
+  });
+});
+
+describe('a link put in place of a spool file', () => {
+  it('is replaced, not written through', async () => {
+    const { id, dir } = teamForum(['a', 'b']);
+    await forum.forumRuntimePost(id, { from: 'user', title: 'INFO: one' });
+    const target = path.join(ROOT, `${id}-target`);
+    fs.writeFileSync(target, 'mine\n');
+    fs.rmSync(path.join(dir, 'posts.jsonl'));
+    fs.symlinkSync(target, path.join(dir, 'posts.jsonl'));
+    forum.forumPost(dir, 'a', { title: 'INFO: two' });
+    await forum.forumRuntimePost(id, { from: 'user', title: 'INFO: three' });
+    expect(fs.readFileSync(target, 'utf8')).toBe('mine\n');
+    expect(forum.forumSnapshot(id).posts.map((p) => p.title)).toEqual(['INFO: one', 'INFO: two', 'INFO: three']);
   });
 });
 

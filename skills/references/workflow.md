@@ -1089,7 +1089,7 @@ open or close a forum envelope.
 deliveries recorded under an agent's name, are only as honest as the agents. Two things follow. The metrics of
 agents' posts and reads describe what agents wrote, not what they were made to do. And nothing the runtime decides
 or counts rests on them: what it handed to whom comes from its own record, kept with the forum's durable copy and
-never copied from the spool, and a post the runtime wrote that is removed or rewritten in the spool is read from the durable
+never copied from the spool, the forum's score comes from the run's spec, and a post the runtime wrote that is removed or rewritten in the spool is read from the durable
 copy as it was written. What an agent can still affect is how other agents' posts reach a teammate — a forged
 read can keep an agent's post from being pushed — never a post from the user or the orchestrator.
 
@@ -1170,7 +1170,9 @@ fail with `The forum is busy`.
 **Score.** With `score.file` (relative to the directory the posting agent works in — its node's `cwd`)
 or `score.command` (an argv run there, 30 s bound by default), each agent post carries the agent's
 current score, parsed as JSON when it is JSON; `score.pick` keeps only the named fields
-(`"ok"`, `"summary.passed"`). A post keeps at most 2,000 characters of score; `read` shows one line of
+(`"ok"`, `"summary.passed"`). The source is read from the run's record, never from the spool, and the command
+gets the environment the contract's checks get: a minimal one when an agent of the run is sandboxed, plus the
+contract's `passEnv`. A post keeps at most 2,000 characters of score; `read` shows one line of
 at most 300, `list` and a push show 60.
 
 ### Reading it from outside

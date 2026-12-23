@@ -17,7 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { withFileLock } from '../file-lock.js';
 import { isValidRunId, loadRun, runDir, wfDir } from '../store.js';
-import { isTerminalRunState, type RunRecord, type RunState } from '../types.js';
+import { isTerminalRunState, type RunRecord, type RunState, type WorkflowSpec } from '../types.js';
 import { liveHubs } from './registry.js';
 import { forumRoster } from './roster.js';
 import {
@@ -265,13 +265,26 @@ export function readPosts(file: string): ForumPost[] {
   return out;
 }
 
+/** Write to a file opened with `flags`, never through a link (Windows has no flag for that). */
+function writeNoFollow(file: string, flags: number, text: string): void {
+  const fd = fs.openSync(file, flags | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+  try {
+    fs.writeFileSync(fd, text);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Append text that ends in a newline. A file whose last line was cut short gets
  * the newline it lacks first, so the torn line stays one bad line instead of
- * swallowing the next one.
+ * swallowing the next one. Agents can write the spool: a link (or a pipe) put in
+ * a file's place there is removed, never written through.
  */
 function appendText(file: string, text: string): void {
   let prefix = '';
+  const st = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (st && !st.isFile()) fs.rmSync(file, { force: true });
   const size = fileSize(file);
   if (size > 0) {
     const fd = fs.openSync(file, 'r');
@@ -283,7 +296,7 @@ function appendText(file: string, text: string): void {
       fs.closeSync(fd);
     }
   }
-  fs.appendFileSync(file, prefix + text, { mode: 0o600 });
+  writeNoFollow(file, fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_WRONLY, prefix + text);
 }
 
 export function appendLine(file: string, value: unknown): void {
@@ -403,8 +416,8 @@ export function withForumLock<T>(spool: string, fn: () => T, opts: { wait?: bool
   const deadline = Date.now() + (opts.wait === false ? TRY_LOCK_WAIT_MS : LOCK_WAIT_MS);
   const held = (): T => {
     try {
-      // Into the file just made (`r+` makes none), for a waiter to tell a live holder from a dead one.
-      fs.writeFileSync(lock, String(process.pid), { flag: 'r+' });
+      // Into the file just made (this makes none), for a waiter to tell a live holder from a dead one.
+      writeNoFollow(lock, fs.constants.O_RDWR, String(process.pid));
     } catch {
       // The lock holds without it; a waiter breaks it later.
     }
@@ -546,13 +559,39 @@ export function ensureForumSpool(runId: string, config: ForumConfig): string {
   } catch {
     owner = undefined;
   }
-  return prepareSpool(runId, {
+  return prepareSpool(runId, runSpoolConfig(runId, config, owner?.spec));
+}
+
+function runSpoolConfig(runId: string, config: ForumConfig, spec: WorkflowSpec | undefined): SpoolConfig {
+  return {
     runId,
     ...(config.score ? { score: config.score } : {}),
     ...(config.push ? { push: config.push } : {}),
-    ...(owner ? { team: forumRoster(owner.spec) } : {}),
+    ...(spec ? { team: forumRoster(spec) } : {}),
     store: forumLocation(runId).store,
-  });
+  };
+}
+
+/**
+ * The config of the forum whose spool is `dir`, with its run's spec, as the
+ * runtime keeps them: in the run record, or the store of a forum with no run.
+ * The spool's own config is any agent's to edit, so what is run or read on its
+ * word (a score's command or file) is taken from here. Undefined where that
+ * record is not there or cannot be read.
+ */
+export function recordedConfig(dir: string): { config: SpoolConfig; spec?: WorkflowSpec } | undefined {
+  const id = path.basename(dir);
+  try {
+    if (isStandaloneForumId(id)) {
+      const config = tryReadJson<SpoolConfig>(path.join(forumLocation(id).store, CONFIG));
+      return config ? { config } : undefined;
+    }
+    const spec = loadRun(id)?.spec;
+    if (!spec) return undefined;
+    return { config: runSpoolConfig(id, (spec.forum && normalizeForumConfig(spec.forum)) || {}, spec), spec };
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -620,10 +659,14 @@ export function addStandaloneMember(id: string, name: string): void {
   const { spool, store } = forumLocation(id);
   if (tryReadSpoolConfig(spool)?.team?.some((m) => m.name === name)) return;
   withForumLock(spool, () => {
-    const config = tryReadSpoolConfig(spool) ?? standaloneConfig(id);
+    // The store's first: what an agent wrote into the spool's must not get into it.
+    const config = standaloneConfig(id);
     if (!config) throw new Error(`No forum ${id}: create it first`);
-    if (config.team?.some((m) => m.name === name)) return;
-    const next: SpoolConfig = { ...config, team: [...(config.team ?? []), { name, node: '', mayReturn: true }] };
+    const team = config.team ?? [];
+    const next: SpoolConfig = {
+      ...config,
+      team: team.some((m) => m.name === name) ? team : [...team, { name, node: '', mayReturn: true }],
+    };
     const text = JSON.stringify(next, null, 2);
     writeFileAtomic(path.join(spool, CONFIG), text);
     fs.mkdirSync(store, { recursive: true });

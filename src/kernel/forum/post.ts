@@ -7,6 +7,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { chooseCheckEnv } from '../../verify/check-env.js';
+import { withoutServerCredential } from '../secrets.js';
 import { loadRun } from '../store.js';
 import { agentBlocks, BlockRelay, blockRecipients, type AgentBlock } from './grammar.js';
 import { liveHubs } from './registry.js';
@@ -16,6 +18,7 @@ import {
   copySpoolToStore,
   ensureForumSpool,
   EVENTS,
+  forumRuntimeEvents,
   forumSpoolDir,
   forumTimestamp,
   isStandaloneForumId,
@@ -26,6 +29,7 @@ import {
   readJsonl,
   readPosts,
   readSpoolConfig,
+  recordedConfig,
   validForumName,
   withForumLock,
   withVouchedPosts,
@@ -51,7 +55,7 @@ import {
 } from './types.js';
 import { memberStates } from './view.js';
 
-function readScore(source: ForumScoreSource | undefined, cwd: string): unknown {
+function readScore(source: ForumScoreSource | undefined, cwd: string, env: NodeJS.ProcessEnv): unknown {
   if (!source) return undefined;
   let text: string | undefined;
   try {
@@ -64,6 +68,7 @@ function readScore(source: ForumScoreSource | undefined, cwd: string): unknown {
       const [cmd, ...args] = source.command;
       text = execFileSync(cmd, args, {
         cwd,
+        env,
         encoding: 'utf8',
         timeout: source.timeoutMs ?? 30_000,
         stdio: ['ignore', 'pipe', 'ignore'],
@@ -118,14 +123,35 @@ function checkedRecipients(names: string[] | undefined, config: SpoolConfig): st
   return out;
 }
 
-/** The directory `as` last joined the forum from: where its score is. */
-function joinedCwd(dir: string, as: string): string | undefined {
-  const events = readJsonl<ForumEvent>(path.join(dir, EVENTS));
+/** The directory `as` last joined the forum from, as the runtime recorded it: where its score is. */
+function joinedCwd(id: string, as: string): string | undefined {
+  const events = forumRuntimeEvents(id);
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
     if (e.type === 'join' && e.who === as) return e.cwd;
   }
   return undefined;
+}
+
+/**
+ * The score a post by `as` carries. Its source is the forum's as the runtime
+ * recorded it, whoever posts: this runs in the server, or in an agent less
+ * confined than the one that may have edited the spool. A command runs code from
+ * the agents' workspace, so it gets the environment the run's checks get.
+ */
+function scoreFor(
+  id: string,
+  as: string,
+  recorded: ReturnType<typeof recordedConfig>,
+  spooled: SpoolConfig,
+  cwd: string | undefined,
+): unknown {
+  if (!recorded) {
+    return spooled.score ? { error: 'score unavailable: the record of this run cannot be read from here' } : undefined;
+  }
+  if (!recorded.config.score) return undefined;
+  const env = chooseCheckEnv(recorded.spec?.contract ?? {}, recorded.spec).env ?? withoutServerCredential(process.env);
+  return readScore(recorded.config.score, joinedCwd(id, as) ?? cwd ?? process.cwd(), env);
 }
 
 /**
@@ -138,7 +164,9 @@ export function forumPost(
   input: { title: string; body?: string; re?: string[]; cwd?: string; via?: 'reply'; direct?: string[] },
 ): ForumPost {
   if (isReservedForumName(as)) throw new Error(`"${as}" is reserved for the orchestrator`);
-  const config = readSpoolConfig(dir);
+  const spooled = readSpoolConfig(dir);
+  const recorded = recordedConfig(dir);
+  const config = recorded?.config ?? spooled;
   if (!validForumName(config, as)) throw new Error(`Invalid forum name ${JSON.stringify(as)}`);
   const title = input.title.replace(/[\s\p{Cc}]+/gu, ' ').trim();
   if (!title) throw new Error('A post needs a title');
@@ -146,7 +174,7 @@ export function forumPost(
   const body = (input.body ?? '').trimEnd();
   if (body.length > MAX_BODY_CHARS) throw new Error(`A body is at most ${MAX_BODY_CHARS} characters`);
   const direct = checkedRecipients(input.direct, config).filter((n) => n !== as);
-  const score = readScore(config.score, joinedCwd(dir, as) ?? input.cwd ?? process.cwd());
+  const score = scoreFor(path.basename(dir), as, recorded, spooled, input.cwd);
   const text = `${title}\n${body}`;
   return withForumLock(dir, () => {
     // The runtime's posts count even where the spool lost them, so no id is given out twice.
@@ -281,7 +309,7 @@ export interface ForumRuntimeWrite {
  */
 export function forumRuntimeAppend(id: string, input: ForumRuntimePostInput): ForumRuntimeWrite {
   const dir = runtimeSpool(id);
-  const config = readSpoolConfig(dir);
+  const config = recordedConfig(dir)?.config ?? readSpoolConfig(dir);
   const reserved = isReservedForumName(input.from);
   if (!reserved && !validForumName(config, input.from)) {
     throw new Error(`Invalid forum name ${JSON.stringify(input.from)}`);
