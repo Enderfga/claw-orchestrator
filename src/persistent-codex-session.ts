@@ -87,12 +87,11 @@ import {
   codexSessionsRoot,
   codexTotalsSince,
   findCodexRollout,
-  lastTotals,
-  readFileSlice,
   reviewRolloutUsage,
   rolloutTotals,
+  rolloutTotalsBefore,
   subAgentTurnsStopped,
-  subAgentThreadIds,
+  turnBaseTotals,
   type CodexTokenTotals,
 } from './codex-rollout.js';
 
@@ -320,9 +319,6 @@ export class PersistentCodexSession extends BaseOneShotSession {
    */
   private _prevCumulativeIn?: number;
 
-  /** Guards the rollout lookup so it runs at most once per session. */
-  private _rolloutRead = false;
-
   /** This thread's rollout file, once found. */
   private _rolloutPath?: string;
   /** The rollout `liveSpend` found for a thread whose first turn is still running (`_rolloutPath` is set after it). */
@@ -345,8 +341,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
   private _mainTotals: CodexTokenTotals = { ...ZERO };
   /** Sub-agent threads this thread started, and the usage each one's rollout last recorded. */
   private _subAgents = new Map<string, { totals: CodexTokenTotals; model?: string }>();
-  /** How far the main rollout has been read for sub-agent ids. */
-  private _rolloutScanOffset = 0;
+  /** The thread's rollout from its start, each reading going on where the last one stopped. */
+  private readonly _threadTail = new CodexRolloutTail();
   /** The rollouts `liveSpend` and the sub-agent reads read, each from where the last reading stopped. */
   private readonly _rolloutTail = new CodexRolloutTail();
   /** Usage no `turn.completed` reports: side questions, reviewers. */
@@ -361,6 +357,11 @@ export class PersistentCodexSession extends BaseOneShotSession {
   private _priorTotals = new Map<string, CodexTokenTotals>();
   /** Set once `_seedPriorUsage` has run. */
   private _priorSeeded = false;
+  /** The thread taken up had no readable rollout at the start: what it had used is read in its first turn. */
+  private _priorUnknown = false;
+  /** When this session, and the turn running now, started (ms). */
+  private _startedAt = 0;
+  private _turnStartedAt = 0;
   /** Spend so far, each report priced at the model it ran on. */
   private _costParts = { input: 0, cached: 0, output: 0 };
   /** The model of the turn in flight when it was given per send. */
@@ -413,6 +414,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
       launcher: this.options.launcher,
       codexProfile: this.options.codexProfile,
     });
+    this._startedAt ||= Date.now();
     this._seedPriorUsage();
     return super.start();
   }
@@ -423,8 +425,10 @@ export class PersistentCodexSession extends BaseOneShotSession {
    * it had started, read from their rollouts. `turn.completed` reports the
    * thread's cumulative usage, its history included, and a sub-agent's rollout
    * holds its whole total, so each is the baseline its first reading is priced
-   * from: the session bills its own turns only. Runs once, before any turn;
-   * best effort, so an unreadable rollout leaves the first report counted whole.
+   * from: the session bills its own turns only. Runs once, before any turn.
+   * Codex compresses the rollouts of older threads (`.jsonl.zst`) and writes one
+   * out again when a turn takes its thread up, so such a thread's baseline is
+   * read in its first turn instead (`_setMainBase`).
    */
   private _seedPriorUsage(): void {
     if (this._priorSeeded) return;
@@ -433,29 +437,29 @@ export class PersistentCodexSession extends BaseOneShotSession {
     if (!threadId) return;
     try {
       const file = findCodexRollout(threadId);
-      if (!file) return;
-      const { text } = readFileSlice(file, {});
-      const main = lastTotals(text);
-      if (main) {
-        this._priorTotals.set('main', main);
-        this._priced.set('main', { ...main });
-        this._mainTotals = { ...main };
+      const lines = file ? this._threadTail.read(file) : undefined;
+      if (!file || !lines) {
+        this._priorUnknown = true;
+        return;
       }
-      for (const u of this._rolloutTail.subAgentUsage(subAgentThreadIds(text), codexSessionsRoot())) {
+      if (lines.totals) this._setMainBase(lines.totals);
+      for (const u of this._rolloutTail.subAgentUsage(lines.subAgents, codexSessionsRoot())) {
         this._priorTotals.set(u.threadId, u.totals);
         this._priced.set(u.threadId, { ...u.totals });
         // Kept, so a sub-agent this session's turns take up again bills what it adds.
         this._subAgents.set(u.threadId, { totals: u.totals, model: u.model });
       }
-      // A resumed thread goes on in the same rollout: what is in it now names no sub-agent of this session's.
-      // A fork goes on in a rollout of its own, read from its start.
-      if (this.codexThreadId) {
-        const cut = text.lastIndexOf('\n');
-        if (cut >= 0) this._rolloutScanOffset = Buffer.byteLength(text.slice(0, cut + 1));
-      }
     } catch {
-      // Best effort: the first report is then counted whole.
+      // Best effort: what could not be read is counted as this session's.
     }
+  }
+
+  /** The main thread's total before this session: not its spend. */
+  private _setMainBase(main: CodexTokenTotals): void {
+    this._priorTotals.set('main', main);
+    this._priced.set('main', { ...main });
+    this._mainTotals = { ...main };
+    this._prevCumulativeIn = main.input;
   }
 
   /**
@@ -485,65 +489,23 @@ export class PersistentCodexSession extends BaseOneShotSession {
   }
 
   /**
-   * Harvest what `codex exec --json` does not emit from the thread's rollout file.
+   * Harvest what `codex exec --json` does not emit from the thread's rollout file:
+   * the context limit codex enforces and the model it ran, as last recorded, both
+   * of which change with the turn's model. Entirely best-effort: an absent rollout
+   * or an `--ephemeral` thread leaves both unset and the registry fallback applies.
    *
-   * The JSON stream carries only `turn.completed.usage`; codex's own context
-   * limit and the pre-existing token total of a resumed thread live in
-   * `$CODEX_HOME/sessions/**\/rollout-*-<thread_id>.jsonl`. Runs at most once
-   * per session and is entirely best-effort: an unreadable, absent or
-   * `--ephemeral` thread simply leaves both values unset and the registry
-   * fallback applies.
-   *
-   * Before a fork's first turn the thread read is the source: the fork carries
-   * on from the source's cumulative usage, so that is the first turn's baseline.
-   * Once the fork's own id is known the read runs again, for its own rollout.
+   * Before a fork's first turn the thread read is the source; once the fork's own
+   * id is known it is the fork's.
    */
   private _readRollout(): void {
     const threadId = this.codexThreadId ?? this._forkSourceId;
-    if (this._rolloutRead || !threadId) return;
-    this._rolloutRead = true;
-    try {
-      const match = findCodexRollout(threadId);
-      if (!match) return;
-      this._rolloutPath = match;
-
-      const text = readFileSync(match, 'utf8');
-
-      const windowMatch = /"model_context_window":\s*(\d+)/.exec(text);
-      if (windowMatch) this._codexContextWindow = Number(windowMatch[1]);
-
-      if (!this.options.model) {
-        let lastModel: string | undefined;
-        for (const line of text.split('\n')) {
-          if (!line.includes('"turn_context"')) continue;
-          try {
-            const entry = JSON.parse(line) as { type?: string; payload?: { model?: unknown } };
-            if (entry.type === 'turn_context' && typeof entry.payload?.model === 'string') {
-              lastModel = entry.payload.model;
-            }
-          } catch {
-            /* a torn last line is expected while codex is still writing */
-          }
-        }
-        if (lastModel) {
-          this._codexModel = lastModel;
-          this._updateCost();
-        }
-      }
-
-      // Last entry wins — it is the thread total as of the most recent turn.
-      if (this._prevCumulativeIn === undefined) {
-        const totals = text.match(/"total_token_usage":\s*\{[^}]*\}/g);
-        const last = totals?.[totals.length - 1];
-        if (last) {
-          const parsed = JSON.parse(`{${last}}`) as { total_token_usage?: { input_tokens?: number } };
-          const seed = parsed.total_token_usage?.input_tokens;
-          if (typeof seed === 'number') this._prevCumulativeIn = seed;
-        }
-      }
-    } catch {
-      /* best effort — registry fallback covers every failure mode */
-    }
+    if (!threadId) return;
+    this._rolloutPath ??= findCodexRollout(threadId);
+    const lines = this._rolloutPath ? this._threadTail.read(this._rolloutPath) : undefined;
+    if (!lines) return;
+    if (lines.contextWindow) this._codexContextWindow = lines.contextWindow;
+    // A model given for one send is not the session's: the next turn goes back to codex's own.
+    if (!this.options.model && !this._turnModel && lines.model) this._codexModel = lines.model;
   }
 
   /**
@@ -737,10 +699,9 @@ export class PersistentCodexSession extends BaseOneShotSession {
   }
 
   protected _run(message: string, options: SessionSendOptions): Promise<TurnResult> {
-    // Read before spawning: on a resumed thread the baseline has to be the
-    // cumulative total as of the *previous* turn, and this turn is about to
-    // append its own to the same file.
+    // Read before spawning, so the turn's own lines are the ones added after this.
     this._readRollout();
+    this._turnStartedAt = Date.now();
     this._liveStart = this._turnStart();
     const imagesBefore = this._generatedImages();
     // The sub-agents' totals before the turn: what the turn's own sub-agents spent is reported apart.
@@ -825,7 +786,6 @@ export class PersistentCodexSession extends BaseOneShotSession {
                 // and its own rollout replaces the source's for the context
                 // window and the last request.
                 this._forkSourceId = undefined;
-                this._rolloutRead = false;
                 this._rolloutPath = undefined;
               }
             }
@@ -929,6 +889,13 @@ export class PersistentCodexSession extends BaseOneShotSession {
 
       /** What the turn spent, its sub-agents' included, added to the session's. */
       const account = (): void => {
+        // Read before the turn is priced: a session with no model bills it at the one codex ran.
+        this._readRollout();
+        if (this._priorUnknown && this._rolloutPath) {
+          this._priorUnknown = false;
+          const base = turnBaseTotals(this._rolloutPath, this._turnStartedAt);
+          if (base) this._setMainBase(base);
+        }
         // Real usage from `turn.completed`. Falls back to zero rather than
         // estimated tokens — better to have an honest "0" than a guess that
         // misleads cost reporting.
@@ -954,10 +921,6 @@ export class PersistentCodexSession extends BaseOneShotSession {
           // timed out, failed): what it spent is what its rollout recorded.
           this._mainTotalsFromRollout();
         }
-        // A fresh session has no rollout to read until its first turn has
-        // created one; retry now that the thread id is known. Read before the
-        // turn is priced, so its first turn bills at the model codex ran.
-        this._readRollout();
         this._updateCost();
         // The sub-agents' usage, which `turn.completed` leaves out.
         this._readSubAgents();
@@ -1093,8 +1056,9 @@ export class PersistentCodexSession extends BaseOneShotSession {
     const ids: string[] = [];
     const sum = { tokensIn: 0, tokensOut: 0, cachedTokens: 0, costUsd: 0 };
     for (const [id, sub] of this._subAgents) {
-      const d = codexTotalsSince(sub.totals, before.get(id));
-      if (before.has(id) && d.input === 0 && d.output === 0) continue;
+      const was = before.get(id) ?? this._priorTotals.get(id);
+      const d = codexTotalsSince(sub.totals, was);
+      if (was && d.input === 0 && d.output === 0) continue;
       ids.push(id);
       const cost = codexCostParts(sub.model ?? turnModel, d);
       sum.tokensIn += d.input;
@@ -1171,29 +1135,42 @@ export class PersistentCodexSession extends BaseOneShotSession {
   }
 
   /**
-   * Read the sub-agents' usage from their rollouts: their ids from what the
-   * main rollout gained since the last read, each one's total from its own.
-   * Best effort; an `--ephemeral` thread has no rollouts.
+   * Read the sub-agents' usage from their rollouts: their ids from the main
+   * rollout, each one's total from its own. Best effort; an `--ephemeral`
+   * thread has no rollouts.
    */
   private _readSubAgents(): void {
     if (!this._rolloutPath || this.options.noSessionPersistence) return;
     try {
-      const { text, size } = readFileSlice(this._rolloutPath, { from: this._rolloutScanOffset });
-      // Up to the last full line: a torn one is read again next time.
-      const cut = text.lastIndexOf('\n');
-      if (cut >= 0) this._rolloutScanOffset += Buffer.byteLength(text.slice(0, cut + 1));
-      else if (size < this._rolloutScanOffset) this._rolloutScanOffset = 0;
-      for (const id of subAgentThreadIds(cut >= 0 ? text.slice(0, cut + 1) : '')) {
-        if (!this._subAgents.has(id)) this._subAgents.set(id, { totals: { ...ZERO } });
+      const root = codexSessionsRoot();
+      for (const id of this._threadTail.read(this._rolloutPath)?.subAgents ?? []) {
+        // One with no rollout has not started, or is an old one no turn has taken up.
+        if (!this._subAgents.has(id) && this._rolloutTail.rollout(id, root)) this._addSubAgent(id);
       }
       if (!this._subAgents.size) return;
-      for (const u of this._rolloutTail.subAgentUsage([...this._subAgents.keys()], codexSessionsRoot())) {
+      for (const u of this._rolloutTail.subAgentUsage([...this._subAgents.keys()], root)) {
+        if (!this._subAgents.has(u.threadId)) this._addSubAgent(u.threadId);
         this._subAgents.set(u.threadId, { totals: u.totals, model: u.model });
       }
       this._updateCost();
     } catch {
       // Best effort: the main thread's usage stands.
     }
+  }
+
+  /**
+   * A sub-agent first seen now. What it had used before this session is not the
+   * session's: a sub-agent of a thread taken up here, whose rollout was
+   * compressed then, may be at work again.
+   */
+  private _addSubAgent(id: string): void {
+    const file = this._rolloutTail.rollout(id, codexSessionsRoot());
+    const prior = file ? rolloutTotalsBefore(file, this._startedAt) : undefined;
+    if (prior) {
+      this._priorTotals.set(id, prior);
+      this._priced.set(id, { ...prior });
+    }
+    this._subAgents.set(id, { totals: prior ?? { ...ZERO } });
   }
 
   /**
@@ -1224,15 +1201,20 @@ export class PersistentCodexSession extends BaseOneShotSession {
       const start = this._liveStart;
       // A thread this session took up already: its total before the turn is the last its rollout had then.
       if (start?.file && start.size > 0 && !start.main) {
-        start.main = lastTotals(readFileSlice(start.file, { head: start.size }).text) ?? { ...ZERO };
+        start.main = rolloutTotals(start.file, start.size) ?? { ...ZERO };
       }
       // What the rollout gained since the turn began, read on from where the last reading stopped.
       const turn = this._rolloutTail.read(file, start?.file === file ? start.size : 0) ?? { subAgents: [] };
-      const model = this._turnModel ?? this._billedModel();
+      // What the turn runs on: a session with no model may go back from the model of the last send.
+      const model = this._turnModel ?? this.options.model ?? turn.model ?? this._billedModel();
+      if (start && !start.main && this._priorUnknown && turn.totals) {
+        start.main = turnBaseTotals(file, this._turnStartedAt) ?? turn.totals;
+      }
       let spent = turn.totals ? usd(model, codexTotalsSince(turn.totals, start?.main)) : 0;
       // A sub-agent is a thread of the codex process, so only those this turn named can be running.
       if (turn.subAgents.length) {
         for (const u of this._rolloutTail.subAgentUsage(turn.subAgents, codexSessionsRoot())) {
+          if (!this._subAgents.has(u.threadId)) this._addSubAgent(u.threadId);
           spent += usd(u.model ?? model, codexTotalsSince(u.totals, this._priced.get(u.threadId)));
         }
       }
@@ -1595,10 +1577,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
     const turns = target.turns ?? 1;
     await this._withThread('rewind', (client, threadId) => revertCodexTurns(client, threadId, turns));
     // The reverted thread goes on in a rollout file of its own: read that one from now on.
-    this._rolloutRead = false;
     this._rolloutPath = undefined;
     this._liveRolloutPath = undefined;
-    this._rolloutScanOffset = 0;
     return { ok: true, turnsRemoved: turns, filesRestored: false };
   }
 

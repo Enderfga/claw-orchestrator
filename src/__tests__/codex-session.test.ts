@@ -59,6 +59,10 @@ function runTurn(proc: ReturnType<typeof createMockProcess>, threadId: string) {
   proc.emit('close', 0);
 }
 
+async function tickUntil(done: () => boolean): Promise<void> {
+  while (!done()) await new Promise((r) => setTimeout(r, 1));
+}
+
 // The session harvests codex's own context window and a resumed thread's token
 // baseline from `$CODEX_HOME/sessions`. Point that at an empty temp dir so unit
 // tests never walk the developer's real rollout history.
@@ -73,7 +77,7 @@ function rolloutPath(threadId: string): string {
 /** Write a rollout file where the session's lookup will find it. */
 function writeRollout(threadId: string, lines: string[]): void {
   mkdirSync(join(codexHome, 'sessions', '2026', '08', '15'), { recursive: true });
-  writeFileSync(rolloutPath(threadId), lines.join('\n'));
+  writeFileSync(rolloutPath(threadId), lines.map((l) => `${l}\n`).join(''));
 }
 
 /** Rollout lines as codex 0.172.0 writes them: a thread's running total, a sub-agent it started, the model of a turn. */
@@ -925,10 +929,9 @@ describe('PersistentCodexSession', () => {
     const thread = '019af0bb-0000-7000-8000-0000000000a1';
     const oldSub = '019af0bb-0000-7000-8000-0000000000b2';
     const newSub = '019af0bb-0000-7000-8000-0000000000c3';
-    // As codex writes a rollout: every line ends with a newline (the trailing ''), and a thread
-    // that goes on appends to it. A sub-agent's rollout is read from where the last reading stopped.
-    writeRollout(thread, [turnModel('gpt-5.5'), subAgentStarted(oldSub), rolloutTotal(200_000, 50_000, 4_000), '']);
-    writeRollout(oldSub, [turnModel('gpt-5.4-mini'), rolloutTotal(900_000, 0, 9_000), '']);
+    // A thread that goes on appends to its rollout, read from where the last reading stopped.
+    writeRollout(thread, [turnModel('gpt-5.5'), subAgentStarted(oldSub), rolloutTotal(200_000, 50_000, 4_000)]);
+    writeRollout(oldSub, [turnModel('gpt-5.4-mini'), rolloutTotal(900_000, 0, 9_000)]);
     const session = new PersistentCodexSession({
       name: 'test',
       cwd: '/tmp',
@@ -945,7 +948,7 @@ describe('PersistentCodexSession', () => {
         rolloutPath(thread),
         `${[subAgentStarted(newSub), subAgentStarted(oldSub), rolloutTotal(250_000, 60_000, 5_000)].join('\n')}\n`,
       );
-      writeRollout(newSub, [turnModel('gpt-5.4-mini'), rolloutTotal(100_000, 0, 1_000), '']);
+      writeRollout(newSub, [turnModel('gpt-5.4-mini'), rolloutTotal(100_000, 0, 1_000)]);
       appendFileSync(rolloutPath(oldSub), `${rolloutTotal(950_000, 0, 9_500)}\n`);
       mockProc.stdout.push(
         JSON.stringify({
@@ -964,6 +967,91 @@ describe('PersistentCodexSession', () => {
       usd('gpt-5.4-mini', 50_000, 0, 500);
     expect(session.getCost().totalUsd).toBeCloseTo(own, 10);
     expect(session.getStats()).toMatchObject({ tokensIn: 200_000, cachedTokens: 10_000, tokensOut: 2_500 });
+    session.stop();
+  });
+
+  // Codex compresses older rollouts to `.jsonl.zst` and writes the thread's out again when a turn
+  // takes it up, so the history can only be read once the first turn has begun.
+  it("bills a compressed thread's own turns only, live and at the end, its earlier sub-agents included", async () => {
+    const thread = '019af0bb-0000-7000-8000-0000000000d1';
+    const oldSub = '019af0bb-0000-7000-8000-0000000000d2';
+    const at = (line: string, time: number) => line.replace('{', `{"timestamp":"${new Date(time).toISOString()}",`);
+    const old = Date.now() - 30 * 86_400_000;
+    const started = JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: 't' } });
+    const history = [
+      at(started, old),
+      at(turnModel('gpt-5.5'), old),
+      at(subAgentStarted(oldSub), old),
+      at(rolloutTotal(200_000_000, 0, 0), old),
+    ];
+    mkdirSync(join(rolloutPath(thread), '..'), { recursive: true });
+    writeFileSync(`${rolloutPath(thread)}.zst`, 'compressed');
+    writeFileSync(`${rolloutPath(oldSub)}.zst`, 'compressed');
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp', resumeSessionId: thread });
+    await session.start();
+    const p = session.send('continue', { waitForComplete: true });
+    await tickUntil(() => mockSpawn.mock.calls.length > 0);
+    // Written out, the turn not begun yet.
+    writeRollout(thread, history);
+    expect(session.liveSpend()).toBe(0);
+    const now = Date.now() + 5;
+    appendFileSync(
+      rolloutPath(thread),
+      [at(started, now), at(turnModel('gpt-5.4-mini'), now), at(subAgentStarted(oldSub), now)]
+        .concat(at(rolloutTotal(200_010_000, 0, 0), now))
+        .map((l) => `${l}\n`)
+        .join(''),
+    );
+    writeRollout(oldSub, [
+      at(turnModel('gpt-5.4-mini'), old),
+      at(rolloutTotal(900_000, 0, 0), old),
+      at(rolloutTotal(950_000, 0, 0), now),
+    ]);
+    const own = usd('gpt-5.4-mini', 10_000, 0, 0) + usd('gpt-5.4-mini', 50_000, 0, 0);
+    expect(session.liveSpend()).toBeCloseTo(own, 10);
+    mockProc.stdout.push(
+      JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 200_010_000, output_tokens: 0 } }) + '\n',
+    );
+    mockProc.stdout.push(null);
+    mockProc.emit('close', 0);
+    await p;
+    expect(session.getStats().tokensIn).toBe(60_000);
+    expect(session.getCost().totalUsd).toBeCloseTo(own, 10);
+    session.stop();
+  });
+
+  it('prices each turn at the model it ran on and measures it against the window it had', async () => {
+    const thread = '019af0bb-0000-7000-8000-0000000000e1';
+    const window = (n: number) => JSON.stringify({ type: 'event_msg', payload: { model_context_window: n } });
+    writeRollout(thread, []);
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
+    await session.start();
+    const turn = async (lines: string[], total: number, model?: string): Promise<number> => {
+      const proc = createMockProcess();
+      mockSpawn.mockReturnValue(proc);
+      const calls = mockSpawn.mock.calls.length;
+      const p = session.send('go', { waitForComplete: true, ...(model ? { model } : {}) });
+      await tickUntil(() => mockSpawn.mock.calls.length > calls);
+      proc.stdout.push(JSON.stringify({ type: 'thread.started', thread_id: thread }) + '\n');
+      await tickUntil(() => session.threadId === thread);
+      appendFileSync(rolloutPath(thread), lines.map((l) => `${l}\n`).join(''));
+      const live = session.liveSpend() ?? 0;
+      proc.stdout.push(
+        JSON.stringify({ type: 'turn.completed', usage: { input_tokens: total, output_tokens: 0 } }) + '\n',
+      );
+      proc.stdout.push(null);
+      proc.emit('close', 0);
+      await p;
+      return live;
+    };
+    await turn([turnModel('gpt-5.4-mini'), window(400_000), rolloutTotal(1_000_000, 0, 0)], 1_000_000, 'gpt-5.4-mini');
+    const first = session.getCost().totalUsd;
+    expect(first).toBeCloseTo(usd('gpt-5.4-mini', 1_000_000, 0, 0), 10);
+    const live = await turn([turnModel('gpt-6-astra'), window(200_000), rolloutTotal(1_100_000, 0, 0)], 1_100_000);
+    expect(live).toBeCloseTo(usd('gpt-6-astra', 100_000, 0, 0), 10);
+    expect(session.getCost().totalUsd - first).toBeCloseTo(usd('gpt-6-astra', 100_000, 0, 0), 10);
+    expect(session.getCost().model).toBe('gpt-6-astra');
+    expect(session.getStats().contextPercent).toBe(50);
     session.stop();
   });
 

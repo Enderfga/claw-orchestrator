@@ -38,7 +38,7 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
 }));
 
 const { PersistentCodexSession } = await import('../persistent-codex-session.js');
-const { CodexRolloutTail } = await import('../codex-rollout.js');
+const { CodexRolloutTail, rolloutTotals, turnBaseTotals } = await import('../codex-rollout.js');
 const { getModelPricing } = await import('../models.js');
 
 const codexHome = mkdtempSync(join(tmpdir(), 'clawo-codex-reads-'));
@@ -150,6 +150,51 @@ describe('CodexRolloutTail', () => {
     writeFileSync(file(), jsonl([tokenCount(7, 0, 1)]));
     expect(tail.read(file(), 0)?.totals).toEqual({ input: 7, cached: 0, output: 1 });
     expect(tail.read(join(day, 'missing.jsonl'))).toBeUndefined();
+  });
+
+  it('reads a rollout longer than one reading holds, a line longer than that included', () => {
+    const id = '019af0aa-0000-7000-8000-00000000f1f1';
+    const first = jsonl([
+      { type: 'turn_context', payload: { model: 'gpt-5.4' } },
+      { type: 'response_item', item: { type: 'SubAgentActivity', agent_thread_id: id } },
+      tokenCount(100, 0, 10),
+    ]);
+    writeFileSync(file(), first + jsonl([filler(40 * 1024 * 1024), { payload: { model_context_window: 300 } }]));
+    expect(new CodexRolloutTail().read(file())).toEqual({
+      totals: { input: 100, cached: 0, output: 10 },
+      model: 'gpt-5.4',
+      contextWindow: 300,
+      subAgents: [id],
+    });
+    // The last total is far from the end.
+    expect(rolloutTotals(file())).toEqual({ input: 100, cached: 0, output: 10 });
+    expect(rolloutTotals(file(), Buffer.byteLength(first))).toEqual({ input: 100, cached: 0, output: 10 });
+  });
+});
+
+describe('turnBaseTotals', () => {
+  const file = () => join(day, 'rollout-2026-12-07T10-00-00-019af0aa-0000-7000-8000-0000000000d5.jsonl');
+  const at = (ms: number, line: object) => ({ timestamp: new Date(ms).toISOString(), ...line });
+  const started = { type: 'event_msg', payload: { type: 'task_started' } };
+
+  it("takes the total before the turn, or its first total less that request's, however long the turn is", () => {
+    writeFileSync(
+      file(),
+      jsonl([
+        at(1000, started),
+        at(1000, tokenCount(100, 0, 10)),
+        at(5000, started),
+        at(5001, tokenCount(150, 0, 15)),
+      ]) + jsonl([filler(300_000)]),
+    );
+    expect(turnBaseTotals(file(), 5000)).toEqual({ input: 100, cached: 0, output: 10 });
+    // No turn begun since: all of it is history.
+    expect(turnBaseTotals(file(), 6000)).toEqual({ input: 150, cached: 0, output: 15 });
+    const usage = { input_tokens: 30, cached_input_tokens: 0, output_tokens: 5 };
+    const first = tokenCount(130, 0, 15) as { payload: { info: Record<string, unknown> } };
+    first.payload.info.last_token_usage = usage;
+    writeFileSync(file(), jsonl([at(5000, started), at(5001, first)]));
+    expect(turnBaseTotals(file(), 5000)).toEqual({ input: 100, cached: 0, output: 10 });
   });
 });
 
