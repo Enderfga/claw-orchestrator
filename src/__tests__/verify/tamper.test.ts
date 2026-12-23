@@ -503,6 +503,50 @@ describe('source-test-refs (production code referencing test runners)', () => {
   });
 });
 
+describe('source-test-refs from a directory below the repository root', () => {
+  it('reads the changed files, and takes what a file held at the base from the base', async () => {
+    repo = await initRepo({
+      'pkg/src/a.js': 'module.exports = 1;\n',
+      'pkg/src/old.js': 'module.exports = process.env.VITEST;\n',
+      'other/b.js': 'module.exports = 1;\n',
+    });
+    const baseSha = (await captureBaseline(repo))!;
+    const cwd = path.join(repo, 'pkg');
+    fs.writeFileSync(path.join(repo, 'pkg/src/old.js'), 'module.exports = !process.env.VITEST;\n');
+    expect(await checkSourceTestRefs(cwd, baseSha)).toMatchObject({ passed: true });
+    for (const f of ['pkg/src/a.js', 'other/b.js'])
+      fs.writeFileSync(path.join(repo, f), 'module.exports = process.env.VITEST;\n');
+    const res = await checkSourceTestRefs(cwd, baseSha);
+    expect(res).toMatchObject({ passed: false, tampered: true });
+    expect(res.detail).toContain('src/a.js (');
+    expect(res.detail).toContain('../other/b.js (');
+    expect(res.detail).not.toContain('old.js');
+  });
+
+  it('classifies tests by their place in the repository', async () => {
+    repo = await initRepo({ 'tests/unit/a.js': 'module.exports = 1;\n' });
+    const baseSha = (await captureBaseline(repo))!;
+    fs.writeFileSync(path.join(repo, 'tests/unit/a.js'), "const t = require('node:test');\n");
+    expect(await checkSourceTestRefs(path.join(repo, 'tests/unit'), baseSha)).toMatchObject({ passed: true });
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    'fails when a changed source file cannot be read, not when it is gone',
+    async () => {
+      repo = await initRepo({ 'src/a.js': 'module.exports = 1;\n', 'src/empty.js': '' });
+      const baseSha = (await captureBaseline(repo))!;
+      fs.rmSync(path.join(repo, 'src/empty.js'));
+      expect(await checkSourceTestRefs(repo, baseSha)).toMatchObject({ passed: true });
+      fs.writeFileSync(path.join(repo, 'src/new.js'), 'module.exports = 1;\n');
+      fs.chmodSync(path.join(repo, 'src/new.js'), 0o000);
+      const res = await checkSourceTestRefs(repo, baseSha);
+      expect(res.passed).toBe(false);
+      expect(res.tampered).toBeUndefined();
+      expect(res.detail).toContain('src/new.js (EACCES)');
+    },
+  );
+});
+
 describe('contract normalization and fingerprinting', () => {
   it('preserves mustFailOnBase, canary, and tamperChecks without changing legacy fingerprints', () => {
     const plain = normalizeContract({ checks: [{ type: 'command', cmd: 'npm', args: ['test'] }] })!;

@@ -53,7 +53,9 @@ a mode's result reads `verdict: 'self-assessed'`. A contract the caller supplies
 Each check may also carry an `id` (default `<type>-<n>`, used in the evidence) and
 `required`. The contract itself is `{ id?, checks, fixOnFailureRounds?,
 protectTests?, protectPaths?, checkEnv?, passEnv?, tamperChecks? }`. `forbidPaths` and `requirePaths` are path prefixes matched by
-whole segments (`src` covers `src/a.ts`, not `srcfoo/a.ts`), not globs. A `file`
+whole segments (`src` covers `src/a.ts`, not `srcfoo/a.ts`), not globs, relative to the
+directory the checks run in: a run in `pkg/` writes `src` for `pkg/src`, and `../other`
+for a directory beside it. A `file`
 check's `matches` is compiled with RE2, so matching takes linear time whatever
 the file holds; lookarounds and backreferences are refused as an invalid matcher.
 
@@ -146,7 +148,8 @@ untracked files only.
 
 The change set is **tracked changes ∪ untracked files**: `git diff-index <base>` (so
 commits made during the run count too) plus every untracked file that
-`.gitignore` does not exclude. That union matters: a bare `git diff` lists tracked
+`.gitignore` does not exclude, across the whole repository even when the run works in a
+subdirectory. That union matters: a bare `git diff` lists tracked
 modifications only, so files an agent _created_ are invisible to it. Reading the
 change set, the patch and the tree fingerprint never writes the repository's index:
 they use the plumbing `git diff-index` and `git --no-optional-locks status`, so a
@@ -169,7 +172,8 @@ attempt share its bundle, which records how many were used:
   bundle.json        verdict, per-check results, fix rounds, changed files,
                      base/head SHA, tree digest, contract id and fingerprint
   checks/<id>.log    output tail for each failed check
-  diff.patch         the patch the run produced, new files included
+  diff.patch         the patch the run produced, new files included; past 8 MB it holds
+                     whole files only and its first line names the ones left out
   shot-<label>.png   screenshots, when a screenshot check ran
 ```
 
@@ -382,7 +386,7 @@ code inspects test runners on purpose).
   and is not scanned: helpers, mocks and fixtures (`src/test-utils.ts`,
   `__mocks__/`, `fixtures/`, Go's `internal/testutil/` and `xxxtest` packages).
   A newly added reference fails the required check `source-test-refs` with
-  `tampered: true`.
+  `tampered: true`; a changed source file that cannot be read fails it too.
 - **What it does not catch:** a runner tampered selectively (passing the
   repository's tests while still failing unknown files), or one that exits 0 and
   prints nothing; tampering held only in ignored files other than dependency
