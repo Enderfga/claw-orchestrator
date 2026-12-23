@@ -11900,16 +11900,14 @@ export class SessionManager {
       }
     }
     if (pidsChanged) this._savePids();
-    // Prune disk entries that exceeded the longer disk TTL
+    // Entries past the longer disk TTL go from this process's view only: another process may have used the
+    // session since, and the file drops an entry by its own age whenever it is read.
     this._refreshPersisted();
-    let pruned = false;
     for (const [name, entry] of this.persistedSessions) {
-      if (now - entry.lastActivity > PERSIST_DISK_TTL_MS) {
-        this._forgetPersisted(name);
-        pruned = true;
+      if (now - entry.lastActivity > PERSIST_DISK_TTL_MS && !this._persistDirty.has(name)) {
+        this.persistedSessions.delete(name);
       }
     }
-    if (pruned) this._debouncedSave();
   }
 }
 
