@@ -210,7 +210,9 @@ export function replayRun(runId: string, spec: WorkflowSpec): RunRecord | undefi
     spec,
     state: 'pending',
     outcome: 'unverified',
-    cwd: spec.cwd || process.cwd(),
+    // Empty when neither says it, which `resume` refuses: this process's own directory would be a guess.
+    cwd: spec.cwd || '',
+    ...(created?.type === 'run_created' ? created.start : {}),
     createdAt: created?.ts ?? events[0].ts,
     updatedAt: events[events.length - 1].ts,
     nodes,

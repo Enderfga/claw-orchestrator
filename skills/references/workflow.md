@@ -40,8 +40,10 @@ Every state transition is checkpointed **before the next step begins**:
 Splitting the immutable spec from the mutable checkpoint is what makes recovery
 total: if `run.json` is missing or half-written, state is rebuilt by replaying
 `events.jsonl` against `spec.json`: the run's state and outcome, and each node's
-state, attempts, visits, output preview and evidence id. Node payloads (`data`),
-cost, consensus votes, the base commit and the test snapshot are only in
+state, attempts, visits, output preview and evidence id, with the directory, session,
+limits, forum, worktree and contract fingerprints the run started with. A log from before those
+were kept, of a run whose spec names no `cwd`, does not say where the run worked, and
+its resume is refused. Node payloads (`data`), cost, consensus votes, the base commit and the test snapshot are only in
 `run.json`. The atomic rewrite makes that path rare; the replay makes it
 survivable anyway.
 

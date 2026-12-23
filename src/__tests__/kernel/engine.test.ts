@@ -14,7 +14,15 @@ import path from 'node:path';
 import { prepareSpec, RunKernel, IMPLICIT_VERIFIER_ID } from '../../kernel/engine.js';
 import type { NodeExecutor, NodeResult } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
-import { acquireLease, commit, loadRun, readEvents, releaseLease, replayRun } from '../../kernel/store.js';
+import {
+  acquireLease,
+  commit,
+  createAndAcquire,
+  loadRun,
+  readEvents,
+  releaseLease,
+  replayRun,
+} from '../../kernel/store.js';
 import type { RunRecord, WorkflowSpec } from '../../kernel/types.js';
 
 let tmp: string;
@@ -1305,5 +1313,30 @@ describe('what failed attempts spent', () => {
     spec.nodes.push({ id: 'r', kind: 'router', routes: [] });
     const done = await kernel.wait((await kernel.start(spec)).runId);
     expect([done!.state, done!.costUsd]).toEqual(['completed', 2]);
+  });
+});
+
+describe('a run rebuilt from its event log', () => {
+  const plain: WorkflowSpec = { name: 'plain', nodes: [{ id: 'a', kind: 'agent', prompt: 'x' }] };
+
+  it('keeps the directory, session and limits it was started with', async () => {
+    const { kernel } = makeKernel();
+    const permissionLimits = { permissionMode: 'plan', sandboxMode: 'read-only' } as const;
+    const run = await kernel.start(plain, { cwd: tmp, permissionLimits, parentSession: 'p' });
+    const before = (await kernel.wait(run.runId))!;
+    fs.writeFileSync(path.join(process.env.CLAWO_WF_DIR!, run.runId, 'run.json'), '');
+    const rebuilt = loadRun(run.runId)!;
+    expect(rebuilt.cwd).toBe(tmp);
+    expect(rebuilt.parentSession).toBe('p');
+    expect(rebuilt.permissionLimits).toEqual(before.permissionLimits);
+  });
+
+  it('is not resumed when its log does not say where it ran', async () => {
+    const run = createAndAcquire('old-log', plain, 'gone');
+    const record = { runId: 'old-log', workflow: 'plain', spec: plain, nodes: {} } as unknown as RunRecord;
+    commit(run, { record, events: [{ ts: 't0', type: 'run_created', runId: 'old-log', workflow: 'plain' }] });
+    releaseLease(run);
+    fs.writeFileSync(path.join(process.env.CLAWO_WF_DIR!, 'old-log', 'run.json'), '');
+    await expect(new RunKernel().resume('old-log')).rejects.toThrow(/does not name the directory/);
   });
 });

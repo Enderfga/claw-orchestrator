@@ -138,6 +138,7 @@ import {
   type RunOutcome,
   type RunRecord,
   type RunResume,
+  type RunStartFacts,
   type ContractDrift,
   type RouterCondition,
   type SubflowNode,
@@ -1511,7 +1512,18 @@ export class RunKernel extends EventEmitter {
     else if (needsTestSnapshot(spec))
       record.baseTests = await snapshotTests(cwd, protectedPathsFor(specContracts(spec), cwd));
     const { txn, signal } = this._open(guard, record);
-    if (!txn.apply(() => undefined, [{ ts: now, type: 'run_created', runId, workflow: spec.name }])) {
+    // The log is what a lost checkpoint is rebuilt from, so it says where the run works and what it may do.
+    const { parentSession, forum } = record;
+    const start: RunStartFacts = {
+      cwd,
+      permissionLimits,
+      parentSession,
+      isolation,
+      forum,
+      contractHashes,
+      selfAssessed,
+    };
+    if (!txn.apply(() => undefined, [{ ts: now, type: 'run_created', runId, workflow: spec.name, start }])) {
       throw new Error(`Run '${runId}' could not be checkpointed: the claim was lost before it started`);
     }
 
@@ -1560,6 +1572,11 @@ export class RunKernel extends EventEmitter {
     // polling `resume` on a completed run minted a lease nobody would ever
     // release, blocking the next process from restarting it.
     if (isTerminalRunState(record.state) && !opts.restart) return record;
+    if (!record.cwd) {
+      throw new Error(
+        `Run '${runId}' cannot be resumed: its checkpoint is lost and its event log does not name the directory it ran in`,
+      );
+    }
     // Claim it: two processes resuming the same run would each execute its
     // nodes, with every side effect happening twice.
     // A declared contract is checked before the run is claimed: one that cannot
