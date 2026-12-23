@@ -290,7 +290,7 @@ export interface NodeContext {
   attempt: number;
   /**
    * How long this attempt may run: the node's `timeoutMs`, or the kernel's node
-   * default; undefined for the kinds that own their timeout (autoloop, goal). A
+   * default; undefined for the kinds that own their timeout (autoloop, goal, subflow). A
    * node whose work is one engine turn gives the turn this long, so the turn is
    * not cut by a shorter default of its own.
    */
@@ -2524,13 +2524,14 @@ export class RunKernel extends EventEmitter {
   private async _runWithRetry(handle: RunHandle, spec: NodeSpec): Promise<NodeResult> {
     const txn = handle.txn;
     const maxAttempts = (spec.retry?.max ?? 0) + 1;
-    // Autoloops and goals own their long-lived timeout policy. An explicit node
-    // timeout is still honoured, but the kernel's generic 30-minute default must
-    // not end a healthy loop merely because it is still running. A fan-out's
+    // Autoloops and goals own their long-lived timeout policy, and each node of a
+    // subflow has its own. An explicit node timeout is still honoured, but the
+    // kernel's generic 30-minute default must not end a healthy loop, or a child
+    // that holds one, merely because it is still running. A fan-out's
     // default is its agents' worst case, one after another.
     const timeoutMs =
       spec.timeoutMs ??
-      (spec.kind === 'autoloop' || spec.kind === 'goal'
+      (spec.kind === 'autoloop' || spec.kind === 'goal' || spec.kind === 'subflow'
         ? undefined
         : spec.kind === 'fanout'
           ? fanoutAgentsBudget(spec.agents, spec.synthesize, spec.agentTimeoutMs)

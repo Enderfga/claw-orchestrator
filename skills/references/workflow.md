@@ -236,12 +236,12 @@ With a run-level contract the kernel appends one more node, the verifier
 
 Every node has an `id` and a `kind`, plus these optional fields:
 
-| Field       | Default                                                                                         | Meaning                                                                                                       |
-| ----------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `next`      | the next node in `nodes` order                                                                  | Explicit successor; a router ignores it and uses `default`. The run ends after the last node in `nodes` order |
-| `retry`     | `{ "max": 0 }`                                                                                  | `max` extra attempts per visit, waiting `backoffMs` (default 1000) × the attempt number between them          |
-| `timeoutMs` | 30 min; none for `autoloop` and `goal` nodes; on `fanout`, its agents one after another (below) | Wall clock for one attempt                                                                                    |
-| `onFailure` | `fail`                                                                                          | `fail` ends the run; `continue` records the failure and moves on                                              |
+| Field       | Default                                                                                                    | Meaning                                                                                                       |
+| ----------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `next`      | the next node in `nodes` order                                                                             | Explicit successor; a router ignores it and uses `default`. The run ends after the last node in `nodes` order |
+| `retry`     | `{ "max": 0 }`                                                                                             | `max` extra attempts per visit, waiting `backoffMs` (default 1000) × the attempt number between them          |
+| `timeoutMs` | 30 min; none for `autoloop`, `goal` and `subflow` nodes; on `fanout`, its agents one after another (below) | Wall clock for one attempt                                                                                    |
+| `onFailure` | `fail`                                                                                                     | `fail` ends the run; `continue` records the failure and moves on                                              |
 
 The kind-specific fields:
 
@@ -1223,7 +1223,7 @@ is refused at start.
 spend. Before each node the kernel compares what the run has spent with the cap and fails the run when it is
 reached (a verifier still runs, to say what state the run left); each node's sessions get what is left as their
 own cap, a council's agents too; a fan-out's agents and a map's items, which run at once, each get an even share
-of it (a fan-out's goal agent runs its child run under its share), a
+of it (a fan-out's goal agent runs its child run under its share), a subflow's child run gets what is left as its cap, a
 verifier's fix rounds stop once it is spent, and a goal stops, paused, once it has spent it. What a failed or
 timed-out attempt spent counts too, and a node is not retried once the cap is reached.
 
