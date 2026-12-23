@@ -1949,6 +1949,10 @@ export class SessionManager {
    * a fan-out's agents — passed it, and the cap limited nothing.
    */
   private _startsInFlight = 0;
+  /** Engines starting now, in no managed session yet: a shutdown stops them too. */
+  private _startingEngines = new Set<ISession>();
+  /** Set once `shutdown()` stops the sessions: none starts after that. */
+  private _closed = false;
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
   private pluginConfig: PluginConfig;
   private persistedSessions: Map<string, PersistedSession>;
@@ -2075,6 +2079,7 @@ export class SessionManager {
       throw new Error('turnCommand must name an engine command, e.g. /boost');
     }
     if (config.engine !== undefined) refuseUnknownEngine(config.engine);
+    if (this._closed) throw new Error(`Session '${name}' was not started: its session manager has shut down`);
 
     // Check pending first — a concurrent caller may have already started creation
     const pending = this._pendingSessions.get(name);
@@ -2494,15 +2499,20 @@ export class SessionManager {
     // `clawo delegate` in its shell acts for the session with its endpoint and token, on the forum or not.
     if (!memberEnv && channels.includes('shell')) memberEnv = await this._delegateEnv(name);
     const refuseStopped = (): void => {
-      if (!replaces || this.sessions.get(name) === replaces.managed) return;
+      if (!this._closed && (!replaces || this.sessions.get(name) === replaces.managed)) return;
       session.stop();
       // Unless another session has the name by now, or is starting under it.
       if (!this.sessions.has(name) && !this._pendingSessions.has(name)) {
         this._messaging.leave(name);
         this._delegation?.revoke(name);
       }
-      throw new SessionStoppedError(stoppedReason(name));
+      throw new SessionStoppedError(
+        this._closed ? `Session '${name}' was stopped: its session manager has shut down` : stoppedReason(name),
+      );
     };
+    // Stopped while the start waited for what comes before the engine (a credential, the proxy).
+    refuseStopped();
+    this._startingEngines.add(session);
     try {
       await runInLineage(this._lineage(name, fullConfig), () => runWithSessionEnv(memberEnv, () => session.start()));
     } catch (err) {
@@ -2510,6 +2520,8 @@ export class SessionManager {
       this._circuitBreaker.recordFailure(engine);
       if (joins) this._messaging.leave(name);
       throw err;
+    } finally {
+      this._startingEngines.delete(session);
     }
     refuseStopped();
 
@@ -8516,7 +8528,15 @@ export class SessionManager {
       this._swarms.delete(name);
       await swarm.detach(true).catch(() => undefined);
     }
-    // Stop all sessions
+    // Stop all sessions, those still starting included
+    this._closed = true;
+    for (const session of this._startingEngines) {
+      try {
+        session.stop();
+      } catch {
+        // As below: the start itself is refused once it ends.
+      }
+    }
     for (const [name, managed] of this.sessions) {
       try {
         managed.session.stop();

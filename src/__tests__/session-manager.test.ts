@@ -1525,6 +1525,31 @@ describe('SessionManager', () => {
       // Second shutdown should not throw
       await mgr.shutdown();
     });
+
+    it('stops a session that is still starting, and starts no other', async () => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const create = (mgr as any)._createSession;
+      let up: (() => void) | undefined;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mgr as any)._createSession = (...a: unknown[]) => {
+        const m = create(...a) as MockSession;
+        m.start = async () => {
+          await new Promise<void>((r) => (up = r));
+          return m;
+        };
+        return m;
+      };
+      const failed = expect(mgr.startSession({ name: 'slow', cwd: '/tmp' })).rejects.toThrow('shut down');
+      await vi.waitFor(() => expect(up).toBeDefined());
+      await mgr.shutdown();
+      // Its process goes with the manager, whether or not the start ever ends.
+      expect(lastMock().stopCalled).toBe(1);
+      up!();
+      await failed;
+      expect(mgr.listSessions()).toEqual([]);
+      await expect(mgr.startSession({ name: 'late', cwd: '/tmp' })).rejects.toThrow('shut down');
+      expect(mockSessions).toHaveLength(1);
+    });
   });
 
   // ─── TTL Cleanup ────────────────────────────────────────────────────
