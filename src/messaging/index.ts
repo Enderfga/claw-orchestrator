@@ -29,7 +29,7 @@ import {
 } from '../kernel/forum/members.js';
 import { blockText, NEW_POST_TAG, replyBlockOf, type ReplyBlock } from '../kernel/forum/post.js';
 import { forumRuntimeAppend } from '../kernel/forum/post.js';
-import { addStandaloneMember, recordRuntimeEvents, viewOf } from '../kernel/forum/store.js';
+import { addStandaloneMember, ForumBusyError, recordRuntimeEvents, viewOf } from '../kernel/forum/store.js';
 import type { ForumPost } from '../kernel/forum/types.js';
 import { isReservedForumName } from '../kernel/forum/types.js';
 import { isVouched } from '../kernel/forum/view.js';
@@ -79,6 +79,10 @@ function expireMsFromEnv(env: NodeJS.ProcessEnv = process.env): number | undefin
 /** How often the delivery lease is kept fresh, and how old it is when nobody holds it. */
 const LEASE_BEAT_MS = 5_000;
 const LEASE_STALE_MS = 15_000;
+
+/** How often a post nobody waits for is tried while the forum is busy, and how long between two tries. */
+const BUSY_TRIES = 5;
+const BUSY_RETRY_MS = 1_000;
 
 /** What the session manager does for messaging. */
 export interface SessionHost {
@@ -578,11 +582,11 @@ export class Messaging {
       if (r && r.posted === 0 && end.forMessages && to && end.inbox?.ids.length && this.wasMessage(end.inbox.ids)) {
         const answer = withoutBlocks(end.text, agentBlocks(end.text, [NEW_POST_TAG], { anywhere: true })).trim();
         if (answer) {
-          try {
-            this.send({ from: name, to: [to], text: answer, kind: 'reply', re: end.inbox.ids });
-          } catch (err) {
-            this.logger?.warn(`[messaging] ${session}: its answer to ${to} was not sent: ${(err as Error).message}`);
-          }
+          const re = end.inbox.ids;
+          this.sendSoon(
+            `the answer of ${session} to ${to}`,
+            () => this.send({ from: name, to: [to], text: answer, kind: 'reply', re }).post,
+          );
         }
       }
     }
@@ -665,7 +669,30 @@ export class Messaging {
   replyRelay(session: string, opts: { replyTo?: string; answers?: string[] } = {}): MessageRelay | undefined {
     const name = this.memberOf.get(session);
     if (!name || isReservedForumName(name)) return undefined;
-    return new MessageRelay((block, text) => this.postBlock(name, block, text, opts.replyTo, opts.answers));
+    return new MessageRelay((block, text) =>
+      this.sendSoon(`a message block of ${name}`, () => this.postBlock(name, block, text, opts.replyTo, opts.answers)),
+    );
+  }
+
+  /**
+   * Make a post nobody waits for an error from. A busy forum is tried again a moment later (`later`);
+   * any other failure is logged: it is never the failure of the turn the post came from.
+   */
+  private sendSoon(
+    what: string,
+    post: () => ForumPost | undefined,
+    tries = BUSY_TRIES,
+  ): ForumPost | 'later' | undefined {
+    try {
+      return post();
+    } catch (err) {
+      if (err instanceof ForumBusyError && tries > 1) {
+        setTimeout(() => this.sendSoon(what, post, tries - 1), BUSY_RETRY_MS);
+        return 'later';
+      }
+      this.logger?.warn(`[messaging] ${what} was not sent: ${(err as Error).message}`);
+      return undefined;
+    }
   }
 
   /**
@@ -841,7 +868,7 @@ export class Messaging {
       bySender.set(p.from, list);
     }
     for (const [sender, list] of bySender) {
-      try {
+      this.sendSoon(`the notice to ${sender} that its message expired`, () =>
         postMessage(this.forumId, {
           from: 'orchestrator',
           to: [sender],
@@ -849,10 +876,8 @@ export class Messaging {
           re: list.map((p) => p.id),
           summary: `not delivered to ${member}`,
           text: `${list.length === 1 ? `Your message ${list[0].id}` : `Your messages ${list.map((p) => p.id).join(', ')}`} to ${member} could not be handed over within ${Math.round(this.expireMs / 60_000)} minutes and expired.`,
-        });
-      } catch (err) {
-        this.logger?.warn(`[messaging] could not tell ${sender} its message expired: ${(err as Error).message}`);
-      }
+        }),
+      );
     }
   }
 
@@ -1015,13 +1040,13 @@ export class Messaging {
 
 /**
  * The `<new-forum-post>` blocks of one turn as its reply streams in: each posted
- * once, by `post`. `posted` counts those that went out.
+ * once, by `post`. `posted` counts those that went out, or go out once the forum is free (`later`).
  */
 export class MessageRelay {
   private readonly blocks = new BlockRelay([NEW_POST_TAG], { anywhere: true });
   posted = 0;
 
-  constructor(private readonly post: (b: ReplyBlock, text: string) => ForumPost | undefined) {}
+  constructor(private readonly post: (b: ReplyBlock, text: string) => ForumPost | 'later' | undefined) {}
 
   take(text: string): ForumPost[] {
     const out: ForumPost[] = [];
@@ -1029,10 +1054,8 @@ export class MessageRelay {
       const block = replyBlockOf(b);
       if (!block) continue;
       const p = this.post(block, blockText(b));
-      if (p) {
-        out.push(p);
-        this.posted++;
-      }
+      if (p) this.posted++;
+      if (p && p !== 'later') out.push(p);
     }
     return out;
   }

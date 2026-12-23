@@ -27,12 +27,10 @@ import {
   oneLineTitle,
   POSTS,
   readJsonl,
-  readPosts,
   readSpoolConfig,
   recordedConfig,
   validForumName,
   withForumLock,
-  withVouchedPosts,
   type SpoolConfig,
 } from './store.js';
 import {
@@ -177,9 +175,7 @@ export function forumPost(
   const score = scoreFor(path.basename(dir), as, recorded, spooled, input.cwd);
   const text = `${title}\n${body}`;
   return withForumLock(dir, () => {
-    // The runtime's posts count even where the spool lost them, so no id is given out twice.
-    const posts = withVouchedPosts(config.runId, readPosts(path.join(dir, POSTS)));
-    const id = nextPostId(posts);
+    const id = nextPostId(dir);
     const re = [...new Set([...(input.re ?? []), ...parseRefs(text)])].filter((r) => r !== id);
     const named = addressees(text, as, config.team);
     const post: ForumPost = {
@@ -321,8 +317,7 @@ export function forumRuntimeAppend(id: string, input: ForumRuntimePostInput): Fo
   const to = checkedRecipients(input.to, config).filter((n) => n !== input.from);
   const text = `${title}\n${body}`;
   const post = withForumLock(dir, () => {
-    const posts = withVouchedPosts(id, readPosts(path.join(dir, POSTS)));
-    const postId = nextPostId(posts);
+    const postId = nextPostId(dir);
     const re = [...new Set([...(input.re ?? []), ...parseRefs(text)])].filter((r) => r !== postId);
     // As every reader will read it (a reference that is not a post id dropped),
     // so the post read back is the one vouched for, and the one routed now.
@@ -355,7 +350,14 @@ export function forumRuntimeAppend(id: string, input: ForumRuntimePostInput): Fo
   // The hub marks the post routed before its first await, so a sync cannot route it again.
   const hub = liveHubs.get(id);
   const routed = hub ? hub.routeNow(post).catch(() => undefined) : Promise.resolve(undefined);
-  return { post, notes: forumPostNotes(dir, post), routed };
+  return {
+    post,
+    // Read when asked for: most callers have no poster to tell.
+    get notes() {
+      return forumPostNotes(dir, post);
+    },
+    routed,
+  };
 }
 
 /**
@@ -372,8 +374,9 @@ export async function forumRuntimePost(
   input: ForumRuntimePostInput,
 ): Promise<{ post: ForumPost; notes: string[]; routed?: Record<string, ForumRouteOutcome> }> {
   const write = forumRuntimeAppend(id, input);
+  const { post, notes } = write;
   const routed = await write.routed;
-  return { post: write.post, notes: write.notes, ...(routed ? { routed } : {}) };
+  return { post, notes, ...(routed ? { routed } : {}) };
 }
 
 // ─── Posting by reply ───────────────────────────────────────────────────────

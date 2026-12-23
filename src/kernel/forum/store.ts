@@ -195,12 +195,10 @@ function tryReadJson<T>(file: string): T | undefined {
 }
 
 export function readJsonl<T>(file: string): T[] {
-  let text: string;
-  try {
-    text = fs.readFileSync(file, 'utf8');
-  } catch {
-    return [];
-  }
+  return parseLines<T>(readText(file) ?? '');
+}
+
+function parseLines<T>(text: string): T[] {
   const out: T[] = [];
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
@@ -254,15 +252,18 @@ export function normalizePost(raw: unknown): ForumPost | undefined {
 
 /** The posts of a posts file, each id once (the first line with it), as `normalizePost` reads them. */
 export function readPosts(file: string): ForumPost[] {
-  const out: ForumPost[] = [];
+  return eachIdOnce(postsIn(readText(file) ?? ''));
+}
+
+function postsIn(text: string): ForumPost[] {
+  return parseLines<unknown>(text)
+    .map(normalizePost)
+    .filter((p): p is ForumPost => !!p);
+}
+
+function eachIdOnce(posts: ForumPost[]): ForumPost[] {
   const seen = new Set<string>();
-  for (const raw of readJsonl<unknown>(file)) {
-    const post = normalizePost(raw);
-    if (!post || seen.has(post.id)) continue;
-    seen.add(post.id);
-    out.push(post);
-  }
-  return out;
+  return posts.filter((p) => !seen.has(p.id) && !!seen.add(p.id));
 }
 
 /** Write to a file opened with `flags`, never through a link (Windows has no flag for that). */
@@ -404,6 +405,9 @@ function breakUnheldLock(lock: string): void {
   }
 }
 
+/** The forum's lock was not free in time: nothing was written, and the same call may succeed a moment later. */
+export class ForumBusyError extends Error {}
+
 /**
  * Run `fn` holding the forum's lock (the spool's `posts.lock`), with this
  * process's pid in it. A lock no live process holds is broken; one a live
@@ -430,7 +434,7 @@ export function withForumLock<T>(spool: string, fn: () => T, opts: { wait?: bool
     const r = withFileLock(lock, held, { staleMs: LOCK_STALE_MS, waitMs: slice });
     if (r.ok) return r.value;
     // Back before its wait ran out: the lock could not be made at all (no spool), not a busy one.
-    if (Date.now() < sliceEnd || Date.now() >= deadline) throw new Error(`The forum is busy: ${r.error}`);
+    if (Date.now() < sliceEnd || Date.now() >= deadline) throw new ForumBusyError(`The forum is busy: ${r.error}`);
   }
 }
 
@@ -496,8 +500,8 @@ function restoreSpool(spool: string, store: string): void {
  * whose bytes where the store ends are not the store's. Reads a few hundred
  * bytes of each file, never a whole one.
  */
-function spoolBehind(spool: string, store: string): boolean {
-  for (const name of [POSTS, EVENTS]) {
+function spoolBehind(spool: string, store: string, files = [POSTS, EVENTS]): boolean {
+  for (const name of files) {
     const d = path.join(store, name);
     const dSize = fileSize(d);
     if (dSize === 0) continue;
@@ -922,6 +926,15 @@ function pruneSessionStores(now: number): string[] {
  * post as `normalizePost` reads it, which is how the runtime writes one.
  */
 export function postHash(p: ForumPost): string {
+  let hash = hashes.get(p);
+  if (!hash) hashes.set(p, (hash = hashOf(p)));
+  return hash;
+}
+
+/** A post read once is hashed once: no reader changes the post it is given. */
+const hashes = new WeakMap<ForumPost, string>();
+
+function hashOf(p: ForumPost): string {
   return crypto
     .createHash('sha256')
     .update(
@@ -971,7 +984,7 @@ export function authoredLedger(store: string): Map<string, { from: string; hash:
   const cached = ledgers.get(file);
   if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) return cached.entries;
   const entries = new Map<string, { from: string; hash: string }>();
-  for (const e of readJsonl<{ id?: unknown; from?: unknown; hash?: unknown }>(file)) {
+  for (const e of cachedLines(file, st, parseLines<{ id?: unknown; from?: unknown; hash?: unknown }>)) {
     // The last entry of an id: an id is given out again only when the post of the entry before was never written.
     if (typeof e?.id === 'string' && typeof e.from === 'string' && typeof e.hash === 'string') {
       entries.set(e.id, { from: e.from, hash: e.hash });
@@ -1055,20 +1068,48 @@ export interface ForumView {
   events: ForumEvent[];
 }
 
-/** Parsed files by path, kept while their size and mtime stay the same: a long-lived forum is read often. */
-const parsed = new Map<string, { size: number; mtimeMs: number; value: unknown }>();
-const MAX_PARSED = 64;
+interface ReadLines {
+  size: number;
+  mtimeMs: number;
+  /** The file's whole lines, and what was read in them. */
+  whole: Buffer;
+  items: unknown[];
+  /** What a reader is given: `items`, and what a last line with no newline yet holds. */
+  value: unknown[];
+}
 
-function cachedRead<T>(file: string, st: fs.Stats | undefined, read: (f: string) => T): T {
-  if (!st) return read(file);
-  const hit = parsed.get(file);
-  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.value as T;
-  const value = read(file);
-  parsed.delete(file);
-  parsed.set(file, { size: st.size, mtimeMs: st.mtimeMs, value });
-  if (parsed.size > MAX_PARSED) parsed.delete(parsed.keys().next().value!);
+/** The line files read so far, by path: a long-lived forum is read often, and grows by a line at a time. */
+const readLines = new Map<string, ReadLines>();
+const MAX_READ_FILES = 64;
+
+/**
+ * What `parse` reads in a file of lines, as `finish` leaves it. A file unchanged in size and mtime
+ * is not read again. One that grew has only its new lines parsed, once the bytes before them are
+ * seen to be the same: an agent can rewrite an earlier line of the spool. The array is shared; a
+ * caller copies it before changing it.
+ */
+function cachedLines<T>(
+  file: string,
+  st: fs.Stats | undefined,
+  parse: (text: string) => T[],
+  finish: (items: T[]) => T[] = (items) => items,
+): T[] {
+  const hit = readLines.get(file);
+  if (st && hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.value as T[];
+  const buf = readBuf(file) ?? Buffer.alloc(0);
+  const end = buf.lastIndexOf(0x0a) + 1;
+  const grew = !!hit && end >= hit.whole.length && buf.subarray(0, hit.whole.length).equals(hit.whole);
+  const items = grew ? (hit.items as T[]) : [];
+  for (const item of parse(buf.toString('utf8', grew ? hit.whole.length : 0, end))) items.push(item);
+  const value = finish([...items, ...parse(buf.toString('utf8', end))]);
+  if (!st) return value;
+  readLines.delete(file);
+  readLines.set(file, { size: st.size, mtimeMs: st.mtimeMs, whole: buf.subarray(0, end), items, value });
+  if (readLines.size > MAX_READ_FILES) readLines.delete(readLines.keys().next().value!);
   return value;
 }
+
+const cachedPosts = (file: string, st = statOf(file)): ForumPost[] => cachedLines(file, st, postsIn, eachIdOnce);
 
 function statOf(file: string): fs.Stats | undefined {
   try {
@@ -1091,8 +1132,8 @@ export function viewOf(id: string): ForumView {
   const [postsFile, postsSt] = pick(POSTS);
   const [eventsFile, eventsSt] = pick(EVENTS);
   // Copies: a caller may sort or filter what it gets.
-  const posts = cachedRead(postsFile, postsSt, readPosts);
-  const events = cachedRead(eventsFile, eventsSt, (f) => readJsonl<ForumEvent>(f));
+  const posts = cachedPosts(postsFile, postsSt);
+  const events = cachedLines(eventsFile, eventsSt, parseLines<ForumEvent>);
   return { posts: withVouchedPosts(id, [...posts]), events: [...events] };
 }
 
@@ -1104,12 +1145,8 @@ export function viewOf(id: string): ForumView {
  * so one missing from the spool, or changed in it, is taken from the store.
  */
 export function withVouchedPosts(id: string, posts: ForumPost[]): ForumPost[] {
-  let store: string;
-  try {
-    store = forumLocation(id).store;
-  } catch {
-    return posts;
-  }
+  const store = storeOf(id);
+  if (!store) return posts;
   const ledger = authoredLedger(store);
   if (ledger.size === 0) return posts;
   const byId = new Map(posts.map((p) => [p.id, p]));
@@ -1123,7 +1160,7 @@ export function withVouchedPosts(id: string, posts: ForumPost[]): ForumPost[] {
     }
   }
   if (intact) return posts;
-  for (const p of readPosts(path.join(store, POSTS))) {
+  for (const p of cachedPosts(path.join(store, POSTS))) {
     const entry = ledger.get(p.id);
     if (entry && holds(p, entry) && !holds(byId.get(p.id), entry)) byId.set(p.id, p);
   }
@@ -1131,22 +1168,55 @@ export function withVouchedPosts(id: string, posts: ForumPost[]): ForumPost[] {
   return [...byId.values()].sort((a, b) => n(a.id) - n(b.id));
 }
 
+/** The post ids written in a posts file's or a ledger's text: any `"id"` field, one nested in a payload included. */
+function* idsIn(text: string): Generator<string> {
+  // A last line with no newline may be a write cut short: it counts when it reads as a post.
+  const end = text.lastIndexOf('\n') + 1;
+  for (const p of postsIn(text.slice(end))) yield p.id;
+  for (const m of text.slice(0, end).matchAll(/"id"\s*:\s*"(p\d{1,12})"/g)) yield m[1];
+  // `id`, `p` or a digit written as a JSON escape, which no writer here does: those lines are parsed.
+  if (!/\\u00(?:69|64|70|3\d)/i.test(text)) return;
+  for (const line of text.split('\n')) if (/\\u00/.test(line)) for (const p of postsIn(line)) yield p.id;
+}
+
 /**
- * The id after the highest one on the forum, so a torn or removed line never
- * gives an id out twice. A number past MAX_COUNTED_POST is not counted, and an
- * id a post already has is passed over.
+ * The id after the highest one on the forum whose spool is `dir`, so a torn or
+ * removed line never gives an id out twice. For a caller that holds the forum's
+ * lock, and every writer waits for it: the ids are looked for in the text of the
+ * spool's posts, unparsed. The durable copy is read too when the spool lacks
+ * some of it, or lacks the last post the runtime wrote. A number past
+ * MAX_COUNTED_POST is not counted, and an id a post already has is passed over.
  */
-export function nextPostId(posts: ForumPost[]): string {
+export function nextPostId(dir: string): string {
+  const store = storeOf(path.basename(dir));
   let max = 0;
-  const taken = new Set<string>();
-  for (const p of posts) {
-    taken.add(p.id);
-    const m = /^p(\d+)$/.exec(p.id);
-    const n = m ? Number(m[1]) : NaN;
-    if (n <= MAX_COUNTED_POST) max = Math.max(max, n);
+  const past = new Set<string>();
+  const count = (text: string | undefined): void => {
+    for (const id of idsIn(text ?? '')) {
+      const n = Number(id.slice(1));
+      if (n <= MAX_COUNTED_POST) max = Math.max(max, n);
+      else past.add(id);
+    }
+  };
+  count(readText(path.join(dir, POSTS)));
+  if (store) {
+    let vouched = 0;
+    for (const id of idsIn(readText(path.join(store, AUTHORED)) ?? '')) {
+      const n = Number(id.slice(1));
+      if (n <= MAX_COUNTED_POST) vouched = Math.max(vouched, n);
+    }
+    if (vouched > max || spoolBehind(dir, store, [POSTS])) count(readText(path.join(store, POSTS)));
   }
-  const id = (n: number) => `p${String(n).padStart(5, '0')}`;
   let next = max + 1;
-  while (taken.has(id(next))) next++;
-  return id(next);
+  const id = () => `p${String(next).padStart(5, '0')}`;
+  while (past.has(id())) next++;
+  return id();
+}
+
+function storeOf(id: string): string | undefined {
+  try {
+    return forumLocation(id).store;
+  } catch {
+    return undefined;
+  }
 }

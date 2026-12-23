@@ -421,6 +421,27 @@ describe('answers', () => {
     expect(reply?.body).toBe(text);
   });
 
+  it('go out once the forum is free, and never fail the turn that wrote them', async () => {
+    await start('lead');
+    await start('worker');
+    engine('worker').busy = true;
+    await mgr.sessionSendTo('lead', 'worker', 'status?');
+    const id = forumSnapshot(forumIdOf(mgr)).posts[0].id;
+    engine('worker').busy = false;
+    const lock = path.join(forumSpoolDir(forumIdOf(mgr)), 'posts.lock');
+    engine('worker').reply = () => {
+      fs.writeFileSync(lock, String(process.pid));
+      return answer('DONE: fixed', id);
+    };
+    const r = await mgr.sendMessage('worker', 'carry on');
+    expect(r.error).toBeUndefined();
+    const replies = () => forumSnapshot(forumIdOf(mgr)).posts.filter((p) => p.data?.kind === 'reply');
+    expect(replies()).toEqual([]);
+    fs.rmSync(lock, { force: true });
+    expect(await until(() => replies().length === 1)).toBe(true);
+    expect(replies()[0].direct).toEqual(['lead']);
+  });
+
   it('wake an idle sender: a question asked and gone idle gets its answer as a turn', async () => {
     await start('lead');
     await start('worker');

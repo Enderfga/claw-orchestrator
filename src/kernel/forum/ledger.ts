@@ -89,9 +89,10 @@ export function pendingFor(id: string, who: string, opts: PendingOptions = {}): 
   const pending: ForumPost[] = [];
   const expired: ForumPost[] = [];
   for (const p of posts) {
-    if (beforeEpoch(p, epoch) || gone.has(p.id) || !isMessageFor(id, p, who)) continue;
+    if (beforeEpoch(p, epoch) || gone.has(p.id)) continue;
     const s = byPost.get(p.id);
     if (s && (s.final || !opts.includeUnsettled || s.count >= MAX_HANDINGS)) continue;
+    if (!isMessageFor(id, p, who)) continue;
     const age = now - Date.parse(p.ts);
     if (opts.expireMs !== undefined && age > opts.expireMs) expired.push(p);
     else pending.push(p);
