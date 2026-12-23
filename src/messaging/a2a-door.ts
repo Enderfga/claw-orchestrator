@@ -76,6 +76,14 @@ function linkOf(peer: DoorPeer): InboundLink | undefined {
   return linkState(rec.inbound) === 'active' ? rec.inbound : undefined;
 }
 
+/**
+ * The member a door's client names: the one on record under exactly that name, before a session of
+ * this process that goes by another there (`<name>~<pid>`) because the name was taken.
+ */
+function doorMember(messaging: Messaging, name: string): string | undefined {
+  return readMembers(messaging.forumId)[name] ? name : messaging.resolve(name);
+}
+
 function memberSkill(m: MemberView): AgentSkill {
   const what =
     m.kind === 'tty'
@@ -167,7 +175,7 @@ export class ForumDoorCatalog implements A2aCatalog {
         error: `name the member this context talks to: message metadata {"${CLAWO_SESSION_EXTENSION}": {"skill": "<member>"}}; ${here}`,
       };
     }
-    const member = this.messaging.resolve(skillId) ?? skillId;
+    const member = doorMember(this.messaging, skillId) ?? skillId;
     if (this.peer) {
       // Unpublished and missing answer alike, and list nobody: a peer learns nothing about who is not published.
       return {
@@ -449,10 +457,10 @@ export class ForumA2aManager implements A2aManager {
     if (options.images?.length)
       return { output: '', error: 'a message to a forum member is text; images are not taken' };
     if (ctx.wait) return { output: '', error: `${name} already waits for an answer from ${ctx.member}` };
-    const to = this.messaging.resolve(ctx.member);
+    const to = doorMember(this.messaging, ctx.member);
     // A member unpublished since the context started is answered as one that is not here.
     const link = this.peer ? linkOf(this.peer) : undefined;
-    if (!to || (this.peer && (!link || !this.peer.store.mayReach(link, ctx.member)))) {
+    if (!to || (this.peer && (!link || !this.peer.store.mayReach(link, to)))) {
       return { output: '', error: `no member "${ctx.member}" to talk to` };
     }
     ctx.used = Date.now();
@@ -606,10 +614,10 @@ export class ForumA2aManager implements A2aManager {
     const ctx = this.contexts.get(name);
     const wait = ctx?.wait;
     if (!ctx || !wait || wait.done || !wait.postId) return false;
-    const to = this.messaging.resolve(ctx.member);
+    const to = doorMember(this.messaging, ctx.member);
     if (!to) return false;
     const link = this.peer ? linkOf(this.peer) : undefined;
-    if (this.peer && (!link || !this.peer.store.mayReach(link, ctx.member))) return false;
+    if (this.peer && (!link || !this.peer.store.mayReach(link, to))) return false;
     const post = this.messaging.send({
       from: ctx.name,
       to: [to],

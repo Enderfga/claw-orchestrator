@@ -34,7 +34,7 @@ const { SessionManager } = await import('../session-manager.js');
 const { EmbeddedServer } = await import('../embedded-server.js');
 const { Messaging } = await import('../messaging/index.js');
 const { forumSnapshot } = await import('../kernel/forum.js');
-const { readMembers } = await import('../kernel/forum/members.js');
+const { readMembers, upsertMember } = await import('../kernel/forum/members.js');
 const { forumRuntimeEvents } = await import('../kernel/forum/store.js');
 const { CLAWO_SESSION_EXTENSION: EXT } = await import('../a2a/protocol.js');
 const { WakePolicy } = await import('../messaging/policy.js');
@@ -445,6 +445,34 @@ describe("a peer's token on the door", () => {
     const none = await rpc(bob, 'SendMessage', toMember(undefined, 'hi'), token);
     expect(none.text).not.toContain('secret-lead');
     expect(posts(bob)).toEqual([]);
+  });
+
+  it('a published name another process holds is not this process’s own session of that name', async () => {
+    const s = await side('owner');
+    const forumId = s.mgr.messaging.forumId;
+    ensureStandingForum(forumId);
+    // Another process (this test's parent, alive) holds the published 'pub'.
+    upsertMember(forumId, { name: 'pub', kind: 'session', host: { pid: process.ppid }, session: { session: 'pub' } });
+    const { token } = s.store.invite('henry', { publish: ['pub'] });
+    await boot(s);
+    const send = (text: string, contextId: string) =>
+      rpc(
+        s,
+        'SendMessage',
+        { ...toMember('pub', text, { from: 'z' }, { contextId }), configuration: { returnImmediately: true } },
+        token,
+      );
+    const first = await send('one', 'c1');
+    expect(await until(() => posts(s).length === 1)).toBe(true);
+    await rpc(s, 'CancelTask', { id: first.body.result.task.id }, token);
+
+    await startSession(s, 'pub');
+    expect(s.mgr.messaging.memberName('pub')).toBe(`pub~${process.pid}`);
+    await send('two', 'c1');
+    const fresh = await send('three', 'c2');
+    expect(fresh.body.error).toBeUndefined();
+    expect(await until(() => posts(s).length === 3)).toBe(true);
+    expect(posts(s).map((p) => p.direct)).toEqual([['pub'], ['pub'], ['pub']]);
   });
 
   it('a door made for an earlier record of the peer reaches nobody', async () => {
