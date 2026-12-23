@@ -29,6 +29,7 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import * as path from 'node:path';
+import * as net from 'node:net';
 import * as os from 'node:os';
 
 function getBaseUrl(): string {
@@ -270,8 +271,10 @@ program
     }
     console.log(`Standalone server running on http://127.0.0.1:${port}`);
     if (port !== 18796) {
-      const host = opts.host && opts.host !== '0.0.0.0' ? opts.host : '127.0.0.1';
-      console.log(`Other clawo commands reach it with: export CLAWO_API_URL=http://${host}:${port}`);
+      const bound: string = opts.host || process.env.OPENCLAW_SERVER_HOST || '127.0.0.1';
+      const host = { '0.0.0.0': '127.0.0.1', '::': '::1' }[bound] ?? bound;
+      const inUrl = net.isIPv6(host) ? `[${host}]` : host;
+      console.log(`Other clawo commands reach it with: export CLAWO_API_URL=http://${inUrl}:${port}`);
     }
     console.log('Press Ctrl+C to stop');
     const shutdown = async () => {

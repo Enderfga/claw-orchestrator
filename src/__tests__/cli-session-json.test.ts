@@ -185,6 +185,39 @@ describe('clawo serve', () => {
     }
   }, 30_000);
 
+  it.each(['::1', '::'])(
+    'prints an address other commands can use when it listens on %s',
+    async (host) => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-cli-serve-'));
+      const probe = net.createServer();
+      await new Promise<void>((r) => probe.listen(0, '127.0.0.1', r));
+      const port = (probe.address() as AddressInfo).port;
+      await new Promise((r) => probe.close(r));
+      const child = spawn(TSX, [CLI, 'serve', '-p', String(port), '-H', host], {
+        env: { ...process.env, HOME: home, USERPROFILE: home },
+        detached: true,
+      });
+      try {
+        const printed = await new Promise<string | undefined>((resolve) => {
+          let out = '';
+          child.stdout.on('data', (d) => {
+            out += d;
+            const m = out.match(/export CLAWO_API_URL=(\S+)\n/);
+            if (m) resolve(m[1]);
+          });
+          child.on('close', () => resolve(undefined));
+        });
+        expect(printed).toBe(`http://[::1]:${port}`);
+        expect((await fetch(`${printed}/health`)).status).toBe(200);
+      } finally {
+        process.kill(-child.pid!, 'SIGKILL');
+        await new Promise((r) => (child.exitCode === null && child.signalCode === null ? child.on('close', r) : r(0)));
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
   it('refuses a port or a runtime mode it cannot read, before anything starts', async () => {
     const port = await serve(['-p', '99999']);
     expect(port.code).toBe(1);
