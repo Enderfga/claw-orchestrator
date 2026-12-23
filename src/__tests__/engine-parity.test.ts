@@ -330,6 +330,14 @@ describe('structured output', () => {
     expect(check({ answer: 1 })).toEqual({ ok: true });
     expect(check({ answer: 1.5 })).toMatchObject({ ok: false });
   });
+
+  it('checks against the schema given, not an earlier one with the same $id', () => {
+    const schema = (field: string) => loadJsonSchema(JSON.stringify({ $id: 'reply', required: [field] }), tmpDir);
+    schema('a');
+    const { check } = schema('b');
+    expect(check({ b: 1 })).toEqual({ ok: true });
+    expect(check({ a: 1 })).toMatchObject({ ok: false });
+  });
 });
 
 // ─── Plan per send ─────────────────────────────────────────────────────────

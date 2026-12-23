@@ -24,7 +24,6 @@ export interface LoadedSchema {
   check: SchemaCheck;
 }
 
-const validator = new AjvJsonSchemaValidator();
 const compiled = new Map<string, LoadedSchema>();
 
 /**
@@ -57,7 +56,10 @@ export function loadJsonSchema(value: string, cwd: string): LoadedSchema {
   }
   let validate: ReturnType<AjvJsonSchemaValidator['getValidator']>;
   try {
-    validate = validator.getValidator(schema as Parameters<AjvJsonSchemaValidator['getValidator']>[0]);
+    // One validator per schema: a shared one answers a known `$id` with the schema it first saw under it.
+    validate = new AjvJsonSchemaValidator().getValidator(
+      schema as Parameters<AjvJsonSchemaValidator['getValidator']>[0],
+    );
   } catch (err) {
     throw new Error(`jsonSchema is not a usable JSON Schema: ${(err as Error).message}`);
   }
