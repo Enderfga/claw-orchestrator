@@ -228,7 +228,19 @@ describe('a seat whose turn comes back with an error', { timeout: 30_000 }, () =
     const text = 'API Error: 401 invalid credentials';
     const { managers, session } = run({ alice: () => ({ output: text, error: text }) });
     expect((await session).responses[0].content).toBe(`Error: ${text}`);
-    expect(managers.alice.sends).toHaveLength(1);
+    // Tried again like an error that came with no text.
+    expect(managers.alice.sends).toHaveLength(3);
+  });
+
+  it('goes on when an error the engine gave as its text does not come again', async () => {
+    const text = 'API Error: 529 overloaded';
+    let sends = 0;
+    const { session } = run({
+      alice: () => (++sends === 1 ? { output: text, error: text } : { output: report('YES') }),
+    });
+    const done = await session;
+    expect(done.status).toBe('awaiting_user');
+    expect(done.responses[0].content).toContain('Did the work.');
   });
 
   it('keeps a report that came before the error', async () => {

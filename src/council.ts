@@ -935,8 +935,8 @@ export class Council extends EventEmitter {
         content = result.output;
         turnError = result.error;
 
-        // Check if response is substantive
-        if (isSubstantive(content) || hasConsensusMarker(content)) break;
+        // Check if response is substantive: an engine may give a turn's error as its text too.
+        if (!failed() && (isSubstantive(content) || hasConsensusMarker(content))) break;
 
         if (attempt === EMPTY_RESPONSE_MAX_RETRIES) {
           this.logger.info(`${agent.name}: empty after ${EMPTY_RESPONSE_MAX_RETRIES} retries`);
