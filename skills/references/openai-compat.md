@@ -274,10 +274,10 @@ With no block in front of it there is nothing to forge, so those turns go out un
   The most recent `user` turn in the block always keeps at least its first 200 characters, so the
   block is never left with only `assistant` turns.
 
-  The cap exists because `agy`, `grok` and `cursor` (and the legacy `gemini` engine) receive the
+  The cap exists because `agy`, a one-shot `custom` engine and the legacy `gemini` engine receive the
   prompt as a single command-line argument, and Linux limits one argument to 128 KiB
   (`MAX_ARG_STRLEN`). Going over fails the request with a 500. The 5 MiB request body limit does not
-  protect against this. `claude` and `codex` write the prompt over stdin instead. The cap bounds only
+  protect against this. The other engines read the prompt from stdin. The cap bounds only
   the part of the prompt that grows with the transcript; the tool block, the system prompt and the
   caller's own turn are added on top.
 

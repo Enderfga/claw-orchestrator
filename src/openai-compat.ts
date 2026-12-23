@@ -24,8 +24,8 @@ import {
  * Ceiling on the WHOLE emitted block — tags, elision markers and framing included, not just the turn
  * text (charging text alone is not a cap: 8,000 one-word turns rendered 165,008 bytes). Same number
  * and oldest-dropped-first rule as REPLAY_CHAR_BUDGET in the autoloop dispatcher. MAX_BODY_SIZE is
- * not the bound that matters: gemini, agy, cursor, grok and one-shot custom engines pass the prompt
- * as one argv element and Linux caps one argument at 128 KiB — going over is a 500 with the turn lost.
+ * not the bound that matters: gemini, agy and one-shot custom engines pass the prompt as one argv
+ * element and Linux caps one argument at 128 KiB — going over is a 500 with the turn lost.
  */
 const HISTORY_CHAR_BUDGET = 24_000;
 
