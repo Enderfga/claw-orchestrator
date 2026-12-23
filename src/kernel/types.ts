@@ -704,8 +704,13 @@ export interface NodeRecord {
   state: NodeState;
   /** Attempts of the current visit (retry counter). */
   attempts: number;
-  /** Times the router has sent control here (loop counter). */
+  /** Times control has entered the node, a resume's included; it keeps the names of each visit's sessions apart. */
   visits: number;
+  /**
+   * How many of `visits` were made again because the run was resumed or restarted.
+   * Loop bounds count the rest (`loopVisits`).
+   */
+  resumedVisits?: number;
   startedAt?: string;
   endedAt?: string;
   error?: string;

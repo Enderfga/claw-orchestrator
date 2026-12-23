@@ -14,8 +14,8 @@ import path from 'node:path';
 import { prepareSpec, RunKernel, IMPLICIT_VERIFIER_ID } from '../../kernel/engine.js';
 import type { NodeExecutor, NodeResult } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
-import { loadRun, readEvents } from '../../kernel/store.js';
-import type { WorkflowSpec } from '../../kernel/types.js';
+import { acquireLease, commit, loadRun, readEvents, releaseLease, replayRun } from '../../kernel/store.js';
+import type { RunRecord, WorkflowSpec } from '../../kernel/types.js';
 
 let tmp: string;
 const saved = process.env.CLAWO_WF_DIR;
@@ -994,3 +994,173 @@ describe('amendFinishedNode', () => {
     expect(done!.state).toBe('completed');
   });
 });
+/** Rewrite a run's checkpoint to what a process that died left behind. */
+function leftBehind(runId: string, edit: (r: RunRecord) => void): void {
+  const record = loadRun(runId)!;
+  record.state = 'running';
+  record.endedAt = undefined;
+  record.error = undefined;
+  edit(record);
+  const crashed = acquireLease(runId, 'crashed-process');
+  commit(crashed, { record });
+  releaseLease(crashed);
+}
+
+describe('the error of a node that runs again', () => {
+  it('is gone once a later visit passes, in the record and in its replay', async () => {
+    let checks = 0;
+    const { kernel } = makeKernel({
+      agent: async () => (++checks === 1 ? { ok: false, error: 'red' } : { ok: true }),
+      router: async (_n, ctx) => ({ ok: true, ...(ctx.record.nodes.v.state === 'failed' ? { goto: 'v' } : {}) }),
+    });
+    const spec: WorkflowSpec = {
+      name: 'again',
+      nodes: [
+        { id: 'v', kind: 'agent', prompt: 'v', onFailure: 'continue' },
+        { id: 'r', kind: 'router', routes: [] },
+      ],
+    };
+    const run = await kernel.start(spec);
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.v).toMatchObject({ state: 'succeeded', visits: 2 });
+    expect(done!.nodes.v.error).toBeUndefined();
+    expect(replayRun(run.runId, spec)!.nodes.v.error).toBeUndefined();
+  });
+});
+
+describe('a run whose process died after its last node ended it', () => {
+  /** Finish a run whose node `a` fails, put back the state between its two last commits, and resume it. */
+  async function resumed(spec: WorkflowSpec, fail: NodeResult, edit: (r: RunRecord) => void = () => undefined) {
+    const kind = spec.nodes[0].kind;
+    const { kernel } = makeKernel({ [kind]: async () => fail });
+    const run = await kernel.start(spec);
+    const live = await kernel.wait(run.runId);
+    leftBehind(run.runId, (r) => {
+      r.execution = undefined;
+      edit(r);
+    });
+    const { kernel: next, ran } = makeKernel({ [kind]: async (n) => (ran.push(n.id), { ok: true }) });
+    await next.resume(run.runId);
+    return { live: live!, done: (await next.wait(run.runId))!, ran };
+  }
+
+  it('ends as it would have, without running the node after the failed one', async () => {
+    const { live, done, ran } = await resumed(linear, { ok: false, error: 'nope' });
+    expect(ran).toEqual([]);
+    expect([done.state, done.error, done.execution]).toEqual([live.state, live.error, live.execution]);
+    expect(done.state).toBe('failed');
+  });
+
+  it('keeps apart a failed node and a failed verdict', async () => {
+    const spec: WorkflowSpec = {
+      name: 'v',
+      nodes: [
+        { id: 'v', kind: 'verifier', contract: { checks: [{ spec: { type: 'command', cmd: 'x' } }] } } as never,
+        { id: 'b', kind: 'agent', prompt: 'b' },
+      ],
+    };
+    const { done, ran } = await resumed(spec, { ok: false, error: 'red', evidenceId: 'ev-1', passed: false });
+    expect(ran).toEqual([]);
+    expect([done.state, done.outcome, done.execution]).toEqual(['failed', 'refuted', 'completed']);
+  });
+
+  it('ends cancelled when its node was cancelled', async () => {
+    const { done, ran } = await resumed(linear, { ok: false, error: 'x' }, (r) => {
+      r.nodes.a.state = 'cancelled';
+    });
+    expect(ran).toEqual([]);
+    expect(done.state).toBe('cancelled');
+  });
+
+  it('stays failed at a rejected gate and past the loop bound, whatever onFailure says', async () => {
+    const gated: WorkflowSpec = {
+      name: 'gated',
+      nodes: [
+        { id: 'a', kind: 'human_gate', prompt: '?', onFailure: 'continue' },
+        { id: 'b', kind: 'agent', prompt: 'b' },
+      ],
+    };
+    const gate = await resumed(gated, { ok: true }, (r) => {
+      r.currentNode = 'a';
+      r.nodes.a.state = 'failed';
+      r.nodes.a.error = 'rejected at human gate';
+      r.nodes.b.state = 'pending';
+    });
+    expect([gate.done.state, gate.done.error, gate.ran]).toEqual(['failed', 'rejected at human gate', []]);
+
+    const loop: WorkflowSpec = {
+      name: 'loop',
+      maxNodeVisits: 2,
+      nodes: [
+        { id: 'a', kind: 'agent', prompt: 'a', onFailure: 'continue', next: 'a' },
+        { id: 'b', kind: 'agent', prompt: 'b' },
+      ],
+    };
+    const { live, done, ran } = await resumed(loop, { ok: true });
+    expect(live.error).toBe("node 'a' exceeded the 2-visit loop bound");
+    expect([done.state, done.error, ran]).toEqual(['failed', live.error, []]);
+  });
+});
+
+describe('visits a resume adds', () => {
+  const loop = (over: Partial<WorkflowSpec> = {}): WorkflowSpec => ({
+    name: 'loop',
+    maxNodeVisits: 2,
+    nodes: [
+      { id: 'work', kind: 'agent', prompt: 'w' },
+      {
+        id: 'again',
+        kind: 'router',
+        routes: [{ when: { type: 'visits_lt', node: 'work', n: 2 }, to: 'work' }],
+      },
+    ],
+    ...over,
+  });
+
+  it('count against neither the loop bound nor visits_lt', async () => {
+    let hang = true;
+    let finished = 0;
+    const next = () => {
+      const k = registerDefaultExecutors(new RunKernel({ nodeTimeoutMs: 20_000 }));
+      k.setExecutor('agent', async (_n, ctx) => {
+        while (hang && !ctx.signal.aborted) await new Promise((r) => setTimeout(r, 5));
+        if (ctx.signal.aborted) return { ok: false, error: 'cancelled' };
+        finished++;
+        return { ok: true };
+      });
+      return k;
+    };
+    let kernel = next();
+    const { runId } = await kernel.start(loop());
+    for (let i = 0; i < 3; i++) {
+      await vi.waitFor(() => expect(loadRun(runId)!.nodes.work.state).toBe('running'));
+      await kernel.shutdown();
+      if (i === 2) hang = false;
+      kernel = next();
+      await kernel.resume(runId);
+    }
+    const done = await kernel.wait(runId);
+    expect(done!.state).toBe('completed');
+    // Two passes of the loop, as without the restarts; `visits` still names each entry apart.
+    expect(finished).toBe(2);
+    expect(done!.nodes.work).toMatchObject({ visits: 5, resumedVisits: 3 });
+    expect(replayRun(runId, loop())!.nodes.work).toMatchObject({ visits: 5, resumedVisits: 3 });
+  });
+
+  it('nor does a router evaluated again, a gate parked at again, or a restart from the top', async () => {
+    const { kernel } = makeKernel();
+    const run = await kernel.start({ name: 'r', nodes: [{ id: 'r', kind: 'router', routes: [] }] });
+    await kernel.wait(run.runId);
+    leftBehind(run.runId, () => undefined);
+    await kernel.resume(run.runId);
+    expect((await kernel.wait(run.runId))!.nodes.r).toMatchObject({ visits: 2, resumedVisits: 1 });
+
+    const { kernel: k2, ran } = makeKernel();
+    const again = await k2.start({ ...linear, maxNodeVisits: 1 });
+    await k2.wait(again.runId);
+    await k2.resume(again.runId, { restart: true });
+    expect((await k2.wait(again.runId))!.state).toBe('completed');
+    expect(ran).toEqual(['a', 'b', 'a', 'b']);
+  });
+});
+

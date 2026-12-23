@@ -54,7 +54,7 @@ import path from 'node:path';
 import { configPath, defaultEngine, sessionDefaults } from '../clawo-config.js';
 import { normalizeFallbackEngines, normalizeFallbackTarget } from '../failover.js';
 import { normalizeSwarm } from '../swarm.js';
-import { isScalar } from './conditions.js';
+import { isScalar, loopVisits } from './conditions.js';
 import { agentSpecProblems } from './agent-spec.js';
 import { normalizePermissionLimits, type PermissionLimits } from './limits.js';
 import { sanitizeCwd } from '../validation.js';
@@ -563,6 +563,10 @@ export interface StartOptions {
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+const GATE_REJECTED = 'rejected at human gate';
+const loopBoundError = (nodeId: string, maxVisits: number): string =>
+  `node '${nodeId}' exceeded the ${maxVisits}-visit loop bound`;
 
 /**
  * A binding to another run's forum: a valid run, and an agent name on it, or a
@@ -1589,6 +1593,17 @@ export class RunKernel extends EventEmitter {
         draft.suspended = undefined;
         if (opts.restart && wasTerminal) draft.execution = undefined;
         for (const n of Object.values(draft.nodes)) {
+          // The visit this resume makes again is not another pass of the workflow's loop. A
+          // router that finished is entered again too (`_resumePoint`), and a restart is a run
+          // from the top.
+          if (opts.restart && wasTerminal) n.resumedVisits = n.visits;
+          else if (
+            n.state === 'running' ||
+            n.state === 'awaiting_human' ||
+            (n.kind === 'router' && n.state !== 'pending' && n.id === draft.currentNode)
+          ) {
+            n.resumedVisits = (n.resumedVisits ?? 0) + 1;
+          }
           if (n.state === 'running' || (opts.restart && wasTerminal)) {
             // A node found running started and did not finish: whatever it did
             // outside the run directory may already have happened.
@@ -2147,7 +2162,10 @@ export class RunKernel extends EventEmitter {
         node.state = state;
         if (extra.attempt !== undefined) node.attempts = extra.attempt;
         if (extra.error) node.error = extra.error;
-        if (state === 'running') node.startedAt = ts;
+        if (state === 'running') {
+          node.startedAt = ts;
+          node.error = undefined;
+        }
         if (state === 'succeeded' || state === 'failed' || state === 'skipped' || state === 'cancelled') {
           node.endedAt = ts;
           node.interrupted = undefined;
@@ -2193,6 +2211,37 @@ export class RunKernel extends EventEmitter {
     const carriedOn = node.state === 'succeeded' || (node.state === 'failed' && (spec.onFailure ?? 'fail') !== 'fail');
     if (carriedOn) return spec.kind === 'router' ? id : (spec.next ?? this._nextInOrder(record, id));
     return this._firstPending(record);
+  }
+
+  /**
+   * End a run whose last node had already ended it. The node's end and the run's
+   * are two commits; a process that died between them left the run non-terminal
+   * at a node nothing follows. True when it did.
+   */
+  private async _endedAtNode(handle: RunHandle): Promise<boolean> {
+    const record = handle.txn.record;
+    const id = record.currentNode;
+    const node = id ? record.nodes[id] : undefined;
+    const spec = id ? this._nodeSpec(record, id) : undefined;
+    if (!id || !node || !spec) return false;
+    if (node.state === 'cancelled') {
+      this._setRunState(handle, 'cancelled');
+      return true;
+    }
+    if (node.state !== 'failed') return false;
+    const maxVisits = record.spec.maxNodeVisits ?? DEFAULT_MAX_NODE_VISITS;
+    if (loopVisits(node) > maxVisits) {
+      this._setRunState(handle, 'failed', loopBoundError(id, maxVisits));
+      return true;
+    }
+    if (spec.kind === 'human_gate' && node.error === GATE_REJECTED) {
+      this._setRunState(handle, 'failed', GATE_REJECTED);
+      return true;
+    }
+    if ((spec.onFailure ?? 'fail') !== 'fail') return false;
+    const refuted = record.outcome === 'refuted' && record.verdict?.node === id;
+    await this._finish(handle, `node '${id}' failed: ${node.error ?? 'unknown'}`, refuted ? 'completed' : undefined);
+    return true;
   }
 
   private _firstPending(record: RunRecord): string | undefined {
@@ -2287,6 +2336,7 @@ export class RunKernel extends EventEmitter {
     const txn = handle.txn;
     const maxVisits = txn.record.spec.maxNodeVisits ?? DEFAULT_MAX_NODE_VISITS;
     this._setRunState(handle, 'running');
+    if (await this._endedAtNode(handle)) return txn.record;
 
     let cursor = this._resumePoint(txn.record);
 
@@ -2329,7 +2379,7 @@ export class RunKernel extends EventEmitter {
       ) {
         return txn.record;
       }
-      if ((txn.record.nodes[nodeId]?.visits ?? 0) > maxVisits) {
+      if (loopVisits(txn.record.nodes[nodeId]) > maxVisits) {
         this._setNodeState(handle, nodeId, 'failed', { error: `visit limit ${maxVisits} exceeded` });
         this._setRunState(handle, 'failed', `node '${nodeId}' exceeded the ${maxVisits}-visit loop bound`);
         return txn.record;
@@ -2370,8 +2420,8 @@ export class RunKernel extends EventEmitter {
         const approved = await this._park(handle, nodeId);
         if (txn.finished) return txn.record;
         if (!approved) {
-          this._setNodeState(handle, nodeId, 'failed', { error: 'rejected at human gate' });
-          this._setRunState(handle, handle.signal.aborted ? 'cancelled' : 'failed', 'rejected at human gate');
+          this._setNodeState(handle, nodeId, 'failed', { error: GATE_REJECTED });
+          this._setRunState(handle, handle.signal.aborted ? 'cancelled' : 'failed', GATE_REJECTED);
           return txn.record;
         }
         this._setNodeState(handle, nodeId, 'succeeded');

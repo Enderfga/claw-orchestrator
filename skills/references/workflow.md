@@ -515,7 +515,7 @@ surface. These closed forms are evaluated and nothing else:
 `node_failed` and `node_succeeded` read the named node's current state (a node
 that has not run is neither). `verified` holds when the named node produced
 evidence and the run's current verdict is `verified`. `visits_lt` counts how many
-times control has entered the node. `structured_eq` holds when the named node succeeded and a field of
+times the workflow sent control to the node: a node run again because the run was resumed is not counted twice. `structured_eq` holds when the named node succeeded and a field of
 its structured output ([Structured output](#structured-output)) equals a JSON scalar: `field` is a dotted path
 (`verdict`, `review.blocking`, `items.0.id`; empty, the value itself), and the comparison is strict, so `"1"` is
 not `1`. Routes are tried in order and the first match

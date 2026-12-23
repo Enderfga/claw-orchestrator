@@ -225,6 +225,7 @@ export function replayRun(runId: string, spec: WorkflowSpec): RunRecord | undefi
         break;
       case 'node_state': {
         const n = (nodes[e.node] ??= { id: e.node, kind: 'agent', state: 'pending', attempts: 0, visits: 0 });
+        const before = n.state;
         n.state = e.state;
         if (e.attempt !== undefined) n.attempts = e.attempt;
         if (e.state === 'running') {
@@ -233,8 +234,13 @@ export function replayRun(runId: string, spec: WorkflowSpec): RunRecord | undefi
           // counting every one of them replayed a single visit with K retries
           // as K visits, and a resume from a lost run.json could then trip the
           // visit bound on its first turn.
-          if (e.attempt === undefined || e.attempt === 1) n.visits++;
+          if (e.attempt === undefined || e.attempt === 1) {
+            n.visits++;
+            // Entered again without having ended: a resume's visit.
+            if (before === 'running' || before === 'awaiting_human') n.resumedVisits = (n.resumedVisits ?? 0) + 1;
+          }
           n.startedAt = e.ts;
+          n.error = undefined;
         }
         if (e.state === 'succeeded' || e.state === 'failed' || e.state === 'skipped') n.endedAt = e.ts;
         if (e.error) n.error = e.error;
