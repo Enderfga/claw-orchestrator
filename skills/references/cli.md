@@ -522,8 +522,10 @@ The coordinator runs unattended (`swarm.unattended`): when every member is idle 
 once, and a swarm it then leaves as it is ends `stalled`. The command prints each post as it lands and returns when
 the swarm ends: exit 0 for `done`, 1 otherwise (`stalled`, `failed`, `budget`, `stopped`, or `--timeout` passed,
 which leaves the swarm running). It also exits 1 when the server has not answered for 30 seconds, and when the
-server restarted under it: the swarm is then asleep until its coordinator is started again
-(`clawo session-start <name>`). `--budget` (default 10) is the coordinator's `maxBudgetUsd`, which covers every
+server restarted under it: the swarm is then asleep until its coordinator is started again, and the command prints
+how: `clawo session-start <name>` with the budget, permission mode and effort it had, which a session started again by
+name does not keep (without `--max-budget-usd` it has no spend cap). A coordinator cut off in its first turn has added
+nobody yet: run the same `clawo swarm` again. `--budget` (default 10) is the coordinator's `maxBudgetUsd`, which covers every
 worker. Its members run tests and commits with nobody there to approve them, so without `--permission-mode` or
 `--sandbox` the coordinator runs with `bypassPermissions`, which its writing workers take on their engines. The coordinator is a session like any other (`--name`, default `swarm-<time>`): `clawo session-send` talks
 to it, `clawo session-stop` ends the swarm.

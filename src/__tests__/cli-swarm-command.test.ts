@@ -36,12 +36,13 @@ describe('clawo swarm following a swarm that does not end', () => {
   let server: http.Server;
   let url = '';
   let swarm: Record<string, unknown> = {};
+  /** The coordinator's first turn ends. */
+  let answers = false;
   beforeAll(async () => {
     server = http.createServer((req, res) => {
       req.resume();
       req.on('end', () => {
-        // The coordinator's first turn never ends.
-        if (req.url === '/session/send') return;
+        if (req.url === '/session/send' && !answers) return;
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({ ok: true, posts: [], ...(req.url?.startsWith('/swarm/status') ? { swarm } : {}) }));
       });
@@ -79,8 +80,21 @@ describe('clawo swarm following a swarm that does not end', () => {
 
   it('returns when the server no longer runs the swarm, saying how it goes on', async () => {
     swarm = { id: 'sw-1', state: 'running', asleep: true };
+    answers = true;
+    // A session started again by name keeps its engine and swarm, not its cap, permissions or effort.
+    const r = await follow('--budget', '20', '--effort', 'high');
+    answers = false;
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(
+      /the swarm is asleep.*clawo session-start c1 --effort high --permission-mode bypassPermissions --max-budget-usd 20\n/,
+    );
+  }, 40_000);
+
+  it('says to run it again when the coordinator was cut off in its first turn', async () => {
+    swarm = { id: 'sw-1', state: 'running', asleep: true, members: [{ name: 'coordinator' }] };
     const r = await follow();
     expect(r.code).toBe(1);
-    expect(r.stderr).toMatch(/the swarm is asleep.*clawo session-start c1/);
+    expect(r.stderr).toMatch(/the swarm is asleep.*first turn had not ended: run the same command again/);
+    expect(r.stderr).not.toContain('session-start');
   }, 40_000);
 });

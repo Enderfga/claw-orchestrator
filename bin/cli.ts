@@ -2182,12 +2182,13 @@ addAgentFlags(
     if (opts.turnTimeout !== undefined) swarm.turnTimeoutMs = Math.round(opts.turnTimeout * 60_000);
     // Unattended: its members run commands (tests, commits) with nobody there to approve them, unless told otherwise.
     const fields = agentFields(opts);
+    const permissionMode = fields.permissionMode ?? (fields.sandboxMode ? undefined : 'bypassPermissions');
     const started = await api('/session/start', 'POST', {
       name,
       cwd: path.resolve(opts.cwd),
       ...engine,
       ...fields,
-      ...(fields.permissionMode || fields.sandboxMode ? {} : { permissionMode: 'bypassPermissions' }),
+      ...(permissionMode ? { permissionMode } : {}),
       swarm,
       maxBudgetUsd: opts.budget,
     });
@@ -2195,10 +2196,12 @@ addAgentFlags(
     if (!opts.json) console.error(`swarm coordinator: ${name}`);
     // The coordinator's first turn, sent while the board is followed: it answers when that turn ends.
     let sendDone = false;
+    let firstTurnOk = false;
     const stopFollowing = new AbortController();
     const send = api('/session/send', 'POST', { name, message: task, timeout: 30 * 60_000 }, stopFollowing.signal).then(
       (r) => {
         sendDone = true;
+        firstTurnOk = r.ok !== false;
         if (r.ok === false && !stopFollowing.signal.aborted)
           console.error(`The coordinator's first turn failed: ${String(r.error)}`);
         return r;
@@ -2226,9 +2229,22 @@ addAgentFlags(
       if (state && ['done', 'stalled', 'failed', 'budget', 'stopped'].includes(state) && sendDone) break;
       if (status) answeredAt = Date.now();
       if (status?.asleep) {
+        // Until its first turn ends, the coordinator may have no conversation to go on with, and has added nobody.
+        const underWay = firstTurnOk || ((status.members as unknown[] | undefined) ?? []).length > 1;
+        // What a session started again by name does not keep of how this command started it.
+        const again = [
+          ...(engine.acpAgent ? ['--acp', engine.acpAgent] : []),
+          ...(engine.a2aAgent ? ['--a2a', engine.a2aAgent] : []),
+          ...(engine.customEngine ? ['--custom', engine.customEngine] : []),
+          ...(fields.effort ? ['--effort', fields.effort] : []),
+          ...(permissionMode ? ['--permission-mode', permissionMode] : []),
+          ...['--max-budget-usd', String(opts.budget)],
+        ];
         fail(
           `the swarm is asleep: its coordinator is not running (the server restarted?). ` +
-            `It goes on when the coordinator is started again: clawo session-start ${name}`,
+            (underWay
+              ? `It goes on when the coordinator is started again: clawo session-start ${name} ${again.join(' ')}`
+              : `The coordinator's first turn had not ended: run the same command again`),
         );
         return leave();
       }
