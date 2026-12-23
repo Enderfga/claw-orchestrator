@@ -635,8 +635,8 @@ export class PersistentCursorSession extends BaseOneShotSession {
   }
 
   protected async _run(message: string, options: CursorSendOptions): Promise<TurnResult> {
-    // agent -p <prompt> [--mode plan | --mode ask | --sandbox enabled | --force] [--auto-review] --trust
-    //   --output-format stream-json --stream-partial-output --model <id>
+    // agent -p [--mode plan | --mode ask | --sandbox enabled | --force] [--auto-review] --trust
+    //   --output-format stream-json --stream-partial-output --model <id>, the prompt on stdin
     if (this._loop) {
       throw new Error(
         'a /loop is running on this Cursor session; end it with session_interrupt (or session_stop) before sending',
@@ -688,7 +688,9 @@ export class PersistentCursorSession extends BaseOneShotSession {
       const refusal = grokSandboxRefusal(sandboxMode, this.options.cwd, 'Cursor (on the unified Grok CLI)');
       if (refusal) throw refusal;
     }
-    const args: string[] = ['-p', message];
+    // The message goes on stdin, never as an argument: one that starts with `-` would be read as an
+    // option, one that is only a subcommand's name (`status`) as that subcommand.
+    const args: string[] = ['-p'];
     if (readOnly) {
       // The mode steers the model toward read-only behavior; the binding
       // guarantee comes from the deny config injected via the process cwd below
@@ -782,6 +784,9 @@ export class PersistentCursorSession extends BaseOneShotSession {
       this.currentProc = proc;
       this._liveProcs.add(proc);
       proc.once('close', () => this._liveProcs.delete(proc));
+      // Cursor can exit before it reads stdin (a refused flag); the exit says why, not the EPIPE.
+      proc.stdin?.on('error', () => {});
+      proc.stdin?.end(message);
       const run: CursorRun = {
         proc,
         text: '',

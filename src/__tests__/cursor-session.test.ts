@@ -49,7 +49,7 @@ function createMockProcess() {
   const proc = new EventEmitter() as EventEmitter & {
     stdout: Readable & { destroy: ReturnType<typeof vi.fn> };
     stderr: EventEmitter & { destroy: ReturnType<typeof vi.fn> };
-    stdin: { end: ReturnType<typeof vi.fn> };
+    stdin: { on: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> };
     kill: ReturnType<typeof vi.fn>;
     pid: number;
     exitCode: null;
@@ -59,7 +59,7 @@ function createMockProcess() {
   const stderrEmitter = new EventEmitter() as EventEmitter & { destroy: ReturnType<typeof vi.fn> };
   stderrEmitter.destroy = vi.fn();
   proc.stderr = stderrEmitter;
-  proc.stdin = { end: vi.fn() };
+  proc.stdin = { on: vi.fn(), end: vi.fn() };
   proc.kill = vi.fn();
   // A pid no process can have: stopping the session signals the pid's process group on this machine.
   proc.pid = 2_147_483_647;
@@ -129,6 +129,20 @@ describe('PersistentCursorSession', () => {
       expect(spawnArgs).toContain('stream-json');
       expect(spawnArgs).toContain('--model');
       expect(spawnArgs).toContain('sonnet-4');
+    });
+
+    it('sends the message on stdin, so none is read as an option or a subcommand', async () => {
+      const session = new PersistentCursorSession({ name: 'test', cwd: '/tmp' });
+      await session.start();
+      for (const message of ['- fix the bug\n- add a test', '--help', 'status']) {
+        const proc = createMockProcess();
+        mockSpawn.mockReturnValue(proc);
+        const sent = session.send(message, { waitForComplete: true });
+        setTimeout(() => closeProc(proc, 0), 10);
+        await sent;
+        expect(mockSpawn.mock.calls.at(-1)![1]).not.toContain(message);
+        expect(proc.stdin.end).toHaveBeenCalledWith(message);
+      }
     });
 
     // Regression guard: `agent -p` opens a NEW chat unless --resume names one, so

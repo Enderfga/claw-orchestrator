@@ -1089,7 +1089,8 @@ await manager.startSession({
 ### Cursor (`engine: 'cursor'`)
 
 Wraps the [Cursor Agent](https://cursor.com/cli) CLI in print mode. Each `send()` spawns
-`cursor-agent -p … --trust --output-format stream-json --stream-partial-output --model <id>`.
+`cursor-agent -p … --trust --output-format stream-json --stream-partial-output --model <id>`, with the
+message on stdin.
 Tested with `cursor-agent` **2026.12.15**.
 
 - **Cursor is now Grok Build** (2026-11-30): the desktop app was renamed, and the CLI is still
