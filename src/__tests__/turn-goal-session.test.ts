@@ -207,6 +207,23 @@ describe('TurnGoalSession', () => {
     expect(host.prompts[1]).toBe(`Use the red palette.\n\n${TURN_GOAL_CONTINUE}`);
   });
 
+  it('runs one more turn for a steer that waited while the turn declared the goal complete or blocked', async () => {
+    for (const ending of ['GOAL COMPLETE', 'GOAL BLOCKED: which port?']) {
+      let release!: () => void;
+      const hold = new Promise<void>((r) => (release = r));
+      const host = new FakeTurnHost([ending, 'GOAL COMPLETE'], { hold });
+      const g = adapter(host);
+      const seen: string[] = [];
+      g.on('goal:updated', (s) => seen.push((s as { status: string }).status));
+      await g.setGoal({ objective: 'x' });
+      await g.steer('Use port 8080.');
+      release();
+      await until(() => host.prompts.length === 2 && g.goal?.status === 'complete');
+      expect(host.prompts[1]).toBe(`Use port 8080.\n\n${TURN_GOAL_CONTINUE}`);
+      expect(seen.filter((s) => s !== 'active')).toEqual(['complete']);
+    }
+  });
+
   it('gives up, blocked, on an agent that keeps stopping without declaring anything', async () => {
     const host = new FakeTurnHost([]);
     const g = adapter(host);

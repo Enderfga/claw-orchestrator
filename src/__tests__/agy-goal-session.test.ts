@@ -160,6 +160,23 @@ describe('AgyGoalSession', () => {
     expect(goal.goal?.status).toBe('complete');
   });
 
+  it('sets the goal again with a steer whose cut came too late: the run had already completed the goal', async () => {
+    const host = new FakeHost();
+    host.interruptRun = () => true;
+    const goal = new AgyGoalSession(host);
+    const seen = statuses(goal);
+    await goal.setGoal({ objective: 'x' });
+    expect(await goal.steer('Also do A.')).toEqual({ steered: true });
+    host.reply(`done ${AGY_GOAL_COMPLETE_MARKER}`);
+    await tick();
+    expect(seen).not.toContain('complete');
+    expect(host.sent.at(-1)).toBe('/goal x\n\nAlso do A.');
+    host.reply(`A too ${AGY_GOAL_COMPLETE_MARKER}`);
+    await tick();
+    expect(goal.goal?.status).toBe('complete');
+    expect(host.sent).toHaveLength(2);
+  });
+
   it('does not steer with no run in flight, or with no conversation yet', async () => {
     const host = new FakeHost();
     const goal = new AgyGoalSession(host);

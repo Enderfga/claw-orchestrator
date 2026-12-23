@@ -26,7 +26,9 @@
  * longer than one process should.
  *
  * Steering cuts the running process and continues the conversation with the
- * steer text; the goal stays set, so agy keeps driving it. A spent `tokenBudget`
+ * steer text; the goal stays set, so agy keeps driving it. A run that had already
+ * completed the goal when the cut landed is followed by one that sets it again
+ * with the steer text. A spent `tokenBudget`
  * cuts the process as soon as a step's usage shows it (`budgetLimited`).
  *
  * Tokens are input and output tokens, members' included (cache reads left out,
@@ -380,8 +382,12 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
       this.emit(SESSION_EVENT.RESULT, { ...event, type: 'result', result: reply.text });
     }
 
-    // A marker is the last word, even on a process that was being cut.
-    if (reply.ending === 'complete') return this._setStatus('complete');
+    // A marker is the last word, even on a process that was being cut, unless steers it never saw wait.
+    if (reply.ending === 'complete') {
+      if (!queued?.steers || this._goal.status !== 'active' || this._budgetSpent()) return this._setStatus('complete');
+      this.emit('goal:updated', this._snapshot());
+      return this._start(`/goal ${this._goal.objective}\n\n${queued.steers.join('\n\n')}`, true);
+    }
     if (reply.ending === 'cancelled') {
       this._fail('the agent cancelled the goal (<!-- GOAL_CANCELLED -->)', null);
       return this._setStatus('blocked');

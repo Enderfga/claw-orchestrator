@@ -102,6 +102,25 @@ describe('CursorGoalSession', () => {
     expect(host.procs[1].text).toBe(`use the other file\n\n${CURSOR_GOAL_CONTINUE}`);
   });
 
+  it('runs once more, the goal set again, for a steer that waited while the process completed the goal', async () => {
+    const host = new FakeHost();
+    const goal = new CursorGoalSession(host);
+    const updates: string[] = [];
+    goal.on('goal:updated', (g: { status: string }) => updates.push(g.status));
+    await goal.setGoal({ objective: 'x' });
+    await goal.steer('also update the README');
+    host.toolResult(complete);
+    host.end(1);
+    await flush();
+    expect(updates).not.toContain('complete');
+    expect(host.procs[1].text).toBe('/goal x\n\nalso update the README');
+    host.toolResult(complete);
+    host.end(1);
+    await flush();
+    expect(goal.goal?.status).toBe('complete');
+    expect(host.procs).toHaveLength(2);
+  });
+
   it('checks the token budget when a process ends, before continuing', async () => {
     const host = new FakeHost();
     const goal = new CursorGoalSession(host);

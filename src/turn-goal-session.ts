@@ -25,7 +25,8 @@
  * (`MAX_UNDECLARED_TURNS`).
  *
  * Text the node steers in reaches the turn in flight where the engine takes
- * input mid-turn (`deliverMidTurn`), and otherwise opens the next turn. A turn
+ * input mid-turn (`deliverMidTurn`), and otherwise opens the next turn, which
+ * runs also when the turn in flight declared an ending without having seen it. A turn
  * in flight cannot be cut short: a pause or a spent budget takes effect when it
  * ends, and the node's cancel stops the session itself.
  *
@@ -406,6 +407,12 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
       return;
     }
     const declared = parseGoalDeclaration(text);
+    if (declared && this._pending.length && !this._budgetSpent()) {
+      // Declared without the steers that wait for the next turn: that turn's ending decides.
+      this._undeclared = 0;
+      this.emit('goal:updated', this._snapshot());
+      return this._startTurn(this._continuation());
+    }
     if (declared?.status === 'complete') return this._setStatus('complete');
     if (declared?.status === 'blocked') {
       this._fail(declared.reason, null);

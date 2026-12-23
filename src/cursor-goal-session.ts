@@ -14,7 +14,9 @@
  *    short to read its spend: `tokenBudget` and the run's spend cap are checked
  *    when a process ends, and the spend the node reads moves then.
  *  - A steer cannot reach a running process. It waits for the process to end
- *    and opens the next one, in front of the continuation.
+ *    and opens the next one, in front of the continuation. When the process
+ *    completed the goal meanwhile, the next one sets the goal again with it, and
+ *    how that one ends is the goal's ending.
  *  - After the model marks the goal done, a process a background shell holds
  *    open is ended after `CURSOR_GOAL_COMPLETE_GRACE_MS` (it is idle by then,
  *    so its result is still written).
@@ -374,7 +376,13 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
       this._setStatus('blocked');
       return;
     }
-    if (completeSeen) return this._setStatus('complete');
+    if (completeSeen) {
+      if (!this._pending.length || this._goal.status !== 'active' || this._budgetSpent()) {
+        return this._setStatus('complete');
+      }
+      this.emit('goal:updated', this._snapshot());
+      return this._launch(`/goal ${this._goal.objective}\n\n${this._pending.splice(0).join('\n\n')}`);
+    }
     if (this._goal.status !== 'active') {
       // Paused or ended by the agent while the process ran: it stays so.
       this.emit('goal:updated', this._snapshot());
