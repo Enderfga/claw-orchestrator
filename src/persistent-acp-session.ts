@@ -88,6 +88,15 @@ const TURN_WORK_UPDATES = new Set([
   'tool_call_update',
   'plan',
 ]);
+/**
+ * How long the agent may take over each request of a start. Generous: one started through `npx` may be
+ * downloading itself, and `session/load` replays the whole conversation.
+ */
+const START_TIMEOUT_MS = 5 * 60_000;
+/** How long a send waits for the agent to end the prompt of a turn that timed out before it. */
+const ABANDONED_WAIT_MS = 5_000;
+/** The most of an error's `data` put in its message when it has no known shape. */
+const MAX_ERROR_DATA_CHARS = 500;
 /** How long a mode, model or effort change may take the agent. */
 const SETTING_TIMEOUT_MS = 30_000;
 /** How long `listCommands` waits for the agent's first command list. */
@@ -291,15 +300,38 @@ function describeSetting(setting: AcpSetting): string {
 /** An agent's error with the detail it put in `data`. */
 function errorText(err: unknown): string {
   const message = err instanceof Error ? err.message : String(err);
-  const data = (err as { data?: unknown } | undefined)?.data;
-  const detail =
-    typeof data === 'string'
-      ? data
-      : typeof (data as { message?: unknown })?.message === 'string'
-        ? (data as { message: string }).message
-        : '';
+  const detail = errorDetail((err as { data?: unknown } | undefined)?.data);
   return detail && !message.includes(detail) ? `${message} (${detail})` : message;
 }
+
+/**
+ * The text in an error's `data`. An agent built on the ACP SDK answers a thrown error with `Internal error`
+ * and its text in `details`, or, where that text is JSON (a provider's error body), with the parsed JSON.
+ */
+function errorDetail(data: unknown): string {
+  if (typeof data === 'string') return data;
+  if (!data || typeof data !== 'object') return '';
+  const d = data as { details?: unknown; message?: unknown; error?: { message?: unknown } | null };
+  const said = [d.details, d.message, d.error?.message].find((t) => typeof t === 'string' && t);
+  if (said) return said as string;
+  return Object.keys(d).length ? JSON.stringify(d).slice(0, MAX_ERROR_DATA_CHARS) : '';
+}
+
+/** `err` with what its `data` says in the message, where callers and the usage-limit check read it. */
+function withDetail(err: unknown): unknown {
+  if ((err as { data?: unknown } | undefined)?.data === undefined) return err;
+  return new Error(sanitizeSecrets(errorText(err)), { cause: err });
+}
+
+/** What an agent has reported of its session's spend, as running totals. */
+export interface AcpTotals {
+  costUsd: number;
+  tokensIn: number;
+  tokensOut: number;
+  cachedTokens: number;
+}
+
+const NO_TOTALS: AcpTotals = { costUsd: 0, tokensIn: 0, tokensOut: 0, cachedTokens: 0 };
 
 /** How long a run's report waits for the agent's record of its spend (`background.spent`). */
 const RECONCILE_MS = 20_000;
@@ -401,6 +433,13 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private turnMedia: GrokMedia[] = [];
   private toolPrompts = new Map<string, string>();
   private turnFail: ((e: Error) => void) | null = null;
+  /**
+   * The prompt of a turn that timed out, while the agent has not ended it: what it still says belongs to no
+   * turn, and its permission requests are answered `cancelled`. `usage` is its own, as the extension reports it.
+   */
+  private abandoned?: { settled: Promise<void>; usage?: AcpTurnEnd['usage'] };
+  /** Ends the wait of a turn for the `abandoned` prompt. */
+  private abandonedWake?: () => void;
   /** The turn's prompt has been sent and not answered yet: what `session/cancel` reaches. */
   private promptPending = false;
   /** `interruptRun` was asked to stop the turn in flight. */
@@ -425,12 +464,20 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   /** What the agent handed a turn it started itself as the user's message (a finished run's notice). */
   private engineUserText = '';
   /** When the prompt in flight started, and what the session had spent then. */
-  private promptStart?: { at: number; costUsd: number; tokensIn: number; tokensOut: number; cachedTokens: number };
+  private promptStart?: AcpTotals & { at: number };
   /**
    * Where the spend of the session's runs is reckoned from (`background.spent`):
    * the start of the prompt that launched the first of the runs now counting.
    */
-  private runSpendBase?: { at: number; costUsd: number; tokensIn: number; tokensOut: number; cachedTokens: number };
+  private runSpendBase?: AcpTotals & { at: number };
+  /** The same for runs that all ended while a prompt was in flight: read once that prompt's own usage is in. */
+  private reconcileDue?: AcpTotals & { at: number };
+  /** The totals the agent last reported for its session (`usage_update.cost`, `PromptResponse.usage`). */
+  private reported: AcpTotals = { ...NO_TOTALS };
+  /** What its session had spent before this one resumed it, and so is not this session's. */
+  private resumedAt: AcpTotals = { ...NO_TOTALS };
+  /** What this session had spent when it opened the agent session it is on (`newConversation`). */
+  private carried: AcpTotals = { ...NO_TOTALS };
   /**
    * Runs the session's prompts started in the background that have not reported
    * back (`AcpExtension.background`), oldest first: each with the agent's id for
@@ -543,6 +590,18 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   get agentSessionId(): string | undefined {
     return this.acpSessionId;
   }
+  /** The totals the agent last reported for its session, for a later session that resumes it. */
+  get reportedTotals(): AcpTotals {
+    return { ...this.reported };
+  }
+  /**
+   * What the agent had reported for the session this one is about to resume: its totals go on from there, so
+   * only what comes on top is this session's. Set before `start`.
+   */
+  resumesFrom(totals: AcpTotals): void {
+    this.reported = { ...totals };
+    this.resumedAt = { ...totals };
+  }
   /** The command that serves the agent. */
   get engineBinary(): string {
     return (this.agent.commandEnv && process.env[this.agent.commandEnv]) || this.agent.command;
@@ -561,6 +620,13 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       mcpServers: this.acpMcpServers,
     });
     this.acpSessionId = created.sessionId;
+    // The new agent session's totals start at zero: they go on top of what this one has spent.
+    const { costUsd, tokensIn, tokensOut, cachedTokens } = this._stats;
+    this.carried = { costUsd, tokensIn, tokensOut, cachedTokens };
+    this.reported = { ...NO_TOTALS };
+    this.resumedAt = { ...NO_TOTALS };
+    // A prompt still open is the old agent session's.
+    this.abandoned = undefined;
     this.state.absorbSession(created);
     await this._applySessionSettings();
     this.pendingInstructions = this._newSessionInstructions();
@@ -601,11 +667,21 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   // ── Lifecycle ──────────────────────────────────────────────────────────
 
   async start(): Promise<this> {
+    try {
+      return await this._start();
+    } catch (err) {
+      // The caller has no session to stop: the agent process must not outlive a start that failed.
+      this.stop();
+      throw withDetail(err);
+    }
+  }
+
+  private async _start(): Promise<this> {
     const cwd = path.resolve(this.options.cwd || process.cwd());
     if (!fs.existsSync(cwd)) fs.mkdirSync(cwd, { recursive: true });
     this.options.cwd = cwd;
 
-    const command = (this.agent.commandEnv && process.env[this.agent.commandEnv]) || this.agent.command;
+    const command = this.engineBinary;
     const own = this.extension?.environment?.();
     this.disposeEnvironment = own?.dispose;
     let proc: ChildProcess;
@@ -689,32 +765,40 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     );
 
     const agent = this.conn.agent;
-    const init = await Promise.race([
+    /** The agent's answer to a request of the start, unless it exits or takes too long. */
+    const answered = async <T>(method: string, request: Promise<T>): Promise<T> => {
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`ACP agent ${this.agent.name} did not answer ${method} in ${START_TIMEOUT_MS / 1000} s`));
+        }, START_TIMEOUT_MS);
+      });
+      try {
+        return await Promise.race([request, exited, late]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const init = await answered(
+      'initialize',
       agent.request(acp.methods.agent.initialize, {
         protocolVersion: acp.PROTOCOL_VERSION,
         clientCapabilities: {},
         clientInfo: { name: 'claw-orchestrator', version: '1' },
       }),
-      exited,
-    ]);
+    );
     const caps = init.agentCapabilities ?? {};
     this.promptImages = caps.promptCapabilities?.image === true;
     // The session's MCP servers, in the shape ACP takes them: a remote one the
     // agent does not take (its mcpCapabilities, or its extension's) ends the start here.
-    let mcpServers: acp.McpServer[];
-    try {
-      const mcpCaps = this.extension?.mcpCapabilities ?? caps.mcpCapabilities;
-      this.mcpTransports = [
-        'stdio',
-        ...(mcpCaps?.http ? ['http' as const] : []),
-        ...(mcpCaps?.sse ? ['sse' as const] : []),
-      ];
-      mcpServers = acpMcpServers(this.options.mcpServers, mcpCaps, this.agent.name, cwd);
-      this.acpMcpServers = mcpServers;
-    } catch (err) {
-      this.stop();
-      throw err;
-    }
+    const mcpCaps = this.extension?.mcpCapabilities ?? caps.mcpCapabilities;
+    this.mcpTransports = [
+      'stdio',
+      ...(mcpCaps?.http ? ['http' as const] : []),
+      ...(mcpCaps?.sse ? ['sse' as const] : []),
+    ];
+    const mcpServers = acpMcpServers(this.options.mcpServers, mcpCaps, this.agent.name, cwd);
+    this.acpMcpServers = mcpServers;
 
     const resumeId = this.options.resumeSessionId;
     if (resumeId) {
@@ -722,19 +806,18 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       // the caller asked for that conversation, and a new one would silently
       // drop everything it knew.
       if (caps.sessionCapabilities?.resume) {
-        const resumed = await Promise.race([
+        const resumed = await answered(
+          'session/resume',
           agent.request(acp.methods.agent.session.resume, { sessionId: resumeId, cwd, mcpServers }),
-          exited,
-        ]);
+        );
         this.state.absorbSession(resumed);
       } else if (caps.loadSession) {
-        const loaded = await Promise.race([
+        const loaded = await answered(
+          'session/load',
           agent.request(acp.methods.agent.session.load, { sessionId: resumeId, cwd, mcpServers }),
-          exited,
-        ]);
+        );
         this.state.absorbSession(loaded);
       } else {
-        this.stop();
         throw new Error(`ACP agent ${this.agent.name} cannot resume a session (no loadSession or resume capability)`);
       }
       // Set only now: `session/load` replays the conversation as updates
@@ -742,7 +825,10 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       // that history is not this session's work.
       this.acpSessionId = resumeId;
     } else {
-      const created = await Promise.race([agent.request(acp.methods.agent.session.new, { cwd, mcpServers }), exited]);
+      const created = await answered<acp.NewSessionResponse>(
+        'session/new',
+        agent.request(acp.methods.agent.session.new, { cwd, mcpServers }),
+      );
       this.acpSessionId = created.sessionId;
       this.state.absorbSession(created);
       this.pendingInstructions = this._newSessionInstructions();
@@ -753,12 +839,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     }
 
     // The session's model, effort and mode, on what the agent offers; a value it does not offer ends the start.
-    try {
-      await this._applySessionSettings();
-    } catch (err) {
-      this.stop();
-      throw err;
-    }
+    await this._applySessionSettings();
 
     this.sessionId = `acp-${this.agent.name}-${Date.now().toString(36)}`;
     this._startTime = new Date().toISOString();
@@ -808,6 +889,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     if (this.promptPending) {
       conn.agent.notify(acp.methods.agent.session.cancel, { sessionId }).catch(() => undefined);
     }
+    this.abandonedWake?.();
     return true;
   }
 
@@ -864,6 +946,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     this.cancelAsked = false;
     this.turnRestore = settings?.restore.length ? [...settings.restore] : undefined;
     try {
+      await this._abandonedEnds();
       for (const setting of settings?.apply ?? []) await this._applySetting(setting);
     } catch (err) {
       // Not a turn: the prompt was never sent.
@@ -882,6 +965,58 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       this._isBusy = false;
       this.cancelAsked = false;
     }
+  }
+
+  /**
+   * Wait for the agent to end the prompt of a turn that timed out, so none of
+   * it goes into the turn that starts now. Bounded: an agent that never ends a
+   * cancelled prompt gets the next one beside it.
+   */
+  private async _abandonedEnds(): Promise<void> {
+    if (this.abandoned) {
+      let timer: NodeJS.Timeout | undefined;
+      const over = new Promise<void>((resolve) => {
+        this.abandonedWake = resolve;
+        timer = setTimeout(resolve, ABANDONED_WAIT_MS);
+      });
+      await Promise.race([this.abandoned.settled, over]);
+      clearTimeout(timer);
+      this.abandonedWake = undefined;
+      if (!this.cancelAsked) this.abandoned = undefined;
+    }
+    if (!this.conn)
+      throw new Error(`ACP agent ${this.agent.name}: the session stopped before the turn's prompt was sent`);
+  }
+
+  /** Keep the prompt of a turn that timed out until the agent ends it, and count what it spent. */
+  private _abandon(request: Promise<acp.PromptResponse>, sessionId: string): void {
+    const abandoned: NonNullable<typeof this.abandoned> = { settled: Promise.resolve(), usage: this.turnUsage };
+    abandoned.settled = request
+      .then(
+        (response) => response.usage,
+        () => undefined,
+      )
+      .then((usage) => {
+        if (this.abandoned === abandoned) this.abandoned = undefined;
+        // Totals of an agent session this one has left say nothing of the one it is on.
+        if (this.agent.usage === 'turn' || sessionId === this.acpSessionId) this._billPrompt(usage, abandoned.usage);
+        void this._reconcileIfDue();
+      });
+    this.abandoned = abandoned;
+  }
+
+  /** Count what a prompt spent: its response's usage, else its turn's own as the extension reported it. */
+  private _billPrompt(usage: acp.Usage | null | undefined, reported: AcpTurnEnd['usage']): void {
+    // An agent that reports each turn's own usage there has it added up; else it is the session's totals.
+    if (usage && this.agent.usage === 'turn') {
+      this._addTurnUsage({
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        cachedReadTokens: usage.cachedReadTokens ?? 0,
+      });
+    } else this._absorbUsage(usage);
+    // An agent whose extension reports each turn's usage, instead of the standard totals.
+    if (!usage && reported) this._addTurnUsage(reported);
   }
 
   private async _prompt(text: string, options: SessionSendOptions): Promise<TurnResult> {
@@ -915,10 +1050,12 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     this.on(SESSION_EVENT.TOOL_USE, onToolUse);
     this.on(SESSION_EVENT.TOOL_RESULT, onToolResult);
     let timer: NodeJS.Timeout | undefined;
+    let open: Promise<acp.PromptResponse> | undefined;
     try {
       const aborted = new Promise<never>((_, reject) => {
         this.turnFail = reject;
         timer = setTimeout(() => {
+          if (open) this._abandon(open, sessionId);
           conn.agent.notify(acp.methods.agent.session.cancel, { sessionId }).catch(() => undefined);
           reject(new Error(`Timeout waiting for ACP agent ${this.agent.name} to finish the turn`));
         }, options.timeout || TURN_TIMEOUT_MS);
@@ -933,13 +1070,12 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       let response: acp.PromptResponse;
       for (let attempt = 0; ; attempt++) {
         this.turnWork = 0;
-        response = await Promise.race([
-          conn.agent.request(acp.methods.agent.session.prompt, {
-            sessionId,
-            prompt: [...images, { type: 'text', text }],
-          }),
-          aborted,
-        ]);
+        open = conn.agent.request(acp.methods.agent.session.prompt, {
+          sessionId,
+          prompt: [...images, { type: 'text', text }],
+        });
+        response = await Promise.race([open, aborted]);
+        open = undefined;
         // Ended `cancelled` with nothing done, and nobody here cancelled it: the agent was still
         // settling from a cancel, so the same prompt goes again once it has.
         const stale = response.stopReason === 'cancelled' && !this.cancelAsked && this.turnWork === 0;
@@ -947,20 +1083,12 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         await Promise.race([new Promise((r) => setTimeout(r, STALE_CANCEL_WAITS_MS[attempt])), aborted]);
         if (this.cancelAsked) break;
       }
-      // An agent that reports each turn's own usage there has it added up; else it is the session's totals.
-      if (response.usage && this.agent.usage === 'turn') {
-        const u = response.usage;
-        this._addTurnUsage({
-          inputTokens: u.inputTokens,
-          outputTokens: u.outputTokens,
-          cachedReadTokens: u.cachedReadTokens ?? 0,
-        });
-      } else this._absorbUsage(response.usage);
-      // An agent whose extension reports each turn's usage, instead of the standard totals.
-      if (!response.usage && this.turnUsage) this._addTurnUsage(this.turnUsage);
+      clearTimeout(timer);
+      this._billPrompt(response.usage, this.turnUsage);
       // What the turn used that its response left out, as the agent's own record has it.
       const unreported = this.extension?.unreported?.(sessionId, promptAt);
       if (unreported) this._addTurnUsage(unreported);
+      await this._reconcileIfDue();
       const ok = response.stopReason === 'end_turn';
       // Counted before the turn is out, so whoever the reply reaches finds the run pending: each run the
       // agent's reply says the prompt started, with the run the agent named meanwhile, in order.
@@ -997,11 +1125,13 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       if (!(err instanceof Error && err.message.startsWith(`ACP agent ${this.agent.name} stopped`))) {
         this._stats.turns++;
       }
+      // One that timed out is counted, and what is due read, when the agent ends it.
+      if (!this.abandoned) await this._reconcileIfDue();
       // The connection usually ends (stdout EOF) before the exit is reported.
       if (err instanceof Error && /connection closed/i.test(err.message)) {
         throw new Error(`ACP agent ${this.agent.name} exited mid-turn`);
       }
-      throw err;
+      throw withDetail(err);
     } finally {
       clearTimeout(timer);
       this.promptPending = false;
@@ -1217,7 +1347,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         acpEditInside(params.toolCall.locations, this.options.cwd || process.cwd(), this.options.addDir));
     const kinds = allow ? ['allow_once', 'allow_always'] : ['reject_once', 'reject_always'];
     // A prompt this client cancelled has every permission request of its answered `cancelled`, as ACP requires.
-    const cancelled = this.cancelAsked && this.promptPending && params.sessionId === this.acpSessionId;
+    const cancelled =
+      ((this.cancelAsked && this.promptPending) || !!this.abandoned) && params.sessionId === this.acpSessionId;
     const option = cancelled ? undefined : kinds.map((k) => params.options.find((o) => o.kind === k)).find(Boolean);
     this._addHistory({
       time: new Date().toISOString(),
@@ -1234,6 +1365,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       // Before the session id is known, what the agent says of the session is kept for it.
       if (this.acpSessionId === undefined && STATE_UPDATES.has(params.update.sessionUpdate)) {
         if (this.earlyUpdates.length < MAX_EARLY_UPDATES) this.earlyUpdates.push(params);
+      } else if (this.acpSessionId === undefined && params.sessionId === this.options.resumeSessionId) {
+        this._noteResumedCost(params.update);
       }
       return;
     }
@@ -1249,7 +1382,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         }
         break;
       case 'agent_message_chunk':
-        if (update.content.type === 'text') {
+        if (update.content.type === 'text' && !this.abandoned) {
           // With no prompt in flight, the agent is running a turn of its own: its text is kept for that
           // turn where the extension reports the turn's end, the only way such a turn comes out.
           if (this._isBusy || !this.extension?.turnEnds) this.turnText += update.content.text;
@@ -1295,14 +1428,29 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       case 'usage_update':
         this._stats.contextUsed = update.used;
         this._stats.contextSize = update.size;
+        // Before the first prompt of a resumed session, its cost is what was spent before.
+        if (this.options.resumeSessionId && !this.promptStart) this._noteResumedCost(update);
         if (update.cost && update.cost.currency.toUpperCase() === 'USD') {
-          this._stats.costUsd = update.cost.amount;
+          this._reportCost(update.cost.amount);
           this._stats.costReported = true;
         }
         break;
       default:
         break;
     }
+  }
+
+  /** The cost a resumed agent session reports before anything is sent to it. */
+  private _noteResumedCost(update: acp.SessionUpdate): void {
+    if (update.sessionUpdate !== 'usage_update' || update.cost?.currency.toUpperCase() !== 'USD') return;
+    this.reported.costUsd = this.resumedAt.costUsd = update.cost.amount;
+  }
+
+  /** The agent session's cost so far, as this session's: a total below the one it resumed at was counted afresh. */
+  private _reportCost(total: number): void {
+    if (total < this.resumedAt.costUsd) this.resumedAt.costUsd = 0;
+    this.reported.costUsd = total;
+    this._stats.costUsd = this.carried.costUsd + total - this.resumedAt.costUsd;
   }
 
   /** A session update that describes the session (commands, modes, options, plan); true when it was one. */
@@ -1352,6 +1500,10 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       return;
     }
     const run = this.extension?.background?.reports(end);
+    if (this.abandoned && !run) {
+      this.abandoned.usage = end.usage;
+      return;
+    }
     if (this._isBusy) {
       // A run reporting back while a prompt is in flight is a turn of its own, whose text went into that
       // prompt's reply; its usage is added, not taken for the prompt's.
@@ -1376,7 +1528,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       if (run) this._runReported(run);
     };
     // The run's workers' spend, which the stream did not report, is in the session's before the turn is out.
-    if (run && this.extension?.background?.spent) void this._reconcileRunSpend().finally(out);
+    if (run && this.extension?.background?.spent) void this._reconcileRunSpend(this.runSpendBase).finally(out);
     else out();
   }
 
@@ -1400,8 +1552,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
    * stream reported (`background.spent`): their workers report nothing while they
    * work. At most `RECONCILE_MS`; nothing is added when the record cannot be read.
    */
-  private async _reconcileRunSpend(): Promise<void> {
-    const base = this.runSpendBase;
+  private async _reconcileRunSpend(base: typeof this.runSpendBase): Promise<void> {
     const spent = this.extension?.background?.spent;
     const id = this.acpSessionId;
     if (!base || !spent || !id) return;
@@ -1411,11 +1562,17 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       timer.unref?.();
     });
     const recorded = await Promise.race([
-      spent(this.agent.command, id, base.at, this.options.cwd).catch(() => undefined),
+      spent(this.engineBinary, id, base.at, this.options.cwd).catch(() => undefined),
       timeout,
     ]);
     clearTimeout(timer);
-    if (!recorded) return;
+    if (!recorded) {
+      this.emit(
+        SESSION_EVENT.LOG,
+        `[acp:${this.agent.name}] its record of the session's spend could not be read; what its background runs spent is not counted`,
+      );
+      return;
+    }
     const missing = (recorded.costUsd ?? 0) - (this._stats.costUsd - base.costUsd);
     if (missing <= 1e-9) return;
     this._addTurnUsage({
@@ -1428,6 +1585,13 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       SESSION_EVENT.LOG,
       `[acp:${this.agent.name}] its record counts $${missing.toFixed(4)} more for the session's background runs than it reported`,
     );
+  }
+
+  /** The spend of runs that ended while a prompt was in flight, once that prompt's own is counted. */
+  private async _reconcileIfDue(): Promise<void> {
+    const base = this.reconcileDue;
+    this.reconcileDue = undefined;
+    if (base) await this._reconcileRunSpend(base);
   }
 
   /**
@@ -1533,7 +1697,10 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       );
     }
     if (this.runs.length) this._armRunsTimer();
-    else if (expired.length) this._runsSettled();
+    else if (expired.length) {
+      if (!this._isBusy) void this._reconcileRunSpend(this.runSpendBase);
+      this._runsSettled();
+    }
   }
 
   /** Wake when the first of the session's runs is out of time. */
@@ -1551,6 +1718,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   private _runsSettled(): void {
     clearTimeout(this.runsTimer);
     this.runsTimer = undefined;
+    // The agent's record counts the prompt in flight too: read before its usage is in, it would count twice.
+    if (this._isBusy && this.extension?.background?.spent) this.reconcileDue ??= this.runSpendBase;
     this.runSpendBase = undefined;
     this.emit(SESSION_EVENT.BACKGROUND_DONE);
   }
@@ -1627,6 +1796,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     this.expiredRuns = 0;
     if (this.runs.length === 0) return;
     this.runs = [];
+    this.runSpendBase = undefined;
     this._runsSettled();
   }
 
@@ -1677,18 +1847,30 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     return this.runs.length ? this.otherSessionsUsd : undefined;
   }
 
-  /** `PromptResponse.usage` holds session totals, so it replaces, never adds. */
+  /** `PromptResponse.usage` holds the agent session's totals, so it replaces what it last said, never adds. */
   private _absorbUsage(usage: acp.Usage | null | undefined): void {
     if (!usage) return;
-    this._stats.tokensIn = usage.inputTokens;
-    this._stats.tokensOut = usage.outputTokens;
-    this._stats.cachedTokens = usage.cachedReadTokens ?? 0;
+    const now = {
+      tokensIn: usage.inputTokens,
+      tokensOut: usage.outputTokens,
+      cachedTokens: usage.cachedReadTokens ?? 0,
+    };
+    // Totals below those the session was resumed at: the agent counts from the resume.
+    if (now.tokensIn < this.resumedAt.tokensIn) {
+      this.resumedAt = { ...NO_TOTALS, costUsd: this.resumedAt.costUsd };
+    }
+    Object.assign(this.reported, now);
+    for (const k of ['tokensIn', 'tokensOut', 'cachedTokens'] as const) {
+      this._stats[k] = this.carried[k] + now[k] - this.resumedAt[k];
+    }
     if (!this._stats.costReported && this.agent.pricing) {
-      const p = this.agent.pricing;
-      const fresh = Math.max(0, this._stats.tokensIn - this._stats.cachedTokens);
-      this._stats.costUsd =
-        (fresh * p.input + this._stats.cachedTokens * (p.cached ?? p.input) + this._stats.tokensOut * p.output) /
-        1_000_000;
+      this._reportCost(
+        this._usageUsd({
+          inputTokens: now.tokensIn,
+          outputTokens: now.tokensOut,
+          cachedReadTokens: now.cachedTokens,
+        }) ?? 0,
+      );
     }
   }
 

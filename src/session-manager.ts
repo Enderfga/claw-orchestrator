@@ -73,6 +73,8 @@ interface PersistedSession {
   failoverPrimary?: string;
   /** The engines it moves to on a usage limit, so a resume by name keeps them. */
   fallbackEngines?: string[];
+  /** What an ACP agent had reported spending in the conversation, which it goes on counting from when resumed. */
+  acpTotals?: AcpTotals;
   originalCreated: string;
   lastResumed: string;
   lastActivity: number;
@@ -466,7 +468,7 @@ import { PersistentGrokSession } from './persistent-grok-session.js';
 import { PersistentOpencodeSession } from './persistent-opencode-session.js';
 import { PersistentAgySession } from './persistent-agy-session.js';
 import { PersistentCustomSession } from './persistent-custom-session.js';
-import { PersistentAcpSession } from './persistent-acp-session.js';
+import { PersistentAcpSession, type AcpTotals } from './persistent-acp-session.js';
 import { PersistentA2aSession, a2aCancelsSent } from './persistent-a2a-session.js';
 import { resolveCustomEngine } from './engine-presets.js';
 import {
@@ -2354,6 +2356,17 @@ export class SessionManager {
       );
     }
     if (account && session instanceof PersistentClaudeSession) session.setAccountEnv(account.env);
+    if (session instanceof PersistentAcpSession && resumeId) {
+      // The totals of the session it restarts, if there is one here, else those saved with its entry.
+      const old = this.sessions.get(name)?.session;
+      const spent =
+        old instanceof PersistentAcpSession && old.agentSessionId === resumeId
+          ? old.reportedTotals
+          : persisted?.claudeSessionId === resumeId
+            ? persisted.acpTotals
+            : undefined;
+      if (spent) session.resumesFrom(spent);
+    }
 
     session.on(SESSION_EVENT.LOG, (...args: unknown[]) => this.logger.info(`[Session:${name}]`, ...clipLog(args)));
 
@@ -8181,6 +8194,7 @@ export class SessionManager {
       } catch {
         // Best-effort — session may already be dead; must not block cleanup
       }
+      this._saveAcpTotals(name);
       this.logger.info(`Stopped session: ${name}`);
     }
     this.sessions.clear();
@@ -9158,6 +9172,7 @@ export class SessionManager {
       ...(managed.failover && managed.failover.current !== 0
         ? { failoverPrimary: fallbackLabel(managed.failover.ring[0]) }
         : {}),
+      ...(managed.session instanceof PersistentAcpSession ? { acpTotals: managed.session.reportedTotals } : {}),
       originalCreated: existing?.originalCreated || managed.created,
       lastResumed: new Date().toISOString(),
       lastActivity: managed.lastActivity,
@@ -9169,8 +9184,20 @@ export class SessionManager {
 
   private static PID_FILE = path.join(os.homedir(), '.openclaw', 'session-pids.json');
 
+  /** Bring an ACP session's saved totals up to its last turn, a failed one included, before it goes. */
+  private _saveAcpTotals(name: string): void {
+    const session = this.sessions.get(name)?.session;
+    const entry = this.persistedSessions.get(name);
+    if (!entry || !(session instanceof PersistentAcpSession) || entry.claudeSessionId !== session.agentSessionId)
+      return;
+    this.persistedSessions.set(name, { ...entry, acpTotals: session.reportedTotals });
+    this._persistDirty.add(name);
+    this._debouncedSave();
+  }
+
   /** Take a session out of memory, with the goal adapter listening to it. */
   private _removeSession(name: string): void {
+    this._saveAcpTotals(name);
     this._detachEngine(name);
     this.sessions.delete(name);
     // Off the standing forum; its mail waits for a session under the name (a restart, a resume).

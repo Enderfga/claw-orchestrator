@@ -12,9 +12,17 @@
 //               Qoder CLI 1.1.108 answers `/deep-research`
 //   HOLD        write "held", then wait for session/cancel and end the turn with stopReason "cancelled";
 //               with ASK_AFTER_CANCEL it asks for a permission after the cancel, the answer's kind in the reply
+//               with WIND_DOWN it takes 300 ms over it, says so, and reports its usage
+//   THROW:<text>  fail the prompt with a plain Error
+// FIXTURE_REFUSE_NEW=1: session/new answers that the agent is not signed in; =hang: it never
+// answers, and writes <FIXTURE_PID_FILE>.asked.
+// FIXTURE_TURNS_FILE: keeps the turns of the agent's session, which a later process loads.
+// FIXTURE_PID_FILE: a file the agent writes its pid to.
+// FIXTURE_LOAD_COST: the session cost session/load reports.
 // FIXTURE_LOAD=0 removes the loadSession capability; FIXTURE_NO_USAGE=1 drops usage.
 // FIXTURE_STALE_CANCEL_MS=<ms>: a prompt within that long of a cancel ends at once `cancelled`, doing
 // nothing, as CodeBuddy Code 2.190.0 does while it settles from a cancel.
+import fs from 'node:fs';
 import process from 'node:process';
 import { Readable, Writable } from 'node:stream';
 import { setTimeout } from 'node:timers';
@@ -30,6 +38,12 @@ let next = 0;
 // FIXTURE_STDERR: a line the agent writes to stderr on start, as a failing CLI might.
 if (process.env.FIXTURE_STDERR) process.stderr.write(`${process.env.FIXTURE_STDERR}\n`);
 
+if (process.env.FIXTURE_PID_FILE) fs.writeFileSync(process.env.FIXTURE_PID_FILE, String(process.pid));
+
+const turnsFile = process.env.FIXTURE_TURNS_FILE;
+const priorTurns = () =>
+  Number(turnsFile ? fs.readFileSync(turnsFile, 'utf8') : (process.env.FIXTURE_PRIOR_TURNS ?? 0));
+
 const app = acp
   .agent({ name: 'fixture-agent' })
   .onRequest('initialize', () => ({
@@ -37,13 +51,18 @@ const app = acp
     agentCapabilities: { loadSession: process.env.FIXTURE_LOAD !== '0' },
   }))
   .onRequest('session/new', (ctx) => {
+    if (process.env.FIXTURE_REFUSE_NEW === 'hang') {
+      fs.writeFileSync(`${process.env.FIXTURE_PID_FILE}.asked`, '');
+      return new Promise(() => undefined);
+    }
+    if (process.env.FIXTURE_REFUSE_NEW) throw acp.RequestError.authRequired({ details: 'run `fixture login`' });
     const id = `fx-${++next}-${process.pid}`;
     sessions.set(id, { turns: 0, cwd: ctx.params.cwd });
     return { sessionId: id };
   })
   .onRequest('session/load', async (ctx) => {
     const id = ctx.params.sessionId;
-    const state = sessions.get(id) ?? { turns: Number(process.env.FIXTURE_PRIOR_TURNS ?? 0), cwd: ctx.params.cwd };
+    const state = sessions.get(id) ?? { turns: priorTurns(), cwd: ctx.params.cwd };
     sessions.set(id, state);
     // Replay, as the protocol requires: none of it belongs to the next turn.
     await ctx.client.notify('session/update', {
@@ -54,6 +73,13 @@ const app = acp
       sessionId: id,
       update: { sessionUpdate: 'tool_call', toolCallId: 'replayed', title: 'old call', status: 'completed' },
     });
+    if (process.env.FIXTURE_LOAD_COST) {
+      const cost = { amount: Number(process.env.FIXTURE_LOAD_COST), currency: 'USD' };
+      await ctx.client.notify('session/update', {
+        sessionId: id,
+        update: { sessionUpdate: 'usage_update', used: 500, size: 10000, cost },
+      });
+    }
     return {};
   })
   .onRequest('session/prompt', async (ctx) => {
@@ -67,15 +93,19 @@ const app = acp
       return { stopReason: 'cancelled' };
     }
     state.turns += 1;
+    if (turnsFile) fs.writeFileSync(turnsFile, String(state.turns));
     const emit = (update) => ctx.client.notify('session/update', { sessionId: id, update });
 
     if (text.includes('CRASH')) process.exit(3);
+    const failure = /THROW:([\s\S]*)/.exec(text);
+    if (failure) throw new Error(failure[1]);
     if (text.includes('SLOW')) await new Promise((r) => setTimeout(r, 3000));
     if (text.includes('HOLD')) {
       const cancelled = new Promise((r) => held.set(id, r));
       await emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'held' } });
       await cancelled;
       held.delete(id);
+      if (text.includes('WIND_DOWN')) await new Promise((r) => setTimeout(r, 300));
       if (text.includes('ASK_AFTER_CANCEL')) {
         const r = await ctx.client.request('session/request_permission', {
           sessionId: id,
@@ -87,7 +117,9 @@ const app = acp
           content: { type: 'text', text: ` permission=${r.outcome.outcome}` },
         });
       }
-      return { stopReason: 'cancelled' };
+      if (!text.includes('WIND_DOWN')) return { stopReason: 'cancelled' };
+      const usage = { totalTokens: 110 * state.turns, inputTokens: 100 * state.turns, outputTokens: 10 * state.turns };
+      return { stopReason: 'cancelled', usage };
     }
 
     const fileRun = /LAUNCH_FILE_RUN:(\S+)/.exec(text);

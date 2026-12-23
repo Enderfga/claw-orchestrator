@@ -18,6 +18,7 @@
 //   EVENTS           a run the prompt starts is named in a `workflow_updated` notification first
 //   NAME:<run>       name run <run> during the prompt: a run the prompt did not launch (the model's own)
 //   REPORT:<run>     after answering, run <run> reports back
+//   SLOW             take 400 ms over the prompt
 //   REPORT_V2        after answering, the run the prompt started reports back as grok 2.0.13 does: the
 //                    turn opens with the run's notice as the user's message, naming the file
 //                    FIXTURE_REPORT_FILE holds its report in; the reply only points at it; the prompt id
@@ -63,6 +64,7 @@ const app = acp
         update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } },
       });
     await say(`echo:${text}`);
+    if (text.includes('SLOW')) await new Promise((r) => setTimeout(r, 400));
     let started;
     const launch = /^\/(deep-research|workflow)\s+(\S+)/.exec(text);
     if (launch && !/^(?:runs|list|help|pause|resume|stop|save)$/i.test(launch[2])) {
