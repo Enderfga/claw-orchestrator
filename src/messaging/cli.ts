@@ -15,7 +15,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pidAlive, readMembers, upsertMember } from '../kernel/forum/members.js';
-import { pendingFor, recordDelivered, tryClaimSync } from '../kernel/forum/ledger.js';
+import { holdClaim, pendingFor, recordDelivered, tryClaimSync } from '../kernel/forum/ledger.js';
 import { forumLocation, viewOf } from '../kernel/forum/store.js';
 import { isReservedForumName } from '../kernel/forum/types.js';
 import { paneMember, ttyIdentity } from './adapters/tty.js';
@@ -384,22 +384,35 @@ async function ttyClaimer(engine: HookEngine, event: HookEvent, payload: string)
   if (!member) return undefined;
   return {
     async claim() {
-      const r = tryClaimSync(forumId, member, () => {
+      const release = holdClaim(forumId, member);
+      if (!release) return undefined;
+      let text: string | undefined;
+      try {
         const { pending } = pendingFor(forumId, member, { expireMs: 6 * 3600_000 });
         if (!pending.length) {
           clearPending(forumId, paneKey(me.record.tty.pane));
           return undefined;
         }
-        return { text: renderMessages(forumId, pending, 'cli'), ids: pending.map((p) => p.id) };
-      });
-      if (!r.ok || !r.value) return undefined;
-      const { text, ids } = r.value;
-      // Handed over as the hook prints it: recorded once the text is out.
-      process.once('beforeExit', () => {
-        recordDelivered(forumId, member, ids, 'hook');
-        clearPending(forumId, paneKey(me.record.tty.pane));
-      });
-      return text;
+        text = renderMessages(forumId, pending, 'cli');
+        // Handed over as the hook prints it: recorded once the text is out, and claimed until then, so no
+        // deliverer finds the messages still pending in between.
+        process.once('beforeExit', () => {
+          try {
+            recordDelivered(
+              forumId,
+              member,
+              pending.map((p) => p.id),
+              'hook',
+            );
+            clearPending(forumId, paneKey(me.record.tty.pane));
+          } finally {
+            release();
+          }
+        });
+        return text;
+      } finally {
+        if (text === undefined) release();
+      }
     },
   };
 }

@@ -171,6 +171,8 @@ export function recordExpired(id: string, who: string, ids: string[]): void {
 
 /** A claim older than this was left by a holder that died mid-delivery, and is broken. */
 const CLAIM_STALE_MS = 120_000;
+/** A claim that names no pid is broken once it is this old: a holder writes its pid right after making the file. */
+const UNNAMED_CLAIM_MS = 250;
 
 function claimFile(id: string, who: string): string {
   return path.join(forumLocation(id).store, 'claims', `${encodeURIComponent(who)}.lock`);
@@ -189,6 +191,8 @@ function breakStale(lock: string): boolean {
   } catch {
     return true;
   }
+  // Made a moment ago by a holder that has yet to write its pid.
+  if (!pid && Date.now() - st.mtimeMs < UNNAMED_CLAIM_MS) return false;
   const leftHere = pid === process.pid && !heldHere.has(lock);
   if (!leftHere && pidAlive(pid) && Date.now() - st.mtimeMs < CLAIM_STALE_MS) return false;
   try {
@@ -197,6 +201,41 @@ function breakStale(lock: string): boolean {
   } catch {
     return true;
   }
+}
+
+/**
+ * Take the claim on handing posts to `who`, across processes: the call that gives it back, or undefined
+ * when someone else holds it. For a caller that hands over now and records it later; others use
+ * `claimFor` or `tryClaimSync`.
+ */
+export function holdClaim(id: string, who: string): (() => void) | undefined {
+  const lock = claimFile(id, who);
+  fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
+  let fd: number | undefined;
+  for (let attempt = 0; attempt < 2 && fd === undefined; attempt++) {
+    try {
+      fd = fs.openSync(lock, 'wx', 0o600);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || !breakStale(lock)) return undefined;
+    }
+  }
+  if (fd === undefined) return undefined;
+  let ino: number | undefined;
+  try {
+    fs.writeSync(fd, String(process.pid));
+    ino = fs.fstatSync(fd).ino;
+  } finally {
+    fs.closeSync(fd);
+  }
+  heldHere.add(lock);
+  return () => {
+    heldHere.delete(lock);
+    try {
+      if (fs.statSync(lock).ino === ino) fs.unlinkSync(lock);
+    } catch {
+      // Broken by another as stale.
+    }
+  };
 }
 
 /**
@@ -209,64 +248,22 @@ export async function claimFor<T>(
   who: string,
   fn: () => Promise<T> | T,
 ): Promise<{ ok: true; value: T } | { ok: false }> {
-  const lock = claimFile(id, who);
-  fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
-  let fd: number | undefined;
-  for (let attempt = 0; attempt < 2 && fd === undefined; attempt++) {
-    try {
-      fd = fs.openSync(lock, 'wx', 0o600);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || !breakStale(lock)) return { ok: false };
-    }
-  }
-  if (fd === undefined) return { ok: false };
-  let ino: number | undefined;
-  try {
-    fs.writeSync(fd, String(process.pid));
-    ino = fs.fstatSync(fd).ino;
-  } finally {
-    fs.closeSync(fd);
-  }
-  heldHere.add(lock);
+  const release = holdClaim(id, who);
+  if (!release) return { ok: false };
   try {
     return { ok: true, value: await fn() };
   } finally {
-    heldHere.delete(lock);
-    try {
-      if (fs.statSync(lock).ino === ino) fs.unlinkSync(lock);
-    } catch {
-      // Broken by another as stale.
-    }
+    release();
   }
 }
 
-/** The same claim, synchronous: for a hook process that hands its posts over and exits. */
+/** The same claim, synchronous. */
 export function tryClaimSync<T>(id: string, who: string, fn: () => T): { ok: true; value: T } | { ok: false } {
-  const lock = claimFile(id, who);
-  fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
-  let fd: number;
-  try {
-    fd = fs.openSync(lock, 'wx', 0o600);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || !breakStale(lock)) return { ok: false };
-    try {
-      fd = fs.openSync(lock, 'wx', 0o600);
-    } catch {
-      return { ok: false };
-    }
-  }
-  fs.writeSync(fd, String(process.pid));
-  const ino = fs.fstatSync(fd).ino;
-  fs.closeSync(fd);
-  heldHere.add(lock);
+  const release = holdClaim(id, who);
+  if (!release) return { ok: false };
   try {
     return { ok: true, value: fn() };
   } finally {
-    heldHere.delete(lock);
-    try {
-      if (fs.statSync(lock).ino === ino) fs.unlinkSync(lock);
-    } catch {
-      // Broken by another as stale.
-    }
+    release();
   }
 }

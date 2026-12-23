@@ -929,7 +929,8 @@ export function authoredLedger(store: string): Map<string, { from: string; hash:
   if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) return cached.entries;
   const entries = new Map<string, { from: string; hash: string }>();
   for (const e of readJsonl<{ id?: unknown; from?: unknown; hash?: unknown }>(file)) {
-    if (typeof e?.id === 'string' && typeof e.from === 'string' && typeof e.hash === 'string' && !entries.has(e.id)) {
+    // The last entry of an id: an id is given out again only when the post of the entry before was never written.
+    if (typeof e?.id === 'string' && typeof e.from === 'string' && typeof e.hash === 'string') {
       entries.set(e.id, { from: e.from, hash: e.hash });
     }
   }
