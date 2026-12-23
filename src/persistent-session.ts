@@ -195,12 +195,6 @@ interface BackgroundTask {
 }
 
 /**
- * An effort as the CLI's `effortLevel` setting takes it: Claude Code's ladder
- * tops out at `max`, so `ultra` (Codex's) clamps to it; `auto` and no effort
- * are `null`, which clears the setting so the CLI's own default applies
- * (measured on 2.1.332: `effortLevel: 'auto'` is ignored, `null` clears it).
- */
-/**
  * The reason a failed result gives in `errors`; `[ede_diagnostic]` entries are the CLI's own diagnostics,
  * which an interrupted turn carries too.
  */
@@ -215,6 +209,12 @@ function resultErrors(errors: unknown): string {
   );
 }
 
+/**
+ * An effort as the CLI's `effortLevel` setting takes it: Claude Code's ladder
+ * tops out at `max`, so `ultra` (Codex's) clamps to it; `auto` and no effort
+ * are `null`, which clears the setting so the CLI's own default applies
+ * (measured on 2.1.332: `effortLevel: 'auto'` is ignored, `null` clears it).
+ */
 function cliEffort(level: EffortLevel | undefined): string | null {
   if (!level || level === 'auto') return null;
   return level === 'ultra' ? 'max' : level;
