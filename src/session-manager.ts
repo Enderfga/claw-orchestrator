@@ -467,7 +467,7 @@ import { PersistentOpencodeSession } from './persistent-opencode-session.js';
 import { PersistentAgySession } from './persistent-agy-session.js';
 import { PersistentCustomSession } from './persistent-custom-session.js';
 import { PersistentAcpSession } from './persistent-acp-session.js';
-import { PersistentA2aSession } from './persistent-a2a-session.js';
+import { PersistentA2aSession, a2aCancelsSent } from './persistent-a2a-session.js';
 import { resolveCustomEngine } from './engine-presets.js';
 import {
   DEFAULT_EXECUTOR_ROUNDS,
@@ -954,6 +954,8 @@ const ENGINE_TURNS_KEPT = 5;
 const ENGINE_TURN_TEXT_CHARS = 2_000;
 /** How often a wait on background work looks again at what an event does not announce (an interrupt, a stop). */
 const BACKGROUND_POLL_MS = 1_000;
+/** How long a shutdown waits for remote A2A agents to take the cancels of the turns it stopped. */
+const A2A_CANCEL_WAIT_MS = 2_000;
 
 /** An engine turn as the session keeps it, with where its full text was written when it was. */
 type KeptEngineTurn = EngineTurn & { textPath?: string };
@@ -8206,6 +8208,8 @@ export class SessionManager {
     }
     // Persist final state (TTL-expired sessions already removed by cleanup)
     this._savePersisted();
+    // The process usually exits next, and a cancel not sent by then leaves the remote agent working.
+    await a2aCancelsSent(A2A_CANCEL_WAIT_MS);
   }
 
   // ─── Codex goals (codex-app engine only) ─────────────────────────────

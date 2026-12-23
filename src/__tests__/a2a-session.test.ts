@@ -14,13 +14,13 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { EmbeddedServer } from '../embedded-server.js';
-import { PersistentA2aSession } from '../persistent-a2a-session.js';
+import { PersistentA2aSession, a2aCancelsSent } from '../persistent-a2a-session.js';
 import { describeCapabilities } from '../engine-capabilities.js';
 import { A2aClient, cardUrlOf, credentialFor, originTokenEnv, pickInterface, type FetchLike } from '../a2a/client.js';
 import { _resetInstalledEngines } from '../a2a/server.js';
 import { CLAWO_SESSION_EXTENSION as EXT, readSse, type AgentCard } from '../a2a/protocol.js';
 import type { SessionConfig, TurnResult } from '../types.js';
-import type { SessionManager } from '../session-manager.js';
+import { SessionManager } from '../session-manager.js';
 
 /** JSON from the wire, read loosely. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -613,6 +613,100 @@ describe('a2a engine when a turn goes wrong', () => {
       result: expect.stringMatching(/ended the turn with its task still TASK_STATE_WORKING/),
     });
     expect(s.getStats()).toMatchObject({ turns: 3, turnsSucceeded: 1 });
+  });
+
+  const working = { task: { id: 't1', contextId: 'c1', status: { state: 'TASK_STATE_WORKING' } } };
+  const methods = (agent: { calls: Wire[] }) => agent.calls.map((c) => c.method);
+
+  it('follows a task whose stream is cut, through polls that get no answer, without repeating its text', async () => {
+    let polls = 0;
+    const agent = await scriptedAgent({ capabilities: { streaming: true } }, (rpc, res) => {
+      if (rpc.method === 'SendStreamingMessage') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        const artifact = { artifactId: 'r', parts: [{ text: 'half' }] };
+        for (const result of [working, { artifactUpdate: { taskId: 't1', contextId: 'c1', artifact } }]) {
+          res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result })}\n\n`);
+        }
+        setTimeout(() => res.destroy(), 50);
+      } else if (++polls === 1) {
+        res.destroy();
+      } else if (polls === 2) {
+        res.writeHead(502);
+        res.end('Bad Gateway');
+      } else {
+        const artifacts = [{ artifactId: 'r', parts: [{ text: 'half and half' }] }];
+        answer(res, rpc.id, { id: 't1', contextId: 'c1', status: { state: 'TASK_STATE_COMPLETED' }, artifacts });
+      }
+    });
+    const s = await open(agent.url);
+    const chunks: string[] = [];
+    const r = await turn(s, 'go', { callbacks: { onText: (t: string) => chunks.push(t) } });
+    expect(r.event).toMatchObject({ is_error: false, result: 'half and half' });
+    expect(chunks.join('')).toBe('half and half');
+    expect(methods(agent)).toEqual(['SendStreamingMessage', 'GetTask', 'GetTask', 'GetTask']);
+  });
+
+  it('cancels a task it can no longer follow', async () => {
+    const agent = await scriptedAgent({ capabilities: { streaming: true } }, (rpc, res) => {
+      if (rpc.method === 'SendStreamingMessage') sse(res, rpc.id, [working]);
+      else rpcError(res, rpc.id, -32603, 'broken');
+    });
+    const s = await open(agent.url);
+    expect((await turn(s, 'go')).event).toMatchObject({ is_error: true, result: expect.stringMatching(/broken/) });
+    await a2aCancelsSent(2_000);
+    expect(methods(agent)).toEqual(['SendStreamingMessage', 'GetTask', 'CancelTask']);
+  });
+
+  it.each(['stopped', 'timed out'])(
+    'ends a turn %s before its task is named at once, and cancels the task once it is',
+    async (how) => {
+      const agent = await scriptedAgent({ capabilities: { streaming: true } }, (rpc, res) => {
+        if (rpc.method === 'CancelTask') return answer(res, rpc.id, { ...working.task });
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.flushHeaders();
+        setTimeout(
+          () => res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: working })}\n\n`),
+          500,
+        );
+        res.on('close', () => res.end());
+      });
+      const s = await open(agent.url);
+      const running = turn(s, 'go', how === 'timed out' ? { timeout: 100 } : {});
+      await new Promise((r) => setTimeout(r, 100));
+      if (how === 'stopped') s.stop();
+      const r = await running;
+      expect(r.event).toMatchObject({
+        is_error: true,
+        result: how === 'stopped' ? 'interrupted' : expect.stringMatching(/^Timeout/),
+      });
+      expect(methods(agent)).toEqual(['SendStreamingMessage']);
+      await a2aCancelsSent(2_000);
+      expect(agent.calls.at(-1)).toMatchObject({ method: 'CancelTask', params: { id: 't1' } });
+    },
+  );
+
+  it("waits, as the session manager shuts down, for a stopped turn's cancel to be sent", async () => {
+    let cancelled = false;
+    const agent = await scriptedAgent({ capabilities: { streaming: true } }, (rpc, res) => {
+      if (rpc.method === 'CancelTask') {
+        setTimeout(() => {
+          cancelled = true;
+          answer(res, rpc.id, { ...working.task });
+        }, 200);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: working })}\n\n`);
+      res.on('close', () => res.end());
+    });
+    const manager = new SessionManager();
+    await manager.startSession({ name: 'remote', engine: 'a2a', a2aAgent: agent.url, cwd: os.tmpdir() });
+    const running = manager.sendMessage('remote', 'go').catch((err) => err);
+    while (!agent.calls.length) await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 100));
+    await manager.shutdown();
+    expect(cancelled).toBe(true);
+    await running;
   });
 
   it('fails a turn whose reply grows past the limit, and cancels its task', async () => {

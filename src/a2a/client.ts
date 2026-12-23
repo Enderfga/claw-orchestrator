@@ -334,6 +334,16 @@ export class A2aClient {
   }
 }
 
+/** The connection to an agent, or a proxy in front of it, failed: the same request may be answered later. */
+class A2aUnreachable extends Error {}
+
+/** Whether a call failed on the way (`fetch` throws a TypeError then), not by an answer of the agent's. */
+export function isUnreachable(err: unknown): boolean {
+  return (
+    err instanceof A2aUnreachable || err instanceof TypeError || (err instanceof Error && err.name === 'TimeoutError')
+  );
+}
+
 async function fetchCard(fetchImpl: FetchLike, url: string, agent: string): Promise<AgentCard> {
   let res: Response;
   try {
@@ -384,7 +394,7 @@ async function readBody(res: Response, max: number, what: string): Promise<strin
     try {
       next = await reader.read();
     } catch (err) {
-      throw new Error(`${what} could not be read: ${(err as Error).message}`);
+      throw new A2aUnreachable(`${what} could not be read: ${(err as Error).message}`);
     }
     const { done, value } = next;
     if (done) break;
@@ -422,7 +432,7 @@ function readRpcResponse(raw: string, id: number, method: string, status: number
   try {
     parsed = JSON.parse(raw);
   } catch {
-    throw new Error(
+    throw new (status >= 500 ? A2aUnreachable : Error)(
       `A2A agent ${agent}: ${method} answered HTTP ${status} with ${raw.trim() ? 'a body that is not JSON-RPC' : 'no body'}${status === 401 || status === 403 ? ' (its credential was refused)' : ''}`,
     );
   }
