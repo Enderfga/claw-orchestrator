@@ -208,6 +208,8 @@ export function forumBrief(
     const fails = visible.filter((p) => p.tags.includes('FAIL'));
     const seen = seenBy(self, view.posts, view.events);
     const forYou = visible.filter((p) => p.to.includes(self) && !seen.has(p.id) && !userIds.has(p.id));
+    // Named by title only to a member that cannot open them: not handed over, so a later turn's inbox does.
+    let titleOnly = new Set<string>();
     const item = (p: ForumPost) => `  ${postLine(runId, p)}`;
     const section = (head: string, ps: ForumPost[]) =>
       ps.length
@@ -236,12 +238,15 @@ export function forumBrief(
         lines.push(...section('Open ASKs nobody has answered yet:', open), ...section('FAIL posts so far:', fails));
       }
       const full = forYou.slice(-INBOX_FULL_POSTS);
+      titleOnly = new Set(forYou.slice(0, -INBOX_FULL_POSTS).map((p) => p.id));
       if (full.length)
         lines.push('', `In full, the posts that name you:`, ...full.map((p) => formatPush(p, runId, self, true)));
     } else if (brief.length || userSection.length) {
       lines.push('', `The forum already has ${visible.length} posts.`, ...userSection, ...brief);
     }
-    shown = [...userIds, ...[forYou, open, fails].flatMap((ps) => ps.slice(-cap).map((p) => p.id))];
+    shown = [...userIds, ...[forYou, open, fails].flatMap((ps) => ps.slice(-cap).map((p) => p.id))].filter(
+      (pid) => !titleOnly.has(pid),
+    );
   }
   // On record, so the metrics count a post that reached an agent in its brief
   // as delivered, to it or to a later node in place of the agent it named.

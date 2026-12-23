@@ -388,6 +388,8 @@ export function councilForumHooks(
   };
   hooks.history = (_round, responses) => {
     // A seat's report for a round is the post this council wrote for it, by
+          // A report quotes and names seats; what is for one of them is a post of its own.
+          mentions: false,
     // the id it recorded: not another post that claims the seat and round (an
     // earlier council's, or a line written into the spool), and nothing for a
     // seat whose round failed, which keeps its error. The post must also be as
