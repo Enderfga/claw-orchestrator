@@ -15,6 +15,8 @@
 import { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 
+import { codexCostUsd, type CodexTokenTotals } from './codex-rollout.js';
+import type { AsideSpend } from './types.js';
 import { LineReader } from './line-reader.js';
 import { killEngineGroupLater, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { sanitizeSecrets } from './sanitize.js';
@@ -39,6 +41,40 @@ export function codexInitializeParams(): Record<string, unknown> {
     clientInfo: { name: 'claw-orchestrator', title: null, version: '3.0.0' },
     capabilities: { experimentalApi: true },
   };
+}
+
+/** A `thread/sample` response. */
+export interface CodexSample {
+  text?: string | null;
+  inputTokens?: number | null;
+  cachedInputTokens?: number | null;
+  outputTokens?: number | null;
+}
+
+/** What a sample used, and that at `model`'s rates as a side question's spend. */
+export function codexSampleSpend(
+  sample: CodexSample | undefined,
+  model: string | undefined,
+): { usage: CodexTokenTotals; spend: AsideSpend } {
+  const usage = {
+    input: sample?.inputTokens ?? 0,
+    cached: sample?.cachedInputTokens ?? 0,
+    output: sample?.outputTokens ?? 0,
+  };
+  return {
+    usage,
+    spend: {
+      tokensIn: usage.input,
+      tokensOut: usage.output,
+      cachedTokens: usage.cached,
+      costUsd: codexCostUsd(model, usage),
+    },
+  };
+}
+
+export function codexSampleText(sample: CodexSample | undefined): string {
+  if (typeof sample?.text === 'string') return sample.text;
+  throw new Error('the side question got no text answer: the model tried to call a tool, which a side question cannot');
 }
 
 export interface CodexAppClientOptions {

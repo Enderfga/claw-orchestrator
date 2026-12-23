@@ -46,7 +46,13 @@ import { Readable, Writable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
 
 import { AcpAgentState, type AcpPlanEntry, type AcpSetting, type AcpTurnSettings } from './acp-capabilities.js';
-import { killEngineGroupLater, killEngineTree, signalEngineGroup, spawnEngine } from './engine-spawn.js';
+import {
+  afterLastOutput,
+  killEngineGroupLater,
+  killEngineTree,
+  signalEngineGroup,
+  spawnEngine,
+} from './engine-spawn.js';
 import { resolveAcpAgent } from './engine-presets.js';
 import { resolveAlias } from './models.js';
 import {
@@ -101,8 +107,6 @@ const ABANDONED_WAIT_MS = 5_000;
 const MAX_ERROR_DATA_CHARS = 500;
 /** How long a mode, model or effort change may take the agent. */
 const SETTING_TIMEOUT_MS = 30_000;
-/** How long an exited agent's stderr may take to be read to its end. */
-const STDERR_DRAIN_MS = 500;
 /** How long after its connection closed an agent's exit may take to be reported. */
 const EXIT_REPORT_MS = 2_000;
 /** How long `listCommands` waits for the agent's first command list. */
@@ -739,11 +743,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         this._isReady = false;
         this._disposeEnvironment();
         this._endRuns();
-        // The reason it printed may still be in the pipe; `close` follows once that is read, unless
-        // a process it left behind holds the pipe open.
-        const ended = (): void => {
-          clearTimeout(timer);
-          proc.removeListener('close', ended);
+        afterLastOutput(proc, () => {
           const err = new Error(
             `ACP agent ${this.agent.name} exited (${signal ?? `code ${code}`})${stderrTail.suffix()}`,
           );
@@ -755,9 +755,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
           }
           reject(err);
           this.emit(SESSION_EVENT.CLOSE, code ?? 0);
-        };
-        const timer = setTimeout(ended, STDERR_DRAIN_MS);
-        proc.once('close', ended);
+        });
       });
     });
     exited.catch(() => undefined);

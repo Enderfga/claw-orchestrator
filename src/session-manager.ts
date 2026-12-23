@@ -550,6 +550,7 @@ import {
   DEFAULT_WORKSPACE_WAIT_MS,
   normalizeWorkspaceLock,
   normalizeWorkspaceWait,
+  pidStart,
   resolveWorkspace,
   runInLineage,
   sessionWorkspace,
@@ -671,7 +672,7 @@ import {
   engineHasNativeConversation,
 } from './types.js';
 import {
-  codexCostParts,
+  codexCostUsd,
   codexTotalsSince,
   findCodexRollout,
   rolloutModel,
@@ -1310,17 +1311,27 @@ function processCommand(pid: number): string | undefined {
   }
 }
 
-/** When a process started, epoch ms, or undefined when `ps` cannot say. */
-function processStarted(pid: number): number | undefined {
+/** What an engine says its session has spent; 0 where it cannot price its turns. */
+function engineCostUsd(session: ISession): number {
   try {
-    // In one locale and time zone, so every process that asks reads the same time.
-    const env = { ...process.env, LC_ALL: 'C', TZ: 'UTC' };
-    const out = execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 3_000, env });
-    const at = Date.parse(`${out.trim()} UTC`);
-    return Number.isFinite(at) ? at : undefined;
+    const total = session.getCost()?.totalUsd;
+    return Number.isFinite(total) ? total : 0;
   } catch {
-    return undefined;
+    return 0;
   }
+}
+
+/** Put the engine session of `fresh` in place of the one `managed` ran on, with what belongs to it. */
+function takeEngineOf(managed: ManagedSession, fresh: ManagedSession): void {
+  managed.session = fresh.session;
+  managed.config = fresh.config;
+  managed.claudeSessionId = fresh.claudeSessionId;
+  managed.lastActivity = fresh.lastActivity;
+  managed.cannotCompact = undefined;
+  if (fresh.versionRead) managed.versionRead = fresh.versionRead;
+  else delete managed.versionRead;
+  if (fresh.account) managed.account = fresh.account;
+  else delete managed.account;
 }
 
 /** What the pid file holds of an engine process, keyed `<ownerPid>:<session>` (by session name alone before that). */
@@ -1329,13 +1340,10 @@ interface PidEntry {
   pid: number;
   ownerPid: number;
   since?: string;
-  /** Its command line and start time as recorded, which tell it from another process that got its pid later. */
+  /** Its command line and start (`pidStart`) as recorded, which tell it from another process that got its pid later. */
   command?: string;
-  started?: number;
+  pidStart?: string;
 }
-
-/** How far apart two readings of one process's start may be: Linux works it out from the boot time, to the second. */
-const PROCESS_START_SLACK_MS = 2_000;
 
 function validateSendTimeoutIncrease(value: unknown, current: number): asserts value is number {
   validateAutoloopTimeoutConfig({ sendTimeoutMs: value as number });
@@ -1989,7 +1997,7 @@ export async function interruptRunning(session: unknown, engine: string): Promis
 
 /** `dir`, checked as a working directory, when it is a directory on this machine: its caller may be on another. */
 function existingDir(dir: string | undefined): string | undefined {
-  return dir && fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ? sanitizeCwd(dir) : undefined;
+  return dir && isDirectory(dir) ? sanitizeCwd(dir) : undefined;
 }
 
 export class SessionManager {
@@ -2041,7 +2049,7 @@ export class SessionManager {
    * orphan is killed only if it is still that process, whatever binary it runs
    * (an ACP agent's or a custom engine's is no fixed name).
    */
-  private _pidMarks = new Map<number, Pick<PidEntry, 'command' | 'started'>>();
+  private _pidMarks = new Map<number, Pick<PidEntry, 'command' | 'pidStart'>>();
   private _circuitBreaker = new CircuitBreaker();
   /** Messages between plain sessions, on this manager's session forum (made by the first message). */
   private _messaging: Messaging;
@@ -6434,13 +6442,7 @@ export class SessionManager {
    * it moved away from on usage limits — or 0 when they can't say.
    */
   private _engineSpentUsd(managed: ManagedSession): number {
-    const left = this._retiredOf(managed)?.spentUsd ?? 0;
-    try {
-      const total = managed.session.getCost()?.totalUsd;
-      return (Number.isFinite(total) ? total : 0) + left;
-    } catch {
-      return left;
-    }
+    return engineCostUsd(managed.session) + (this._retiredOf(managed)?.spentUsd ?? 0);
   }
 
   private _statsSnapshot(managed: ManagedSession): LedgerSnapshot {
@@ -8250,7 +8252,7 @@ export class SessionManager {
     this._activePids.set(name, session.pid);
     this._pidMarks.set(session.pid, {
       command: processCommand(session.pid) || undefined,
-      started: processStarted(session.pid),
+      pidStart: pidStart(session.pid),
     });
     this._savePids();
   }
@@ -8358,28 +8360,12 @@ export class SessionManager {
               ...ctx.dims,
               limited: limit.kind,
             });
-            let spent = 0;
-            try {
-              const total = old.getCost()?.totalUsd;
-              spent = Number.isFinite(total) ? total : 0;
-            } catch {
-              // An engine that cannot price its turns has spent nothing we can count.
-            }
-            retire(state.retired, old.getStats(), spent);
+            retire(state.retired, old.getStats(), engineCostUsd(old));
             this._saveAcpTotals(name);
             old.stop();
-            managed.session = fresh.session;
             state.configs.set(leaving, managed.config);
-            managed.config = fresh.config;
             managed.entryOfLeft = keepEntry;
-            managed.claudeSessionId = fresh.claudeSessionId;
-            managed.lastActivity = fresh.lastActivity;
-            managed.cannotCompact = undefined;
-            // The ledger's `engineVersion` is the new engine's.
-            if (fresh.versionRead) managed.versionRead = fresh.versionRead;
-            else delete managed.versionRead;
-            if (fresh.account) managed.account = fresh.account;
-            else delete managed.account;
+            takeEngineOf(managed, fresh);
           },
         });
         if (oldPid !== undefined && oldPid !== managed.session.pid) this._pidMarks.delete(oldPid);
@@ -9359,7 +9345,6 @@ export class SessionManager {
       error?: string;
     },
   ): void {
-    const cost = codexCostParts(run.model, run.used);
     const row: RunLedgerRow = {
       ts: new Date().toISOString(),
       session,
@@ -9369,7 +9354,7 @@ export class SessionManager {
       tokensIn: run.used.input,
       tokensOut: run.used.output,
       cachedTokens: run.used.cached,
-      costUsd: Math.round((cost.input + cost.cached + cost.output) * 10000) / 10000,
+      costUsd: Math.round(codexCostUsd(run.model, run.used) * 10000) / 10000,
       tokensEstimated: false,
       durationMs: Date.now() - startedAt,
       toolCalls: run.parsed.toolCalls,
@@ -9933,28 +9918,14 @@ export class SessionManager {
   ): Promise<SessionInfo> {
     const old = managed.session;
     const oldPid = old.pid;
-    let spent = 0;
-    try {
-      const total = old.getCost()?.totalUsd;
-      spent = Number.isFinite(total) ? total : 0;
-    } catch {
-      // An engine that cannot price its turns has spent nothing we can count.
-    }
+    const spent = engineCostUsd(old);
     const counted = old.getStats();
     this._detachEngine(name);
     old.stop();
     const adopt = (fresh: ManagedSession): void => {
       // Once the engine is replaced, not before: until then the session's totals still read the old one.
       if (managed.session === old) retire((managed.restarted ??= emptyRetired()), counted, spent);
-      managed.session = fresh.session;
-      managed.config = fresh.config;
-      managed.claudeSessionId = fresh.claudeSessionId;
-      managed.lastActivity = fresh.lastActivity;
-      managed.cannotCompact = undefined;
-      if (fresh.versionRead) managed.versionRead = fresh.versionRead;
-      else delete managed.versionRead;
-      if (fresh.account) managed.account = fresh.account;
-      else delete managed.account;
+      takeEngineOf(managed, fresh);
     };
     const replaces = { managed, adopt };
     try {
@@ -10082,11 +10053,12 @@ export class SessionManager {
    * PID later. The start time decides where it was recorded: a CLI may change its command line, and the
    * user's own agent in a terminal has one like it. Without it, the command line, or a known coding CLI.
    */
-  private _isRecordedProcess(pid: number, { command: recordedCommand, started }: Partial<PidEntry>): boolean {
-    const startedNow = started === undefined ? undefined : processStarted(pid);
-    if (started !== undefined && startedNow !== undefined) {
-      return Math.abs(startedNow - started) <= PROCESS_START_SLACK_MS;
-    }
+  private _isRecordedProcess(
+    pid: number,
+    { command: recordedCommand, pidStart: recordedStart }: Partial<PidEntry>,
+  ): boolean {
+    const start = recordedStart === undefined ? undefined : pidStart(pid);
+    if (start !== undefined) return start === recordedStart;
     // Match known CLI binaries by basename to avoid false positives
     // (e.g., 'agent' must not match 'ssh-agent' or 'gpg-agent')
     // Anchor each name to executable/path position ((?:^|[/\s])name(?:[\s/]|$))

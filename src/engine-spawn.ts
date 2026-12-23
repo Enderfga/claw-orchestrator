@@ -174,6 +174,23 @@ export function killEngineGroupLater(child: ChildProcess): void {
   timer.unref?.();
 }
 
+/** How long an exited engine's output may take to be read to its end. */
+const OUTPUT_DRAIN_MS = 500;
+
+/**
+ * Run `then` once what an engine that has exited printed last is read: the reason it gives may still be in the
+ * pipe. Its `close` says so, unless a process it left behind holds the pipe open.
+ */
+export function afterLastOutput(child: ChildProcess, then: () => void): void {
+  const done = (): void => {
+    clearTimeout(timer);
+    child.off('close', done);
+    then();
+  };
+  const timer = setTimeout(done, OUTPUT_DRAIN_MS);
+  child.once('close', done);
+}
+
 /** Engine processes told to stop, whether through `killEngineTree` or a direct `kill`. */
 const terminationRequested = new WeakSet<ChildProcess>();
 

@@ -15,6 +15,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { SessionManager } from '../session-manager.js';
+import { pidStart } from '../workspace-lock.js';
 
 const PID_FILE = path.join(os.homedir(), '.openclaw', 'session-pids.json');
 
@@ -193,12 +194,12 @@ describe('SessionManager PID-file cross-process safety', () => {
       const command = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).trim();
       return { pid, command };
     };
-    const record = (pid: number, command: string, started?: number) => {
+    const record = (pid: number, command: string, start?: string) => {
       fs.mkdirSync(path.dirname(PID_FILE), { recursive: true });
       fs.writeFileSync(
         PID_FILE,
         JSON.stringify({
-          'acp-session': { pid, ownerPid: deadOwner(), since: '2026-10-26T00:00:00Z', command, started },
+          'acp-session': { pid, ownerPid: deadOwner(), since: '2026-10-26T00:00:00Z', command, pidStart: start },
         }),
       );
     };
@@ -247,13 +248,6 @@ describe('SessionManager PID-file cross-process safety', () => {
     });
 
     it('is told from another engine CLI that got its pid by when the process started', async () => {
-      const startedAt = (pid: number) =>
-        Date.parse(
-          `${execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], {
-            encoding: 'utf8',
-            env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
-          }).trim()} UTC`,
-        );
       // Its command line names an engine binary, as the user's own `claude` in a terminal does.
       const cli = () => {
         const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '/usr/local/bin/claude'], {
@@ -266,10 +260,10 @@ describe('SessionManager PID-file cross-process safety', () => {
       const users = cli();
       const ours = cli();
       try {
-        record(users, 'claude -p', startedAt(users) - 60_000);
+        record(users, 'claude -p', 'Mon Oct 26 00:00:00 2026');
         new SessionManager();
         // The same process, under a title it gave itself since.
-        record(ours, 'claude -p', startedAt(ours));
+        record(ours, 'claude -p', pidStart(ours));
         new SessionManager();
         await new Promise((r) => setTimeout(r, 500));
         expect(alive(users)).toBe(true);
@@ -285,8 +279,8 @@ describe('SessionManager PID-file cross-process safety', () => {
         const mgr = new SessionManager();
         (mgr as unknown as { _trackPid: (name: string, s: { pid: number }) => void })._trackPid('s', { pid });
         const [entry] = Object.values(JSON.parse(fs.readFileSync(PID_FILE, 'utf8')) as Record<string, unknown>);
-        expect(entry).toMatchObject({ name: 's', pid, started: expect.any(Number) });
-        expect(Math.abs(Date.now() - (entry as { started: number }).started)).toBeLessThan(30_000);
+        expect(entry).toMatchObject({ name: 's', pid, pidStart: pidStart(pid) });
+        expect(pidStart(pid)).toBeTruthy();
       } finally {
         process.kill(pid, 'SIGKILL');
       }

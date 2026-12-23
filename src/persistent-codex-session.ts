@@ -65,7 +65,7 @@ import { sanitizeSecrets } from './sanitize.js';
 import { withPlanInstruction } from './capability-fallbacks.js';
 import { codexConfigArgs, codexFeatureArgs } from './codex-config.js';
 import { McpSecretFiles, codexMcp, refuseConfiguredMcpNames } from './mcp-servers.js';
-import { CodexAppClient } from './codex-app-client.js';
+import { CodexAppClient, codexSampleSpend, codexSampleText, type CodexSample } from './codex-app-client.js';
 import {
   CODEX_INIT_PROMPT,
   codexBuiltinCommands,
@@ -85,6 +85,7 @@ import {
 import {
   CodexRolloutTail,
   codexCostParts,
+  codexCostUsd,
   codexSessionsRoot,
   codexTotalsSince,
   findCodexRollout,
@@ -1061,11 +1062,10 @@ export class PersistentCodexSession extends BaseOneShotSession {
       const d = codexTotalsSince(sub.totals, was);
       if (was && d.input === 0 && d.output === 0) continue;
       ids.push(id);
-      const cost = codexCostParts(sub.model ?? turnModel, d);
       sum.tokensIn += d.input;
       sum.tokensOut += d.output;
       sum.cachedTokens += d.cached;
-      sum.costUsd += cost.input + cost.cached + cost.output;
+      sum.costUsd += codexCostUsd(sub.model ?? turnModel, d);
     }
     if (!ids.length) return undefined;
     const stopped = subAgentTurnsStopped(ids, Date.now(), codexSessionsRoot());
@@ -1188,16 +1188,11 @@ export class PersistentCodexSession extends BaseOneShotSession {
     if (!this.currentProc && review?.reviewSince !== undefined && review.threadId) {
       const reviewer = reviewRolloutUsage(review.threadId, review.reviewSince);
       if (!reviewer.totals) return 0;
-      const cost = codexCostParts(reviewer.model ?? this._billedModel(), reviewer.totals);
-      return cost.input + cost.cached + cost.output;
+      return codexCostUsd(reviewer.model ?? this._billedModel(), reviewer.totals);
     }
     if (!this.currentProc || this.options.noSessionPersistence || !this.codexThreadId) return undefined;
     const file = this._liveRollout(this.codexThreadId);
     if (!file) return undefined;
-    const usd = (model: string | undefined, d: CodexTokenTotals): number => {
-      const cost = codexCostParts(model, d);
-      return cost.input + cost.cached + cost.output;
-    };
     try {
       const start = this._liveStart;
       // A thread this session took up already: its total before the turn is the last its rollout had then.
@@ -1211,12 +1206,12 @@ export class PersistentCodexSession extends BaseOneShotSession {
       if (start && !start.main && this._priorUnknown && turn.totals) {
         start.main = turnBaseTotals(file, this._turnStartedAt) ?? turn.totals;
       }
-      let spent = turn.totals ? usd(model, codexTotalsSince(turn.totals, start?.main)) : 0;
+      let spent = turn.totals ? codexCostUsd(model, codexTotalsSince(turn.totals, start?.main)) : 0;
       // A sub-agent is a thread of the codex process, so only those this turn named can be running.
       if (turn.subAgents.length) {
         for (const u of this._rolloutTail.subAgentUsage(turn.subAgents, codexSessionsRoot())) {
           if (!this._subAgents.has(u.threadId)) this._addSubAgent(u.threadId);
-          spent += usd(u.model ?? model, codexTotalsSince(u.totals, this._priced.get(u.threadId)));
+          spent += codexCostUsd(u.model ?? model, codexTotalsSince(u.totals, this._priced.get(u.threadId)));
         }
       }
       return spent;
@@ -1549,32 +1544,12 @@ export class PersistentCodexSession extends BaseOneShotSession {
         'thread/sample',
         { threadId, expectedTurnId, prompt: question },
         opts.timeout || AUX_TIMEOUT_MS,
-      )) as {
-        text?: string | null;
-        inputTokens?: number | null;
-        cachedInputTokens?: number | null;
-        outputTokens?: number | null;
-      };
+      )) as CodexSample;
     });
-    const usage = {
-      input: resp?.inputTokens ?? 0,
-      cached: resp?.cachedInputTokens ?? 0,
-      output: resp?.outputTokens ?? 0,
-    };
-    const cost = codexCostParts(this._billedModel(), usage);
+    const { usage, spend } = codexSampleSpend(resp, this._billedModel());
     this._addExtraUsage(usage);
-    opts.onSpend?.({
-      tokensIn: usage.input,
-      tokensOut: usage.output,
-      cachedTokens: usage.cached,
-      costUsd: cost.input + cost.cached + cost.output,
-    });
-    if (typeof resp?.text !== 'string') {
-      throw new Error(
-        'the side question got no text answer: the model tried to call a tool, which a side question cannot',
-      );
-    }
-    return { text: resp.text };
+    opts.onSpend?.(spend);
+    return { text: codexSampleText(resp) };
   }
 
   /** Drop the last `turns` turns (`thread/revert` on a short-lived app-server); the files stay as they are. */

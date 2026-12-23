@@ -44,6 +44,12 @@ export function codexCostParts(
   };
 }
 
+/** The same, in one figure. */
+export function codexCostUsd(model: string | undefined, d: CodexTokenTotals): number {
+  const cost = codexCostParts(model, d);
+  return cost.input + cost.cached + cost.output;
+}
+
 /** The usage `now` holds beyond `before`, each count at least zero. */
 export function codexTotalsSince(now: CodexTokenTotals, before: CodexTokenTotals | undefined): CodexTokenTotals {
   return {

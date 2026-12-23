@@ -40,7 +40,7 @@
 
 import { ChildProcess } from 'node:child_process';
 import { LineReader } from './line-reader.js';
-import { killEngineGroupLater, killEngineTree, spawnEngine } from './engine-spawn.js';
+import { afterLastOutput, killEngineGroupLater, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -80,7 +80,13 @@ import { CODEX_NATIVE_MODES, codexReasoningEffort } from './persistent-codex-ses
 import type { NativeModes } from './modes.js';
 import { codexConfigObject, codexFeatureArgs } from './codex-config.js';
 import { McpSecretFiles, codexMcp, refuseConfiguredMcpNames } from './mcp-servers.js';
-import { codexInitializeParams, type CodexRpc } from './codex-app-client.js';
+import {
+  codexInitializeParams,
+  codexSampleSpend,
+  codexSampleText,
+  type CodexRpc,
+  type CodexSample,
+} from './codex-app-client.js';
 import {
   CODEX_INIT_PROMPT,
   CODEX_LISTED_SOURCE_KINDS,
@@ -98,6 +104,7 @@ import {
 } from './codex-commands.js';
 import {
   codexCostParts,
+  codexCostUsd,
   codexSessionsRoot,
   codexTotalsSince,
   findCodexRollout,
@@ -200,8 +207,6 @@ function usageTotals(u: TokenUsageBreakdown): UsageTotals {
 
 /** How long `turn/interrupt` and `turn/steer` may go unanswered. */
 const TURN_CONTROL_TIMEOUT_MS = 30_000;
-/** How long an exited app-server's output may take to be read to its end. */
-const STDERR_DRAIN_MS = 500;
 
 /** The app-server's `SandboxPolicy`, as `thread/start` reports it and `turn/start` takes it. */
 interface SandboxPolicy {
@@ -614,14 +619,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     this.proc.on('exit', (code) => {
       if (this.proc === child) this._mcpSecrets.dispose();
       this._isReady = false;
-      // The reason it printed may still be in the pipe; `close` follows once that is read, unless
-      // a process it left behind holds the pipe open.
-      const ended = (): void => {
-        clearTimeout(timer);
-        end(code, `exited (code=${code})`);
-      };
-      const timer = setTimeout(ended, STDERR_DRAIN_MS);
-      child.once('close', ended);
+      afterLastOutput(child, () => end(code, `exited (code=${code})`));
     });
     // Every 'error' needs a listener: an unheard one throws out of the event
     // loop, and inside OpenClaw that loop is the gateway's. A spawn that fails
@@ -1208,11 +1206,10 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       };
       if (d.input === 0 && d.output === 0) continue;
       conversations++;
-      const cost = codexCostParts(this._subAgents.get(thread)?.model ?? this._turnPricedModel(), d);
       sum.tokensIn += d.input;
       sum.tokensOut += d.output;
       sum.cachedTokens += d.cached;
-      sum.costUsd += cost.input + cost.cached + cost.output;
+      sum.costUsd += codexCostUsd(this._subAgents.get(thread)?.model ?? this._turnPricedModel(), d);
     }
     return conversations ? { conversations, ...sum, costUsd: Math.round(sum.costUsd * 10000) / 10000 } : undefined;
   }
@@ -1717,8 +1714,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     if (this._reviewSince !== undefined && this.threadId && !this.options.noSessionPersistence) {
       const reviewer = reviewRolloutUsage(this.threadId, this._reviewSince);
       if (reviewer.totals) {
-        const cost = codexCostParts(reviewer.model ?? this._turnPricedModel(), reviewer.totals);
-        usd += cost.input + cost.cached + cost.output;
+        usd += codexCostUsd(reviewer.model ?? this._turnPricedModel(), reviewer.totals);
       }
     }
     return usd;
@@ -2334,12 +2330,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       throw new Error('a side question samples the thread after a turn; send a first message');
     }
     let sampleId: number | undefined;
-    let resp: {
-      text?: string | null;
-      inputTokens?: number | null;
-      cachedInputTokens?: number | null;
-      outputTokens?: number | null;
-    };
+    let resp: CodexSample;
     try {
       resp = (await this._request(
         'thread/sample',
@@ -2351,7 +2342,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
         },
         opts.timeout || AUX_TIMEOUT_MS,
         (id) => (sampleId = id),
-      )) as typeof resp;
+      )) as CodexSample;
     } catch (err) {
       // A sample nobody waits for still runs, and spends what no response will count.
       if ((err as { timedOut?: boolean }).timedOut && sampleId !== undefined) {
@@ -2359,25 +2350,10 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       }
       throw err;
     }
-    const usage = {
-      input: resp?.inputTokens ?? 0,
-      cached: resp?.cachedInputTokens ?? 0,
-      output: resp?.outputTokens ?? 0,
-    };
-    const cost = codexCostParts(this._turnPricedModel(), usage);
+    const { usage, spend } = codexSampleSpend(resp, this._turnPricedModel());
     this._recordExtraUsage(usage);
-    opts.onSpend?.({
-      tokensIn: usage.input,
-      tokensOut: usage.output,
-      cachedTokens: usage.cached,
-      costUsd: cost.input + cost.cached + cost.output,
-    });
-    if (typeof resp?.text !== 'string') {
-      throw new Error(
-        'the side question got no text answer: the model tried to call a tool, which a side question cannot',
-      );
-    }
-    return { text: resp.text };
+    opts.onSpend?.(spend);
+    return { text: codexSampleText(resp) };
   }
 
   /** Drop the last `turns` turns (`thread/revert`); the files they changed stay changed. */
