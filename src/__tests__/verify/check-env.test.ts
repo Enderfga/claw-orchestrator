@@ -80,6 +80,8 @@ describe('which agents worked in a sandbox', () => {
     const inherited = chooseCheckEnv({}, open, SERVER);
     expect(inherited.mode).toBe('inherit');
     expect(inherited.env).toBeUndefined();
+    // A run whose agents all work under the launcher of the session it is for.
+    expect(chooseCheckEnv({}, { ...open, launcher: ['/opt/sandbox.sh'] }, SERVER).mode).toBe('minimal');
     expect(chooseCheckEnv({ checkEnv: 'inherit' }, boxed, SERVER).mode).toBe('inherit');
     expect(chooseCheckEnv({ checkEnv: 'minimal' }, open, SERVER).env?.OPENAI_API_KEY).toBeUndefined();
     expect(chooseCheckEnv({}, undefined, SERVER).mode).toBe('inherit');

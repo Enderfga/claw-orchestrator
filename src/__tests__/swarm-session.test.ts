@@ -737,6 +737,15 @@ describe('a swarm', () => {
     expect(live('c').sends.join('\n')).toMatch(/b could not start: .*denies tools \(Bash\).*engine 'codex'/);
   });
 
+  it("runs every worker under the coordinator's launcher", async () => {
+    script.set('c', [`${ADD('w')}\n${ADD('x', ' engine="codex"')}`, 'noted', 'noted']);
+    await startCoordinator({ launcher: ['/opt/sandbox.sh', 'task'], permissionMode: 'bypassPermissions' });
+    await mgr.sendMessage('c', 'go');
+    await until(() => byName.has('c-w') && byName.has('c-x'));
+    expect(live('c-w').config.launcher).toEqual(['/opt/sandbox.sh', 'task']);
+    expect(live('c-x').config.launcher).toEqual(['/opt/sandbox.sh', 'task']);
+  });
+
   it('holds a writing worker to the rule every started agent is held to', async () => {
     script.set('c', [`${ADD('o', ' engine="opencode"')}\n${ADD('w')}`, 'noted', 'noted']);
     await startCoordinator();

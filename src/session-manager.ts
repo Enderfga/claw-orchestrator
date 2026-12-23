@@ -2095,6 +2095,15 @@ export class SessionManager {
     // past a parent that holds it short of them. Its instruction directories are its parent's.
     const defaults = startedFor ? withoutReach(configured) : configured;
     const parentDirs = startedFor ? this.sessions.get(startedFor)?.config.instructionDirs : undefined;
+    // The caller's launcher holds everything started for the session it was put on, whoever starts it: it may
+    // be the only sandbox the session has. A run keeps it on its record, as it may outlive that session.
+    const direct = worksFor ?? config.swarmOf;
+    const heldLauncher =
+      direct !== undefined
+        ? this.sessions.get(direct)?.config.launcher
+        : config.ownerRunId
+          ? this._kernel?.get(config.ownerRunId)?.permissionLimits?.launcher
+          : undefined;
     const fullConfig: SessionConfig = {
       // Configured defaults first: anything below, and anything the caller set,
       // goes over them.
@@ -2119,6 +2128,7 @@ export class SessionManager {
       ...config,
       model,
       ...(resumeId ? { resumeSessionId: resumeId } : {}),
+      ...(heldLauncher?.length && !config.launcher?.length ? { launcher: heldLauncher } : {}),
     };
 
     // Resolve model alias (an ACP agent's models are its own names)
@@ -3853,6 +3863,7 @@ export class SessionManager {
       runsCommands:
         !readOnly &&
         !sandboxMode &&
+        !cfg.launcher?.length &&
         (cfg.permissionMode === 'bypassPermissions' || cfg.dangerouslySkipPermissions === true),
     };
     const opts: ModeOptions = { ...parsed };
@@ -6480,6 +6491,7 @@ export class SessionManager {
       ...(left !== undefined ? { maxBudgetUsd: left } : {}),
       runsCommands:
         !readOnly &&
+        !cfg.launcher?.length &&
         cfg.permissionMode === 'bypassPermissions' &&
         (sandboxMode === undefined || sandboxMode === 'danger-full-access'),
     };

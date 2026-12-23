@@ -453,7 +453,7 @@ stop and interrupt, which cancel the run; its workspace lineage. The run's outco
 Such a run also carries the session's limits, `permissionLimits` (`StartOptions.permissionLimits`, set from the
 session when none is given), into its subflows and fan-out goal runs. Every agent its nodes start without
 permissions of its own — fan-out and council agents, agent and map sessions, a verifier's fixer — is held to them:
-never further than the session may go ([sessions.md](./sessions.md#modes), how the agents are held). Fan-out agents,
+never further than the session may go, and under its `launcher` ([sessions.md](./sessions.md#modes), how the agents are held). Fan-out agents,
 council seats and fixers that name no permission mode bypass permissions only where the session does, and an agent
 on an engine that cannot hold the tools the session denies is refused, as is an agent, map item, fan-out agent or
 swarm coordinator whose `fallbackEngines` names such an engine. A swarm node's coordinator is held the same way,

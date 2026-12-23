@@ -413,6 +413,9 @@ the session (`RunRecord.permissionLimits`, [workflow.md](./workflow.md#runs-star
   its allowed tools to the agents there that write. A session that denies tools refuses an agent on any other
   engine, which would run with those tools all the same, and one whose `fallbackEngines` names such an engine; and
   `auto` calls no such engine.
+- A `launcher` on the session: every agent runs under it too, on whatever engine, a swarm's workers and an
+  executor included, and a contract an agent wrote runs no check on the host. `restricted` and `tools` shape the
+  session they are set on and are not passed on; deny a tool with `disallowedTools` to hold the agents as well.
 - The defaults file: an agent started for another session's work takes none of its `permissionMode`,
   `sandboxMode`, `allowedTools`, `addDir` or `instructionDirs` (its instruction directories are its parent's), so a
   default cannot take it further than the session it works for.

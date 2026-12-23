@@ -143,6 +143,7 @@ export function sessionLimits(config: Partial<SessionConfig>, engine: EngineType
     ...(given ? { givenSandbox: given } : {}),
     ...(tools && config.allowedTools?.length ? { allowedTools: [...config.allowedTools] } : {}),
     ...(tools && config.disallowedTools?.length ? { disallowedTools: [...config.disallowedTools] } : {}),
+    ...(config.launcher?.length ? { launcher: [...config.launcher] } : {}),
   };
 }
 

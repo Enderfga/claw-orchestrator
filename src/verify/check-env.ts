@@ -182,14 +182,17 @@ export interface CheckEnvChoice {
   env?: NodeJS.ProcessEnv;
 }
 
-/** The environment a run's checks get: the contract's `checkEnv`, else minimal when an agent was sandboxed. */
+/**
+ * The environment a run's checks get: the contract's `checkEnv`, else minimal when an agent was sandboxed.
+ * `spec.launcher`: what every agent of the run ran under (`PermissionLimits.launcher`).
+ */
 export function chooseCheckEnv(
   contract: Pick<AcceptanceContract, 'checkEnv' | 'passEnv'>,
-  spec: { nodes: readonly unknown[] } | undefined,
+  spec: { nodes: readonly unknown[]; launcher?: readonly string[] } | undefined,
   base: NodeJS.ProcessEnv = process.env,
 ): CheckEnvChoice {
   const passEnv = contract.passEnv ?? [];
-  const boxed = spec ? sandboxedAgents(spec) : [];
+  const boxed = spec?.launcher?.length ? ['all, under a launcher'] : spec ? sandboxedAgents(spec) : [];
   const mode: CheckEnvMode = contract.checkEnv ?? (boxed.length ? 'minimal' : 'inherit');
   const reason = contract.checkEnv
     ? `the contract sets checkEnv: ${contract.checkEnv}`

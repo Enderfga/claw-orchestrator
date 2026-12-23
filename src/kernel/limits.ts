@@ -43,6 +43,8 @@ export interface PermissionLimits {
   sandboxMode?: SandboxMode;
   allowedTools?: string[];
   disallowedTools?: string[];
+  /** The argv prefix its engine runs under: the session manager starts every agent of the run under it. */
+  launcher?: string[];
 }
 
 /** An agent's own permission fields, as a node, a fan-out agent or a fixer states them. */
@@ -269,6 +271,12 @@ export function normalizePermissionLimits(raw: unknown, where: string): Permissi
       throw new Error(`${where}.${key} must be a list of tool names`);
     }
     if (list.length) out[key] = [...(list as string[])];
+  }
+  if (r.launcher !== undefined) {
+    if (!Array.isArray(r.launcher) || r.launcher.some((a) => typeof a !== 'string')) {
+      throw new Error(`${where}.launcher must be a list of arguments`);
+    }
+    if (r.launcher.length) out.launcher = [...(r.launcher as string[])];
   }
   return Object.keys(out).length ? out : undefined;
 }

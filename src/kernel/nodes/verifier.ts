@@ -24,7 +24,7 @@ import { evidenceDir, makeEvidenceId, writeEvidence } from '../../verify/evidenc
 import { runContract, type FixerSpawner } from '../../verify/runner.js';
 import { contractFingerprint, type AcceptanceContract } from '../../verify/contract.js';
 import { fileBaselineStore } from '../../verify/metric.js';
-import { chooseCheckEnv } from '../../verify/check-env.js';
+import { chooseCheckEnv, type CheckEnvChoice } from '../../verify/check-env.js';
 import type { CheckResult } from '../../verify/contract.js';
 import { fixerForumName, onForum } from '../forum.js';
 import { failingCheckSummary } from './agent.js';
@@ -213,6 +213,12 @@ export async function executeVerifierNode(node: NodeSpec, ctx: NodeContext): Pro
   };
 }
 
+/** The environment this run's checks get: its nodes say which agents were sandboxed, its limits whether all were. */
+function runCheckEnv(contract: AcceptanceContract, ctx: NodeContext): CheckEnvChoice {
+  const launcher = ctx.record.permissionLimits?.launcher;
+  return chooseCheckEnv(contract, { nodes: ctx.record.spec.nodes, ...(launcher ? { launcher } : {}) });
+}
+
 /**
  * The checks of `contract` on the verifier's tree: an evidence bundle, the
  * verdict, and fix rounds on red when the contract asks for them.
@@ -238,7 +244,7 @@ async function verifyTree(
   const cwd = spec.cwd || ctx.cwd;
 
   // A run whose agents worked in a sandbox runs its checks without the server's secrets.
-  const checkEnv = chooseCheckEnv(contract, ctx.record.spec);
+  const checkEnv = runCheckEnv(contract, ctx);
   const spent = { costUsd: 0 };
   const { results, passed, rounds } = await runContract(
     contract,
@@ -336,7 +342,7 @@ async function pickAndLand(
     );
   }
   const dir = runDir(ctx.runId);
-  const checkEnv = contract ? chooseCheckEnv(contract, ctx.record.spec) : undefined;
+  const checkEnv = contract ? runCheckEnv(contract, ctx) : undefined;
   const baselines = fileBaselineStore(path.join(dir, 'metric-baselines.json'));
   const visit = ctx.record.nodes[spec.id]?.visits ?? 1;
   const prefix = `${ctx.runId}-${spec.id}-v${visit}a${ctx.attempt}`;

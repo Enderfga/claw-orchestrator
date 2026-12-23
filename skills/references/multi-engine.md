@@ -1461,7 +1461,9 @@ Contribution steps and the smoke script: [CONTRIBUTING.md](../../CONTRIBUTING.md
 engine: `launcher: ['/opt/task/sandbox.sh', 'task', '0 1']` spawns
 `/opt/task/sandbox.sh task '0 1' codex app-server …`. This is how a caller puts
 the agent inside its own sandbox (bubblewrap, a container entry point, `taskset`)
-without a custom engine. The launcher is the caller's own command, at the same
+without a custom engine. The agents started for the session (delegates, executors,
+swarm workers, the agents of its modes and runs) run under the same launcher, on
+any engine, so it must take any engine's command line. The launcher is the caller's own command, at the same
 trust level as a contract's command check, which the HTTP API also accepts: set
 it through the SessionManager API, the `session_start` tool, `/session/start` or a
 workflow spec (the `goal` node's `launcher`, which `workflow_start` and
