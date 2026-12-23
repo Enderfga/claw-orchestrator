@@ -278,7 +278,8 @@ restart, or when another process holds the forum — follows them on.
   peer is told which questions were not taken: on its side each is recorded as not handed over, and the
   agent that asked it gets a notice with the reason.
 - A task that fails, or that is still open 35 minutes after it was sent, ends with a notice to the sender
-  (`<peer>.<member> did not answer`); a peer that cannot be reached about it five times in a row ends it too.
+  (`<peer>.<member> did not answer`). A peer that cannot be reached meanwhile is tried again until then, so
+  its answer still arrives after an outage.
 
 Each local sender talks to each peer member in a conversation of its own. A door runs one task of a
 conversation at a time, so a message sent while an earlier one still waits for its answer goes in a further

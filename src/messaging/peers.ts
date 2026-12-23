@@ -67,8 +67,8 @@ const CARD_TTL_MS = 60_000;
 const POLL_MS = 20_000;
 /** How long an answer is waited for, at most, on the peer's side. */
 export const SEND_TIMEOUT_MS = 30 * 60_000;
-/** Failures in a row to reach a peer about an open task before it is given up. */
-const MAX_FOLLOW_FAILURES = 5;
+/** The first wait after a failure to reach a peer about an open task, doubled on each one in a row up to the poll time. */
+const FOLLOW_RETRY_MS = 1_000;
 /** How long a peer has to accept a message (its first event). */
 const ACCEPT_TIMEOUT_MS = 60_000;
 /** The most of an answer kept: the rest is cut. */
@@ -1046,7 +1046,7 @@ export class PeerLinks {
   /**
    * Follow a task to its end, by its stream while there is one, else by asking for it and
    * subscribing to it again: a question asked back, its answer, or its failure, each posted
-   * here once. Given up at its deadline, or after failures in a row to reach the peer.
+   * here once. A peer that cannot be reached is tried again until the task's deadline: its answer waits there.
    */
   private async run(task: OpenTask, first?: { stream?: Stream; first: unknown }): Promise<void> {
     const a: Answer = { state: '', statusText: '', reply: '', cut: false };
@@ -1069,7 +1069,7 @@ export class PeerLinks {
             return this.end(task, lost ? `${task.name} did not answer` : peerFailure(task.peer, task.member, err));
           }
           this.warn(`[peers] ${task.name}: task ${task.taskId}: ${(err as Error).message}`);
-          if (++failures >= MAX_FOLLOW_FAILURES) break;
+          failures++;
         }
       }
       if (stream) {
@@ -1091,7 +1091,12 @@ export class PeerLinks {
         }
       }
       if (this.closed) return;
-      const wait = Math.min(subscribe ? 1_000 : this.pollMs, Math.max(0, task.deadline - Date.now()));
+      const next = failures
+        ? Math.min(FOLLOW_RETRY_MS * 2 ** (failures - 1), this.pollMs)
+        : subscribe
+          ? 1_000
+          : this.pollMs;
+      const wait = Math.min(next, Math.max(0, task.deadline - Date.now()));
       await new Promise((r) => setTimeout(r, wait).unref());
     }
     if (!this.closed) this.end(task, `${task.name} did not answer`);

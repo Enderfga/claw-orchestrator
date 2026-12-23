@@ -896,6 +896,29 @@ describe("a peer's answers, however they come", () => {
     expect(asked).toBeGreaterThan(1);
   });
 
+  it('an outage longer than a few tries does not lose the answer', async () => {
+    let asked = 0;
+    const { alice } = await towardBob(
+      {
+        SendStreamingMessage: (_p, id) => sse(id, [{ task: { id: 't3', status: { state: 'TASK_STATE_WORKING' } } }]),
+        SubscribeToTask: (_p, id) => rpcError(id, -32004, 'no subscribing here'),
+        GetTask: (_p, id) => {
+          if (++asked <= 12) throw new TypeError('fetch failed');
+          return json(id, {
+            id: 't3',
+            status: { state: 'TASK_STATE_COMPLETED' },
+            artifacts: [{ parts: [{ text: 'after the outage' }] }],
+          });
+        },
+      },
+      { pollMs: 20, sendTimeoutMs: 10_000 },
+    );
+    const sent = alice.mgr.messaging.send({ from: 'writer', to: ['bob.reviewer'], text: 'hi' }).post;
+    expect(await until(() => fromBob(alice, 'reply').length > 0)).toBe(true);
+    expect(textOf(fromBob(alice, 'reply')[0])).toBe('after the outage');
+    expect(noticesTo(alice, sent.id)).toEqual([]);
+  });
+
   it('a peer that does not stream is sent the message and asked for its task', async () => {
     const methods: string[] = [];
     const bob = await side('bob');
