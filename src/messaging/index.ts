@@ -27,7 +27,7 @@ import {
   upsertMember,
   type MemberRecord,
 } from '../kernel/forum/members.js';
-import { NEW_POST_TAG, replyBlockOf, type ReplyBlock } from '../kernel/forum/post.js';
+import { blockText, NEW_POST_TAG, replyBlockOf, type ReplyBlock } from '../kernel/forum/post.js';
 import { forumRuntimeAppend } from '../kernel/forum/post.js';
 import { addStandaloneMember, recordRuntimeEvents, viewOf } from '../kernel/forum/store.js';
 import type { ForumPost } from '../kernel/forum/types.js';
@@ -665,14 +665,20 @@ export class Messaging {
   replyRelay(session: string, opts: { replyTo?: string; answers?: string[] } = {}): MessageRelay | undefined {
     const name = this.memberOf.get(session);
     if (!name || isReservedForumName(name)) return undefined;
-    return new MessageRelay((block) => this.postBlock(name, block, opts.replyTo, opts.answers));
+    return new MessageRelay((block, text) => this.postBlock(name, block, text, opts.replyTo, opts.answers));
   }
 
   /**
-   * One block of `from`'s reply as a post. `replyTo`, `answers`: the sender of the messages the turn
+   * One block of `from`'s reply as a post, with its whole text. `replyTo`, `answers`: the sender of the messages the turn
    * carried and their ids, for an answer that names no message of its own.
    */
-  private postBlock(from: string, block: ReplyBlock, replyTo?: string, answers?: string[]): ForumPost | undefined {
+  private postBlock(
+    from: string,
+    block: ReplyBlock,
+    text: string,
+    replyTo?: string,
+    answers?: string[],
+  ): ForumPost | undefined {
     const members = readMembers(this.forumId);
     if (block.to?.length) {
       const to = block.to.map((n) => this.resolve(n, members)).filter((n): n is string => !!n && n !== from);
@@ -689,7 +695,7 @@ export class Messaging {
       return this.send({
         from,
         to,
-        text: this.blockText(block),
+        text,
         kind: 'message',
         summary: block.title,
         re: block.re,
@@ -714,11 +720,7 @@ export class Messaging {
       if (!re.length && answers?.length) re = answers;
     }
     if (!to || to === from) return undefined;
-    return this.send({ from, to: [to], text: this.blockText(block), kind: 'reply', summary: block.title, re }).post;
-  }
-
-  private blockText(block: ReplyBlock): string {
-    return block.body ? `${block.title}\n\n${block.body}` : block.title;
+    return this.send({ from, to: [to], text, kind: 'reply', summary: block.title, re }).post;
   }
 
   // ─── Sending ────────────────────────────────────────────────────────────
@@ -1019,14 +1021,14 @@ export class MessageRelay {
   private readonly blocks = new BlockRelay([NEW_POST_TAG], { anywhere: true });
   posted = 0;
 
-  constructor(private readonly post: (b: ReplyBlock) => ForumPost | undefined) {}
+  constructor(private readonly post: (b: ReplyBlock, text: string) => ForumPost | undefined) {}
 
   take(text: string): ForumPost[] {
     const out: ForumPost[] = [];
     for (const b of this.blocks.take(text)) {
       const block = replyBlockOf(b);
       if (!block) continue;
-      const p = this.post(block);
+      const p = this.post(block, blockText(b));
       if (p) {
         out.push(p);
         this.posted++;

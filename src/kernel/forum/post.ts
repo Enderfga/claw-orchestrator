@@ -368,10 +368,21 @@ export interface ReplyBlock {
 /** The reply-block tag an agent posts with. */
 export const NEW_POST_TAG = 'new-forum-post';
 
-/** One `<new-forum-post>` block as a post: a title (the attribute, or the body's first line), a body, references, recipients. */
+/** The title attribute of a block as one line; `''` when it has none. */
+const titleAttr = (b: AgentBlock): string => (b.attrs.title ?? '').replace(/\s+/g, ' ').trim();
+
+/** All a `<new-forum-post>` block says, uncut: its title attribute, if any, then its body as written. */
+export function blockText(b: AgentBlock): string {
+  return [titleAttr(b), b.body].filter(Boolean).join('\n\n');
+}
+
+/**
+ * One `<new-forum-post>` block as a post: a title (the attribute, or the body's first line), a body, references,
+ * recipients. A title too long for one is cut, and the body then starts with all of it.
+ */
 export function replyBlockOf(b: AgentBlock): ReplyBlock | undefined {
   let body = b.body;
-  let title = (b.attrs.title ?? '').replace(/\s+/g, ' ').trim();
+  let title = titleAttr(b);
   if (!title) {
     // No title attribute: the first line is the title.
     const nl = body.indexOf('\n');
@@ -379,7 +390,10 @@ export function replyBlockOf(b: AgentBlock): ReplyBlock | undefined {
     body = nl < 0 ? '' : body.slice(nl + 1).trim();
   }
   if (!title) return undefined;
-  if (title.length > MAX_TITLE_CHARS) title = `${title.slice(0, MAX_TITLE_CHARS - 1)}…`;
+  if (title.length > MAX_TITLE_CHARS) {
+    title = `${title.slice(0, MAX_TITLE_CHARS - 1)}…`;
+    body = blockText(b);
+  }
   if (body.length > MAX_BODY_CHARS) body = body.slice(0, MAX_BODY_CHARS);
   const re = (b.attrs.re ?? '').split(/[\s,]+/).filter((r) => /^p\d{5,}$/.test(r));
   const to = blockRecipients(b);

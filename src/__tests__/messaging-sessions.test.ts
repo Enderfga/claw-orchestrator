@@ -409,6 +409,18 @@ describe('answers', () => {
     expect(reply).toMatchObject({ from: 'worker', direct: ['lead'], visibility: 'to', data: { kind: 'reply' } });
   });
 
+  it('carry everything the block says, once, however long its first line', async () => {
+    await start('lead');
+    await start('worker');
+    const text = `The token cache is keyed by host only, ${'so two tenants on one host share it, '.repeat(10)}END`;
+    engine('worker').reply = (msg) => `<new-forum-post re="${/id="(p\d+)"/.exec(msg)?.[1]}">${text}</new-forum-post>`;
+
+    await mgr.sessionSendTo('lead', 'worker', 'why does it fail?');
+    expect(await until(() => engine('lead').turns.length === 1)).toBe(true);
+    const reply = forumSnapshot(forumIdOf(mgr)).posts.find((p) => p.data?.kind === 'reply');
+    expect(reply?.body).toBe(text);
+  });
+
   it('wake an idle sender: a question asked and gone idle gets its answer as a turn', async () => {
     await start('lead');
     await start('worker');

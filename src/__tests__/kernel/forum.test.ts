@@ -590,6 +590,16 @@ describe('a member that cannot run the forum command', () => {
     ]);
   });
 
+  it('keeps all of a title too long for one in the body', () => {
+    const line = `INFO ${'the cache is keyed by host '.repeat(10)}END`;
+    const [untitled] = postsInReply(`<new-forum-post>${line}\n\nmore</new-forum-post>`);
+    expect(untitled.title).toHaveLength(120);
+    expect(untitled.body).toBe(`${line}\n\nmore`);
+    const [titled] = postsInReply(`<new-forum-post title="${line}">more</new-forum-post>`);
+    expect(titled.title).toHaveLength(120);
+    expect(titled.body).toBe(`${line}\n\nmore`);
+  });
+
   it('has each block posted once, as soon as it is complete in the streaming reply', () => {
     ensureForumSpool(RUN, {});
     const relay = new ForumReplyRelay(RUN, 'reviewer');
