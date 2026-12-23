@@ -53,6 +53,8 @@ export interface UltraappNodeDeps {
     slug: string;
     codebasePath?: string;
     signal: { aborted: boolean };
+    /** Hears the council once it exists, so a cancel stops its round in flight. */
+    onCouncil?: (council: { abort(): void }) => void;
     /**
      * The council's side of the kernel run — its run id and the run-forum hooks —
      * for the build council's config. `onRoundReport` hears each seat's round
@@ -81,6 +83,7 @@ export function makeUltraappSynthExecutor(deps: UltraappNodeDeps): NodeExecutor 
       slug: spec.slug,
       codebasePath: spec.codebasePath,
       signal: ctx.signal,
+      onCouncil: (council) => ctx.setHandle(council),
       council: (opts = {}) => councilForumHooks(ctx, { nodeId: spec.id, seats, ...opts }),
     });
     return {

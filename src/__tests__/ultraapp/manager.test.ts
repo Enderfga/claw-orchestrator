@@ -669,6 +669,13 @@ describe('UltraappManager', () => {
     function newManager(opts: Partial<ConstructorParameters<typeof UltraappManager>[0]> = {}): UltraappManager {
       return new UltraappManager({ store, sessionManager: fakeSessionManager(questionReply()) as never, ...opts });
     }
+    /** The manager under test, with other options: the queue has one owner, so the first gives it up. */
+    function replaceManager(opts: Parameters<typeof newManager>[0]): void {
+      (mgr as unknown as { buildQueue: { stop(): void } }).buildQueue.stop();
+      fs.rmSync(path.join(tmp, 'build-queue.json'));
+      mgr = newManager(opts);
+      activeMgr = mgr;
+    }
     async function readyRun(name: string): Promise<string> {
       const id = await mgr.createRun();
       await completeSpec(store, id, name);
@@ -706,6 +713,76 @@ describe('UltraappManager', () => {
       expect(await mode(b)).toBe('queued');
       await mgr.cancelBuild(b);
       expect(await mode(b)).toBe('cancelled');
+    });
+
+    it('cancelled before its workflow run exists, never starts one', async () => {
+      const sm = fakeSessionManager(questionReply());
+      let narratorUp!: () => void;
+      sm.startSession.mockImplementation(async (cfg: { name: string }) => {
+        if (cfg.name.startsWith('narrator-')) await new Promise<void>((r) => (narratorUp = r));
+        return { name: cfg.name };
+      });
+      replaceManager({ sessionManager: sm as never });
+      const id = await readyRun('app-a');
+      const events: string[] = [];
+      mgr.subscribe(id, (ev) => ev.type === 'build-event' && events.push(ev.event.type));
+      await mgr.startBuild(id);
+      await vi.waitFor(() => expect(narratorUp).toBeDefined());
+      await mgr.cancelBuild(id);
+      narratorUp();
+      await vi.waitFor(async () => expect(await mode(id)).toBe('cancelled'));
+      await vi.waitFor(() => expect(sm.stopSession).toHaveBeenCalledWith(`narrator-${id}`));
+      expect(events).toEqual(['build-cancelled']);
+      expect(synth.mock.calls).toEqual([]);
+    });
+
+    it('deleting the run stops the council in the middle of its round', async () => {
+      synth.mockRestore();
+      const turns = new Map<string, (e: Error) => void>();
+      const sm = fakeSessionManager(questionReply());
+      const seat = (name: string) => /-agent-[ABC]-r\d+$/.test(name);
+      const reply = sm.sendMessage;
+      sm.sendMessage = (name: string, msg: string) =>
+        seat(name) ? new Promise((_, reject) => turns.set(name, reject)) : reply(name, msg);
+      sm.stopSession.mockImplementation(async (name: string) => turns.get(name)?.(new Error('stopped')));
+      replaceManager({ sessionManager: sm as never });
+      const id = await readyRun('app-a');
+      await mgr.startBuild(id);
+      await vi.waitFor(() => expect(turns.size).toBe(3), { timeout: 10_000 });
+      expect(await mgr.deleteRun(id)).toEqual({ ok: true });
+      expect(mgr.buildPosition(id)).toBe(-1);
+      await mgr.waitForIdle();
+      expect(turns.size).toBe(3);
+      expect(fs.existsSync(store.runDirAbsolute(id))).toBe(false);
+    }, 30_000);
+
+    it('a failed deploy is narrated, and its reason is in the chat whatever the narrator does', async () => {
+      synth.mockRestore();
+      const councilMod = await import('../../ultraapp/council-adapter.js');
+      synth = vi.spyOn(councilMod, 'runCouncilSynth').mockImplementation(async (a) => {
+        fs.mkdirSync(a.codebaseDir!, { recursive: true });
+        return { ok: true, worktreePath: a.codebaseDir, rounds: 1 };
+      }) as never;
+      const sm = fakeSessionManager(questionReply());
+      const narrated: string[] = [];
+      const reply = sm.sendMessage;
+      sm.sendMessage = async (name: string, msg: string) => {
+        if (!name.startsWith('narrator-')) return reply(name, msg);
+        narrated.push(msg);
+        throw new Error('narrator down');
+      };
+      replaceManager({
+        sessionManager: sm as never,
+        router: fakeRouter() as never,
+        buildContract: PASSING_BUILD,
+        deployFn: async () => ({ ok: false, reason: 'app never came up' }),
+      });
+      const id = await readyRun('app-a');
+      await mgr.startBuild(id);
+      await vi.waitFor(() => expect(narrated.join()).toContain('app never came up'), { timeout: 5000 });
+      await mgr.waitForIdle();
+      const errors = (await store.readChat(id)).filter((e) => e.kind === 'error').map((e) => e.text);
+      expect(errors).toEqual([expect.stringMatching(/^Build failed \(orchestrator\): .*app never came up/)]);
     });
 
     it('is refused, and leaves the mode alone, while another process owns the queue', async () => {

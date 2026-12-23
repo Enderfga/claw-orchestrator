@@ -44,6 +44,8 @@ export interface CouncilSynthArgs {
   sessionManager: SessionManagerLike;
   /** Set by the kernel. A cancelled build, or one past its node timeout, opens no further round. */
   signal?: { aborted: boolean };
+  /** Handed the running council, whose `abort` stops the round in flight as well. */
+  onCouncil?: (council: { abort(): void }) => void;
   /** Injectable for tests. In production, defaults to running the real Council. */
   councilRun?: (cfg: CouncilConfig, sm: SessionManagerLike, task: string) => Promise<CouncilSession>;
   /**
@@ -107,7 +109,9 @@ export async function runCouncilSynth(args: CouncilSynthArgs): Promise<CouncilSy
     signal: args.signal,
   };
   const task = composeCouncilPrompt(args.spec);
-  const runner = args.councilRun ?? defaultCouncilRun;
+  const runner =
+    args.councilRun ??
+    ((c: CouncilConfig, sm: SessionManagerLike, t: string) => defaultCouncilRun(c, sm, t, args.onCouncil));
 
   let session: CouncilSession;
   try {
@@ -204,8 +208,14 @@ async function snapshotMainBranch(projectDir: string, dest: string): Promise<voi
   spawnSync('git', ['commit', '--allow-empty', '-m', 'consensus snapshot'], { cwd: dest });
 }
 
-async function defaultCouncilRun(cfg: CouncilConfig, sm: SessionManagerLike, task: string): Promise<CouncilSession> {
+async function defaultCouncilRun(
+  cfg: CouncilConfig,
+  sm: SessionManagerLike,
+  task: string,
+  onCouncil: CouncilSynthArgs['onCouncil'],
+): Promise<CouncilSession> {
   const { Council } = await import('../council.js');
   const council = new Council(cfg, sm as never);
+  onCouncil?.(council);
   return council.run(task);
 }

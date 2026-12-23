@@ -35,13 +35,17 @@ export interface NarratorOptions {
   eventCountThreshold?: number;
 }
 
+/** How long `stop` lets the last updates finish; the build queue waits on it. */
+const STOP_TIMEOUT_MS = 60_000;
+
 const URGENT_TYPES = new Set<BuildEvent['type']>(['build-complete', 'build-failed', 'build-cancelled']);
 
 export class Narrator {
   private buffer: BuildEvent[] = [];
   private sessionName: string | null = null;
   private timer: NodeJS.Timeout | null = null;
-  private flushing = false;
+  /** The update being written; one at a time. */
+  private inflight?: Promise<void>;
   private stopped = false;
 
   constructor(private readonly opts: NarratorOptions) {}
@@ -77,17 +81,32 @@ export class Narrator {
       clearInterval(this.timer);
       this.timer = null;
     }
-    if (this.buffer.length > 0) await this.flush();
+    // The update being written first, then what came in meanwhile, and only then the session they run on.
+    let timer: NodeJS.Timeout | undefined;
+    const drained = (this.inflight ?? Promise.resolve()).then(() => this.flush());
+    await Promise.race([
+      drained,
+      new Promise<void>((r) => {
+        timer = setTimeout(r, STOP_TIMEOUT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
     if (this.sessionName) {
       await this.opts.sessionManager.stopSession(this.sessionName).catch(() => {});
       this.sessionName = null;
     }
   }
 
-  private async flush(): Promise<void> {
-    if (this.flushing || this.buffer.length === 0 || !this.sessionName) return;
+  private flush(): Promise<void> {
+    this.inflight ??= this.narrateBuffer().finally(() => {
+      this.inflight = undefined;
+    });
+    return this.inflight;
+  }
+
+  private async narrateBuffer(): Promise<void> {
+    if (this.buffer.length === 0 || !this.sessionName) return;
     const batch = this.buffer.splice(0, this.buffer.length);
-    this.flushing = true;
     try {
       const userPrompt = composeNarratorBatch(batch, this.opts.language);
       const r = await this.opts.sessionManager.sendMessage(this.sessionName, userPrompt);
@@ -95,8 +114,6 @@ export class Narrator {
       if (text) this.opts.onChat(text);
     } catch {
       for (const ev of batch) this.opts.onChat(rawDescribe(ev));
-    } finally {
-      this.flushing = false;
     }
   }
 }

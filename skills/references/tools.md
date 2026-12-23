@@ -1352,7 +1352,7 @@ refused.
 
 ### `ultraapp_build_cancel`
 
-Abort an active build. Council sessions are stopped and the worktrees are left as-is for inspection.
+Cancel a queued or active build. The council's sessions are stopped in the middle of their round and its worktrees removed.
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |
@@ -1394,7 +1394,7 @@ Stop the container/process without deleting any state.
 
 ### `ultraapp_delete`
 
-Stop + remove the run completely (sessions, container, on-disk state, router entry).
+Stop + remove the run completely (sessions, container, on-disk state, router entry). A build of the run is cancelled first; if it has not stopped within 30 seconds the call fails, and can be repeated.
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |

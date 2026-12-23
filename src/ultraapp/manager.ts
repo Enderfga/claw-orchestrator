@@ -110,6 +110,18 @@ export interface UltraappManagerOptions {
   runtimeMode?: 'host' | 'docker';
 }
 
+/** A build between its dispatch and the end of its pipeline. */
+interface ActiveBuild {
+  emit: (e: BuildEvent) => void;
+  /** A cancel that comes before the kernel run exists has nothing else to reach. */
+  cancelled: boolean;
+  /** Resolves once the pipeline has ended and writes nothing more to the run's directory. */
+  settled: Promise<void>;
+}
+
+/** How long a delete waits for the run's cancelled build to stop. */
+const DELETE_WAIT_MS = 30_000;
+
 interface ActiveRun {
   runId: string;
   sessionName: string;
@@ -202,8 +214,7 @@ export class UltraappManager {
   private readonly inflightWork = new Set<Promise<unknown>>();
   /** Build requests still being checked and queued; a repeat of one joins it. */
   private readonly startingBuilds = new Map<string, Promise<void>>();
-  /** The build-event emitter of each build in flight, so the council's rounds reach the narrator. */
-  private readonly buildEmits = new Map<string, (e: BuildEvent) => void>();
+  private readonly builds = new Map<string, ActiveBuild>();
 
   constructor(private readonly opts: UltraappManagerOptions) {
     this.skillContent = loadSkill(opts.skillPath);
@@ -230,7 +241,7 @@ export class UltraappManager {
 
   private ultraappNodeDeps(): UltraappNodeDeps {
     return {
-      synth: async ({ appRunId, runDir, codebasePath, signal, council }) =>
+      synth: async ({ appRunId, runDir, codebasePath, signal, council, onCouncil }) =>
         runCouncilSynth({
           spec: await this.opts.store.readSpec(appRunId),
           runId: appRunId,
@@ -238,13 +249,14 @@ export class UltraappManager {
           codebaseDir: codebasePath,
           sessionManager: this.opts.sessionManager,
           signal,
+          onCouncil,
           // Each seat's round report on the run forum becomes a `council-round`
           // build event; its vote is the one read from the seat's reply.
           ...(council
             ? {
                 council: council({
                   onRoundReport: (r) =>
-                    this.buildEmits.get(appRunId)?.({
+                    this.builds.get(appRunId)?.emit({
                       type: 'council-round',
                       runId: appRunId,
                       round: r.round,
@@ -404,6 +416,8 @@ export class UltraappManager {
 
   async cancelBuild(runId: string): Promise<void> {
     const wasWaiting = this.buildQueue.cancel(runId);
+    const build = this.builds.get(runId);
+    if (build) build.cancelled = true;
     // A queued item lives in the queue; a dispatched item lives in the kernel.
     // Cancelling only the former emitted a reassuring event while the workflow
     // continued through verification and deploy.
@@ -438,11 +452,36 @@ export class UltraappManager {
    * state machine hidden inside it. That would be unification as theatre.
    */
   private async runBuild(runId: string, emit: (e: BuildEvent) => void): Promise<void | 'suspended'> {
+    const build: ActiveBuild = { emit, cancelled: false, settled: Promise.resolve() };
+    this.builds.set(runId, build);
+    const work = this.runPipeline(runId, build);
+    build.settled = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    let result: void | 'suspended' = undefined;
+    try {
+      result = await work;
+      return result;
+    } finally {
+      this.builds.delete(runId);
+      // Awaited: the run's next build starts a narrator under the same session name.
+      // A suspended build is not over, and its process is going away.
+      if (result !== 'suspended') await this.stopNarrator(runId);
+    }
+  }
+
+  private async runPipeline(runId: string, build: ActiveBuild): Promise<void | 'suspended'> {
+    const { emit } = build;
     await this.opts.store.setMode(runId, 'building');
     await this.startNarrator(runId);
-
-    emit({ type: 'build-start', runId });
     const spec = await this.opts.store.readSpec(runId);
+    // Nothing is awaited from here to the kernel run's start.
+    if (build.cancelled) {
+      if (!this.buildQueue.isWaiting(runId)) await this.opts.store.setMode(runId, 'cancelled');
+      return;
+    }
+    emit({ type: 'build-start', runId });
     const runDir = this.opts.store.runDirAbsolute(runId);
     const useDocker = this.opts.runtimeMode === 'docker';
 
@@ -474,7 +513,6 @@ export class UltraappManager {
     });
 
     const off = this.subscribeKernel(kernelRunId, runId, emit, { version, codebasePath });
-    this.buildEmits.set(runId, emit);
     try {
       if (resumable) {
         // The durable queue re-enqueues an in-flight build after a process dies.
@@ -489,11 +527,14 @@ export class UltraappManager {
         }
         await this.kernel.start(workflow, { runId: kernelRunId, cwd: runDir });
       }
+      // A cancel during the start did not find the run yet.
+      if (build.cancelled) this.kernel.cancel(kernelRunId);
       const record = await this.kernel.wait(kernelRunId);
       // Unsubscribed BEFORE settling. A handler is async and re-reads the record
       // itself, so one that started just before the terminal transition can
       // finish just after it — and write the state it saw over the newer one.
-      off();
+      // Those already started are waited for, so their events come before the end.
+      await off();
       // The process is stopping and the run was suspended, not ended: nothing
       // failed, and the next process resumes it from the queue.
       if (record?.suspended && !['completed', 'failed', 'cancelled'].includes(record.state)) return 'suspended';
@@ -503,9 +544,17 @@ export class UltraappManager {
       emit({ type: 'build-failed', runId, phase: 'orchestrator', reason });
       await this.opts.store.setMode(runId, 'failed', reason);
     } finally {
-      off();
-      if (this.buildEmits.get(runId) === emit) this.buildEmits.delete(runId);
+      await off();
     }
+  }
+
+  private async stopNarrator(runId: string): Promise<void> {
+    const narrator = this.narrators.get(runId);
+    this.narrators.delete(runId);
+    if (!narrator) return;
+    const stopping = narrator.stop();
+    this.trackBackground(stopping);
+    await stopping;
   }
 
   /** Best-effort narrator startup; its failure must not sink a build. */
@@ -542,14 +591,20 @@ export class UltraappManager {
     runId: string,
     emit: (e: BuildEvent) => void,
     ctx: { version: string; codebasePath: string },
-  ): () => void {
+  ): () => Promise<void> {
+    const handled: Promise<void>[] = [];
     const onEvent = (event: KernelEvent): void => {
-      void this.onKernelEvent(event, runId, emit, ctx).catch(() => {
-        // Projection is best-effort: a failed mode write must not stop the run.
-      });
+      handled.push(
+        this.onKernelEvent(event, runId, emit, ctx).catch(() => {
+          // Projection is best-effort: a failed mode write must not stop the run.
+        }),
+      );
     };
     this.kernel.on(kernelRunId, onEvent);
-    return () => this.kernel.off(kernelRunId, onEvent);
+    return async () => {
+      this.kernel.off(kernelRunId, onEvent);
+      await Promise.all(handled);
+    };
   }
 
   private async onKernelEvent(
@@ -610,7 +665,9 @@ export class UltraappManager {
     emit: (e: BuildEvent) => void,
   ): Promise<void> {
     if (!record) {
-      await this.opts.store.setMode(runId, 'failed', 'the build run disappeared');
+      const reason = 'the build run disappeared';
+      emit({ type: 'build-failed', runId, phase: 'orchestrator', reason });
+      await this.opts.store.setMode(runId, 'failed', reason);
       return;
     }
     if (record.state !== 'completed' && record.state !== 'cancelled') {
@@ -797,6 +854,27 @@ export class UltraappManager {
   }
 
   async deleteRun(runId: string): Promise<{ ok: boolean; error?: string }> {
+    const build = this.builds.get(runId);
+    await this.cancelBuild(runId).catch(() => {
+      /* run files already gone */
+    });
+    if (build) {
+      // A build still running would write into the directory again after its removal.
+      let timer: NodeJS.Timeout | undefined;
+      const stopped = await Promise.race([
+        build.settled.then(() => true),
+        new Promise<boolean>((r) => {
+          timer = setTimeout(() => r(false), DELETE_WAIT_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (!stopped) {
+        return {
+          ok: false,
+          error: `the build of ${runId} was cancelled but is still stopping; delete it again shortly`,
+        };
+      }
+    }
     const arts = await this.opts.store.readArtifacts(runId).catch(() => []);
     let spec: AppSpec | null = null;
     try {
@@ -1007,20 +1085,14 @@ export class UltraappManager {
     if (!run) return;
     // Always emit raw event for the dashboard mode pill.
     this.emit(run, { type: 'build-event', event: ev });
-    // Push to the narrator (started in runBuild). The narrator owns chat
-    // narration now — no raw-line writes from this handler.
-    const narrator = this.narrators.get(ev.runId);
-    if (narrator) narrator.push(ev);
-
-    // Tear down narrator on terminal events. push() above already triggered
-    // its urgent flush, so by the time we stop() any final summary is queued.
-    if (ev.type === 'build-complete' || ev.type === 'build-failed' || ev.type === 'build-cancelled') {
-      const n = this.narrators.get(ev.runId);
-      if (n) {
-        this.narrators.delete(ev.runId);
-        this.trackBackground(n.stop());
-      }
+    // The narrator (started and stopped in runBuild) writes the build's chat,
+    // except for why it failed, which must not depend on a model's reply.
+    if (ev.type === 'build-failed') {
+      const entry: ChatEntry = { role: 'system', kind: 'error', text: `Build failed (${ev.phase}): ${ev.reason}` };
+      this.trackBackground(this.opts.store.appendChat(ev.runId, entry));
+      this.emit(run, { type: 'chat', entry });
     }
+    this.narrators.get(ev.runId)?.push(ev);
   }
 
   /**

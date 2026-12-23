@@ -73,7 +73,8 @@ are the forum's members: each is briefed for its round, can ask the others with
 `ASK @agent-B`, and has its round report posted for it. The council's sessions
 carry the build run's id. Each round report becomes a `council-round` build
 event (`{ round, agentName, vote }`, the vote read from the seat's reply), which
-the narrator turns into chat between `build-start` and `council-consensus`.
+the narrator turns into chat between `build-start` and `council-consensus`. When a
+build fails, its phase and reason are written to the chat as well, without the narrator.
 
 The interview and the done-mode conversation are deliberately not workflows.
 They are user-driven and open-ended, with no predetermined sequence of steps;
@@ -194,7 +195,7 @@ are JSON (`Content-Type: application/json`) and capped at 5 MB.
 | `GET /ultraapp/<id>/artifacts`        | List `versions/vN/`.                                                                                                                   |
 | `POST /ultraapp/<id>/start`           | Start the deployed container/process of the live version and re-register its route.                                                    |
 | `POST /ultraapp/<id>/stop`            | Stop without deleting; the route is deregistered until `start`.                                                                        |
-| `POST /ultraapp/<id>/delete`          | Stop every deployed version, remove the images, and delete all per-run state.                                                          |
+| `POST /ultraapp/<id>/delete`          | Cancel the run's build, stop every deployed version, remove the images, and delete all per-run state.                                  |
 | `POST /ultraapp/<id>/feedback`        | Body: `{ text }`. Done-mode classifier routes cosmetic / spec-delta / structural.                                                      |
 | `POST /ultraapp/<id>/promote-version` | Body: `{ version: "vN" }`. Make that version live, deploying it first if it never was.                                                 |
 
