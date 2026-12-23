@@ -15,7 +15,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { RunKernel, validateSpec } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
-import { agentWorktreePlace, selectCandidate, type Candidate, type SelectArgs } from '../../kernel/candidates.js';
+import {
+  agentWorktreePlace,
+  finishAgentWorktree,
+  prepareAgentWorktree,
+  selectCandidate,
+  type Candidate,
+  type SelectArgs,
+} from '../../kernel/candidates.js';
 import { judgeTarget, type JudgeAnswer } from '../../kernel/judges.js';
 import { primitiveView } from '../../kernel/projections.js';
 import type { CandidateSelection } from '../../kernel/nodes/verifier.js';
@@ -283,6 +290,32 @@ const pickSpec = (): WorkflowSpec => ({
       contract: { checks: [{ spec: { type: 'file', path: 'answer.txt', matches: '^42\\n' }, required: true }] },
     },
   ],
+});
+
+describe('finishing an agent worktree', () => {
+  // Windows and root read any file.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'keeps one with a file git cannot commit, the rest of the work on its branch',
+    async () => {
+      const w = await prepareAgentWorktree(repo, 'wf-kept', 'fan', 'a');
+      const locked = path.join(w.worktree, 'locked.txt');
+      try {
+        fs.writeFileSync(path.join(w.worktree, 'answer.txt'), '42\n');
+        fs.writeFileSync(locked, 'work\n', { mode: 0o000 });
+        const done = await finishAgentWorktree(w, 'work');
+        expect(done.error).toContain(w.worktree);
+        expect(done.error).toContain('locked.txt');
+        expect(git(repo, 'rev-parse', w.branch)).toBe(done.commit);
+        expect(git(repo, 'show', `${w.branch}:answer.txt`)).toBe('42');
+        fs.chmodSync(locked, 0o600);
+        expect((await finishAgentWorktree(w, 'the rest')).error).toBeUndefined();
+        expect(fs.existsSync(w.worktree)).toBe(false);
+        expect(git(repo, 'show', `${w.branch}:locked.txt`)).toBe('work');
+      } finally {
+        fs.rmSync(w.worktree, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe('a fan-out in worktrees and a verifier with candidates', () => {

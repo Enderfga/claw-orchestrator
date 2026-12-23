@@ -418,7 +418,7 @@ denies.
 
 A fan-out agent with `workspace: 'worktree'` runs in a git worktree of its own, on a branch of its own from the
 fan-out directory's HEAD (`clawo/fanout-<run>/<node>-<agent>`, the worktree under `~/.claw-orchestrator/worktrees`). What it leaves is committed to the branch when it ends and
-the worktree removed; its result names `branch`, `commit` and `worktree`. It is refused with the agent's own `cwd`.
+the worktree removed (kept, with a warning in the log, when git could not commit all of it); its result names `branch`, `commit` and `worktree`. It is refused with the agent's own `cwd`.
 A retry or a revisit of the node works on a branch and in a worktree of its own,
 `clawo/fanout-<run>/<node>-v<visit>a<attempt>-<agent>`, started from HEAD as it is then, so it never works where the
 attempt the kernel gave up on may still be running; the first attempt of the first visit keeps the plain name.

@@ -245,19 +245,24 @@ export async function removeWorktree(repo: string, worktree: string): Promise<vo
 
 /**
  * Commit a worktree's work to its branch and remove the worktree; one whose work is not all committed is
- * kept, as nothing else has that work. Answers why it was kept, or undefined when it is gone.
+ * kept, as nothing else has that work. Answers the commit it made, if any, and why the worktree was kept, if it was.
  */
-export async function putAwayWorktree(repo: string, worktree: string, message: string): Promise<string | undefined> {
-  if (!fs.existsSync(worktree)) return undefined;
+export async function putAwayWorktree(
+  repo: string,
+  worktree: string,
+  message: string,
+): Promise<{ commit?: string; kept?: string }> {
+  if (!fs.existsSync(worktree)) return {};
+  let commit: string | undefined;
   try {
-    await commitWorktree(worktree, message);
+    commit = await commitWorktree(worktree, message);
     const left = await uncommittedFiles(worktree);
-    if (left.length) return `git could not commit ${left.join(', ')}`;
+    if (left.length) return { commit, kept: `git could not commit ${left.join(', ')}` };
+    await removeWorktree(repo, worktree);
+    return { commit };
   } catch (err) {
-    return (err as Error).message;
+    return { commit, kept: (err as Error).message };
   }
-  await removeWorktree(repo, worktree);
-  return undefined;
 }
 
 /** How a land went. */

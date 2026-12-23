@@ -977,11 +977,9 @@ export class SwarmRuntime {
     if (ws.kind === 'worktree' && ws.repo && ws.worktree && !opts.keepWorktree) {
       // Its engine may still be writing for a moment after the stop.
       await new Promise((r) => setTimeout(r, 1500));
-      const left = await putAwayWorktree(ws.repo, ws.worktree, `swarm ${this.id}: ${m.name}'s work`).catch(
-        (err: Error) => err.message,
-      );
-      if (left) this.host.logger.warn(`[swarm ${this.id}] ${m.name}'s worktree ${ws.worktree} is kept: ${left}`);
-      return left;
+      const { kept } = await putAwayWorktree(ws.repo, ws.worktree, `swarm ${this.id}: ${m.name}'s work`);
+      if (kept) this.host.logger.warn(`[swarm ${this.id}] ${m.name}'s worktree ${ws.worktree} is kept: ${kept}`);
+      return kept;
     }
     return undefined;
   }

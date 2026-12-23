@@ -20,7 +20,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { addWorkerWorktree, commitWorktree, removeWorktree, repoState } from '../swarm-git.js';
+import { addWorkerWorktree, putAwayWorktree, repoState } from '../swarm-git.js';
 import { exec } from './exec.js';
 import { contractPassed, type AcceptanceContract, type CheckResult } from '../verify/contract.js';
 import type { AgentBinding } from '../types.js';
@@ -110,21 +110,16 @@ export async function prepareAgentWorktree(
   return { agent, repo: repo.repo, worktree: place.worktree, branch: place.branch, cwd: made.cwd, baseSha: repo.head };
 }
 
-/** Commit what the agent left to its branch and remove the worktree; the branch stays. */
+/** Commit what the agent left to its branch and remove the worktree, kept when not all of it could be; the branch stays. */
 export async function finishAgentWorktree(
   w: AgentWorktree,
   message: string,
 ): Promise<{ commit?: string; error?: string }> {
-  let commit: string | undefined;
-  let error: string | undefined;
-  try {
-    commit = await commitWorktree(w.worktree, message);
-  } catch (err) {
-    error = `could not commit ${w.agent}'s work to ${w.branch}: ${(err as Error).message}`;
-  }
-  // A worktree whose work could not be committed is kept, so the work is not lost with it.
-  if (!error) await removeWorktree(w.repo, w.worktree).catch(() => undefined);
-  return { ...(commit ? { commit } : {}), ...(error ? { error } : {}) };
+  const { commit, kept } = await putAwayWorktree(w.repo, w.worktree, message);
+  return {
+    ...(commit ? { commit } : {}),
+    ...(kept ? { error: `${w.agent}'s worktree ${w.worktree} is kept, its work not all on ${w.branch}: ${kept}` } : {}),
+  };
 }
 
 // ─── Merging the branches, committing a turn ────────────────────────────────
