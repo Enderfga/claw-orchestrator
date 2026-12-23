@@ -377,10 +377,13 @@ async function ttyClaimer(engine: HookEngine, event: HookEvent, payload: string)
   if (thread) await noteCodexDaemonHook(forumId, thread, event, me).catch(() => undefined);
   if (!me || me.record.tty.agent !== engine) return undefined;
   const members = readMembers(forumId);
-  // The member of this pane, whatever name it joined under.
+  const { pane, agentPid } = me.record.tty;
+  // This agent, whatever name it joined under; else one that is gone and had its name (or the names `ttyCaller`
+  // gives where that one is taken): the same agent, restarted. Another agent that was in the pane is not it.
+  const names = [me.name, `${me.name}~${paneKey(pane)}`, `${me.name.replace(/\./g, '-')}~${paneKey(pane)}`];
   const member =
-    Object.values(members).find((m) => m.kind === 'tty' && m.tty?.pane === me.record.tty.pane)?.name ??
-    (members[me.name] ? me.name : undefined);
+    Object.values(members).find((m) => m.kind === 'tty' && m.tty?.pane === pane && m.tty.agentPid === agentPid)?.name ??
+    names.find((n) => members[n]?.kind === 'tty' && !pidAlive(members[n].tty?.agentPid));
   if (!member) return undefined;
   return {
     async claim() {
