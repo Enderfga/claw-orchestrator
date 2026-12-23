@@ -239,6 +239,40 @@ describe('what a run leaves', () => {
     expect(git(repo, 'rev-parse', again.headBranch!)).toBe(again.commit);
   });
 
+  it('stays on a branch when a resumed run leaves the one it went on from', async () => {
+    const sideways = (wt: string, name: string) => {
+      git(wt, 'checkout', '-q', '--detach', 'HEAD~1');
+      commitFile(wt, name);
+    };
+    const holders = (name: string) =>
+      git(repo, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/clawo')
+        .split('\n')
+        .filter((b) => git(repo, 'ls-tree', '--name-only', b).split('\n').includes(name));
+    let round = 0;
+    const { kernel, runId, iso } = await runDoing((wt) => {
+      round++;
+      if (round === 1) {
+        commitFile(wt, 'x.md');
+        sideways(wt, 'y.md');
+      } else if (round === 2) {
+        // HEAD ends behind the branch it went on from.
+        commitFile(wt, 'z.md');
+        git(wt, 'checkout', '-q', '--detach', 'HEAD~1');
+      } else sideways(wt, 'w.md');
+    });
+    const head = `${iso.branch}-head`;
+    const again = async () => {
+      await kernel.resume(runId, { restart: true });
+      return (await kernel.wait(runId))!.isolation!;
+    };
+    expect((await again()).headBranch).toBe(head);
+    expect(holders('z.md')).toEqual([head]);
+    const third = await again();
+    expect(third.headBranch).toBe(`${head}-2`);
+    expect(git(repo, 'rev-parse', third.headBranch!)).toBe(third.commit);
+    expect([holders('x.md'), holders('z.md'), holders('w.md')]).toEqual([[iso.branch], [head], [`${head}-2`]]);
+  });
+
   it('stays in a worktree that still has its dependencies when it cannot be saved', async () => {
     const lock = (wt: string) => path.resolve(wt, git(wt, 'rev-parse', '--git-path', 'index.lock'));
     const dep = (wt: string) => fs.existsSync(path.join(wt, 'node_modules', 'dep', 'index.js'));

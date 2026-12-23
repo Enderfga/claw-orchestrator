@@ -238,22 +238,21 @@ function isAncestor(repo: string, ancestor: string, commit: string): boolean {
 }
 
 /**
- * See that the run's branch holds `commit`: an agent may have committed on a
- * branch of its own or on a detached HEAD. The branch only ever moves forward;
- * a commit that diverged from it gets a branch beside it, which is returned.
+ * See that a branch of the run holds `commit`: an agent may have committed on a
+ * branch of its own or on a detached HEAD. A branch only ever moves forward; a
+ * commit that diverged from the run's goes to the first of `<branch>-head`,
+ * `<branch>-head-2`, … it does not diverge from, which is returned.
  */
 function keepOnBranch(isolation: RunIsolation, commit: string): string | undefined {
   const { repo, branch } = isolation;
-  const tip = tipOf(repo, branch);
-  if (tip === commit) return undefined;
-  if (tip === undefined || isAncestor(repo, tip, commit)) {
-    git(repo, ['update-ref', `refs/heads/${branch}`, commit]);
-    return undefined;
+  for (let n = 0; ; n++) {
+    const name = n === 0 ? branch : `${branch}-head${n === 1 ? '' : `-${n}`}`;
+    const tip = tipOf(repo, name);
+    if (tip === undefined || isAncestor(repo, tip, commit)) {
+      git(repo, ['update-ref', `refs/heads/${name}`, commit]);
+    } else if (!isAncestor(repo, commit, tip)) continue;
+    return n === 0 ? undefined : name;
   }
-  if (isAncestor(repo, commit, tip)) return undefined;
-  const headBranch = `${branch}-head`;
-  git(repo, ['update-ref', `refs/heads/${headBranch}`, commit]);
-  return headBranch;
 }
 
 /**

@@ -1217,7 +1217,8 @@ When the run ends — verified, refuted, failed or cancelled — what it left is
 to merge, inspect or delete; nothing is pushed. `isolation` on the run record names the branch, the base and the
 commit. An agent that committed on a branch of its own, or on a detached HEAD, has `clawo/<runId>` moved forward
 to that commit. When the commit does not follow from `clawo/<runId>` (the agent reset or rebased elsewhere), that
-branch stays and `clawo/<runId>-head`, named by `isolation.headBranch`, holds the commit. Resuming a finished run
+branch stays and `clawo/<runId>-head`, named by `isolation.headBranch`, holds the commit; if a resumed run diverges
+from that one too, it stays as well and the commit goes to `clawo/<runId>-head-2`, and so on. Resuming a finished run
 checks out the branch that holds the commit and continues there. A directory not in a git repository with a commit
 is refused at start.
 
