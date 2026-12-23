@@ -46,6 +46,7 @@ import {
   FALLBACK_MODEL,
 } from './models.js';
 import { buildSanitizer } from './sanitize.js';
+import { StderrTail } from './stderr-tail.js';
 import { resolveCustomEngine } from './engine-presets.js';
 import { customPlanMode } from './workspace-lock.js';
 import { withPlanInstruction } from './capability-fallbacks.js';
@@ -130,6 +131,8 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   // Persistent mode state
   private proc: ChildProcess | null = null;
   private _rl: LineReader | null = null;
+  /** The persistent process's last words on stderr. */
+  private _stderrTail?: StderrTail;
   private _streamCallbacks: StreamCallbacks | null = null;
   private _contextHighFired = false;
   /** Prompt of the turn in flight's latest request, from its `assistant` event (0 until one reports usage). */
@@ -369,7 +372,10 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       this._emitError(new Error(`stdout error: ${err.message}`)),
     );
 
+    const stderrTail = new StderrTail(this.sanitize);
+    this._stderrTail = stderrTail;
     this.proc.stderr?.on('data', (data: Buffer) => {
+      stderrTail.add(data);
       this.emit(SESSION_EVENT.LOG, `[${this.engineConfig.name}-stderr] ${this.sanitize(data.toString())}`);
     });
     // Writing to a CLI that has just died raises 'error' on stdin as well as in
@@ -414,7 +420,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
           clearTimeout(timeout);
           reject(
             new Error(
-              `${this.engineConfig.name} process exited prematurely with code ${code}. Session failed to start.`,
+              `${this.engineConfig.name} process exited prematurely with code ${code}. Session failed to start${stderrTail.suffix() || '.'}`,
             ),
           );
         }
@@ -436,7 +442,11 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         if (this.proc?.killed || this.proc?.exitCode !== null) {
           clearTimeout(timeout);
           this.removeListener(SESSION_EVENT.CLOSE, onCloseBeforeReady);
-          reject(new Error(`${this.engineConfig.name} CLI crashed on startup. Fallback timer aborted.`));
+          reject(
+            new Error(
+              `${this.engineConfig.name} CLI crashed on startup. Fallback timer aborted${stderrTail.suffix() || '.'}`,
+            ),
+          );
           return;
         }
         if (!this._isReady) {
@@ -1177,6 +1187,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
             result: text,
             stop_reason: 'process_exit',
             exit_code: code,
+            stderr_tail: this._stderrTail?.suffix() ?? '',
           } as StreamEvent,
         });
       };

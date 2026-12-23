@@ -23,6 +23,15 @@ import { randomUUID } from 'node:crypto';
 const mode = process.argv[2];
 const id = randomUUID();
 const emit = (v) => process.stdout.write(JSON.stringify(v) + '\\n');
+if (mode === 'option') {
+  process.stderr.write("error: unknown option '--advisor'\\n");
+  process.exit(1);
+}
+if (mode === 'resume') {
+  emit({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['No conversation found'] });
+  process.stderr.write('a warning\\n');
+  process.exit(1);
+}
 emit({ type: 'system', subtype: 'init', session_id: id });
 createInterface({ input: process.stdin }).on('line', (line) => {
   if (JSON.parse(line).type !== 'user') return;
@@ -33,6 +42,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (mode === 'partial') {
     const msg = { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Partial reply before crash' }] } };
     process.stdout.write(JSON.stringify(msg) + '\\n', () => process.exit(1));
+  } else if (mode === 'heap') {
+    process.stderr.write('FATAL ERROR: Reached heap limit\\n', () => process.exit(134));
   } else process.exit(1);
 });
 `;
@@ -72,7 +83,7 @@ afterAll(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-async function sendOnce(mode: 'empty' | 'partial' | 'success') {
+async function sendOnce(mode: 'empty' | 'partial' | 'success' | 'heap' | 'option' | 'resume') {
   const name = `exit-${mode}`;
   await tool('session_start').execute('start', {
     name,
@@ -103,6 +114,14 @@ describe('session_send when the engine process exits mid-turn', () => {
     expect(r.ok).toBe(false);
     expect(r.error).toMatch(/exited with code 1 before the turn finished/);
     expect(r.output).toBe('Partial reply before crash');
+  }, 30_000);
+
+  it('says what the process printed on stderr, in the middle of a turn and at the start', async () => {
+    const r = await sendOnce('heap');
+    expect(r.error).toMatch(/exited with code 134 before the turn finished.*FATAL ERROR: Reached heap limit/);
+    await expect(sendOnce('option')).rejects.toThrow(/exited prematurely with code 1.*unknown option '--advisor'/);
+    // The CLI's own account of a start it refused, over its warnings.
+    await expect(sendOnce('resume')).rejects.toThrow(/failed to start: No conversation found$/);
   }, 30_000);
 
   it('still reports a completed turn as ok', async () => {

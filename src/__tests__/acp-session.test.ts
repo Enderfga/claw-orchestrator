@@ -4,7 +4,7 @@
  * or `opencode acp` would be.
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -202,6 +202,35 @@ describe('acp engine', () => {
 
   it('refuses to resume on an agent that cannot load a session, instead of starting a new one', async () => {
     await expect(open({ resumeSessionId: 'fx-old' }, { FIXTURE_LOAD: '0' })).rejects.toThrow(/cannot resume a session/);
+  });
+
+  it('stops an agent whose start fails or is never answered, and names what it waited for', async () => {
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const s = new PersistentAcpSession({
+      name: 'acp-test',
+      cwd: os.tmpdir(),
+      acpAgent: { name: 'silent', command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'] },
+    } as SessionConfig);
+    live.push(s);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const failed = expect(s.start()).rejects.toThrow(/silent did not answer initialize within 300000 ms/);
+      const pid = s.pid!;
+      expect(alive(pid)).toBe(true);
+      await vi.advanceTimersByTimeAsync(300_000);
+      await failed;
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(alive(pid)).toBe(false), { timeout: 5_000 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('fails the turn when the agent process dies, and times a hung turn out', async () => {

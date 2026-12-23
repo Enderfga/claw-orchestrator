@@ -49,7 +49,13 @@ import { AcpAgentState, type AcpPlanEntry, type AcpSetting, type AcpTurnSettings
 import { killEngineTree, signalEngineGroup, spawnEngine } from './engine-spawn.js';
 import { resolveAcpAgent } from './engine-presets.js';
 import { resolveAlias } from './models.js';
-import { SESSION_EVENT, MAX_HISTORY_ITEMS, DEFAULT_HISTORY_LIMIT, TURN_TIMEOUT_MS } from './constants.js';
+import {
+  SESSION_EVENT,
+  MAX_HISTORY_ITEMS,
+  DEFAULT_HISTORY_LIMIT,
+  TURN_TIMEOUT_MS,
+  AUX_TIMEOUT_MS,
+} from './constants.js';
 import type {
   AcpAgentConfig,
   ContextBreakdown,
@@ -67,6 +73,7 @@ import type {
   TurnResult,
 } from './types.js';
 import { sanitizeSecrets } from './sanitize.js';
+import { StderrTail } from './stderr-tail.js';
 import { acpMcpServers, type AcpMcpCapabilities } from './mcp-servers.js';
 import { generatedMediaFields, type GrokMedia } from './grok-cli.js';
 import { readImageFile } from './validation.js';
@@ -600,7 +607,17 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
 
   // ── Lifecycle ──────────────────────────────────────────────────────────
 
+  /** Start the agent and open its session. A start that fails stops the process it started: no one else would. */
   async start(): Promise<this> {
+    try {
+      return await this._start();
+    } catch (err) {
+      this.stop();
+      throw err;
+    }
+  }
+
+  private async _start(): Promise<this> {
     const cwd = path.resolve(this.options.cwd || process.cwd());
     if (!fs.existsSync(cwd)) fs.mkdirSync(cwd, { recursive: true });
     this.options.cwd = cwd;
@@ -622,9 +639,11 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     }
     if (own) removeAtExit(own.dispose, proc);
     this.proc = proc;
-    proc.stderr?.on('data', (d: Buffer) =>
-      this.emit(SESSION_EVENT.LOG, `[acp:${this.agent.name}] ${sanitizeSecrets(d.toString())}`),
-    );
+    const stderrTail = new StderrTail();
+    proc.stderr?.on('data', (d: Buffer) => {
+      stderrTail.add(d);
+      this.emit(SESSION_EVENT.LOG, `[acp:${this.agent.name}] ${sanitizeSecrets(d.toString())}`);
+    });
     const exited = new Promise<never>((_, reject) => {
       proc.once('error', (err) => {
         this._disposeEnvironment();
@@ -634,7 +653,9 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
         this._isReady = false;
         this._disposeEnvironment();
         this._endRuns();
-        const err = new Error(`ACP agent ${this.agent.name} exited (${signal ?? `code ${code}`})`);
+        const err = new Error(
+          `ACP agent ${this.agent.name} exited (${signal ?? `code ${code}`})${stderrTail.suffix()}`,
+        );
         this.turnFail?.(err);
         this.turnFail = null;
         this.conn?.close(err);
@@ -689,32 +710,50 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     );
 
     const agent = this.conn.agent;
-    const init = await Promise.race([
+    /** `work` of the start, until the process exits or the agent has said nothing for too long. */
+    const answered = async <T>(what: string, work: Promise<T>, limitMs = AUX_TIMEOUT_MS): Promise<T> => {
+      let timer: NodeJS.Timeout | undefined;
+      const silent = new Promise<never>((_, reject) => {
+        if (limitMs <= 0) return;
+        timer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `ACP agent ${this.agent.name} did not answer ${what} within ${limitMs} ms: ` +
+                  'its command may not speak ACP, or it may be waiting for a login',
+              ),
+            ),
+          limitMs,
+        );
+      });
+      try {
+        return await Promise.race([work, exited, silent]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const init = await answered(
+      'initialize',
       agent.request(acp.methods.agent.initialize, {
         protocolVersion: acp.PROTOCOL_VERSION,
         clientCapabilities: {},
         clientInfo: { name: 'claw-orchestrator', version: '1' },
       }),
-      exited,
-    ]);
+      // A launcher may queue the process for as long as it likes; stop() ends such a start.
+      this.options.launcher?.length ? 0 : AUX_TIMEOUT_MS,
+    );
     const caps = init.agentCapabilities ?? {};
     this.promptImages = caps.promptCapabilities?.image === true;
     // The session's MCP servers, in the shape ACP takes them: a remote one the
     // agent does not take (its mcpCapabilities, or its extension's) ends the start here.
-    let mcpServers: acp.McpServer[];
-    try {
-      const mcpCaps = this.extension?.mcpCapabilities ?? caps.mcpCapabilities;
-      this.mcpTransports = [
-        'stdio',
-        ...(mcpCaps?.http ? ['http' as const] : []),
-        ...(mcpCaps?.sse ? ['sse' as const] : []),
-      ];
-      mcpServers = acpMcpServers(this.options.mcpServers, mcpCaps, this.agent.name, cwd);
-      this.acpMcpServers = mcpServers;
-    } catch (err) {
-      this.stop();
-      throw err;
-    }
+    const mcpCaps = this.extension?.mcpCapabilities ?? caps.mcpCapabilities;
+    this.mcpTransports = [
+      'stdio',
+      ...(mcpCaps?.http ? ['http' as const] : []),
+      ...(mcpCaps?.sse ? ['sse' as const] : []),
+    ];
+    const mcpServers = acpMcpServers(this.options.mcpServers, mcpCaps, this.agent.name, cwd);
+    this.acpMcpServers = mcpServers;
 
     const resumeId = this.options.resumeSessionId;
     if (resumeId) {
@@ -722,19 +761,18 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       // the caller asked for that conversation, and a new one would silently
       // drop everything it knew.
       if (caps.sessionCapabilities?.resume) {
-        const resumed = await Promise.race([
+        const resumed = await answered(
+          'session/resume',
           agent.request(acp.methods.agent.session.resume, { sessionId: resumeId, cwd, mcpServers }),
-          exited,
-        ]);
+        );
         this.state.absorbSession(resumed);
       } else if (caps.loadSession) {
-        const loaded = await Promise.race([
+        const loaded = await answered(
+          'session/load',
           agent.request(acp.methods.agent.session.load, { sessionId: resumeId, cwd, mcpServers }),
-          exited,
-        ]);
+        );
         this.state.absorbSession(loaded);
       } else {
-        this.stop();
         throw new Error(`ACP agent ${this.agent.name} cannot resume a session (no loadSession or resume capability)`);
       }
       // Set only now: `session/load` replays the conversation as updates
@@ -742,7 +780,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
       // that history is not this session's work.
       this.acpSessionId = resumeId;
     } else {
-      const created = await Promise.race([agent.request(acp.methods.agent.session.new, { cwd, mcpServers }), exited]);
+      const created = await answered('session/new', agent.request(acp.methods.agent.session.new, { cwd, mcpServers }));
       this.acpSessionId = created.sessionId;
       this.state.absorbSession(created);
       this.pendingInstructions = this._newSessionInstructions();
@@ -753,12 +791,7 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     }
 
     // The session's model, effort and mode, on what the agent offers; a value it does not offer ends the start.
-    try {
-      await this._applySessionSettings();
-    } catch (err) {
-      this.stop();
-      throw err;
-    }
+    await answered("the session's settings", this._applySessionSettings());
 
     this.sessionId = `acp-${this.agent.name}-${Date.now().toString(36)}`;
     this._startTime = new Date().toISOString();

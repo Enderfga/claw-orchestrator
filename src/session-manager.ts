@@ -1850,6 +1850,8 @@ export class SessionManager {
   /** Each session's goal surface, holding its workspace while the goal is active. */
   private _heldGoals = new Map<string, WorkspaceHeldGoal>();
   private _pendingSessions = new Map<string, Promise<SessionInfo>>();
+  /** What ends each engine start still running, by session name: not in `sessions`, it can hang there. */
+  private _startStops = new Map<string, () => void>();
   /**
    * Starts that passed the capacity check and are not in `sessions` yet. The
    * check runs before the first await and a session enters the map only after
@@ -2371,12 +2373,30 @@ export class SessionManager {
     }
     // `clawo delegate` in its shell acts for the session with its endpoint and token, on the forum or not.
     if (!memberEnv && channels.includes('shell')) memberEnv = await this._delegateEnv(name);
+    let stopped = false;
     try {
-      await runInLineage(this._lineage(name, fullConfig), () => runWithSessionEnv(memberEnv, () => session.start()));
+      const started = runInLineage(this._lineage(name, fullConfig), () =>
+        runWithSessionEnv(memberEnv, () => session.start()),
+      );
+      await new Promise<void>((resolve, reject) => {
+        this._startStops.set(name, () => {
+          stopped = true;
+          session.stop();
+          // A start that was not waiting on the process yet may still open one.
+          started.then(
+            () => session.stop(),
+            () => undefined,
+          );
+          reject(new Error(`session '${name}' was stopped while it was starting`));
+        });
+        started.then(() => resolve(), reject);
+      });
     } catch (err) {
-      this._circuitBreaker.recordFailure(engine);
+      if (!stopped) this._circuitBreaker.recordFailure(engine);
       if (plain) this._messaging.leave(name);
       throw err;
+    } finally {
+      this._startStops.delete(name);
     }
 
     // Engine started successfully — reset circuit breaker
@@ -3089,7 +3109,8 @@ export class SessionManager {
             const code = evt.exit_code;
             turnError =
               `the ${managed.config.engine || 'claude'} process exited` +
-              `${typeof code === 'number' ? ` with code ${code}` : ''} before the turn finished`;
+              `${typeof code === 'number' ? ` with code ${code}` : ''} before the turn finished` +
+              `${typeof evt.stderr_tail === 'string' ? evt.stderr_tail : ''}`;
           }
           if (typeof evt?.stop_detail === 'string') stopDetail = evt.stop_detail;
           // Stopped at a spend cap: the partial reply stays in `output`, the cap is the error.
@@ -6706,6 +6727,15 @@ export class SessionManager {
   }
 
   async stopSession(name: string, opts: { keepPersisted?: boolean } = {}): Promise<void> {
+    if (!this.sessions.has(name)) {
+      const stopStart = this._startStops.get(name);
+      // The start fails with the stop; a conversation it was taking up stays resumable.
+      if (stopStart) {
+        stopStart();
+        await this._pendingSessions.get(name)?.catch(() => undefined);
+        return;
+      }
+    }
     const managed = this._getSession(name);
     // A coordinator's swarm: ended by a stop, or put to sleep by one that keeps the session resumable.
     const swarm = this._swarms.get(name);
@@ -6746,6 +6776,8 @@ export class SessionManager {
     // A turn still running ends with it: that is why it failed, not what the engine printed as its process ended.
     managed.halted ??= stoppedReason(name);
     managed.session.stop();
+    // The next engine a failover was starting for it.
+    this._startStops.get(name)?.();
     // Off the session forum. Its unread mail was for this conversation: a stop that ends it ends
     // the mail too, so a later session that takes the name does not receive it; a stop that keeps
     // the session resumable leaves the mail waiting for it.
@@ -7828,6 +7860,8 @@ export class SessionManager {
         }
         return record;
       } catch (err) {
+        // Stopped while its next engine was starting.
+        if (this.sessions.get(name) !== managed) return undefined;
         setAside(state, next, undefined);
         this.logger.warn(`[SessionManager] ${name}: could not move to ${label}: ${(err as Error).message}`);
         next = nextTarget(state, ctx.moves.tried, Date.now());
@@ -8178,6 +8212,7 @@ export class SessionManager {
       this._swarms.delete(name);
       await swarm.detach(true).catch(() => undefined);
     }
+    for (const stopStart of this._startStops.values()) stopStart();
     // Stop all sessions
     for (const [name, managed] of this.sessions) {
       try {

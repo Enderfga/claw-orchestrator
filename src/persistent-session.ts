@@ -46,6 +46,7 @@ import {
   type ModelPricing,
 } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
+import { StderrTail } from './stderr-tail.js';
 import { readImageFile } from './validation.js';
 import { removeAccountSettings, writeAccountSettings, type AccountUsage } from './claude-accounts.js';
 import {
@@ -320,6 +321,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   private claudeBin: string;
   private proc: ChildProcess | null = null;
   private _rl: LineReader | null = null;
+  /** The current process's last words on stderr. */
+  private _stderrTail?: StderrTail;
   private _isReady = false;
   private _isPaused = false;
   /** The session's `mcpServers` as a `--mcp-config` file of its own, removed when its process ends. */
@@ -1038,8 +1041,11 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       this._emitError(new Error(`stdout error: ${err.message}`)),
     );
 
+    const stderrTail = new StderrTail();
+    this._stderrTail = stderrTail;
     this.proc.stderr?.on('data', (data: Buffer) => {
       const text = data.toString();
+      stderrTail.add(text);
       this.emit(SESSION_EVENT.LOG, `[stderr] ${sanitizeSecrets(text)}`);
       this._noteBudgetStop(text);
     });
@@ -1098,11 +1104,21 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         reject(err);
       });
 
+      // Why the CLI ended: the result it wrote first (a conversation it cannot resume), else its stderr.
+      let refused = '';
+      const onResult = (event: StreamEvent) => {
+        const errors = (event as { errors?: unknown }).errors;
+        if (Array.isArray(errors)) refused = errors.filter((e) => typeof e === 'string').join('; ');
+      };
+      this.on(SESSION_EVENT.RESULT, onResult);
+      this.once(SESSION_EVENT.READY, () => this.removeListener(SESSION_EVENT.RESULT, onResult));
+      const why = () => (refused ? `: ${sanitizeSecrets(refused)}` : stderrTail.suffix() || '.');
+
       // Detect premature CLI exit to avoid hanging or marking a dead process as "ready".
       const onCloseBeforeReady = (code: number | null) => {
         if (!this._isReady) {
           clearTimeout(timeout);
-          reject(new Error(`Claude process exited prematurely with code ${code}. Session failed to start.`));
+          reject(new Error(`Claude process exited prematurely with code ${code}. Session failed to start${why()}`));
         }
       };
       this.once(SESSION_EVENT.CLOSE, onCloseBeforeReady);
@@ -1124,7 +1140,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         if (this.proc?.killed || this.proc?.exitCode !== null) {
           clearTimeout(timeout);
           this.removeListener(SESSION_EVENT.CLOSE, onCloseBeforeReady);
-          reject(new Error('Claude CLI process crashed immediately upon startup. Fallback timer aborted.'));
+          reject(new Error(`Claude CLI process crashed immediately upon startup. Fallback timer aborted${why()}`));
           return;
         }
         if (!this._isReady) {
@@ -2461,6 +2477,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
             result: text,
             stop_reason: 'process_exit',
             exit_code: code,
+            stderr_tail: this._stderrTail?.suffix() ?? '',
           } as StreamEvent,
         });
       };
