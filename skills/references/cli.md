@@ -54,7 +54,7 @@ The server exposes an OpenAI-compatible chat completions endpoint, enabling any 
 3. A hash of the model, system prompt and tool definitions (`sys-<hash>`)
 4. `default`, when all of those are empty
 
-An `X-Session-Reset: 1` (or `true`) header answers the request from a fresh session: the session under that key is stopped first, and the fresh one is stopped once the reply is sent.
+An `X-Session-Reset: 1` (or `true`) header answers the request from a fresh session: with an `X-Session-Id` or `user`, the session under that key is stopped first; under a hashed key, which callers share, it is stopped once its running turn ends, and the new conversation runs beside it in a session of its own. The fresh session is stopped once the reply is sent.
 
 **Model routing:** The `model` field picks the engine. A model id or alias in the model registry routes to the engine it is registered under (`opus` → Claude, `gemini-3.8-flash` / `agy-pro` → Antigravity), and an `agy/` prefix always selects Antigravity (`agy`). Other names route by prefix:
 

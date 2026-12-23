@@ -1224,7 +1224,8 @@ export async function handleChatCompletion(
     );
     return;
   }
-  if (route.rerouted) {
+  // A new conversation's calls come from its own session, which the key never names: nothing changed there.
+  if (route.rerouted && singleUseSessions.get(route.session) !== sessionName) {
     const created = sessionCreatedFrom.get(route.session);
     const changed = created
       ? (['model', 'system', 'tools'] as const).filter((k) => created[k] !== keyInputs[k]).join(', ') || 'nothing'
@@ -1233,8 +1234,8 @@ export async function handleChatCompletion(
       `[openai-compat] ${new Date().toISOString()} tool results for '${route.session}' arrived under key '${sessionName}'; ` +
         `routed to the session that issued the calls. Changed since that session was created: ${changed}`,
     );
-    sessionName = route.session;
   }
+  sessionName = route.session;
 
   // Closing the connection is the only way a client of this API has to stop a turn.
   const gone = new AbortController();
@@ -1262,7 +1263,12 @@ export async function handleChatCompletion(
     sessionName = `${base}-${randomUUID().slice(0, 8)}`;
     boundedSet(singleUseSessions, sessionName, base, MAX_SEEDED_CONVERSATIONS);
   }
-  while (endingSessions.has(sessionName)) await endingSessions.get(sessionName);
+  let stream: ChatStream | undefined;
+  if (endingSessions.has(sessionName)) {
+    // It ends when the turn running on it does. A streamed reply opens now, so no idle timeout cuts the wait.
+    if (request.stream === true) stream = openChatStream(res, resolvedModel);
+    while (endingSessions.has(sessionName)) await endingSessions.get(sessionName);
+  }
   if (gone.signal.aborted) return;
 
   const release = useSession(sessionName);
@@ -1273,6 +1279,7 @@ export async function handleChatCompletion(
       model: resolvedModel,
       keyInputs,
       signal: gone.signal,
+      stream,
     });
   } finally {
     release();
@@ -1292,9 +1299,11 @@ async function completeOnSession(
     keyInputs: ReturnType<typeof sessionKeyInputs>;
     /** Aborted when the client goes away before its answer. */
     signal: AbortSignal;
+    /** The streamed reply, when it was opened before the session was free. */
+    stream?: ChatStream;
   },
 ): Promise<void> {
-  const { sessionName, engine, model: resolvedModel, keyInputs, signal } = target;
+  const { sessionName, engine, model: resolvedModel, keyInputs, signal, stream } = target;
 
   // Resolved before extracting, because the extraction needs to know whether the engine's
   // conversation already holds the earlier tool results. In the tool-loop branch
@@ -1375,12 +1384,17 @@ async function completeOnSession(
       boundedSet(sessionToolFingerprints, sessionName, keyInputs.tools, MAX_SEEDED_CONVERSATIONS);
       boundedSet(sessionCreatedFrom, sessionName, keyInputs, MAX_SEEDED_CONVERSATIONS);
     } catch (err) {
-      res.writeHead(503, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          error: { message: `Failed to start session: ${(err as Error).message}`, type: 'server_error' },
-        }),
-      );
+      const failure = JSON.stringify({
+        error: { message: `Failed to start session: ${(err as Error).message}`, type: 'server_error' },
+      });
+      if (stream) {
+        stream.write(failure);
+        stream.write('[DONE]');
+        stream.end();
+      } else {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(failure);
+      }
       return;
     }
   }
@@ -1495,8 +1509,6 @@ async function completeOnSession(
     userMessage = `${toolBlock}\n\n${userMessage}`;
   }
 
-  const completionId = `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 29)}`;
-
   // Recorded AFTER the send, and only if it landed. The two ways to be wrong are not symmetric:
   // forgetting a turn that landed replays it once more, while assuming a turn landed that did not
   // drops context silently — the failure this path exists to remove. So the record belongs on the
@@ -1505,8 +1517,18 @@ async function completeOnSession(
   // Measured before the move: a first turn whose send threw, then the caller's short confirmation,
   // reached the engine as the confirmation alone. A returned `result.error` is the other side of the
   // line and DOES record — the CLI has the prompt even though the caller gets a 502.
-  const respond = request.stream === true ? handleStreaming : handleNonStreaming;
-  const landed = await respond(manager, sessionName, resolvedModel, userMessage, completionId, res, hasTools, signal);
+  const landed =
+    request.stream === true
+      ? await handleStreaming(
+          manager,
+          sessionName,
+          resolvedModel,
+          userMessage,
+          stream ?? openChatStream(res, resolvedModel),
+          hasTools,
+          signal,
+        )
+      : await handleNonStreaming(manager, sessionName, resolvedModel, userMessage, res, hasTools, signal);
   // A turn cut off by its client may be in the engine's conversation or not: the next request replays.
   if (signal.aborted) seededConversations.delete(sessionName);
   else if (landed) rememberSeededConversation(sessionName, request.messages);
@@ -1602,16 +1624,20 @@ function getToolDescription(toolName: string, toolInput?: Record<string, unknown
 
 // ─── Non-Streaming ───────────────────────────────────────────────────────────
 
+function newCompletionId(): string {
+  return `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 29)}`;
+}
+
 async function handleNonStreaming(
   manager: SessionManagerLike,
   sessionName: string,
   model: string,
   userMessage: string,
-  completionId: string,
   res: http.ServerResponse,
   hasTools: boolean,
   signal: AbortSignal,
 ): Promise<boolean> {
+  const completionId = newCompletionId();
   // Whether the send LANDED: the engine took the prompt. Not the same as the turn succeeding —
   // `sendMessage` returning is the signal, so a `result.error` (answered 502) counts, because the
   // CLI received the prompt and its transcript holds it. Only a throw leaves it unknown, and that
@@ -1675,21 +1701,16 @@ async function handleNonStreaming(
 
 // ─── Streaming ───────────────────────────────────────────────────────────────
 
-async function handleStreaming(
-  manager: SessionManagerLike,
-  sessionName: string,
-  model: string,
-  userMessage: string,
-  completionId: string,
-  res: http.ServerResponse,
-  hasTools: boolean,
-  signal: AbortSignal,
-): Promise<boolean> {
-  // Whether the send LANDED: the engine took the prompt. Not the same as the turn succeeding —
-  // `sendMessage` returning is the signal, so a `result.error` (answered 502) counts, because the
-  // CLI received the prompt and its transcript holds it. Only a throw leaves it unknown, and that
-  // is the one the caller must not record. See rememberSeededConversation's call site.
-  let landed = false;
+/** A streamed reply: its headers and role chunk are out, and a keepalive goes every 30 s until it ends. */
+interface ChatStream {
+  completionId: string;
+  /** Send one event; dropped once the client is gone. */
+  write(data: string): void;
+  end(): void;
+}
+
+function openChatStream(res: http.ServerResponse, model: string): ChatStream {
+  const completionId = newCompletionId();
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
@@ -1698,40 +1719,55 @@ async function handleStreaming(
   });
 
   let clientDisconnected = false;
-  res.on('close', () => {
-    clientDisconnected = true;
-  });
   // A write after end() does not throw: it emits ERR_STREAM_WRITE_AFTER_END
   // later, which with no listener would end the process. `end()` comes before
   // `'close'`, and a chunk can still arrive after the turn has been settled.
   const writable = (): boolean => !clientDisconnected && !res.writableEnded && !res.destroyed;
+  const send = (text: string): void => {
+    if (!writable()) return;
+    try {
+      res.write(text);
+    } catch {
+      clientDisconnected = true;
+    }
+  };
+  const heartbeatTimer = setInterval(() => send(': keepalive\n\n'), 30_000);
+  res.on('close', () => {
+    clientDisconnected = true;
+    clearInterval(heartbeatTimer);
+  });
   res.on('error', () => {
     clientDisconnected = true;
   });
 
-  const writeSSE = (data: string) => {
-    if (writable()) {
-      try {
-        res.write(`data: ${data}\n\n`);
-      } catch {
-        clientDisconnected = true;
-      }
-    }
-  };
-
+  const write = (data: string): void => send(`data: ${data}\n\n`);
   // Initial chunk with role
-  writeSSE(JSON.stringify(formatCompletionChunk(completionId, model, { role: 'assistant' }, null)));
+  write(JSON.stringify(formatCompletionChunk(completionId, model, { role: 'assistant' }, null)));
+  return {
+    completionId,
+    write,
+    end: () => {
+      clearInterval(heartbeatTimer);
+      if (!clientDisconnected) res.end();
+    },
+  };
+}
 
-  // SSE keepalive heartbeat
-  const heartbeatTimer = setInterval(() => {
-    if (writable()) {
-      try {
-        res.write(': keepalive\n\n');
-      } catch {
-        clientDisconnected = true;
-      }
-    }
-  }, 30_000);
+async function handleStreaming(
+  manager: SessionManagerLike,
+  sessionName: string,
+  model: string,
+  userMessage: string,
+  stream: ChatStream,
+  hasTools: boolean,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const { completionId, write: writeSSE } = stream;
+  // Whether the send LANDED: the engine took the prompt. Not the same as the turn succeeding —
+  // `sendMessage` returning is the signal, so a `result.error` (answered 502) counts, because the
+  // CLI received the prompt and its transcript holds it. Only a throw leaves it unknown, and that
+  // is the one the caller must not record. See rememberSeededConversation's call site.
+  let landed = false;
 
   // Without tools, text chunks stream as they arrive. With tools, the text before
   // the reply's first `<` streams as well — no `<tool_calls>` block, nor an echoed
@@ -1781,7 +1817,6 @@ async function handleStreaming(
       // left to tell the caller this turn failed rather than replied.
       writeSSE(JSON.stringify({ error: { message: result.error, type: 'upstream_error' } }));
       writeSSE('[DONE]');
-      if (!clientDisconnected) res.end();
       return landed;
     }
 
@@ -1860,11 +1895,7 @@ async function handleStreaming(
     writeSSE(JSON.stringify({ error: { message: (err as Error).message, type: 'server_error' } }));
     writeSSE('[DONE]');
   } finally {
-    clearInterval(heartbeatTimer);
-  }
-
-  if (!clientDisconnected) {
-    res.end();
+    stream.end();
   }
   return landed;
 }

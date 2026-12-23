@@ -5,7 +5,7 @@
  * the `developer` role, which is `system` under the name newer clients use.
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -68,7 +68,8 @@ class FakeResponse extends EventEmitter {
     this.status = status;
     return this;
   }
-  write() {
+  write(text: string) {
+    this.body += text;
     return true;
   }
   end(body = '') {
@@ -146,8 +147,48 @@ describe('new conversations that overlap', () => {
     await next.done;
   });
 
+  it('opens a streamed reply while it waits for the old conversation to end', async () => {
+    const h = harness();
+    const running = h.post([SYSTEM, user('long')]);
+    await h.until(() => h.sends.length === 1);
+    const reset = h.post([SYSTEM, user('fresh')], RESET);
+    await h.until(() => h.sends.length === 2);
+
+    const next = h.post([SYSTEM, user('after')], {}, { stream: true });
+    await h.until(() => next.res.status === 200);
+    expect(next.res.body).toContain('"role":"assistant"');
+    expect(h.sends).toHaveLength(2);
+
+    h.sends.forEach((s) => s.finish());
+    await Promise.all([running.done, reset.done]);
+    await h.until(() => h.sends.length === 3);
+    h.sends[2].finish('hello');
+    await next.done;
+    expect(next.res.body.match(/"role":"assistant"/g)).toHaveLength(1);
+    expect(next.res.body).toContain('"content":"hello"');
+    expect(next.res.body.endsWith('data: [DONE]\n\n')).toBe(true);
+    expect(next.res.writableEnded).toBe(true);
+  });
+
+  it('answers a start that fails after the wait in the open stream', async () => {
+    const h = harness();
+    const running = h.post([SYSTEM, user('long')]);
+    await h.until(() => h.sends.length === 1);
+    const reset = h.post([SYSTEM, user('fresh')], RESET);
+    await h.until(() => h.sends.length === 2);
+    const next = h.post([SYSTEM, user('after')], {}, { stream: true });
+    h.manager.startSession = async () => {
+      throw new Error('no slot');
+    };
+    h.sends.forEach((s) => s.finish());
+    await Promise.all([running.done, reset.done, next.done]);
+    expect(next.res.body).toMatch(/"message":"Failed to start session: no slot".*\n\ndata: \[DONE\]\n\n$/);
+    expect(next.res.writableEnded).toBe(true);
+  });
+
   it('keeps a tool loop on its own session, stopped once the loop ends', async () => {
     const h = harness();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const first = h.post([SYSTEM, user('go')], RESET, { tools: TOOLS });
     await h.until(() => h.sends.length === 1);
     h.sends[0].finish(CALL);
@@ -185,6 +226,9 @@ describe('new conversations that overlap', () => {
     h.sends[2].finish('done');
     await third.done;
     await h.until(() => h.live.size === 0);
+    // Its key never names the session that issued the calls: that is no change to report.
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 
   it('on a named session, the reset stops the turn before it and keeps its own', async () => {

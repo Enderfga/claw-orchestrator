@@ -26,7 +26,7 @@ read as `system`. `max_tokens` is
 validated (it must be a positive number) but does not limit the reply; `temperature` and other sampling fields are
 ignored — the CLI runs with its own settings.
 
-A streamed reply opens with a `role` chunk, sends a `: keepalive` comment every 30 seconds while the turn runs,
+A streamed reply opens with a `role` chunk, sends a `: keepalive` comment every 30 seconds while it waits and while the turn runs,
 ends with a chunk carrying `finish_reason` (and `usage`, when available), then `data: [DONE]`. Content
 deltas go out as the engine writes them; a message that follows a tool call starts a new paragraph when the text
 before it ends mid-line. When the request carries `tools`, the reply's text streams up to its first `<` — no
@@ -563,7 +563,8 @@ The checks that run before a request reaches the bridge answer in the server's o
 | 429    | Rate limited (`OPENCLAW_RATE_LIMIT` exceeded)     |
 
 A streamed request has already received `200` by the time the turn runs, so a turn that ends in an error
-(`upstream_error`) or fails mid-turn (`server_error`) arrives as a `data: {"error": {...}}` frame followed by
+(`upstream_error`) or fails mid-turn (`server_error`), or a session that fails to start after the request waited for
+the one before it to end, arrives as a `data: {"error": {...}}` frame followed by
 `data: [DONE]`.
 
 ## Related
