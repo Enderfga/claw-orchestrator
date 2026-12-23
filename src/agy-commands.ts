@@ -209,28 +209,37 @@ export function agySkillCommands(skills: unknown, taken: ReadonlySet<string> = n
 const SKIP_INTERVIEW = '[skip-interview]';
 
 /**
+ * Whether what follows `/teamwork` already says how to handle the interview: agy
+ * reads only a leading bracket, as a list of names, and `skip-interview` is the
+ * one it knows. `[interview]` is left as a caller wrote it, to ask for one. Any
+ * other bracket (`[P0] fix it`) is part of the task.
+ */
+const saysInterview = (rest: string): boolean =>
+  /^\s*\[(?:\s*interview\s*|(?:[^\]]*[\s,])?skip-interview(?:[\s,][^\]]*)?)\]/i.test(rest);
+
+/**
  * The prompt that runs `command` (without its `/`, possibly with arguments of its
- * own, e.g. `teamwork`) on `text`. `/teamwork` gets `[skip-interview]` unless the
- * command or the text already starts with a bracketed directive.
+ * own, e.g. `teamwork`) on `text`. `/teamwork` gets `[skip-interview]` unless what
+ * follows it says so already.
  */
 export function agyCommandPrompt(command: string, text: string | undefined): string {
   const head = command.trim().replace(/^\//, '');
   const body = text?.trim() ?? '';
   const word = head.split(/\s+/)[0];
-  const directive = /\[[^\]]*\]/.test(head.slice(word.length)) || body.startsWith('[');
-  const skip = word === 'teamwork' && !directive ? ` ${SKIP_INTERVIEW}` : '';
-  return `/${head}${skip}${body ? ` ${body}` : ''}`;
+  const rest = `${head.slice(word.length)}${body ? ` ${body}` : ''}`;
+  const skip = word === 'teamwork' && !saysInterview(rest) ? ` ${SKIP_INTERVIEW}` : '';
+  return `/${word}${skip}${rest}`;
 }
 
 /**
  * A message written as `/teamwork …`, with `[skip-interview]` after the command
- * as `agyCommandPrompt` gives it, unless a bracketed directive is already there:
- * print mode cannot answer the interview. Any other message is returned as it is.
+ * as `agyCommandPrompt` gives it, unless it is already there: print mode
+ * cannot answer the interview. Any other message is returned as it is.
  */
 export function agyWithSkipInterview(message: string): string {
   if (agyLeadingCommand(message) !== 'teamwork') return message;
   const rest = message.trimStart().slice('/teamwork'.length);
-  return rest.trimStart().startsWith('[') ? message : agyCommandPrompt('teamwork', rest);
+  return saysInterview(rest) ? message : agyCommandPrompt('teamwork', rest);
 }
 
 /**

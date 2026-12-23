@@ -29,6 +29,7 @@ const {
   agyAllowedCommands,
   agyDenialContinuation,
 } = await import('../persistent-agy-session.js');
+const { killEngineTree } = await import('../engine-spawn.js');
 type Session = InstanceType<typeof PersistentAgySession>;
 
 const CONV = '7f861d2c-e074-4c04-a581-a648fa4d43c8';
@@ -351,6 +352,12 @@ describe('runCommand and listCommands', () => {
     expect(s.applyTurnCommand('teamwork', 'do it')).toBe('/teamwork [skip-interview] do it');
     expect(s.applyTurnCommand('teamwork [skip-interview]', 'do it')).toBe('/teamwork [skip-interview] do it');
     expect(s.applyTurnCommand('teamwork', '[skip-interview] do it')).toBe('/teamwork [skip-interview] do it');
+    expect(s.applyTurnCommand('teamwork', '[fast, skip-interview] do it')).toBe(
+      '/teamwork [fast, skip-interview] do it',
+    );
+    // A tag is part of the task, not a directive.
+    expect(s.applyTurnCommand('teamwork', '[P0] fix it')).toBe('/teamwork [skip-interview] [P0] fix it');
+    expect(s.applyTurnCommand('teamwork [P0]', 'fix it')).toBe('/teamwork [skip-interview] [P0] fix it');
   });
 
   it('runs /swarm as a command whatever /skills lists, with agy deadline set from the timeout given', async () => {
@@ -368,14 +375,16 @@ describe('runCommand and listCommands', () => {
 
   it('gives a message written as /teamwork [skip-interview], as session_command does', async () => {
     const s = await started();
-    script(turn('a'), turn('b'), turn('c'));
+    script(turn('a'), turn('a'), turn('b'), turn('c'), turn('d'));
     await s.send('/teamwork Build the site', { waitForComplete: true });
     await s.send('/teamwork [interview] Build the site', { waitForComplete: true });
+    await s.send('/teamwork [P0] Build the site', { waitForComplete: true });
     await s.send('/boost Build the site', { waitForComplete: true });
     expect(argsOf(0)[1]).toBe('/teamwork [skip-interview] Build the site');
     // A directive of the caller's own is left as written, and so is any other command.
     expect(argsOf(1)[1]).toBe('/teamwork [interview] Build the site');
-    expect(argsOf(2)[1]).toBe('/boost Build the site');
+    expect(argsOf(2)[1]).toBe('/teamwork [skip-interview] [P0] Build the site');
+    expect(argsOf(3)[1]).toBe('/boost Build the site');
   });
 
   it('keeps [skip-interview] right after /teamwork when appendSystemPrompt goes first', async () => {
@@ -383,6 +392,21 @@ describe('runCommand and listCommands', () => {
     script(turn('a'));
     await s.send('/teamwork Build the site', { waitForComplete: true });
     expect(argsOf(0)[1]).toBe('/teamwork [skip-interview] Be brief.\n\n---\n\nBuild the site');
+  });
+
+  it('sends appendSystemPrompt with the next message when the first, a bare command, cannot carry it', async () => {
+    const s = await started({ appendSystemPrompt: 'CHARTER' });
+    script(turn('one'), turn('two'), turn('three'), turn('four'));
+    await s.send('/my-skill', { waitForComplete: true });
+    await s.send('/other-skill', { waitForComplete: true });
+    await s.send('now do it', { waitForComplete: true });
+    await s.send('and more', { waitForComplete: true });
+    expect([0, 1, 2, 3].map((i) => argsOf(i)[1])).toEqual([
+      '/my-skill',
+      '/other-skill',
+      'CHARTER\n\n---\n\nnow do it',
+      'and more',
+    ]);
   });
 
   it('leaves /teamwork as text in a session that reads no slash commands', async () => {
@@ -561,6 +585,55 @@ describe('aliases', () => {
     script({ lines: [], code: 1, stderr: 'not signed in' }, turn('OK'));
     await s.send('a', { waitForComplete: true });
     expect(modelArg(1)).toBe('gemini-4-argon');
+  });
+});
+
+describe('a stop or an interrupt while an alias is being resolved', () => {
+  /** `agy models` answers when the test says so; every later process is a plain turn. */
+  function heldListing() {
+    const listing = mockProcess();
+    mockSpawn.mockImplementation((_bin: string, args: string[]) => {
+      if (args[0] === 'models') return listing;
+      const proc = mockProcess();
+      setTimeout(() => {
+        for (const l of turn('RAN').lines) proc.stdout.push(`${JSON.stringify(l)}\n`);
+        proc.stdout.push(null);
+        proc.emit('close', 0);
+      }, 5);
+      return proc;
+    });
+    return {
+      listing,
+      answer() {
+        listing.stdout.push('gemini-4-carbon-high\tCarbon\n');
+        listing.emit('close', 0);
+      },
+    };
+  }
+
+  it('ends the turn on stop, and starts no agy afterwards', async () => {
+    const s = await started({ model: 'agy-pro' });
+    const held = heldListing();
+    const sent = s.send('x', { waitForComplete: true }).catch((e: Error) => e);
+    s.stop();
+    expect(vi.mocked(killEngineTree)).toHaveBeenCalledWith(held.listing);
+    expect(((await sent) as Error).message).toMatch(/not ready/);
+    held.answer();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mockSpawn).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends the turn on interrupt; the session takes the next send', async () => {
+    const s = await started({ model: 'agy-pro' });
+    const held = heldListing();
+    const sent = s.send('x', { waitForComplete: true }).catch((e: Error) => e);
+    expect(s.interruptRun()).toBe(true);
+    expect(((await sent) as Error).message).toMatch(/interrupted/);
+    expect(s.interruptRun()).toBe(false);
+    held.answer();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mockSpawn).toHaveBeenCalledTimes(1);
+    expect(((await s.send('y', { waitForComplete: true })) as { text: string }).text).toBe('RAN');
   });
 });
 

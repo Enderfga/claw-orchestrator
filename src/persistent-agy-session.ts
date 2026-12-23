@@ -544,8 +544,14 @@ export class PersistentAgySession extends BaseOneShotSession {
   /** The commands `listCommands` read, and when. */
   private _commands: { at: number; list: EngineCommand[] } | undefined;
 
-  /** Info-command processes, run beside the turns; stop() ends them. */
+  /** Info-command and `agy models` processes, which are no turn's; stop() ends them. */
   private readonly _infoProcs = new Set<ChildProcess>();
+
+  /** Ends the turn now waiting for `agy models` to say what its alias runs on: it has no process to stop yet. */
+  private _endAliasWait: ((why: Error) => void) | undefined;
+
+  /** The conversation was opened by a command that could not carry `appendSystemPrompt`: the next message does. */
+  private _instructionsOwed = false;
 
   /** Set only while `send()` builds its message for a turn that reads agy's commands whatever the session says. */
   private _commandsForced = false;
@@ -658,20 +664,22 @@ export class PersistentAgySession extends BaseOneShotSession {
     return { labels, ids };
   }
 
-  /** `agy models`: each model id with its label. */
-  private _listModels(): Promise<Map<string, string>> {
+  /** `agy models`: each model id with its label. stop() ends it. */
+  private _listModels(timeoutMs = 60_000): Promise<Map<string, string>> {
     return new Promise((resolve, reject) => {
       const proc = spawnEngine(this.engineBin, ['models'], {
         launcher: this.options.launcher,
         cwd: this.options.cwd || process.cwd(),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
+      this._infoProcs.add(proc);
+      proc.once('close', () => this._infoProcs.delete(proc));
       let out = '';
       let err = '';
       const timer = setTimeout(() => {
         killEngineTree(proc);
         reject(new Error('agy models did not answer in time'));
-      }, 60_000);
+      }, timeoutMs);
       timer.unref?.();
       proc.stdout?.on('data', (d: Buffer) => (out += d.toString()));
       proc.stderr?.on('data', (d: Buffer) => (err += d.toString()));
@@ -697,15 +705,20 @@ export class PersistentAgySession extends BaseOneShotSession {
     return !!this.agyConversationId;
   }
 
-  /** `appendSystemPrompt` on the first message, kept behind the command the message starts with. */
+  /**
+   * `appendSystemPrompt` on the first message, kept behind the command the message starts with. A bare
+   * command cannot carry it, so the first message that can does, on a conversation this session opened.
+   */
   protected override _withAppendedInstructions(message: string): string {
     const instructions = this.options.appendSystemPrompt?.trim();
-    if (!instructions || this._continuesConversation()) return message;
-    return agyPrefixPrompt(
+    if (!instructions || (this._continuesConversation() && !this._instructionsOwed)) return message;
+    const prefixed = agyPrefixPrompt(
       message,
       `${instructions}\n\n---`,
       this._commandsForced || !this.options.disableSlashCommands,
     );
+    this._instructionsOwed = prefixed === message;
+    return prefixed;
   }
 
   /** `send()` for a turn that reads a leading `/word` as agy's command, whatever the session's setting. */
@@ -793,6 +806,24 @@ export class PersistentAgySession extends BaseOneShotSession {
     // Nothing to read: no promise, so a turn without one spawns at once, as before.
     if (!alias || this._aliasModels.has(alias)) return undefined;
     return this._readAliasModel(alias);
+  }
+
+  /** Wait for a turn's alias to be read. A stop or an interrupt meanwhile ends the wait, and with it the turn. */
+  private async _awaitAliasModel(picking: Promise<void>): Promise<void> {
+    let end!: (why: Error) => void;
+    const ended = new Promise<never>((_resolve, reject) => (end = reject));
+    this._endAliasWait = end;
+    try {
+      await Promise.race([picking, ended]);
+    } finally {
+      if (this._endAliasWait === end) this._endAliasWait = undefined;
+    }
+  }
+
+  override interruptRun(): boolean {
+    if (!this._endAliasWait) return super.interruptRun();
+    this._endAliasWait(new Error('the Antigravity turn was interrupted before it started'));
+    return true;
   }
 
   private async _readAliasModel(alias: string): Promise<void> {
@@ -1052,7 +1083,7 @@ export class PersistentAgySession extends BaseOneShotSession {
   protected async _run(message: string, options: AgyTurnOptions): Promise<TurnResult> {
     const deadline = Date.now() + (options.timeout || TURN_TIMEOUT_MS);
     const picking = this._pickAliasModel(options);
-    if (picking) await picking;
+    if (picking) await this._awaitAliasModel(picking);
     const parts: AgyTurnResult[] = [];
     const refused = new Set<string>();
     let next = message;
@@ -1765,6 +1796,7 @@ export class PersistentAgySession extends BaseOneShotSession {
 
   /** Clean up the per-session log file along with the base teardown. */
   stop(): void {
+    this._endAliasWait?.(new Error('Session not ready: it was stopped before the turn started'));
     super.stop();
     for (const proc of this._infoProcs) killEngineTree(proc);
     this._infoProcs.clear();
@@ -1797,7 +1829,11 @@ export class PersistentAgySession extends BaseOneShotSession {
   /** Run one info command as a process of its own, beside any turn: no conversation, no log file. */
   private async _infoCommand(name: string, args?: string, timeoutMs?: number) {
     // The model it reports is the one the next turn runs on, an alias's included.
-    await this._pickAliasModel({});
+    const picking = this._pickAliasModel({});
+    if (picking) {
+      await picking;
+      if (!this.isReady) throw new Error('Session not ready: it was stopped before the command ran');
+    }
     return runAgyInfoCommand(`/${name}${args ? ` ${args}` : ''}`, {
       bin: this.engineBin,
       cwd: this.options.cwd,
