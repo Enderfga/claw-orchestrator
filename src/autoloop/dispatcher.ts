@@ -1926,8 +1926,9 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
     if (!fs.existsSync(iterSrc)) return;
     const dest = path.join(this.reviewerSandboxDir, `iter-${iter}`);
     fs.mkdirSync(dest, { recursive: true });
-    for (const ent of fs.readdirSync(iterSrc)) {
-      fs.copyFileSync(path.join(iterSrc, ent), path.join(dest, ent));
+    // Files only: a gate that was interrupted leaves its evidence directory here.
+    for (const ent of fs.readdirSync(iterSrc, { withFileTypes: true })) {
+      if (ent.isFile()) fs.copyFileSync(path.join(iterSrc, ent.name), path.join(dest, ent.name));
     }
     // Also surface goal.json + plan.md if they exist at the workspace root.
     for (const f of ['plan.md', 'goal.json']) {

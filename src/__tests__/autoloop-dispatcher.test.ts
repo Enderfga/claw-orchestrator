@@ -1159,6 +1159,15 @@ describe('ClaudeAgentDispatcher — updatePushPolicy guard', () => {
 });
 
 describe('ClaudeAgentDispatcher — stageReviewSandbox whitelist', () => {
+  it('stages the iteration’s files and not the evidence an interrupted gate left', () => {
+    const { dispatcher, ledgerDir } = makeDispatcher();
+    const iterDir = path.join(ledgerDir, 'iter', '1');
+    fs.mkdirSync(path.join(iterDir, 'evidence'), { recursive: true });
+    fs.writeFileSync(path.join(iterDir, 'diff.patch'), 'x');
+    (dispatcher as unknown as { stageReviewSandbox(iter: number): void }).stageReviewSandbox(1);
+    expect(fs.readdirSync(path.join(ledgerDir, 'reviewer_sandbox', 'iter-1'))).toEqual(['diff.patch']);
+  });
+
   it('preserves reviewer_memory.md AND reviewer_log.jsonl across iters', async () => {
     const { dispatcher, ledgerDir } = makeDispatcher();
     await dispatcher.spawnSubagents();
