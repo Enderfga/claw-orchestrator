@@ -789,12 +789,14 @@ resetsAt? }]`; `clawo workflow show` prints them. An engine left is set aside un
   before the goal is set is put in front of the objective. On a run with a
   forum the steer also arrives as the user's post, pushed to the goal; it is
   handed over once, and a post pushed to the goal is recorded as delivered
-  only once it is in a turn. On an engine whose steers open the next turn, a
-  steer counts as handed over once that turn starts, and waits again when the
-  turn fails, the process exits or the goal moves to another engine. A goal
+  only once it is in a turn. On an engine whose goal loop is clawo's, or that
+  runs a process per turn, that is once the turn that carried it has ended
+  well: a steer or a post waits again when the turn fails, the process exits
+  or the goal moves to another engine. A goal
   resumed on its thread is steered the posts it has not had, those from while
   nothing ran included. A steer the goal took and could not hand over
-  before it ended goes back to the run's queue, for the next node. On Codex
+  before it ended goes back to the run's queue, for the next node, with any
+  that came after it. On Codex
   the forum brief in front of the objective is the short one (at most five
   posts a section, no listing of every title), to leave room in the
   4,000-character objective; a steer that the objective's cut leaves out is

@@ -158,7 +158,7 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
   private _epoch = 0;
   private _undeclared = 0;
   private _pending: string[] = [];
-  /** The steers the turn in flight opened with, back in `_pending` when it fails. */
+  /** The steers the turn in flight opened with or was given as it ran, back in `_pending` when it fails. */
   private _carried: string[] = [];
   private readonly _tokensAtOpen: number;
   private readonly _seedTokens: number;
@@ -298,8 +298,12 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
   async steer(text: string): Promise<{ steered: boolean }> {
     if (!this._goal) return { steered: false };
     if (this._turnActive && this.host.deliverMidTurn) {
+      this._carried.push(text);
       const delivered = await this.host.deliverMidTurn(text).catch(() => false);
-      if (delivered) return { steered: true };
+      // A turn that failed meanwhile has given it back already.
+      if (delivered || this._pending.includes(text)) return { steered: true };
+      const i = this._carried.lastIndexOf(text);
+      if (i >= 0) this._carried.splice(i, 1);
     }
     // Opens the next turn of the loop.
     this._pending.push(text);
@@ -308,6 +312,10 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
 
   undelivered(): readonly string[] {
     return this._pending;
+  }
+
+  carrying(): readonly string[] {
+    return this._carried;
   }
 
   async interrupt(): Promise<{ interrupted: boolean }> {

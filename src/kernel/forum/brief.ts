@@ -300,12 +300,19 @@ export function forumTurnInbox(
 /**
  * What `forumTurnInbox` hands `as`, and the ids of the posts in it, with nothing
  * recorded: for a caller that records the turn delivery (`forumMarkDelivered`
- * with `'turn'`) only once the turn carrying the text was sent.
+ * with `'turn'`) only once the turn carrying the text was sent. `except`: posts
+ * the caller holds and has not recorded yet.
  */
 export function forumTurnInboxParts(
   id: string,
   as: string,
-  opts: { readOnly?: boolean; max?: number; push?: ForumPushMode; canRead?: boolean } = {},
+  opts: {
+    readOnly?: boolean;
+    max?: number;
+    push?: ForumPushMode;
+    canRead?: boolean;
+    except?: ReadonlySet<string>;
+  } = {},
 ): { text: string; ids: string[] } {
   let dir: string;
   try {
@@ -329,6 +336,7 @@ export function forumTurnInboxParts(
   const had = hadBy(id, as, posts, events, { briefed: true });
   const team = config?.team?.map((m) => m.name);
   const pending = posts.filter((p) => {
+    if (opts.except?.has(p.id)) return false;
     const authority = forumAuthority(id, p);
     return !had(p, authority !== 'agent') && routeDecision(p, as, member, authority, team) === 'push';
   });

@@ -54,6 +54,8 @@ class FakeHost extends EventEmitter {
   tokensOut = 0;
   costUsd = 0;
   conversation: string | undefined;
+  /** Set by a test for an engine that takes input during a turn. */
+  deliverMidTurn?: (text: string) => Promise<boolean>;
   constructor(
     readonly engine: string,
     private readonly script: Reply[],
@@ -473,6 +475,57 @@ describe('what a goal was told, when its engine or its process goes', () => {
     expect(vias()).toHaveLength(24);
     expect(vias()).not.toContain('brief');
   }, 20_000);
+
+  it('keeps the posts a refused turn carried for the goal a later process resumes', async () => {
+    const first = heldTurn();
+    const m = fakeManager({ grok: [[first.turn, new Error(GROK_LIMIT)]] });
+    const kernel = kernelWith(m);
+    const run = await kernel.start({ ...oneGoal({ capacityRetry: { max: 3, backoffMs: 60_000 } }), forum: true });
+    await until(() => m.order()[0]?.prompts.length === 1);
+    await forumRuntimePost(run.runId, { from: 'user', title: 'INFO: the database', body: 'use postgres' });
+    forumPost(forumSpoolDir(run.runId), 'tester', { title: 'ASK @goal which port?' });
+    const adapter = m.goalSession(String(m.starts[0].name)) as unknown as TurnGoalSession;
+    await until(() => adapter.undelivered().length === 2);
+    first.end('Wrote src/a.ts.');
+    await until(() => (loadRun(run.runId)?.nodes.goal.data as GoalNodeData | undefined)?.status === 'usageLimited');
+    expect(m.order()[0].prompts[1]).toContain('use postgres');
+    const vias = () =>
+      forumSnapshot(run.runId).events.flatMap((e) => (e.type === 'delivered' && e.who === 'goal' ? [e.via] : []));
+    expect(vias()).toEqual([]);
+    await kernel.shutdown();
+
+    const m2 = fakeManager({ grok: [['GOAL COMPLETE', 'GOAL COMPLETE']] });
+    const kernel2 = kernelWith(m2);
+    await kernel2.resume(run.runId);
+    expect((await kernel2.wait(run.runId))!.nodes.goal.state).toBe('succeeded');
+    const said = m2.order()[0].prompts.join('\n');
+    expect(said).toContain('use postgres');
+    expect(said).toContain('which port?');
+    expect(vias()).toHaveLength(2);
+  });
+
+  it('gives back every steer from the first one a failed turn left unread', async () => {
+    const first = heldTurn();
+    const second = heldTurn();
+    const m = fakeManager({ opencode: [[first.turn, second.turn]] });
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal({ engine: 'opencode', capacityRetry: { max: 0, backoffMs: 5 } }));
+    await until(() => m.order()[0]?.prompts.length === 1);
+    kernel.steer(run.runId, 'STEER-X');
+    const adapter = m.goalSession(String(m.starts[0].name)) as unknown as TurnGoalSession;
+    await until(() => adapter.undelivered().length === 1);
+    first.end('Wrote src/a.ts.');
+    const host = m.order()[0];
+    await until(() => host.prompts.length === 2);
+    const midTurn: string[] = [];
+    host.deliverMidTurn = async (text) => (midTurn.push(text), true);
+    kernel.steer(run.runId, 'STEER-Y');
+    await until(() => midTurn.length === 1);
+    second.end(new Error(GROK_LIMIT));
+    await kernel.wait(run.runId);
+    // Counted by the run as the first of the log's steers, so none counts while X is unread.
+    expect(consumed(run.runId)).toEqual([]);
+  });
 });
 
 describe('a goal that moves to another engine, after a crash', () => {

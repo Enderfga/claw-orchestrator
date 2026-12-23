@@ -254,6 +254,25 @@ describe('TurnGoalSession', () => {
     expect(g.undelivered()).toEqual([]);
   });
 
+  it('keeps a steer delivered into a turn that then failed, after those the turn opened with', async () => {
+    const host = new FakeTurnHost(['first', new Error('socket hang up'), 'GOAL COMPLETE'], { conversation: 'c' });
+    const g = adapter(host);
+    await g.setGoal({ objective: 'x' });
+    await g.steer('A.');
+    await until(() => host.prompts.length === 2);
+    expect(g.carrying()).toEqual(['A.']);
+    Object.assign(host, { deliverMidTurn: async () => true });
+    await g.steer('B.');
+    expect(g.undelivered()).toEqual([]);
+    await until(() => g.goal?.status === 'paused');
+    expect(g.undelivered()).toEqual(['A.', 'B.']);
+    expect(g.carrying()).toEqual([]);
+    await g.setGoal({ status: 'active' });
+    await until(() => g.goal?.status === 'complete');
+    expect(host.prompts[2]).toBe(`A.\n\nB.\n\n${TURN_GOAL_CONTINUE}`);
+    expect(g.carrying()).toEqual([]);
+  });
+
   it('gives up, blocked, on an agent that keeps stopping without declaring anything', async () => {
     const host = new FakeTurnHost([]);
     const g = adapter(host);

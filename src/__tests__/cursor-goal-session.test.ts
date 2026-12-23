@@ -131,9 +131,11 @@ describe('CursorGoalSession', () => {
     await goal.setGoal({ status: 'active' });
     expect(host.procs[1].text).toBe('/goal x\n\nuse the other file');
     expect(goal.undelivered()).toEqual([]);
+    expect(goal.carrying()).toEqual(['use the other file']);
     host.end(1, { error: 'socket hang up' });
     await flush();
     expect(goal.undelivered()).toEqual(['use the other file']);
+    expect(goal.carrying()).toEqual([]);
     host.stats.cursorChatId = 'chat-1';
     await goal.setGoal({ status: 'active' });
     expect(host.procs[2].text).toBe(`use the other file\n\n${CURSOR_GOAL_CONTINUE}`);

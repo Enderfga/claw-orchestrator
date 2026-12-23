@@ -134,6 +134,8 @@ export interface GoalSession {
    * by one that failed. Absent where a steer taken is a steer in a turn.
    */
   undelivered?(): readonly string[];
+  /** The steers in the turn in flight: read once it ends well, and back in `undelivered` if it fails. */
+  carrying?(): readonly string[];
   interrupt(): Promise<{ interrupted: boolean }>;
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
@@ -330,8 +332,8 @@ export function composeObjectiveKept(preface: string[], objective: string): { ob
 /** How much of the steers a goal was given its checkpoint keeps. */
 const KEPT_STEERS_CHARS = 8_000;
 /**
- * The most of an objective's 4,000 characters the user's messages take on an engine the goal moves to, and the
- * carry-over note beside a forum brief: the rest of the preface has to fit too. What is left out is steered.
+ * What an objective's 4,000 characters hold of the user's messages, at least, on an engine the goal moves to (the
+ * rest of the preface is cut for them), and the most of the carry-over note beside a forum brief.
  */
 const MOVED_WORDS_CHARS = 1_500;
 const MOVED_NOTE_CHARS = 1_000;
@@ -459,15 +461,15 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   // Kernel steers this node took, in the order taken. A steer counts as consumed
   // by the node that took it, so one it never handed over goes back to the run's
   // queue when the node ends (`giveBack`): the next node gets it, or a restart
-  // replays it. The run's accounting is by count over the log's order, so they
-  // are handed over in the order taken, and what goes back is always the tail.
+  // replays it. The run's accounting is by count over the log's order, so what
+  // goes back is always the tail: all from the first one that no turn has read.
   const taken: Array<{ entry: SteerEntry; handed: boolean }> = [];
   // What waits for the turn: one item per forum post (a push, the queued steer
   // it was also written as, or both), or per steer that has no post.
   // `given`: it is in a turn. `inbox`: posts from before this process, of which more may wait.
   type Waiting = { text: string; ids: string[]; held: number[]; digest?: boolean; inbox?: boolean; given?: boolean };
   const pending: Waiting[] = [];
-  // What the live session's adapter took, for as long as it can say which of it no turn has read yet.
+  // What the live session's adapter took and no turn has been seen to read yet: waiting, or in the turn in flight.
   const accepted: Waiting[] = [];
   // Forum posts already in a turn: a steer pushed and handed over is not handed over again when the queue gives it.
   const handed = new Set<string>();
@@ -495,43 +497,63 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     const ordered = slots.map((i) => pending[i]).sort((a, b) => Math.min(...a.held) - Math.min(...b.held));
     slots.forEach((slot, k) => (pending[slot] = ordered[k]));
   };
-  const handOver = (item: Waiting, via: ForumDeliveryVia) => {
+  /** `item` is in a turn. */
+  const give = (item: Waiting) => {
     item.given = true;
     for (const i of item.held) steerGiven(i);
-    const ids = item.ids.filter((id) => !handed.has(id));
-    for (const id of ids) handed.add(id);
-    if (forum && ids.length) {
-      try {
-        forumMarkDelivered(forum.runId, self, ids, via);
-      } catch (err) {
-        ctx.logger.warn?.(
-          `[goal ${ctx.runId}/${spec.id}] could not record a forum delivery: ${(err as Error).message}`,
-        );
-      }
-    }
+    for (const id of item.ids) handed.add(id);
     if (item.inbox) takeInbox();
+  };
+  /** On the forum's record, which a resumed run reads: a post recorded there is not handed over again. */
+  const recordDelivered = (ids: string[], via: ForumDeliveryVia) => {
+    if (!forum || !ids.length) return;
+    try {
+      forumMarkDelivered(forum.runId, self, ids, via);
+    } catch (err) {
+      ctx.logger.warn?.(`[goal ${ctx.runId}/${spec.id}] could not record a forum delivery: ${(err as Error).message}`);
+    }
+  };
+  const handOver = (item: Waiting, via: ForumDeliveryVia) => {
+    const ids = item.ids.filter((id) => !handed.has(id));
+    give(item);
+    recordDelivered(ids, via);
   };
   /** The posts the goal has not had from while no process ran it, or it was between turns as one stopped. */
   const takeInbox = () => {
     if (!forum) return;
-    const { text, ids } = forumTurnInboxParts(forum.runId, self, { readOnly: spec.sandboxMode === 'read-only' });
-    const known = (id: string) => handed.has(id) || [...pending, ...accepted].some((p) => p.ids.includes(id));
-    if (text && !ids.every(known)) pending.push({ text, ids, held: [], inbox: true });
+    const { text, ids } = forumTurnInboxParts(forum.runId, self, {
+      readOnly: spec.sandboxMode === 'read-only',
+      except: new Set([...handed, ...[...pending, ...accepted].flatMap((p) => p.ids)]),
+    });
+    if (text) pending.push({ text, ids, held: [], inbox: true });
   };
-  /** Hands over what the adapter has put into a turn since, and takes back what a failed turn returned to it. */
+  /**
+   * Hands over what the adapter has put into a turn since, takes back what a failed turn returned to it, and
+   * records the forum posts of a turn that ended well: only that turn is sure to have read them.
+   */
   const settleAccepted = () => {
     if (gaveBack || !session?.undelivered) return;
-    const left = [...session.undelivered()];
-    const waiting = new Set<Waiting>();
-    for (const item of [...accepted].reverse()) {
-      const i = left.lastIndexOf(item.text);
-      if (i < 0) continue;
-      left.splice(i, 1);
-      waiting.add(item);
-    }
+    const itemsOf = (texts: readonly string[], items: Waiting[]) => {
+      const left = [...texts];
+      return new Set(
+        [...items].reverse().filter((item) => {
+          const i = left.lastIndexOf(item.text);
+          return i >= 0 && left.splice(i, 1).length > 0;
+        }),
+      );
+    };
+    const waiting = itemsOf(session.undelivered(), accepted);
+    const inTurn = itemsOf(
+      session.carrying?.() ?? [],
+      accepted.filter((item) => !waiting.has(item)),
+    );
     for (const item of [...accepted]) {
       if (!waiting.has(item)) {
-        if (!item.given) handOver(item, item.digest ? 'digest' : 'push');
+        if (!item.given) give(item);
+        if (inTurn.has(item)) continue;
+        accepted.splice(accepted.indexOf(item), 1);
+        for (const id of item.ids) handed.add(id);
+        recordDelivered(item.ids, item.digest ? 'digest' : 'push');
       } else if (item.given) {
         item.given = false;
         for (const i of item.held) taken[i].handed = false;
@@ -567,8 +589,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     if (gaveBack) return;
     settleAccepted();
     gaveBack = true;
-    const back = taken.filter((t) => !t.handed).map((t) => t.entry.text);
-    if (back.length) ctx.untakeSteer(back);
+    const from = taken.findIndex((t) => !t.handed);
+    if (from >= 0) ctx.untakeSteer(taken.slice(from).map((t) => t.entry.text));
   };
 
   // A finished goal also goes back to work, on the same thread, for word that

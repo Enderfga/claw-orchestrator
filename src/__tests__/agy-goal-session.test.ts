@@ -185,9 +185,11 @@ describe('AgyGoalSession', () => {
     await tick();
     expect(host.sent[1]).toBe(`Also do A.\n\n${AGY_GOAL_CONTINUE}`);
     expect(goal.undelivered()).toEqual([]);
+    expect(goal.carrying()).toEqual(['Also do A.']);
     host.fail(new Error('socket hang up'));
     await tick();
     expect(goal.undelivered()).toEqual(['Also do A.']);
+    expect(goal.carrying()).toEqual([]);
     await goal.setGoal({ status: 'active' });
     expect(host.sent[2]).toBe(`/goal x\n\nAlso do A.\n\n${AGY_GOAL_RESUME_NOTE}`);
   });

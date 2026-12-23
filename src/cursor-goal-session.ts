@@ -274,6 +274,11 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
     return this._pending;
   }
 
+  carrying(): readonly string[] {
+    // As in `_ended`: one ended by clawo, or that marked the goal done, has read them.
+    return this._ending !== null || this._completeSeen ? [] : this._carried;
+  }
+
   async interrupt(): Promise<{ interrupted: boolean }> {
     if (!this._running) return { interrupted: false };
     this._end('interrupt');

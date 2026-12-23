@@ -288,6 +288,11 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
     return [...this._unsent, ...(this._queued?.steers ?? [])];
   }
 
+  carrying(): readonly string[] {
+    // As in `_ended`: a process clawo cut has read them.
+    return this._cut ? [] : this._carried;
+  }
+
   async interrupt(): Promise<{ interrupted: boolean }> {
     if (!this._turnActive) return { interrupted: false };
     return { interrupted: this._cutTurn('interrupt') };
