@@ -1359,7 +1359,7 @@ program
   .description('List, inspect, and control durable workflow runs')
   .argument('<action>', 'list | show | cancel | resume | steer | approve')
   .argument('[runId]', 'Run id (not needed for `list`)')
-  .argument('[text]', 'Steer text, or approve/reject for `approve`')
+  .argument('[text]', 'Steer text, or for `approve` the answer: approve (the default) or reject')
   .option('--state <state>', 'Filter by run state (list)')
   .option('--workflow <name>', 'Filter by workflow name (list)')
   .option('--limit <n>', 'Max rows (list)', countArg, 25)
@@ -1465,7 +1465,10 @@ program
     }
 
     if (action === 'approve') {
-      const approved = text !== 'reject' && text !== 'false' && text !== 'no';
+      const answer = text === undefined ? 'approve' : text.trim().toLowerCase();
+      const approved = ['approve', 'approved', 'yes', 'y', 'true'].includes(answer);
+      if (!approved && !['reject', 'rejected', 'deny', 'denied', 'no', 'n', 'false'].includes(answer))
+        return usage(`answer the gate with approve or reject, not '${text}'; a remark goes in --comment`);
       const r = await api(`/workflow/${encodeURIComponent(runId)}/approve`, 'POST', {
         approved,
         ...(opts.comment ? { comment: String(opts.comment) } : {}),

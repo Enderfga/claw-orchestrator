@@ -629,8 +629,9 @@ is not a failure. A state marked `*` (`running*`) is a run no process is running
 suspended by a shutdown, or left by a process that ended. `resume` continues it,
 `cancel` ends it.
 
-`approve` answers the gate a run is parked on: it approves unless the last
-argument is `reject`, `false` or `no`. The answer is posted on the run's forum as
+`approve` answers the gate a run is parked on: with no last
+argument, or with `approve` or `yes`, it approves; `reject`, `deny`, `no` or `false` rejects; any other word
+answers nothing and exits 1. The answer is posted on the run's forum as
 the user's (`DONE: approved` or `FAIL: rejected`, answering the gate's `ASK @user`);
 `--comment` is its body, and is also handed to the next agent as a steer.
 

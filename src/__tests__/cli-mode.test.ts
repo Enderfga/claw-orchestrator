@@ -285,3 +285,31 @@ describe('text of several words without its quotes', () => {
     expect(requests[0].body).toMatchObject({ command: '/review', args: 'the last commit' });
   }, 30_000);
 });
+
+describe('clawo workflow approve', () => {
+  it('approves or rejects on the words for it, in any case', async () => {
+    for (const [words, approved] of [
+      [[], true],
+      [['Yes'], true],
+      [['approved'], true],
+      [['reject'], false],
+      [['Rejected'], false],
+      [['deny'], false],
+      [['n'], false],
+    ] as Array<[string[], boolean]>) {
+      requests = [];
+      const r = await run(['workflow', 'approve', 'wf-1', ...words]);
+      expect(r.code).toBe(0);
+      expect([words, requests.map((q) => q.body)]).toEqual([words, [{ approved }]]);
+    }
+  }, 60_000);
+
+  it('answers nothing on a word it does not know', async () => {
+    for (const word of ['later', '']) {
+      const r = await run(['workflow', 'approve', 'wf-1', word]);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toMatch(/approve or reject.*--comment/);
+    }
+    expect(requests).toEqual([]);
+  }, 30_000);
+});
