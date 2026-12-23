@@ -6288,7 +6288,7 @@ export class SessionManager {
    * two go their separate ways from here, and the caller stops the source if it
    * is done with it. The new session inherits the source's working directory and
    * its engine-neutral settings (permission and sandbox mode, effort, spend cap, turn limit,
-   * system prompts, extra directories, `turnNote`), the tools it denies (an engine that
+   * system prompts, extra directories, launcher, `turnNote`), the tools it denies (an engine that
    * takes no tool list is refused), and nothing tied to the source engine
    * (model, tool allowlists written in its tool names, resume ids, profiles).
    *
@@ -6339,6 +6339,8 @@ export class SessionManager {
       systemPrompt: source.config.systemPrompt,
       appendSystemPrompt: source.config.appendSystemPrompt,
       addDir: source.config.addDir,
+      // It may be the only sandbox the session has.
+      launcher: source.config.launcher,
       mcpServers: source.config.mcpServers,
       fallbackEngines: source.config.fallbackEngines,
       // As set; unset, the target engine's default applies, as on failover.

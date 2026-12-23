@@ -944,8 +944,8 @@ store.
 recorded per session as it happens. The session's own history buffer is not used for this — it is
 capped by event count, and on a long session the opening request is the first thing it loses. The
 new session inherits the source's working directory and its engine-neutral settings (permission and
-sandbox mode, effort, spend cap, turn limit, auto-compact threshold, system prompts, extra directories, `turnNote`)
-and the tools it denies (`disallowedTools`); a handoff of a session that denies tools to an engine that takes no
+sandbox mode, effort, spend cap, turn limit, auto-compact threshold, system prompts, extra directories, `launcher`,
+`turnNote`) and the tools it denies (`disallowedTools`); a handoff of a session that denies tools to an engine that takes no
 tool list (any but Claude Code and Grok) is refused, since the new session would run with them. A Claude Code
 session's `tools`, `restricted` and `strictMcpConfig` go to another Claude Code session only. It does not
 inherit anything written for the source engine — its model, tool allowlists in that engine's

@@ -458,6 +458,13 @@ describe('handoffSession', () => {
     await expect(manager.handoffSession('a', { engine: 'codex', maxChars: 100 })).rejects.toThrow(/at least/);
   });
 
+  it('starts the target under the launcher the source runs under', async () => {
+    await manager.startSession({ name: 'boxed', engine: 'claude', cwd: '/tmp', launcher: ['sandbox-run', '--'] });
+    await manager.sendMessage('boxed', 'first message');
+    await manager.handoffSession('boxed', { engine: 'codex' });
+    expect(configs.get('boxed-codex')?.launcher).toEqual(['sandbox-run', '--']);
+  });
+
   it('holds the denied tools and the turn limit where the engine takes them, and refuses an engine that cannot', async () => {
     await manager.startSession({
       name: 'held',
