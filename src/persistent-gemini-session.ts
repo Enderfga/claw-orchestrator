@@ -132,7 +132,8 @@ export class PersistentGeminiSession extends BaseOneShotSession {
 
       /** Count the turn by its text when the engine reported no usage for it. */
       const estimateUsage = () => {
-        if (!gotUsageFromEvents && resultText.value.length > 0) dropEstimate = this._estimateTurnUsage(message, resultText.value);
+        if (!gotUsageFromEvents && resultText.value.length > 0)
+          dropEstimate = this._estimateTurnUsage(message, resultText.value);
       };
 
       const timer = setTimeout(() => {
