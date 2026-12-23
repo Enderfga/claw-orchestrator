@@ -25,7 +25,7 @@ const info = await manager.startSession({
 });
 ```
 
-Starting a name that is already live returns that session's info unchanged. The number of live sessions is capped by `maxConcurrentSessions` (default 5; 32 under `clawo serve`).
+Starting a name that is already live returns that session's info with `existing: true`; the options of the second start are not applied. The number of live sessions is capped by `maxConcurrentSessions` (default 5; 32 under `clawo serve`).
 
 Key options:
 

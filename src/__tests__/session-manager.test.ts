@@ -466,8 +466,29 @@ describe('SessionManager', () => {
       const info2 = await mgr.startSession({ name: 'dup', cwd: '/other' });
 
       expect(info1.name).toBe(info2.name);
+      expect(info1.existing).toBeUndefined();
+      expect(info2).toMatchObject({ existing: true, cwd: '/tmp' });
       // Only one mock was created
       expect(mockSessions.length).toBe(1);
+    });
+
+    it("defaultCwd stands in for the server's own directory, and for nothing else", async () => {
+      const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-default-cwd-')));
+      const gone = path.join(dir, 'gone');
+      try {
+        expect((await mgr.startSession({ name: 'd1', defaultCwd: dir })).cwd).toBe(dir);
+        expect(mgr['sessions'].get('d1')!.config).not.toHaveProperty('defaultCwd');
+        expect((await mgr.startSession({ name: 'd2', cwd: '/tmp', defaultCwd: dir })).cwd).toBe('/tmp');
+        // A caller on another machine: its directory is not made here.
+        expect((await mgr.startSession({ name: 'd3', defaultCwd: gone })).cwd).toBe(process.cwd());
+        expect(fs.existsSync(gone)).toBe(false);
+        // A session resumed by name keeps the directory it was started in.
+        const registry = mgr['persistedSessions'] as unknown as Map<string, Record<string, unknown>>;
+        registry.set('d4', { ...registry.get('d1'), name: 'd4', cwd: '/tmp' });
+        expect((await mgr.startSession({ name: 'd4', defaultCwd: dir })).cwd).toBe('/tmp');
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     it('startSession generates name if none provided', async () => {
@@ -524,6 +545,7 @@ describe('SessionManager', () => {
 
       expect(info1.name).toBe('concurrent');
       expect(info2.name).toBe('concurrent');
+      expect([info1.existing, info2.existing]).toEqual([undefined, true]);
       // Only one underlying session should have been created
       expect(mockSessions.length).toBe(1);
     });

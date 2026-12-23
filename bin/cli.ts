@@ -276,16 +276,27 @@ addSessionFlags(
       .option('-e, --engine <engine>', 'Engine: claude, codex, codex-app, agy, grok, opencode, acp, a2a, or custom'),
   ),
 ).action(async (name, opts) => {
-  let body: Record<string, unknown>;
+  let asked: Record<string, unknown>;
   try {
-    body = { name: name || `session-${Date.now()}`, ...engineFromFlags(opts), ...sessionBody(opts) };
+    asked = { ...engineFromFlags(opts), ...sessionBody(opts) };
   } catch (err) {
     fail((err as Error).message);
     return;
   }
-  const result = await api('/session/start', 'POST', body);
+  // Paths are the caller's, not the server's. Without -d its directory goes as a fallback: a session resumed
+  // by name keeps its own.
+  const { cwd, ...rest } = asked;
+  const where = cwd ? { cwd: path.resolve(String(cwd)) } : { defaultCwd: process.cwd() };
+  const sessionName: string = name || `session-${Date.now()}`;
+  const result = await api('/session/start', 'POST', { name: sessionName, ...rest, ...where });
   if (result.ok) {
-    console.log(`Session '${body.name}' started on ${String(result.engine ?? body.engine ?? 'the default engine')}.`);
+    const on = `on ${String(result.engine ?? rest.engine ?? 'the default engine')}${result.cwd ? ` in ${String(result.cwd)}` : ''}`;
+    if (result.existing) {
+      const ignored = Object.keys(asked).length
+        ? ` The options given were not applied; \`clawo session-stop ${sessionName}\` first to start it with them.`
+        : '';
+      console.log(`Session '${sessionName}' is already running ${on}.${ignored}`);
+    } else console.log(`Session '${sessionName}' started ${on}.`);
     if (result.claudeSessionId) console.log(`Engine session ID: ${result.claudeSessionId}`);
   } else fail(result.error);
 });
@@ -1252,11 +1263,14 @@ program
     console.log(`Rewound.${removed}${r.filesRestored ? ' Files restored.' : ''}${r.note ? ` ${String(r.note)}` : ''}`);
   });
 
+/** commander parser of a directory: relative to the caller, not to the server. */
+const dirArg = (value: string): string => path.resolve(value);
+
 // Agent management
 program
   .command('agents-list')
   .description('List agents')
-  .option('-d, --cwd <dir>')
+  .option('-d, --cwd <dir>', 'Project directory (default: your home directory)', dirArg)
   .action(async (opts) => {
     const q = opts.cwd ? `?cwd=${encodeURIComponent(opts.cwd)}` : '';
     const r = await api(`/agents${q}`);
@@ -1275,7 +1289,7 @@ program
 program
   .command('agents-create <name>')
   .description('Create agent')
-  .option('-d, --cwd <dir>')
+  .option('-d, --cwd <dir>', 'Project directory (default: your home directory)', dirArg)
   .option('--description <desc>')
   .option('--prompt <prompt>')
   .action(async (name, opts) => {
@@ -1293,7 +1307,7 @@ program
 program
   .command('skills-list')
   .description('List skills')
-  .option('-d, --cwd <dir>')
+  .option('-d, --cwd <dir>', 'Project directory (default: your home directory)', dirArg)
   .action(async (opts) => {
     const q = opts.cwd ? `?cwd=${encodeURIComponent(opts.cwd)}` : '';
     const r = await api(`/skills${q}`);
@@ -1312,7 +1326,7 @@ program
 program
   .command('skills-create <name>')
   .description('Create skill')
-  .option('-d, --cwd <dir>')
+  .option('-d, --cwd <dir>', 'Project directory (default: your home directory)', dirArg)
   .option('--description <desc>')
   .option('--prompt <prompt>')
   .option('--trigger <t>')
@@ -1332,7 +1346,7 @@ program
 program
   .command('rules-list')
   .description('List rules')
-  .option('-d, --cwd <dir>')
+  .option('-d, --cwd <dir>', 'Project directory (default: your home directory)', dirArg)
   .action(async (opts) => {
     const q = opts.cwd ? `?cwd=${encodeURIComponent(opts.cwd)}` : '';
     const r = await api(`/rules${q}`);
@@ -1357,7 +1371,7 @@ program
 program
   .command('rules-create <name>')
   .description('Create rule')
-  .option('-d, --cwd <dir>')
+  .option('-d, --cwd <dir>', 'Project directory (default: your home directory)', dirArg)
   .option('--description <desc>')
   .option('--content <text>')
   .option('--paths <glob>')

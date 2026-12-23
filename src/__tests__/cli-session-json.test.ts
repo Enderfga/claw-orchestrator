@@ -20,9 +20,14 @@ let server: http.Server;
 let url = '';
 const bodies: Array<Record<string, unknown>> = [];
 
-function run(args: string[], apiUrl = url): Promise<{ code: number | null; stdout: string; stderr: string }> {
+function run(
+  args: string[],
+  apiUrl = url,
+  cwd = ROOT,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const child = spawn(TSX, [CLI, ...args], {
+      cwd,
       env: { ...process.env, CLAWO_API_URL: apiUrl, CLAWO_AUTH_TOKEN: 'test-token' },
     });
     let stdout = '';
@@ -43,6 +48,16 @@ beforeAll(async () => {
       res.setHeader('content-type', 'application/json');
       if (req.url === '/session/send') res.end(JSON.stringify({ ok: true, output: 'DONE', sessionId: 'sid-1' }));
       else if (req.url === '/session/status') res.end(JSON.stringify({ ok: true, stats: { turns: 1, toolCalls: 3 } }));
+      else if (req.url === '/session/start')
+        res.end(
+          JSON.stringify({
+            ok: true,
+            engine: 'claude',
+            cwd: '/w',
+            ...(body.name === 'live' ? { existing: true } : {}),
+          }),
+        );
+      else if (req.url === '/rules/create') res.end(JSON.stringify({ ok: true, path: 'r1.md' }));
       else if (req.url === '/workflow/new') res.end(JSON.stringify({ ok: true, runId: 'run-1' }));
       else res.end(JSON.stringify({ ok: false, error: 'no such route' }));
     });
@@ -92,6 +107,38 @@ describe('session CLI for scripts', () => {
     expect(r.code).toBe(1);
     expect(r.stderr).toContain('acp:<preset>');
     expect(bodies.length).toBe(before);
+  }, 30_000);
+
+  it("starts a session in the caller's directory, not the server's, and says where it runs", async () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-cli-cwd-')));
+    try {
+      const last = () => bodies.at(-1)!;
+      // Without -d only a fallback goes out: a session resumed by name keeps its own directory.
+      const r = await run(['session-start', 'web'], url, dir);
+      expect(r.stdout).toContain("Session 'web' started on claude in /w.");
+      expect(last()).toMatchObject({ path: '/session/start', defaultCwd: dir });
+      expect(last()).not.toHaveProperty('cwd');
+      await run(['session-start', 'web', '-d', './sub'], url, dir);
+      expect(last()).toMatchObject({ cwd: path.join(dir, 'sub') });
+      expect(last()).not.toHaveProperty('defaultCwd');
+      await run(['rules-create', 'r1', '-d', '.'], url, dir);
+      expect(last()).toMatchObject({ path: '/rules/create', cwd: dir });
+      await run(['agents-list', '-d', '.'], url, dir);
+      expect(last().path).toBe(`/agents?cwd=${encodeURIComponent(dir)}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('says that a live session was returned as it is, its options not applied', async () => {
+    const bare = await run(['session-start', 'live']);
+    expect(bare.code).toBe(0);
+    expect(bare.stdout).toContain("Session 'live' is already running on claude in /w.");
+    expect(bare.stdout).not.toContain('not applied');
+    const r = await run(['session-start', 'live', '--codex']);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('The options given were not applied');
+    expect(r.stdout).not.toContain('started');
   }, 30_000);
 
   it('exits 1 when the server cannot be reached', async () => {

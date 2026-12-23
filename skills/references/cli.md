@@ -84,7 +84,9 @@ Run as an Agent Client Protocol agent over stdio (same as the `clawo-acp` binary
 clawo session-start [name] [--claude | --codex | --codex-app | --agy | --grok | --cursor | --opencode | --acp <preset> | --a2a <preset|url> | --custom <preset> | -e <engine>] [options]
 ```
 
-`name` defaults to `session-<timestamp>`. Starting a name that is already live returns that session unchanged; a name in the resume registry resumes its conversation (see [sessions.md](./sessions.md#session-persistence)).
+`name` defaults to `session-<timestamp>`. The session runs in `-d <dir>`, or in the
+directory the command is run in; one resumed by name without `-d` keeps its own. Starting a name that is already live
+returns that session unchanged, and the command says that the options given were not applied; a name in the resume registry resumes its conversation (see [sessions.md](./sessions.md#session-persistence)).
 
 **One set of flags for every engine.** The engine is picked with a shorthand or `-e`; with neither, the
 configured default engine runs (Claude Code out of the box — see [`clawo config`](#clawo-config)). Every
@@ -348,7 +350,7 @@ verified run and median duration. `--since` defaults to `30d` there. See
 ## Agents, Skills and Rules
 
 ```bash
-clawo agents-list [-d, --cwd <dir>]
+clawo agents-list [-d, --cwd <dir>]            # <dir>/.claude; without -d, ~/.claude
 clawo agents-create <name> [-d, --cwd <dir>] [--description <desc>] [--prompt <prompt>]
 
 clawo skills-list [-d, --cwd <dir>]

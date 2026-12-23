@@ -1832,6 +1832,11 @@ export async function interruptRunning(session: unknown, engine: string): Promis
   throw new Error(`An ${engine} session can't be interrupted`);
 }
 
+/** `dir`, checked as a working directory, when it is a directory on this machine: its caller may be on another. */
+function existingDir(dir: string | undefined): string | undefined {
+  return dir && fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ? sanitizeCwd(dir) : undefined;
+}
+
 export class SessionManager {
   private sessions = new Map<string, ManagedSession>();
   /** Goal adapters over `claude` sessions, by session name; dropped when the session stops. */
@@ -1968,7 +1973,11 @@ export class SessionManager {
 
   // ─── Session Lifecycle ─────────────────────────────────────────────────
 
-  async startSession(config: Partial<SessionConfig> & { name?: string }): Promise<SessionInfo> {
+  /**
+   * `defaultCwd`: where the caller is, used in place of this process's own directory when neither the
+   * call nor the resume registry names one. Not part of the session's config.
+   */
+  async startSession(config: Partial<SessionConfig> & { name?: string; defaultCwd?: string }): Promise<SessionInfo> {
     const name = config.name || `session-${Date.now()}`;
     const compactAt = config.autoCompactPercent;
     if (compactAt !== undefined && !(Number.isFinite(compactAt) && compactAt >= 1 && compactAt <= 99)) {
@@ -1983,11 +1992,11 @@ export class SessionManager {
 
     // Check pending first — a concurrent caller may have already started creation
     const pending = this._pendingSessions.get(name);
-    if (pending) return pending;
+    if (pending) return { ...(await pending), existing: true };
 
     if (this.sessions.has(name)) {
       const existing = this.sessions.get(name)!;
-      return this._toSessionInfo(name, existing);
+      return { ...this._toSessionInfo(name, existing), existing: true };
     }
 
     // Create the promise and register it in _pendingSessions BEFORE any async work,
@@ -2008,7 +2017,7 @@ export class SessionManager {
 
   private async _doStartSession(
     name: string,
-    config: Partial<SessionConfig> & { name?: string },
+    config: Partial<SessionConfig> & { name?: string; defaultCwd?: string },
   ): Promise<SessionInfo> {
     if (this.freeSessionSlots() === 0) {
       throw new Error(`Max concurrent sessions (${this.pluginConfig.maxConcurrentSessions}) reached`);
@@ -2036,7 +2045,7 @@ export class SessionManager {
    */
   private async _startReservedSession(
     name: string,
-    config: Partial<SessionConfig> & { name?: string },
+    { defaultCwd, ...config }: Partial<SessionConfig> & { name?: string; defaultCwd?: string },
     release: () => void,
     adopt?: (fresh: ManagedSession) => ManagedSession,
   ): Promise<SessionInfo> {
@@ -2098,7 +2107,7 @@ export class SessionManager {
       ...defaults,
       ...(parentDirs?.length ? { instructionDirs: parentDirs } : {}),
       name,
-      cwd: config.cwd || persisted?.cwd || process.cwd(),
+      cwd: config.cwd || persisted?.cwd || existingDir(defaultCwd) || process.cwd(),
       permissionMode: config.permissionMode || defaults.permissionMode || this.pluginConfig.defaultPermissionMode,
       effort: config.effort || configured.effort || this.pluginConfig.defaultEffort,
       sandboxMode: config.sandboxMode ?? persisted?.sandboxMode ?? defaults.sandboxMode,
