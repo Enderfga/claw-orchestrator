@@ -45,7 +45,7 @@ const PROJECT = '/usr';
 type MockProc = EventEmitter & {
   stdout: Readable;
   stderr: EventEmitter & { destroy: ReturnType<typeof vi.fn> };
-  stdin: { end: ReturnType<typeof vi.fn> };
+  stdin: { on: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> };
   kill: ReturnType<typeof vi.fn>;
   pid?: number;
   exitCode: null;
@@ -58,7 +58,7 @@ function createMockProcess(): MockProc {
   const stderr = new EventEmitter() as MockProc['stderr'];
   stderr.destroy = vi.fn();
   proc.stderr = stderr;
-  proc.stdin = { end: vi.fn() };
+  proc.stdin = { on: vi.fn(), end: vi.fn() };
   proc.kill = vi.fn();
   proc.exitCode = null;
   return proc;

@@ -558,9 +558,6 @@ export class PersistentAgySession extends BaseOneShotSession {
   /** Info-command and `agy models` processes, which are no turn's; stop() ends them. */
   private readonly _infoProcs = new Set<ChildProcess>();
 
-  /** Ends the turn now waiting for `agy models` to say what its alias runs on: it has no process to stop yet. */
-  private _endAliasWait: ((why: Error) => void) | undefined;
-
   /** The conversation was opened by a command that could not carry `appendSystemPrompt`: the next message does. */
   private _instructionsOwed = false;
 
@@ -817,24 +814,6 @@ export class PersistentAgySession extends BaseOneShotSession {
     // Nothing to read: no promise, so a turn without one spawns at once, as before.
     if (!alias || this._aliasModels.has(alias)) return undefined;
     return this._readAliasModel(alias);
-  }
-
-  /** Wait for a turn's alias to be read. A stop or an interrupt meanwhile ends the wait, and with it the turn. */
-  private async _awaitAliasModel(picking: Promise<void>): Promise<void> {
-    let end!: (why: Error) => void;
-    const ended = new Promise<never>((_resolve, reject) => (end = reject));
-    this._endAliasWait = end;
-    try {
-      await Promise.race([picking, ended]);
-    } finally {
-      if (this._endAliasWait === end) this._endAliasWait = undefined;
-    }
-  }
-
-  override interruptRun(): boolean {
-    if (!this._endAliasWait) return super.interruptRun();
-    this._endAliasWait(new Error('the Antigravity turn was interrupted before it started'));
-    return true;
   }
 
   private async _readAliasModel(alias: string): Promise<void> {
@@ -1095,7 +1074,7 @@ export class PersistentAgySession extends BaseOneShotSession {
   protected async _run(message: string, options: AgyTurnOptions): Promise<TurnResult> {
     const deadline = Date.now() + (options.timeout || TURN_TIMEOUT_MS);
     const picking = this._pickAliasModel(options);
-    if (picking) await this._awaitAliasModel(picking);
+    if (picking) await this._waitToStart(picking);
     // What was there before the turn's first process: a later one's own look would take an image an
     // earlier one made for an old one.
     const images = { before: this._generatedImages(), since: Date.now() };
@@ -1846,7 +1825,6 @@ export class PersistentAgySession extends BaseOneShotSession {
 
   /** Clean up the per-session log file along with the base teardown. */
   stop(): void {
-    this._endAliasWait?.(new Error('Session not ready: it was stopped before the turn started'));
     super.stop();
     for (const proc of this._infoProcs) killEngineTree(proc);
     this._infoProcs.clear();

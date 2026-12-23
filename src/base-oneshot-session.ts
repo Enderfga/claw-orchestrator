@@ -3,7 +3,7 @@
  *
  * Shared by Codex, Gemini, and Cursor — eliminates ~200 LOC of duplication
  * per engine. Subclasses only implement _run() (engine-specific CLI invocation)
- * and optionally override _cleanupProc() for extra cleanup (readline, streams).
+ * and optionally override _cleanupProc() for extra cleanup (the output reader, streams).
  */
 
 import { ChildProcess } from 'node:child_process';
@@ -22,7 +22,7 @@ import {
   type CostBreakdown,
   getModelPricing as _getModelPricingBase,
 } from './types.js';
-import { resolveAlias, getContextWindow } from './models.js';
+import { estimateTokens, resolveAlias, getContextWindow } from './models.js';
 import { EngineProcessSet, killEngineTree } from './engine-spawn.js';
 import { MAX_HISTORY_ITEMS, DEFAULT_HISTORY_LIMIT, SESSION_EVENT } from './constants.js';
 
@@ -74,6 +74,14 @@ export interface OneShotEngineConfig {
   appendsSystemPromptNatively?: boolean;
 }
 
+/** Token counts as `_stats` keeps them. */
+export interface TokenCounts {
+  tokensIn: number;
+  tokensOut: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+}
+
 // ─── BaseOneShotSession ────────────────────────────────────────────────────
 
 export abstract class BaseOneShotSession extends EventEmitter implements ISession {
@@ -99,9 +107,17 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
   }
 
   protected set currentProc(proc: ChildProcess | null) {
-    if (proc) this._engineProcs.track(proc);
+    if (proc) {
+      this._engineProcs.track(proc);
+      this._starting = false;
+    }
     this._currentProc = proc;
   }
+  /** A turn is on its way and has no process yet: an interrupt now is kept for it (`_throwIfInterrupted`). */
+  private _starting = false;
+  private _interruptAsked = false;
+  /** Ends the wait of the turn now in `_waitToStart`. */
+  private _endWait?: (why: Error) => void;
   private currentRequestId = 0;
   private _startTime: string | null = null;
   private _history: Array<{ time: string; type: string; event: unknown }> = [];
@@ -219,14 +235,14 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
     // The process of a turn that timed out may still be running; never start
     // a second one beside it.
     if (this._engineProcs.stopping) {
-      await this._engineProcs.settle(this.engineCfg.engineDisplayName);
+      await this._whileStarting(() => this._waitToStart(this._engineProcs.settle(this.engineCfg.engineDisplayName)));
       // stop() may have run while this send waited.
       if (!this._isReady) throw new Error('Session not ready. Call start() first.');
     }
 
     if (!options.waitForComplete) {
       const before = this._stats.tokensIn;
-      this._run(textMessage, options)
+      this._whileStarting(() => this._run(textMessage, options))
         .then(() => this._recordTurnInputTokens(before))
         .catch((err) => {
           // Fire-and-forget: nothing may be listening, and an unheard 'error' throws.
@@ -239,7 +255,7 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
     this._isBusy = true;
     const tokensInBefore = this._stats.tokensIn;
     try {
-      return await this._run(textMessage, options);
+      return await this._whileStarting(() => this._run(textMessage, options));
     } finally {
       this._recordTurnInputTokens(tokensInBefore);
       this._isBusy = false;
@@ -268,7 +284,9 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
       return;
     }
     const delta = this._stats.tokensIn - before;
-    if (delta > 0) this._lastTurnTokensIn = delta;
+    if (delta <= 0) return;
+    // An estimate covers this turn's message only, not the conversation before it.
+    this._lastTurnTokensIn = this._stats.tokensEstimated ? Math.max(delta, this._lastTurnTokensIn) : delta;
   }
 
   /**
@@ -449,6 +467,7 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
   // ── stop() ─────────────────────────────────────────────────────────────
 
   stop(): void {
+    this._endWait?.(new Error('Session not ready: it was stopped before the turn started'));
     this._cleanupProc();
     // Also reaches a timed-out turn's process that the adapter no longer holds.
     this._engineProcs.killAll();
@@ -459,15 +478,59 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
 
   /**
    * Stop the turn now running: its process ends, the session stays ready, and the conversation id is kept
-   * (the next send resumes the same conversation). False when no turn is running.
+   * (the next send resumes the same conversation). A turn that has not started its process yet starts none.
+   * False when no turn is running.
    */
   interruptRun(): boolean {
-    if (!this.currentProc) return false;
+    const starting = this._interruptStarting();
+    if (!this.currentProc) return starting;
     this._cleanupProc();
     return true;
   }
 
-  /** Override in subclasses that need extra cleanup (readline, stream destroy). */
+  /** Run work that leads to a turn's process, from its first wait on. */
+  protected async _whileStarting<T>(work: () => Promise<T>): Promise<T> {
+    this._starting = true;
+    this._interruptAsked = false;
+    try {
+      return await work();
+    } finally {
+      this._starting = false;
+      this._interruptAsked = false;
+    }
+  }
+
+  /** Call off the turn that has no process yet; false when none is on its way. */
+  protected _interruptStarting(): boolean {
+    if (this._starting) {
+      this._interruptAsked = true;
+      this._endWait?.(this._notStarted());
+    }
+    return this._starting;
+  }
+
+  /** Wait for what a turn needs before its process starts. A stop or an interrupt meanwhile ends the wait, and the turn. */
+  protected async _waitToStart<T>(work: Promise<T>): Promise<T> {
+    let end!: (why: Error) => void;
+    const ended = new Promise<never>((_resolve, reject) => (end = reject));
+    this._endWait = end;
+    try {
+      return await Promise.race([work, ended]);
+    } finally {
+      if (this._endWait === end) this._endWait = undefined;
+    }
+  }
+
+  private _notStarted(): Error {
+    return new Error(`the ${this.engineCfg.engineDisplayName} turn was interrupted before it started`);
+  }
+
+  /** For a turn whose waits run to their end (`_waitToStart` does not wait that long): an interrupt that came meanwhile ends the turn here. */
+  protected _throwIfInterrupted(): void {
+    if (this._interruptAsked) throw this._notStarted();
+  }
+
+  /** Override in subclasses that need extra cleanup (the output reader, stream destroy). */
   protected _cleanupProc(): void {
     if (this.currentProc) {
       killEngineTree(this.currentProc);
@@ -504,7 +567,27 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
   }
 
   /**
-   * Call from the estimateTokens() fallback branch of a subclass's _run(). Marks
+   * Count a turn whose engine reported no usage by the length of its text, marked
+   * as estimated. The function returned takes the estimate back, for usage that
+   * still arrives from a process that is being stopped.
+   */
+  protected _estimateTurnUsage(prompt: string, reply: string): () => void {
+    const tokensIn = estimateTokens(prompt);
+    const tokensOut = estimateTokens(reply);
+    this._stats.tokensIn += tokensIn;
+    this._stats.tokensOut += tokensOut;
+    this._markTurnEstimated();
+    this._updateCost();
+    return () => {
+      this._stats.tokensIn -= tokensIn;
+      this._stats.tokensOut -= tokensOut;
+      this._stats.tokensEstimated = false;
+      this._updateCost();
+    };
+  }
+
+  /**
+   * Call when a turn's figures are not the engine's full count of it. Marks
    * this turn's token counts (and therefore its cost) as estimated so the run
    * ledger can label them instead of presenting a guess as a measurement.
    */
@@ -524,26 +607,32 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
    * from `tokensIn`. See `inputIncludesCachedTokens` for why the subtraction is
    * conditional.
    */
-  private _fullRateInputTokens(): number {
+  private _fullRateInputTokens(usage: TokenCounts = this._stats): number {
     const base =
       this.engineCfg.inputIncludesCachedTokens === false
-        ? this._stats.tokensIn
-        : Math.max(0, this._stats.tokensIn - this._stats.cachedTokens);
-    return base + this._stats.cacheCreationTokens;
+        ? usage.tokensIn
+        : Math.max(0, usage.tokensIn - usage.cachedTokens);
+    return base + usage.cacheCreationTokens;
   }
 
   protected _updateCost(): void {
+    this._stats.costUsd = this._registryCost(this._stats);
+  }
+
+  /** `usage` priced from the registry, at the session's model. */
+  protected _registryCost(usage: TokenCounts): number {
     const pricing = this._getModelPricing();
     if (this.engineCfg.supportsCachedTokens) {
       const cachedPrice = pricing.cached ?? 0;
-      this._stats.costUsd =
-        (this._fullRateInputTokens() / 1_000_000) * pricing.input +
-        (this._stats.cachedTokens / 1_000_000) * cachedPrice +
-        (this._stats.tokensOut / 1_000_000) * pricing.output;
-    } else {
-      this._stats.costUsd =
-        ((this._stats.tokensIn + this._stats.cacheCreationTokens) / 1_000_000) * pricing.input +
-        (this._stats.tokensOut / 1_000_000) * pricing.output;
+      return (
+        (this._fullRateInputTokens(usage) / 1_000_000) * pricing.input +
+        (usage.cachedTokens / 1_000_000) * cachedPrice +
+        (usage.tokensOut / 1_000_000) * pricing.output
+      );
     }
+    return (
+      ((usage.tokensIn + usage.cacheCreationTokens) / 1_000_000) * pricing.input +
+      (usage.tokensOut / 1_000_000) * pricing.output
+    );
   }
 }

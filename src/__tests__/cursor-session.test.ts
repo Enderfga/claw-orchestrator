@@ -49,7 +49,7 @@ function createMockProcess() {
   const proc = new EventEmitter() as EventEmitter & {
     stdout: Readable & { destroy: ReturnType<typeof vi.fn> };
     stderr: EventEmitter & { destroy: ReturnType<typeof vi.fn> };
-    stdin: { end: ReturnType<typeof vi.fn> };
+    stdin: { on: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> };
     kill: ReturnType<typeof vi.fn>;
     pid: number;
     exitCode: null;
@@ -59,7 +59,7 @@ function createMockProcess() {
   const stderrEmitter = new EventEmitter() as EventEmitter & { destroy: ReturnType<typeof vi.fn> };
   stderrEmitter.destroy = vi.fn();
   proc.stderr = stderrEmitter;
-  proc.stdin = { end: vi.fn() };
+  proc.stdin = { on: vi.fn(), end: vi.fn() };
   proc.kill = vi.fn();
   // A pid no process can have: stopping the session signals the pid's process group on this machine.
   proc.pid = 2_147_483_647;
@@ -129,6 +129,20 @@ describe('PersistentCursorSession', () => {
       expect(spawnArgs).toContain('stream-json');
       expect(spawnArgs).toContain('--model');
       expect(spawnArgs).toContain('sonnet-4');
+    });
+
+    it('sends the message on stdin, so none is read as an option or a subcommand', async () => {
+      const session = new PersistentCursorSession({ name: 'test', cwd: '/tmp' });
+      await session.start();
+      for (const message of ['- fix the bug\n- add a test', '--help', 'status']) {
+        const proc = createMockProcess();
+        mockSpawn.mockReturnValue(proc);
+        const sent = session.send(message, { waitForComplete: true });
+        setTimeout(() => closeProc(proc, 0), 10);
+        await sent;
+        expect(mockSpawn.mock.calls.at(-1)![1]).not.toContain(message);
+        expect(proc.stdin.end).toHaveBeenCalledWith(message);
+      }
     });
 
     // Regression guard: `agent -p` opens a NEW chat unless --resume names one, so
@@ -1068,6 +1082,27 @@ describe('PersistentCursorSession headless features', () => {
   });
 
   describe('interrupting a turn', () => {
+    it('starts no process for a turn interrupted while the model list is read, and runs the next one', async () => {
+      clearCursorModelIds();
+      let list!: () => void;
+      mockExec.mockImplementation(async (_bin: string, args: string[]) => {
+        if (args[0] === 'models') await new Promise<void>((r) => (list = r));
+        return { stdout: 'Available models\n\ngpt-5.4-high - GPT-5.4 High\n', stderr: '' };
+      });
+      const session = await started({ model: 'gpt-5.4', effort: 'high' });
+      expect(session.interruptRun()).toBe(false);
+      const sent = session.send('long job', { waitForComplete: true });
+      const failed = expect(sent).rejects.toThrow(/interrupted before it started/);
+      await vi.waitFor(() => expect(list).toBeDefined());
+      expect(session.interruptRun()).toBe(true);
+      list();
+      await failed;
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(session.interruptRun()).toBe(false);
+      await turn(session, 'next', [result({ inputTokens: 1, outputTokens: 1 })]);
+      expect(session.getStats().turnsSucceeded).toBe(1);
+    });
+
     it('reads the usage Cursor writes on its way out, and fails the turn', async () => {
       const session = await started({ model: 'gpt-5.4-mini' });
       const sent = session.send('long job', { waitForComplete: true });
@@ -1079,5 +1114,69 @@ describe('PersistentCursorSession headless features', () => {
       expect(session.getStats().costUsd).toBeCloseTo(getModelPricing('gpt-5.4-mini').input, 6);
       expect(session.getStats().turnsSucceeded).toBe(0);
     });
+  });
+});
+
+describe('PersistentCursorSession — output lines and cut turns', () => {
+  const start = async (extra: Record<string, unknown> = {}) => {
+    const proc = createMockProcess();
+    mockSpawn.mockReset();
+    mockSpawn.mockReturnValue(proc);
+    const session = new PersistentCursorSession({ name: 't', cwd: '/tmp', ...extra });
+    await session.start();
+    return { proc, session };
+  };
+  const text = (t: string) =>
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: t }] } });
+
+  it('reads an event that holds a U+2028 or U+2029 as one line', async () => {
+    const { proc, session } = await start();
+    const sent = session.send('hi', { waitForComplete: true }) as Promise<{ text: string }>;
+    setTimeout(() => {
+      feedLines(proc, [
+        JSON.stringify({
+          type: 'tool_call',
+          subtype: 'completed',
+          tool_call: { readToolCall: { result: { success: { content: 'a\u2028b\u2029c' } } } },
+        }),
+        text('One constant.'),
+      ]);
+      setTimeout(() => closeProc(proc, 0), 10);
+    }, 5);
+    expect((await sent).text).toBe('One constant.');
+  });
+
+  it('estimates a turn that streamed text and timed out, until Cursor reports its usage', async () => {
+    const { proc, session } = await start({ model: 'claude-sonnet-5-5' });
+    const sent = session.send('hello there', { waitForComplete: true, timeout: 40 });
+    setTimeout(() => feedLines(proc, [text('x'.repeat(400))]), 5);
+    await expect(sent).rejects.toThrow(/Timeout waiting for Cursor/);
+    const cut = session.getStats();
+    expect(cut).toMatchObject({ tokensOut: 100, tokensEstimated: true });
+    expect(cut.tokensIn).toBeGreaterThan(0);
+    expect(cut.costUsd).toBeGreaterThan(0);
+    // Usage written on the way out replaces the estimate.
+    feedLines(proc, [JSON.stringify({ type: 'result', usage: { inputTokens: 5000, outputTokens: 700 } })]);
+    await new Promise((r) => setTimeout(r, 10));
+    closeProc(proc, 143);
+    expect(session.getStats()).toMatchObject({ tokensIn: 5000, tokensOut: 700, tokensEstimated: false });
+  });
+
+  it('keeps the context of the turns before a turn that was only estimated', async () => {
+    const { proc, session } = await start({ model: 'claude-haiku-4-5' });
+    const sent = session.send('hi', { waitForComplete: true });
+    setTimeout(() => {
+      feedLines(proc, [JSON.stringify({ type: 'result', result: 'ok', usage: { inputTokens: 100_000 } })]);
+      setTimeout(() => closeProc(proc, 0), 5);
+    }, 5);
+    await sent;
+    const { contextPercent } = session.getStats();
+    expect(contextPercent).toBeGreaterThan(10);
+    const next = createMockProcess();
+    mockSpawn.mockReturnValue(next);
+    const cut = session.send('hi', { waitForComplete: true, timeout: 40 });
+    setTimeout(() => feedLines(next, [text('half')]), 5);
+    await expect(cut).rejects.toThrow(/Timeout/);
+    expect(session.getStats().contextPercent).toBe(contextPercent);
   });
 });

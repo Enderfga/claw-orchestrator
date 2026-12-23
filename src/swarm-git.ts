@@ -44,8 +44,9 @@ function runGit(cwd: string, args: string[], timeout = GIT_TIMEOUT_MS): Promise<
     );
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (d: Buffer) => (stdout += d.toString()));
-    child.stderr.on('data', (d: Buffer) => (stderr += d.toString()));
+    // Decoded as streams: a character may be split over two chunks.
+    child.stdout.setEncoding('utf8').on('data', (d: string) => (stdout += d));
+    child.stderr.setEncoding('utf8').on('data', (d: string) => (stderr += d));
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error(`git ${args[0]} did not finish in ${Math.round(timeout / 1000)} s`));

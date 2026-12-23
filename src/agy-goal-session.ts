@@ -105,6 +105,9 @@ function queuedText(q: { text?: string; steers?: string[] }): string {
   return q.steers ? `${q.steers.join('\n\n')}\n\n${AGY_GOAL_CONTINUE}` : (q.text ?? AGY_GOAL_CONTINUE);
 }
 
+/** The host's error for a turn interrupted before its process existed (`BaseOneShotSession`). */
+const NOT_STARTED_RE = /interrupted before it started$/;
+
 /** Why the adapter itself cut the running process. */
 type Cut = 'pause' | 'budget' | 'steer' | 'clear' | 'interrupt';
 
@@ -122,6 +125,8 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
   /** The steers the running process was given, and those no process has: a failed one gives its own back. */
   private _carried: string[] = [];
   private _unsent: string[] = [];
+  /** What the process running now was started with. */
+  private _sent: { text: string; arming: boolean } = { text: '', arming: false };
   /** Settles once the process running now (if any) has ended. */
   private _settling: Promise<void> = Promise.resolve();
   private _unmarked = 0;
@@ -377,6 +382,7 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
     this._running = { tokensIn: 0, tokensOut: 0 };
     this._cut = null;
     if (arming) this._armed = true;
+    this._sent = { text, arming };
     this._settling = this.host.send(text, { waitForComplete: true, timeout: AGY_GOAL_SEGMENT_MS }).then(
       (r) => this._ended(epoch, r, undefined),
       (err: unknown) => this._ended(epoch, undefined, err),
@@ -403,7 +409,10 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
     const event = (result as { event?: Record<string, unknown> } | undefined)?.event;
     if (err === undefined && event?.is_error) err = new Error(String(event.result || 'the goal run failed'));
     const capped = err !== undefined && /^Timeout waiting for Antigravity/.test(String((err as Error)?.message ?? err));
-    if (err !== undefined && !cut && !capped && !reply.ending) this._unsent.unshift(...this._carried);
+    // agy never got the prompt of a run cut before its process existed.
+    const unread = err instanceof Error && NOT_STARTED_RE.test(err.message);
+    const inPrompt = this._carried.length;
+    if (err !== undefined && (!cut || unread) && !capped && !reply.ending) this._unsent.unshift(...this._carried);
     this._carried = [];
     // The steers it was cut for go to the process that follows, when one does.
     if (queued?.steers) this._unsent.push(...queued.steers);
@@ -426,6 +435,10 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
       this.emit('goal:updated', this._snapshot());
       if (!queued.steers) return this._start(queuedText(queued), queued.arming);
       this._carried = this._unsent.splice(0);
+      if (unread) {
+        // That prompt (the objective, or an earlier steer) goes first.
+        return this._start([this._sent.text, ...this._carried.slice(inPrompt)].join('\n\n'), this._sent.arming);
+      }
       return this._start(queuedText({ steers: this._carried }), queued.arming);
     }
     if (cut === 'budget') return this._setStatus('budgetLimited');

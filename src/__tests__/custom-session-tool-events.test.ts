@@ -3,7 +3,7 @@
  * block arrives twice: on `content_block_start` with an empty input, then as an
  * `assistant` event with the same id and the full input.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { SESSION_EVENT } from '../constants.js';
@@ -660,5 +660,290 @@ describe('PersistentCustomSession — one-shot session JSONL and resume', () => 
       '--resume',
       'sess_1',
     ]);
+  });
+});
+
+describe('PersistentCustomSession — persistent turns', () => {
+  const start = async (over: Partial<CustomEngineConfig> = {}) => {
+    const proc = createMockProc();
+    mockSpawn.mockReset();
+    mockSpawn.mockReturnValue(proc);
+    const session = new PersistentCustomSession({
+      name: 'p',
+      cwd: process.cwd(),
+      customEngine: {
+        name: 'stream-json-cli',
+        bin: 'x',
+        persistent: true,
+        args: {},
+        pricing: { input: 1, output: 10, cached: 0.1 },
+        ...over,
+      },
+    });
+    const emit = (e: unknown) => proc.stdout.push(JSON.stringify(e) + '\n');
+    const started = session.start();
+    emit({ type: 'system', subtype: 'init', session_id: 's1' });
+    await started;
+    /** Send, and answer with `events`. */
+    const turn = (message: string, events: unknown[], timeout?: number) => {
+      const sent = session.send(message, { waitForComplete: true, ...(timeout ? { timeout } : {}) }) as Promise<{
+        text: string;
+      }>;
+      setTimeout(() => events.forEach(emit), 5);
+      return sent;
+    };
+    return { proc, session, emit, turn };
+  };
+  const delta = (usage: Record<string, number>) => ({ type: 'stream_event', event: { type: 'message_delta', usage } });
+
+  it('counts usage reported on message_delta and again on the result once', async () => {
+    const { session, turn } = await start();
+    const usage = { input_tokens: 100_000, output_tokens: 1000 };
+    await turn('one', [delta(usage), { type: 'result', result: 'ok', usage }]);
+    expect(session.getStats()).toMatchObject({ tokensIn: 100_000, tokensOut: 1000, costUsd: 0.11 });
+    // Only on the deltas, then only on the result.
+    await turn('two', [delta(usage), { type: 'result', result: 'ok' }]);
+    await turn('three', [{ type: 'result', result: 'ok', usage }]);
+    expect(session.getStats()).toMatchObject({ tokensIn: 300_000, tokensOut: 3000, costUsd: 0.33 });
+  });
+
+  it('reads the reason of an error event wherever the CLI puts it', async () => {
+    const failed = async (event: Record<string, unknown>) => {
+      const { turn } = await start({ sanitizePatterns: ['key-\\w+'] });
+      return turn('a', [{ type: 'error', ...event }]);
+    };
+    await expect(failed({ message: 'model overloaded' })).rejects.toThrow(/^model overloaded$/);
+    await expect(failed({ error: { message: 'bad key-abc' } })).rejects.toThrow(/^bad \*+$/);
+    await expect(failed({ error: 'plain' })).rejects.toThrow(/^plain$/);
+    await expect(failed({ code: 7 })).rejects.toThrow('{"type":"error","code":7}');
+  });
+
+  it('waits for the result of a timed-out turn before it sends the next message', async () => {
+    const { proc, emit, turn } = await start();
+    await expect(turn('one', [], 20)).rejects.toThrow('Timeout waiting for response');
+    const written = proc.written.length;
+    // Not there in time: refused, and nothing was written.
+    await expect(turn('two', [], 20)).rejects.toThrow(/previous turn is still running/);
+    expect(proc.written).toHaveLength(written);
+    const three = turn('three', []);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(proc.written).toHaveLength(written);
+    emit({ type: 'result', result: 'answer to one' });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(proc.written).toHaveLength(written + 1);
+    emit({ type: 'result', result: 'answer to three' });
+    expect((await three).text).toBe('answer to three');
+  });
+
+  describe('after an error event', () => {
+    const retrying = { type: 'error', message: '429, retrying' };
+    const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    afterEach(() => vi.useRealTimers());
+
+    it.each(['the send had timed out', 'the error ended the send'])(
+      'waits for the result that may follow, when %s',
+      async (how) => {
+        const { proc, emit, turn } = await start();
+        if (how === 'the send had timed out') {
+          await expect(turn('one', [], 20)).rejects.toThrow('Timeout waiting for response');
+          emit(retrying);
+          await pause(5);
+        } else {
+          await expect(turn('one', [retrying])).rejects.toThrow('429, retrying');
+        }
+        const written = proc.written.length;
+        const two = turn('two', []);
+        await pause(10);
+        expect(proc.written).toHaveLength(written);
+        emit({ type: 'result', result: 'answer to one' });
+        await pause(10);
+        expect(proc.written).toHaveLength(written + 1);
+        emit({ type: 'result', result: 'answer to two' });
+        expect((await two).text).toBe('answer to two');
+      },
+    );
+
+    it('stops waiting for one after a while, unless the turn is seen to go on', async () => {
+      const { proc, session, turn } = await start();
+      const handle = (e: unknown) =>
+        (session as unknown as { _handlePersistentEvent(e: unknown): void })._handlePersistentEvent(e);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const fail = async () => {
+        const failed = expect(turn('one', [])).rejects.toThrow('429, retrying');
+        handle(retrying);
+        await failed;
+      };
+      await fail();
+      let written = proc.written.length;
+      const two = turn('two', []);
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(proc.written).toHaveLength(written);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(proc.written).toHaveLength(written + 1);
+      handle({ type: 'result', result: 'answer to two' });
+      expect((await two).text).toBe('answer to two');
+
+      await fail();
+      // Until then the turn may still write: its workspace is held.
+      expect(session.turnRunning).toBe(true);
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(session.turnRunning).toBe(false);
+
+      await fail();
+      handle({ type: 'assistant', message: { content: [{ type: 'text', text: 'Back to work.' }] } });
+      written = proc.written.length;
+      const three = turn('three', []);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(proc.written).toHaveLength(written);
+      handle({ type: 'result', result: 'answer to one' });
+      await vi.advanceTimersByTimeAsync(1);
+      handle({ type: 'result', result: 'answer to three' });
+      expect((await three).text).toBe('answer to three');
+    });
+
+    it('waits for nothing when the error came between turns', async () => {
+      const { emit, turn } = await start();
+      emit(retrying);
+      await pause(5);
+      expect((await turn('one', [{ type: 'result', result: 'answer to one' }])).text).toBe('answer to one');
+    });
+  });
+
+  it('does not wait on for an owed result once the session stopped', async () => {
+    const { session, turn } = await start();
+    await expect(turn('one', [], 20)).rejects.toThrow('Timeout waiting for response');
+    const next = turn('two', []);
+    session.stop();
+    await expect(next).rejects.toThrow(/not ready/);
+  });
+
+  it("reports the last turn's prompt as the context, and none after a /compact", async () => {
+    const { session, turn } = await start({ contextWindow: 200_000 });
+    const result = { type: 'result', result: 'ok', usage: { input_tokens: 20_000, output_tokens: 10 } };
+    for (let i = 0; i < 10; i++) await turn(`m${i}`, [result]);
+    expect(session.getStats().contextPercent).toBe(10);
+    const compacted = session.compact();
+    await new Promise((r) => setTimeout(r, 5));
+    (session as unknown as { _handlePersistentEvent(e: unknown): void })._handlePersistentEvent(result);
+    await compacted;
+    expect(session.getStats().contextPercent).toBe(0);
+    await turn('after', [{ ...result, usage: { input_tokens: 4000, output_tokens: 10 } }]);
+    expect(session.getStats().contextPercent).toBe(2);
+  });
+
+  it('bills cache reads and writes on top of an input that leaves them out', async () => {
+    const pricing = { input: 3, output: 15, cached: 0.3 };
+    const cost = async (usage: Record<string, number>) => {
+      const { session, turn } = await start({ pricing });
+      await turn('hi', [{ type: 'result', result: 'ok', usage }]);
+      return session.getStats().costUsd;
+    };
+    expect(
+      await cost({ input_tokens: 2000, cache_read_input_tokens: 50_000, cache_creation_input_tokens: 20_000 }),
+    ).toBeCloseTo(0.081, 6);
+    // The totals say the input holds the cached reads.
+    expect(
+      await cost({ input_tokens: 60_000, output_tokens: 1000, cache_read_input_tokens: 50_000, total_tokens: 61_000 }),
+    ).toBeCloseTo(0.06, 6);
+    expect(await cost({ input_tokens: 60_000, output_tokens: 1000, cache_read_input_tokens: 50_000 })).toBeCloseTo(
+      0.06,
+      6,
+    );
+  });
+
+  it('reads an event that holds a U+2028 as one line', async () => {
+    const { turn } = await start();
+    expect((await turn('hi', [{ type: 'result', result: 'a\u2028b' }])).text).toBe('a\u2028b');
+  });
+});
+
+describe('PersistentCustomSession — one-shot failures', () => {
+  /** One one-shot turn that prints `events`, says `stderr` and exits `code`. */
+  const run = async (events: unknown[], code = 0, stderr = '', timeout?: number) => {
+    const proc = createMockProc();
+    mockSpawn.mockReset();
+    mockSpawn.mockReturnValue(proc);
+    const session = new PersistentCustomSession({
+      name: 'o',
+      cwd: process.cwd(),
+      customEngine: { name: 'pi', bin: 'pi', args: { print: '-p' }, pricing: { input: 1, output: 10 } },
+    });
+    await session.start();
+    const sent = session.send('hi', { waitForComplete: true, ...(timeout ? { timeout } : {}) }) as Promise<{
+      text: string;
+    }>;
+    setTimeout(() => {
+      if (stderr) proc.stderr.push(stderr);
+      for (const e of events) proc.stdout.push(typeof e === 'string' ? e : JSON.stringify(e) + '\n');
+      if (timeout) return;
+      proc.stdout.push(null);
+      setTimeout(() => proc.emit('close', code), 5);
+    }, 5);
+    const outcome = await sent.then(
+      (r) => r.text,
+      (err: Error) => err,
+    );
+    return { outcome, session, proc };
+  };
+  const said = (text: string, extra: Record<string, unknown> = {}) => ({
+    type: 'message_end',
+    message: { role: 'assistant', content: text ? [{ type: 'text', text }] : [], ...extra },
+  });
+  const refused = said('', { stopReason: 'error', errorMessage: '429 rate limit' });
+
+  it('fails a turn whose last message ended in an error, whatever the exit code', async () => {
+    const zero = await run([refused]);
+    expect(zero.outcome).toEqual(new Error('429 rate limit'));
+    expect(zero.session.getStats()).toMatchObject({ turns: 1, turnsSucceeded: 0 });
+    expect((await run([refused], 1, 'warning: noise')).outcome).toEqual(new Error('429 rate limit'));
+    expect((await run([said('half', { stopReason: 'aborted' })])).outcome).toEqual(new Error('Request aborted'));
+    expect((await run([{ type: 'result', is_error: true, result: 'bad key' }])).outcome).toEqual(new Error('bad key'));
+  });
+
+  it('takes the answer when the CLI retried after the error', async () => {
+    const r = await run([refused, said('done', { stopReason: 'stop' })]);
+    expect(r.outcome).toBe('done');
+    expect(r.session.getStats().turnsSucceeded).toBe(1);
+  });
+
+  it('takes a bare error event as the reason only when the turn gave no answer', async () => {
+    const error = { type: 'error', message: 'quota spent' };
+    expect((await run([error])).outcome).toEqual(new Error('quota spent'));
+    expect((await run([error, said('half')], 1, 'noise')).outcome).toEqual(new Error('quota spent'));
+    expect((await run([error, said('done')])).outcome).toBe('done');
+  });
+
+  it('estimates a turn that streamed text and timed out, until its usage arrives', async () => {
+    const { outcome, session, proc } = await run([`${'x'.repeat(399)}\n`], 0, '', 40);
+    expect((outcome as Error).message).toMatch(/Timeout waiting for pi/);
+    expect(session.getStats()).toMatchObject({ tokensOut: 100, tokensEstimated: true });
+    proc.stdout.push(JSON.stringify({ type: 'result', usage: { input_tokens: 500, output_tokens: 70 } }) + '\n');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(session.getStats()).toMatchObject({ tokensIn: 500, tokensOut: 70, tokensEstimated: false });
+  });
+
+  it("counts a timed-out ZCode turn by its requests' usage, or by the text it streamed when none ended", async () => {
+    const text = { type: 'model.streaming', payload: { kind: 'text_delta', delta: 'x'.repeat(4000) } };
+    const request = (inputTokens: number, outputTokens: number, cacheReadTokens: number) => ({
+      type: 'session.updated',
+      payload: { usage: { inputTokens, outputTokens, cacheReadTokens } },
+    });
+    const streamed = await run([text], 0, '', 40);
+    expect(streamed.session.getStats()).toMatchObject({ tokensOut: 1000, tokensEstimated: true });
+    const { session, proc } = await run([text, request(20_000, 1000, 0), request(30_000, 500, 20_000)], 0, '', 40);
+    expect(session.getStats()).toMatchObject({
+      tokensIn: 50_000,
+      tokensOut: 1500,
+      cachedTokens: 20_000,
+      tokensEstimated: true,
+    });
+    proc.stdout.push(JSON.stringify({ type: 'result', usage: { inputTokens: 60_000, outputTokens: 1600 } }) + '\n');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(session.getStats()).toMatchObject({
+      tokensIn: 60_000,
+      tokensOut: 1600,
+      cachedTokens: 0,
+      tokensEstimated: false,
+    });
   });
 });

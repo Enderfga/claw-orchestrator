@@ -384,6 +384,8 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   private _claim: TurnWaiter | null = null;
   /** `turn/start` / `review/start` requests sent and not answered yet. */
   private _turnRequestsInFlight = 0;
+  /** An interrupt asked for while such a request was unanswered: sent once the turn has an id. */
+  private _interruptAsked = false;
   /** Root turns that ended before the response naming them arrived. */
   private _early = new Map<string, FinishedTurn>();
   /** The last root turn of this thread that ended; `thread/sample` samples after it. */
@@ -1015,6 +1017,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     method = 'turn/start',
   ): Promise<string | undefined> {
     this._turnRequestsInFlight++;
+    this._interruptAsked = false;
     let id: string | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -1029,6 +1032,9 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
         }, timeoutMs);
       });
       id = await Promise.race([answered, late]);
+    } catch (err) {
+      this._interruptAsked = false;
+      throw err;
     } finally {
       clearTimeout(timer);
       this._turnRequestsInFlight--;
@@ -1038,6 +1044,9 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       this.currentTurnId = id;
       this._resetTurnBuffers();
     }
+    this._sendAskedInterrupt();
+    // Not left for a later turn when this one has ended already.
+    if (id) this._interruptAsked = false;
     return id;
   }
 
@@ -1381,6 +1390,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
         // An inner turn of the turn in flight (a review's reviewer) adds to it.
         if (root === this.currentTurnId) break;
         this.currentTurnId = root;
+        this._sendAskedInterrupt();
         // Also clears what a turn no send() waited on (the goal loop's, a
         // fire-and-forget one) left behind.
         this._resetTurnBuffers();
@@ -1869,10 +1879,16 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     return this.currentTurnId;
   }
 
-  /** Cancel the in-flight turn (`turn/interrupt`). No-op when no turn is active. */
+  /**
+   * Cancel the in-flight turn (`turn/interrupt`). A turn the server has not named
+   * yet is cancelled as soon as it has. No-op when no turn is active.
+   */
   async interrupt(): Promise<{ interrupted: boolean }> {
     if (!this.threadId) throw new Error('No thread id');
-    if (!this.currentTurnId) return { interrupted: false };
+    if (!this.currentTurnId) {
+      this._interruptAsked = this._turnRequestsInFlight > 0;
+      return { interrupted: this._interruptAsked };
+    }
     await this._interruptTurn(this.currentTurnId);
     return { interrupted: true };
   }
@@ -1890,6 +1906,15 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
         input: [{ type: 'text', text, text_elements: [] }],
       },
       TURN_CONTROL_TIMEOUT_MS,
+    );
+  }
+
+  /** Send the interrupt that was asked for before the turn now in flight had an id. */
+  private _sendAskedInterrupt(): void {
+    if (!this._interruptAsked || !this.currentTurnId) return;
+    this._interruptAsked = false;
+    this.interrupt().catch((err: Error) =>
+      this.emit(SESSION_EVENT.LOG, `[codex-app] turn/interrupt failed: ${err.message}`),
     );
   }
 

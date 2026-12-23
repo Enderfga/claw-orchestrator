@@ -74,6 +74,8 @@ interface PersistedSession {
   failoverPrimary?: string;
   /** The engines it moves to on a usage limit, so a resume by name keeps them. */
   fallbackEngines?: string[];
+  /** What an ACP agent had reported spending in the conversation, which it goes on counting from when resumed. */
+  acpTotals?: AcpTotals;
   originalCreated: string;
   lastResumed: string;
   lastActivity: number;
@@ -467,8 +469,8 @@ import { PersistentGrokSession } from './persistent-grok-session.js';
 import { PersistentOpencodeSession } from './persistent-opencode-session.js';
 import { PersistentAgySession } from './persistent-agy-session.js';
 import { PersistentCustomSession } from './persistent-custom-session.js';
-import { PersistentAcpSession } from './persistent-acp-session.js';
-import { PersistentA2aSession } from './persistent-a2a-session.js';
+import { PersistentAcpSession, type AcpTotals } from './persistent-acp-session.js';
+import { PersistentA2aSession, a2aCancelsSent } from './persistent-a2a-session.js';
 import { resolveCustomEngine } from './engine-presets.js';
 import {
   DEFAULT_EXECUTOR_ROUNDS,
@@ -955,6 +957,10 @@ const ENGINE_TURNS_KEPT = 5;
 const ENGINE_TURN_TEXT_CHARS = 2_000;
 /** How often a wait on background work looks again at what an event does not announce (an interrupt, a stop). */
 const BACKGROUND_POLL_MS = 1_000;
+/** How long a shutdown waits for remote A2A agents to take the cancels of the turns it stopped. */
+const A2A_CANCEL_WAIT_MS = 2_000;
+/** How many ended ACP conversations have their reported totals kept in memory. */
+const ACP_TOTALS_KEPT = 500;
 
 /** An engine turn as the session keeps it, with where its full text was written when it was. */
 type KeptEngineTurn = EngineTurn & { textPath?: string };
@@ -1850,6 +1856,11 @@ export class SessionManager {
   /** Each session's goal surface, holding its workspace while the goal is active. */
   private _heldGoals = new Map<string, WorkspaceHeldGoal>();
   private _pendingSessions = new Map<string, Promise<SessionInfo>>();
+  /**
+   * What each ended ACP session's agent had reported for its conversation, by the agent's session id: a goal
+   * reopens one under another name, and its sessions are not in the registry.
+   */
+  private _acpTotals = new Map<string, AcpTotals>();
   /** What ends each engine start still running, by session name: not in `sessions`, it can hang there. */
   private _startStops = new Map<string, () => void>();
   /**
@@ -2355,6 +2366,17 @@ export class SessionManager {
       );
     }
     if (account && session instanceof PersistentClaudeSession) session.setAccountEnv(account.env);
+    if (session instanceof PersistentAcpSession && resumeId) {
+      // The totals of the session it restarts, if there is one here, else those saved as the conversation's last ended.
+      const old = this.sessions.get(name)?.session;
+      const spent =
+        old instanceof PersistentAcpSession && old.agentSessionId === resumeId
+          ? old.reportedTotals
+          : persisted?.claudeSessionId === resumeId
+            ? persisted.acpTotals
+            : this._acpTotals.get(resumeId);
+      if (spent) session.resumesFrom(spent);
+    }
 
     session.on(SESSION_EVENT.LOG, (...args: unknown[]) => this.logger.info(`[Session:${name}]`, ...clipLog(args)));
 
@@ -8230,6 +8252,7 @@ export class SessionManager {
       } catch {
         // Best-effort — session may already be dead; must not block cleanup
       }
+      this._saveAcpTotals(name);
       this.logger.info(`Stopped session: ${name}`);
     }
     this.sessions.clear();
@@ -8257,6 +8280,8 @@ export class SessionManager {
     }
     // Persist final state (TTL-expired sessions already removed by cleanup)
     this._savePersisted();
+    // The process usually exits next, and a cancel not sent by then leaves the remote agent working.
+    await a2aCancelsSent(A2A_CANCEL_WAIT_MS);
   }
 
   // ─── Codex goals (codex-app engine only) ─────────────────────────────
@@ -9207,6 +9232,7 @@ export class SessionManager {
       ...(managed.failover && managed.failover.current !== 0
         ? { failoverPrimary: fallbackLabel(managed.failover.ring[0]) }
         : {}),
+      ...(managed.session instanceof PersistentAcpSession ? { acpTotals: managed.session.reportedTotals } : {}),
       originalCreated: existing?.originalCreated || managed.created,
       lastResumed: new Date().toISOString(),
       lastActivity: managed.lastActivity,
@@ -9218,8 +9244,23 @@ export class SessionManager {
 
   private static PID_FILE = path.join(os.homedir(), '.openclaw', 'session-pids.json');
 
+  /** Keep an ACP session's totals up to its last turn, a failed one included, before it goes. */
+  private _saveAcpTotals(name: string): void {
+    const session = this.sessions.get(name)?.session;
+    if (!(session instanceof PersistentAcpSession) || !session.agentSessionId) return;
+    this._acpTotals.delete(session.agentSessionId);
+    this._acpTotals.set(session.agentSessionId, session.reportedTotals);
+    if (this._acpTotals.size > ACP_TOTALS_KEPT) this._acpTotals.delete(this._acpTotals.keys().next().value!);
+    const entry = this.persistedSessions.get(name);
+    if (!entry || entry.claudeSessionId !== session.agentSessionId) return;
+    this.persistedSessions.set(name, { ...entry, acpTotals: session.reportedTotals });
+    this._persistDirty.add(name);
+    this._debouncedSave();
+  }
+
   /** Take a session out of memory, with the goal adapter listening to it. */
   private _removeSession(name: string): void {
+    this._saveAcpTotals(name);
     this._detachEngine(name);
     this.sessions.delete(name);
     // Off the standing forum; its mail waits for a session under the name (a restart, a resume).

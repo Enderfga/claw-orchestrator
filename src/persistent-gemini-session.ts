@@ -18,7 +18,6 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import type { SessionConfig, SessionSendOptions, StreamEvent, TurnResult } from './types.js';
-import { estimateTokens } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
@@ -121,6 +120,7 @@ export class PersistentGeminiSession extends BaseOneShotSession {
       let stderr = '';
       let settled = false;
       let gotUsageFromEvents = false;
+      let dropEstimate: (() => void) | undefined;
 
       const proc = spawnEngine(this.engineBin, args, {
         launcher: this.options.launcher,
@@ -130,10 +130,17 @@ export class PersistentGeminiSession extends BaseOneShotSession {
       });
       this.currentProc = proc;
 
+      /** Count the turn by its text when the engine reported no usage for it. */
+      const estimateUsage = () => {
+        if (!gotUsageFromEvents && resultText.value.length > 0)
+          dropEstimate = this._estimateTurnUsage(message, resultText.value);
+      };
+
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
           killEngineTree(proc);
+          estimateUsage();
           reject(new Error('Timeout waiting for Gemini response'));
         }
       }, timeout);
@@ -145,6 +152,8 @@ export class PersistentGeminiSession extends BaseOneShotSession {
           const event = JSON.parse(line) as Record<string, unknown>;
           this._handleStreamEvent(event, options, resultText, () => {
             gotUsageFromEvents = true;
+            dropEstimate?.();
+            dropEstimate = undefined;
           });
         } catch {
           // Non-JSON line — treat as plain text
@@ -182,13 +191,7 @@ export class PersistentGeminiSession extends BaseOneShotSession {
         const ok = code === 0 || code === 53;
         this._recordTurnComplete(ok);
 
-        // Fallback: estimate tokens if stream events didn't provide usage
-        if (!gotUsageFromEvents && resultText.value.length > 0) {
-          this._stats.tokensIn += estimateTokens(message);
-          this._stats.tokensOut += estimateTokens(resultText.value);
-          this._markTurnEstimated();
-          this._updateCost();
-        }
+        estimateUsage();
 
         this._addHistory({ text: resultText.value, code });
 

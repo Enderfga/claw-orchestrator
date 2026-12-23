@@ -25,7 +25,7 @@ import { cursorAcpExtension } from '../cursor-acp-extension.js';
 import { getModelPricing } from '../models.js';
 import { resolveAcpAgent, _resetEnginePresetCache } from '../engine-presets.js';
 import { SESSION_EVENT } from '../constants.js';
-import type { SessionConfig, TurnResult } from '../types.js';
+import type { AcpAgentConfig, SessionConfig, TurnResult } from '../types.js';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/grok-acp-agent.mjs', import.meta.url));
 /** How grok 2.0.13 answers a `/deep-research` launch it started. */
@@ -33,12 +33,18 @@ const DEEP_RESEARCH_STARTED =
   "Deep research 'deep-research' started in the background. It will cross-check candidate claims and return a concise cited report here. Use /workflow runs to follow progress.";
 const live: PersistentAcpSession[] = [];
 
-async function open(extension: string | null = 'grok') {
+async function open(extension: string | null = 'grok', agent: Partial<AcpAgentConfig> = {}) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-grok-acp-'));
   const s = new PersistentAcpSession({
     name: 'grok-acp',
     cwd,
-    acpAgent: { name: 'grok-fixture', command: process.execPath, args: [FIXTURE], ...(extension ? { extension } : {}) },
+    acpAgent: {
+      name: 'grok-fixture',
+      command: process.execPath,
+      args: [FIXTURE],
+      ...(extension ? { extension } : {}),
+      ...agent,
+    },
   } as SessionConfig);
   live.push(s);
   await s.start();
@@ -143,6 +149,31 @@ describe('grok ACP route', () => {
     expect(s.getStats().costUsd).toBeCloseTo(2.25, 6);
     expect(seen).toEqual(['done:2.25']);
     expect(asked[0]).toEqual([process.execPath, s.agentSessionId, expect.any(Number), expect.any(String)]);
+  });
+
+  it("adds the workers' spend of a run that reports back during another prompt, once that prompt is counted", async () => {
+    const asked: unknown[][] = [];
+    registerAcpExtension('grok-recorded-busy', {
+      ...grokAcpExtension,
+      background: {
+        ...grokAcpExtension.background!,
+        spent: async (...args) => {
+          asked.push(args);
+          return { inputTokens: 2_000_000, outputTokens: 100_000, cachedReadTokens: 1_500_000, costUsd: 2.25 };
+        },
+      },
+    });
+    // The CLI is reached through the preset's variable only.
+    vi.stubEnv('FIXTURE_GROK_BIN', process.execPath);
+    const s = await open('grok-recorded-busy', { command: 'grok-not-on-path', commandEnv: 'FIXTURE_GROK_BIN' });
+    await turn(s, '/deep-research REPORT_V2');
+    expect(s.pendingBackground()).toBe(1);
+    await turn(s, 'meanwhile SLOW');
+    expect(s.pendingBackground()).toBe(0);
+    // grok's record counts everything since the launch, this prompt included.
+    expect(s.getStats().costUsd).toBeCloseTo(2.25, 6);
+    expect(asked).toHaveLength(1);
+    expect(asked[0][0]).toBe(process.execPath);
   });
 
   it('counts no run for a prompt that launches none, and a report it did not see launch changes nothing', async () => {

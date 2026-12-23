@@ -258,6 +258,33 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
     expect(sent?.params).toEqual({ threadId: 't1', turnId: 'turn1' });
   });
 
+  it('interrupt() before the server has named the turn cancels it once it has, and nothing later', async () => {
+    let startId: number | undefined;
+    const proc = createMockProc((msg) => {
+      if (msg.method === 'turn/start') {
+        startId = msg.id;
+        return undefined;
+      }
+      return defaultResponder()(msg);
+    });
+    const session = await startSession(proc);
+    const push = (m: Record<string, unknown>) => proc.stdout.push(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
+    const interrupts = () => proc.written.filter((m) => m.method === 'turn/interrupt').map((m) => m.params?.turnId);
+
+    const sent = session.send('long job', { waitForComplete: true });
+    await vi.waitFor(() => expect(startId).toBeDefined());
+    expect(await session.interrupt()).toEqual({ interrupted: true });
+    expect(interrupts()).toEqual([]);
+    push({ id: startId, result: { turn: { id: 'turnA' } } });
+    await vi.waitFor(() => expect(interrupts()).toEqual(['turnA']));
+    push({ method: 'turn/completed', params: { threadId: 't1', turn: { id: 'turnA', status: 'interrupted' } } });
+    await sent;
+
+    push({ method: 'turn/started', params: { threadId: 't1', turn: { id: 'turnB' } } });
+    await vi.waitFor(() => expect(session.activeTurnId).toBe('turnB'));
+    expect(interrupts()).toEqual(['turnA']);
+  });
+
   it('interrupt() is a no-op when no turn is active', async () => {
     const session = await startSession(createMockProc(defaultResponder()));
     const res = await session.interrupt();

@@ -30,17 +30,17 @@ export class LineReader {
 
   private take(chunk: Buffer): void {
     if (this.closed) return;
-    // What is pending holds no newline: only the new text is searched.
-    let from = this.pending.length;
-    this.pending += this.decoder.write(chunk);
+    // Only the new text is searched, and nothing is pending while a line is handed over.
+    const text = this.decoder.write(chunk);
     let start = 0;
     let nl: number;
-    while (!this.closed && (nl = this.pending.indexOf('\n', from)) >= 0) {
-      const line = this.pending.slice(start, nl);
-      start = from = nl + 1;
+    while (!this.closed && (nl = text.indexOf('\n', start)) >= 0) {
+      const line = this.pending + text.slice(start, nl);
+      this.pending = '';
+      start = nl + 1;
       this.onLine(line.endsWith('\r') ? line.slice(0, -1) : line, true);
     }
-    this.pending = this.pending.slice(start);
+    if (!this.closed) this.pending += text.slice(start);
   }
 
   /** The stream is over: hand over the last line when no newline ended it. Safe to call again. */
