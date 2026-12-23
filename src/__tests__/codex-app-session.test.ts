@@ -120,6 +120,13 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
     expect(() => proc.stdin.emit('error', new Error('write EPIPE'))).not.toThrow();
   });
 
+  it('reads a response that holds a U+2028 as one line', async () => {
+    const proc = createMockProc((msg) =>
+      msg.method === 'initialize' ? { userAgent: 'a\u2028b' } : { thread: { id: 't1', preview: 'x\u2029y' } },
+    );
+    expect((await startSession(proc)).codexThreadId).toBe('t1');
+  });
+
   it('thread/start handshake captures the thread id', async () => {
     const session = await startSession(createMockProc(defaultResponder()));
     expect(session.codexThreadId).toBe('t1');

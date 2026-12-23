@@ -16,9 +16,9 @@
 
 import * as os from 'node:os';
 import * as path from 'node:path';
-import * as readline from 'node:readline';
 import { randomUUID } from 'node:crypto';
 
+import { LineReader } from './line-reader.js';
 import { CursorConfigMirror, withCursorConfigMirror } from './cursor-config-dir.js';
 import { holdTempDir, removeTempDir } from './mcp-servers.js';
 import { execEngine, killEngineTree, spawnEngine } from './engine-spawn.js';
@@ -104,7 +104,7 @@ export async function listCursorCommands(
       };
       proc.on('error', (err) => done(err));
       proc.on('close', (code) => done(new Error(`cursor-agent acp exited with code ${code} before listing commands`)));
-      const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
+      const rl = new LineReader(proc.stdout!);
       rl.on('line', (line) => {
         let msg: Record<string, unknown>;
         try {

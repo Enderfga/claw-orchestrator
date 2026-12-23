@@ -3,7 +3,7 @@
  *
  * Shared by Codex, Gemini, and Cursor — eliminates ~200 LOC of duplication
  * per engine. Subclasses only implement _run() (engine-specific CLI invocation)
- * and optionally override _cleanupProc() for extra cleanup (readline, streams).
+ * and optionally override _cleanupProc() for extra cleanup (the output reader, streams).
  */
 
 import { ChildProcess } from 'node:child_process';
@@ -467,7 +467,7 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
     return true;
   }
 
-  /** Override in subclasses that need extra cleanup (readline, stream destroy). */
+  /** Override in subclasses that need extra cleanup (the output reader, stream destroy). */
   protected _cleanupProc(): void {
     if (this.currentProc) {
       killEngineTree(this.currentProc);

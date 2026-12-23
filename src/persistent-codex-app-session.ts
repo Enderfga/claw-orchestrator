@@ -39,9 +39,9 @@
  */
 
 import { ChildProcess } from 'node:child_process';
+import { LineReader } from './line-reader.js';
 import { killEngineTree, signalEngineGroup, spawnEngine, STOPPED_ENGINE_GRACE_MS } from './engine-spawn.js';
 import { EventEmitter } from 'node:events';
-import * as readline from 'node:readline';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -341,7 +341,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   private options: SessionConfig;
   private codexBin: string;
   private proc: ChildProcess | null = null;
-  private _rl: readline.Interface | null = null;
+  private _rl: LineReader | null = null;
   private _isReady = false;
   private _isPaused = false;
   private _isBusy = false;
@@ -558,7 +558,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     });
     this.proc = child;
 
-    this._rl = readline.createInterface({ input: this.proc.stdout!, crlfDelay: Infinity });
+    this._rl = new LineReader(this.proc.stdout!);
     this._rl.on('line', (line) => this._handleLine(line));
 
     this.proc.stderr?.on('data', (data: Buffer) => {

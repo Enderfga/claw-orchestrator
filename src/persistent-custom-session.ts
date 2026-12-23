@@ -16,9 +16,9 @@
  */
 
 import { ChildProcess } from 'node:child_process';
+import { LineReader } from './line-reader.js';
 import { EngineProcessSet, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { EventEmitter } from 'node:events';
-import * as readline from 'node:readline';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -129,7 +129,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
   // Persistent mode state
   private proc: ChildProcess | null = null;
-  private _rl: readline.Interface | null = null;
+  private _rl: LineReader | null = null;
   private _streamCallbacks: StreamCallbacks | null = null;
   private _contextHighFired = false;
   /** Prompt of the turn in flight's latest request, from its `assistant` event (0 until one reports usage). */
@@ -141,7 +141,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   private currentProc: ChildProcess | null = null;
   /** One-shot processes until each closes; see `EngineProcessSet`. */
   private readonly oneShotProcs = new EngineProcessSet();
-  private _currentRl: readline.Interface | null = null;
+  private _currentRl: LineReader | null = null;
 
   // Shared state
   private _isReady = false;
@@ -354,7 +354,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     this.proc.unref();
 
     // Parse stdout line-by-line
-    this._rl = readline.createInterface({ input: this.proc.stdout!, crlfDelay: Infinity });
+    this._rl = new LineReader(this.proc.stdout!);
     this._rl.on('line', (line) => {
       if (!line.trim()) return;
       try {
@@ -367,7 +367,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       }
     });
     this._rl.on('error', (err: Error) => {
-      this._emitError(new Error(`readline error: ${err.message}`));
+      this._emitError(new Error(`output stream error: ${err.message}`));
     });
 
     this.proc.stderr?.on('data', (data: Buffer) => {
@@ -652,7 +652,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         }
       }, timeout);
 
-      const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
+      const rl = new LineReader(proc.stdout!);
       this._currentRl = rl;
       rl.on('line', (line: string) => {
         if (!line.trim()) return;

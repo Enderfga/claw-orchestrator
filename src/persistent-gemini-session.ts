@@ -11,8 +11,8 @@
  *   - Consistent lifecycle semantics (start/stop/pause/resume)
  */
 
+import { LineReader } from './line-reader.js';
 import { killEngineTree, spawnEngine } from './engine-spawn.js';
-import * as readline from 'node:readline';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -51,7 +51,7 @@ const READ_ONLY_ADMIN_POLICY = [
 // ─── PersistentGeminiSession ────────────────────────────────────────────────
 
 export class PersistentGeminiSession extends BaseOneShotSession {
-  private _currentRl: readline.Interface | null = null;
+  private _currentRl: LineReader | null = null;
   /** Written lazily on first read-only send; removed in _cleanupProc (stop()). */
   private _policyFilePath?: string;
 
@@ -139,7 +139,7 @@ export class PersistentGeminiSession extends BaseOneShotSession {
       }, timeout);
 
       // Parse stream-json output line by line
-      const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
+      const rl = new LineReader(proc.stdout!);
       this._currentRl = rl;
       rl.on('line', (line: string) => {
         if (!line.trim()) return;

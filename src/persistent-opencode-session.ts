@@ -64,8 +64,8 @@
  * a command as `run --command <name>`.
  */
 
+import { LineReader } from './line-reader.js';
 import { execEngine, killEngineTree, spawnEngine } from './engine-spawn.js';
-import * as readline from 'node:readline';
 import type { ChildProcess } from 'node:child_process';
 
 import type {
@@ -388,7 +388,7 @@ export const OPENCODE_NATIVE_MODES: NativeModes = {
 // ─── PersistentOpencodeSession ──────────────────────────────────────────────
 
 export class PersistentOpencodeSession extends BaseOneShotSession {
-  private _currentRl: readline.Interface | null = null;
+  private _currentRl: LineReader | null = null;
 
   /**
    * OpenCode's own session id, once the first turn has announced one.
@@ -920,7 +920,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
         );
       };
 
-      const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
+      const rl = new LineReader(proc.stdout!);
       this._currentRl = rl;
       rl.on('line', (line: string) => {
         if (!line.trim()) return;
