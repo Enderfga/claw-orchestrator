@@ -863,7 +863,8 @@ export class UltraappManager {
     });
   }
 
-  async deleteRun(runId: string): Promise<{ ok: boolean; error?: string }> {
+  /** `warning` names what a deleted run left behind: with its files gone, nothing else records it. */
+  async deleteRun(runId: string): Promise<{ ok: boolean; error?: string; warning?: string }> {
     const build = this.builds.get(runId);
     await this.cancelBuild(runId).catch(() => {
       /* run files already gone */
@@ -893,17 +894,23 @@ export class UltraappManager {
       /* run already gone */
     }
     const rt = this.runtime();
+    const left: string[] = [];
+    const note = (what: string, r: { ok: boolean; error?: string }): void => {
+      // Removed by hand already, or never there.
+      if (!r.ok && !/no such (container|image)/i.test(r.error ?? '')) left.push(`${what}: ${(r.error ?? '').trim()}`);
+    };
     // Every deployed version, not only the live one: a stopped version still
     // holds its process record (host) or container and image (docker).
     for (const a of arts) {
       if (!a.deploy || !spec || !this.opts.router) continue;
       const { containerName, port, imageTag } = a.deploy;
-      await deleteContainerAndDeregister(containerName, spec.meta.name, port, this.opts.router, {
-        dockerRmFn: (name) => rt.rm(name, port),
-      });
-      await rt.rmi(imageTag).catch(() => {
-        /* image may not exist */
-      });
+      note(
+        containerName,
+        await deleteContainerAndDeregister(containerName, spec.meta.name, port, this.opts.router, {
+          dockerRmFn: (name) => rt.rm(name, port),
+        }),
+      );
+      note(`image ${imageTag}`, await rt.rmi(imageTag));
     }
     // Stop & forget the active run if any
     const run = this.runs.get(runId);
@@ -913,7 +920,7 @@ export class UltraappManager {
       await this.opts.sessionManager.stopSession(run.sessionName).catch(() => {});
     }
     await this.opts.store.deleteRunFiles(runId);
-    return { ok: true };
+    return left.length ? { ok: true, warning: `not removed: ${left.join('; ')}` } : { ok: true };
   }
 
   /**

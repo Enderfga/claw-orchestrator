@@ -1394,7 +1394,7 @@ Stop the container/process without deleting any state.
 
 ### `ultraapp_delete`
 
-Stop + remove the run completely (sessions, container, on-disk state, router entry). A build of the run is cancelled first; if it has not stopped within 30 seconds the call fails, and can be repeated.
+Stop + remove the run completely (sessions, container, on-disk state, router entry). A build of the run is cancelled first; if it has not stopped within 30 seconds the call fails, and can be repeated. A process, container or image that could not be removed (docker missing, say) does not keep the run: the result is `ok` with a `warning` naming what is left.
 
 | Parameter | Type   | Required |
 | --------- | ------ | -------- |

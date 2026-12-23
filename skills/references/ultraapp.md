@@ -199,7 +199,7 @@ are JSON (`Content-Type: application/json`) and capped at 5 MB.
 | `GET /ultraapp/<id>/artifacts`        | List `versions/vN/`.                                                                                                                   |
 | `POST /ultraapp/<id>/start`           | Start the deployed container/process of the live version and re-register its route.                                                    |
 | `POST /ultraapp/<id>/stop`            | Stop without deleting; the route is deregistered until `start`.                                                                        |
-| `POST /ultraapp/<id>/delete`          | Cancel the run's build, stop every deployed version, remove the images, and delete all per-run state.                                  |
+| `POST /ultraapp/<id>/delete`          | Cancel the run's build, stop every deployed version, remove the images, and delete all per-run state. A `warning` names what could not be removed. |
 | `POST /ultraapp/<id>/feedback`        | Body: `{ text }`. Done-mode classifier routes cosmetic / spec-delta / structural.                                                      |
 | `POST /ultraapp/<id>/promote-version` | Body: `{ version: "vN" }`. Make that version live, deploying it first if it never was.                                                 |
 

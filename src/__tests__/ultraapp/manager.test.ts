@@ -1236,3 +1236,27 @@ describe('UltraappManager', () => {
     });
   });
 });
+
+    it('deleteRun says which process it could not remove', async () => {
+      const rt = await stubRuntimes();
+      try {
+        const mgr = new UltraappManager({
+          store,
+          sessionManager: fakeSessionManager(questionReply()) as never,
+          router: fakeRouter() as never,
+        });
+        activeMgr = mgr;
+        const id = await mgr.createRun();
+        await mgr.applySpecEdit(id, [{ op: 'replace', path: '/meta/name', value: 'demo' }]);
+        writeVersion(store, id, 'v1', { deployedAt: '2026-10-01T00:00:00.000Z' });
+        await mgr.waitForIdle();
+        rt.hostRm.mockResolvedValue({ ok: false, error: 'its start time could not be read' });
+        expect(await mgr.deleteRun(id)).toEqual({
+          ok: true,
+          warning: 'not removed: ultraapp-demo-v1: its start time could not be read',
+        });
+        expect(fs.existsSync(store.runDirAbsolute(id))).toBe(false);
+      } finally {
+        rt.restore();
+      }
+    });
