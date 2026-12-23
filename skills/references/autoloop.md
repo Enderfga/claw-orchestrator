@@ -504,11 +504,14 @@ compact, through the app-server's own thread compaction.
 
 ## Phase-error circuit
 
-Subprocess deaths (Claude session lost), failed `git commit` in an iter, and
+Subprocess deaths (Claude session lost), a Coder or Reviewer session that
+cannot be started, failed `git commit` in an iter, and
 other phase-bound failures surface as `phase_error` messages instead of
 silently masquerading as a "clarification request". An empty or whitespace-only
 Coder reply is also a phase error. So is a Planner turn on an `iter_done` or a
-`directive_ack` that fails with no reply, after one more try; a chat whose
+`directive_ack` that fails, after one more try, with no control in its reply, or
+with none that sends a message to the loop (`notify_user` and the tools that
+write files or set the push policy do not); a chat whose
 Planner turn fails is not: `autoloop_chat` returns the error. A non-empty Coder reply without a valid
 `iter_complete` returns `directive_ack` (`understood: false`) without review or
 iteration advance. Structured `request_clarification` keeps a short
@@ -532,9 +535,9 @@ path does the same: a reply without a valid `review_complete` is still a
 
 1. Fires `on_phase_error` on each one (defaults to error / both channels).
 2. Below the threshold, gives the loop its next turn: a Coder error goes to the
-   Planner as a `directive_ack` (`understood: false`) naming the failure, a
-   Reviewer error has the same iteration reviewed again, and a message whose
-   Planner turn failed is sent to the Planner again after 1 minute, then 5,
+   Planner as a `directive_ack` (`understood: false`) naming the failure. After a
+   Reviewer error the same iteration is reviewed again, and a message whose
+   Planner turn failed is sent to the Planner again, after 1 minute, then 5,
    unless the Planner has sent a directive meanwhile.
 3. After `phaseErrorCircuit` consecutive errors (default **3**) emits a
    `decision`-level push and an automatic `terminate { reason:

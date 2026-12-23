@@ -647,6 +647,26 @@ describe('ClaudeAgentDispatcher — a Planner turn that fails', () => {
     expect(calls.sendMessage).toHaveBeenCalledTimes(2);
   });
 
+  it('is a failure too when it wrote something first, but nothing that takes the loop on', async () => {
+    vi.useFakeTimers();
+    const died = 'the claude process exited with code 1 before the turn finished';
+    const { dispatcher, calls } = makeDispatcher();
+    calls.sendMessage.mockResolvedValue({ output: 'Let me look at the verdict first.', error: died });
+    const narrated = dispatcher.deliver(iterDone());
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await narrated).toMatchObject([{ type: 'phase_error', payload: { agent: 'planner', error: died } }]);
+    expect(calls.sendMessage).toHaveBeenCalledTimes(2);
+
+    // A control it did write is carried out, once.
+    calls.sendMessage.mockResolvedValue({
+      output: '```autoloop\n{"tool": "notify_user", "args": {"summary": "iter 0 is done"}}\n```\nNow the next',
+      error: died,
+    });
+    const told = await dispatcher.deliver(iterDone());
+    expect(told.map((r) => r.type)).toEqual(['push_user', 'phase_error']);
+    expect(calls.sendMessage).toHaveBeenCalledTimes(3);
+  });
+
   it('is not sent again for a chat, whose caller hears of it', async () => {
     const { dispatcher, calls } = makeDispatcher();
     calls.sendMessage.mockResolvedValue({ output: '', error: 'usage limit reached' });
@@ -670,6 +690,19 @@ describe('ClaudeAgentDispatcher — a Planner turn that fails', () => {
 });
 
 describe('ClaudeAgentDispatcher — phase_error surfacing', () => {
+  it('returns a phase_error when the Coder or the Reviewer cannot be started', async () => {
+    const coder = makeDispatcher({}, { startThrowsFor: 'coder' });
+    const directive = Msg.directive(0, { goal: 'g', constraints: [], success_criteria: [], max_attempts: 1 });
+    expect(await coder.dispatcher.deliver(directive)).toMatchObject([
+      { type: 'phase_error', payload: { agent: 'coder', phase: 'start', error: 'coder failed to start' } },
+    ]);
+    const reviewer = makeDispatcher({}, { startThrowsFor: 'reviewer' });
+    const request = Msg.reviewRequest(0, { iter: 0, ledger_path: reviewer.ledgerDir, prior_metrics: [] });
+    expect(await reviewer.dispatcher.deliver(request)).toMatchObject([
+      { type: 'phase_error', payload: { agent: 'reviewer', phase: 'start', error: 'reviewer failed to start' } },
+    ]);
+  });
+
   it('returns a phase_error instead of an empty directive_ack when Coder returns no output', async () => {
     const { dispatcher } = makeDispatcher({}, { sendOutput: '   ' });
     await dispatcher.spawnSubagents();

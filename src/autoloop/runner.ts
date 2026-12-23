@@ -108,9 +108,9 @@ function chatEnvelope(entry: PendingChatEntry): AnyAutoloopMessage {
 const DEFAULT_PHASE_ERROR_CIRCUIT = 3;
 const DEFAULT_STALL_MS = 30 * 60_000;
 const DEFAULT_STALL_CHECK_MS = 30_000;
-/** How long a message whose Planner turn failed waits to be sent again: this, then the longer one. */
-const PLANNER_RETRY_MS = 60_000;
-const PLANNER_RETRY_MAX_MS = 300_000;
+/** How long a message whose Planner or Reviewer turn failed waits to be sent again: this, then the longer one. */
+const TURN_RETRY_MS = 60_000;
+const TURN_RETRY_MAX_MS = 300_000;
 
 const minutes = (ms: number): number => Math.max(1, Math.round(ms / 60_000));
 
@@ -178,7 +178,7 @@ export class AutoloopRunner extends EventEmitter {
   private stallPushedFor: number | null = null;
   /** The message whose Planner turn failed last, until its phase_error is handled. */
   private failedPlannerMessage: AnyAutoloopMessage | null = null;
-  private plannerRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private turnRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private activityLeaseTimer: ReturnType<typeof setTimeout> | null = null;
   private hardDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
   private lifecycleTimersStarted = false;
@@ -260,7 +260,7 @@ export class AutoloopRunner extends EventEmitter {
       clearTimeout(this.hardDeadlineTimer);
       this.hardDeadlineTimer = null;
     }
-    this.clearPlannerRetry();
+    this.clearTurnRetry();
   }
 
   /**
@@ -794,8 +794,8 @@ export class AutoloopRunner extends EventEmitter {
         throw new Error(CHAT_PERSIST_ERROR);
       }
     }
-    // The Planner has moved on: what it failed to take is not sent again.
-    if (env.type === 'directive') this.clearPlannerRetry();
+    // The Planner has moved on: what it failed to take is not sent again, nor a review of work it has redone.
+    if (env.type === 'directive') this.clearTurnRetry();
     let replies: AnyAutoloopMessage[];
     try {
       replies = await this.config.dispatcher.deliver(env);
@@ -991,31 +991,37 @@ export class AutoloopRunner extends EventEmitter {
     }
     if (p.agent === 'reviewer') {
       // The iteration is committed: it needs its review, not a new directive.
-      this.queue.push(this.reviewRequest(iter));
+      this.sendAgainLater(() => this.reviewRequest(iter));
       return;
     }
     const failed = this.failedPlannerMessage;
     this.failedPlannerMessage = null;
-    if (!failed) return;
-    this.clearPlannerRetry();
-    const delay = Math.min(
-      PLANNER_RETRY_MAX_MS,
-      PLANNER_RETRY_MS * 5 ** Math.max(0, this.state.consecutive_phase_errors - 1),
-    );
-    this.plannerRetryTimer = setTimeout(() => {
-      this.plannerRetryTimer = null;
-      if (this.terminationStarted) return;
-      // Under an id of its own: the dispatcher answers one it has seen with the first result.
-      if (failed.type === 'iter_done') this.queue.push(Msg.iterDone(failed.iter, failed.payload));
-      else if (failed.type === 'directive_ack') this.queue.push(Msg.directiveAck(failed.iter, failed.payload));
-      void this.drain().catch((err) => this.emit('error', err));
-    }, delay);
-    this.plannerRetryTimer.unref?.();
+    // Under an id of its own: the dispatcher answers one it has seen with the first result.
+    if (failed?.type === 'iter_done') this.sendAgainLater(() => Msg.iterDone(failed.iter, failed.payload));
+    else if (failed?.type === 'directive_ack') {
+      this.sendAgainLater(() => Msg.directiveAck(failed.iter, failed.payload));
+    }
   }
 
-  private clearPlannerRetry(): void {
-    if (this.plannerRetryTimer) clearTimeout(this.plannerRetryTimer);
-    this.plannerRetryTimer = null;
+  /** Queue a message whose turn failed again, after a delay that grows with the errors in a row. */
+  private sendAgainLater(message: () => AnyAutoloopMessage): void {
+    this.clearTurnRetry();
+    const delay = Math.min(
+      TURN_RETRY_MAX_MS,
+      TURN_RETRY_MS * 5 ** Math.max(0, this.state.consecutive_phase_errors - 1),
+    );
+    this.turnRetryTimer = setTimeout(() => {
+      this.turnRetryTimer = null;
+      if (this.terminationStarted) return;
+      this.queue.push(message());
+      void this.drain().catch((err) => this.emit('error', err));
+    }, delay);
+    this.turnRetryTimer.unref?.();
+  }
+
+  private clearTurnRetry(): void {
+    if (this.turnRetryTimer) clearTimeout(this.turnRetryTimer);
+    this.turnRetryTimer = null;
   }
 
   private reviewRequest(iter: number): AnyAutoloopMessage {

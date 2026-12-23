@@ -529,7 +529,8 @@ describe('AutoloopRunner', () => {
     expect(pushes.some((p) => p.summary.includes('phase-error circuit'))).toBe(true);
   });
 
-  it('asks for the review again when the Reviewer failed, not for new work', async () => {
+  it('asks for the review again after a delay when the Reviewer failed, not for new work', async () => {
+    vi.useFakeTimers();
     const delivered: string[] = [];
     let reviews = 0;
     const { runner } = makeRunner({
@@ -543,8 +544,30 @@ describe('AutoloopRunner', () => {
     });
     await runner.start();
     await runner.send(Msg.iterArtifacts(0, { diff: '', eval_output: {}, files_changed: [] }));
+    expect(delivered).toEqual(['review_request']);
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(delivered).toEqual(['review_request', 'review_request', 'iter_done']);
     expect(runner.state.consecutive_phase_errors).toBe(0);
+    runner.stop();
+  });
+
+  it('does not ask for the review again once the Planner has sent a directive for the iteration', async () => {
+    vi.useFakeTimers();
+    const delivered: string[] = [];
+    const { runner } = makeRunner({
+      async deliver(env) {
+        delivered.push(env.type);
+        if (env.type === 'chat') return [directive(0)];
+        return env.type === 'review_request'
+          ? [Msg.phaseError(env.iter, { agent: 'reviewer', phase: 'send', error: 'died' })]
+          : [];
+      },
+    });
+    await runner.start();
+    await runner.send(Msg.iterArtifacts(0, { diff: '', eval_output: {}, files_changed: [] }));
+    await runner.chat('do it another way');
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(delivered).toEqual(['review_request', 'chat', 'directive']);
     runner.stop();
   });
 

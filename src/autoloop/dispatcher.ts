@@ -1425,9 +1425,13 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
         this.withRoleInstructions('planner', this.plannerSelection, this.plannerSystemPrompt, message),
         pendingTimeout,
       );
-    // Failed with no reply: an engine may give the error as the reply's text too.
-    const failed = (r: SendMessageResult): boolean =>
-      !!r.error && ['', r.error.trim()].includes((r.output ?? '').trim());
+    // Failed with no reply: an engine may give the error as the reply's text too. Where nobody reads the reply,
+    // text with no control in it is none either: a turn cut short leaves what it wrote until then.
+    const failed = (r: SendMessageResult): boolean => {
+      if (!r.error) return false;
+      const text = (r.output ?? '').trim();
+      return env.type === 'chat' ? ['', r.error.trim()].includes(text) : parsePlannerReply(text).calls.length === 0;
+    };
     let result: SendMessageResult;
     if (env.type === 'chat') {
       result = await send();
@@ -1602,18 +1606,27 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
     }
     // Auto-compact after each Planner turn if context is filling up.
     await this.maybeCompact('planner', this.plannerName);
-    return handlerResult.emitted_messages;
+    const emitted = handlerResult.emitted_messages;
+    // Cut short before it wrote anything that takes the loop on (telling the user does not): nobody acts next.
+    if (result.error && env.type !== 'chat' && emitted.every((m) => m.type === 'push_user')) {
+      return [...emitted, ...this.phaseFailed(env.iter, 'planner', 'send', result.error)];
+    }
+    return emitted;
   }
 
   /** The Planner took no turn for `env`: on record, and for the runner to act on. */
   private plannerFailed(env: AnyAutoloopMessage, error: string): AnyAutoloopMessage[] {
     this.logger.error?.(`[autoloop] planner send error: ${error}`);
     this.emit('planner_error', new Error(error));
+    return this.phaseFailed(env.iter, 'planner', 'send', error);
+  }
+
+  private phaseFailed(iter: number, agent: AutoloopRoleName, phase: string, error: string): AnyAutoloopMessage[] {
     // A turn cut by the run's own stop is no failure to act on.
     if (this.closed) return [];
-    const payload = { agent: 'planner' as const, phase: 'send', error };
+    const payload = { agent, phase, error };
     this.appendDecisionLog({ kind: 'phase_error', actor: 'dispatcher', payload });
-    return [Msg.phaseError(env.iter, payload)];
+    return [Msg.phaseError(iter, payload)];
   }
 
   // ─── Coder ──────────────────────────────────────────────────────────────
@@ -1641,7 +1654,11 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
     if (env.type !== 'directive') {
       throw new Error(`[autoloop] coder does not accept message type=${env.type}`);
     }
-    await this.ensureCoder();
+    try {
+      await this.ensureCoder();
+    } catch (err) {
+      return this.phaseFailed(env.iter, 'coder', 'start', (err as Error).message);
+    }
 
     // Compose directive prompt + write directive.json to ledger so Reviewer
     // and history can see exactly what the Coder was asked.
@@ -1987,7 +2004,11 @@ export class ClaudeAgentDispatcher extends EventEmitter implements AgentDispatch
     if (env.type !== 'review_request') {
       throw new Error(`[autoloop] reviewer does not accept message type=${env.type}`);
     }
-    await this.ensureReviewer();
+    try {
+      await this.ensureReviewer();
+    } catch (err) {
+      return this.phaseFailed(env.payload.iter, 'reviewer', 'start', (err as Error).message);
+    }
     this.stageReviewSandbox(env.payload.iter);
 
     const promptText = [
