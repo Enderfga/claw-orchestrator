@@ -28,6 +28,7 @@ const commands = await import('../grok-commands.js');
 const { GrokGoalSession, grokGoalCommand } = await import('../grok-goal-session.js');
 const { latestGrokRefusal, grokTurnRefusal, grokQuotaFrom, readGrokQuota } = await import('../grok-quota.js');
 const { grokAcpCall } = await import('../grok-acp-client.js');
+const { getModelPricing } = await import('../models.js');
 const { classifyTurnError } = await import('../turn-goal-session.js');
 const { SESSION_EVENT } = await import('../constants.js');
 
@@ -627,6 +628,34 @@ describe('PersistentGrokSession — asides', () => {
   });
 });
 
+describe('PersistentGrokSession — side runs', () => {
+  it('prices an aside from its tokens when grok reports no cost', async () => {
+    const s = await withConversation();
+    const before = s.getStats().costUsd;
+    const modelUsage = { 'composer-2.5': { inputTokens: 1_000_000, outputTokens: 0 } };
+    script((_a, p) => finish(p, modelTurn('yes', undefined, { total_cost_usd: undefined, modelUsage })));
+    await s.askAside('done?');
+    expect(s.getStats().costUsd).toBeCloseTo(before + getModelPricing('composer-2.5').input, 4);
+  });
+
+  it('keeps a character that arrives in two reads', async () => {
+    const s = await withConversation();
+    script((_a, p) => {
+      const out = Buffer.from(
+        modelTurn('中文回答')
+          .map((l) => JSON.stringify(l) + '\n')
+          .join(''),
+      );
+      const at = out.indexOf('中') + 1;
+      p.stdout.push(out.subarray(0, at));
+      p.stdout.push(out.subarray(at));
+      p.stdout.push(null);
+      setTimeout(() => p.emit('close', 0), 5);
+    });
+    expect((await s.askAside('哪个?')).text).toBe('中文回答');
+  });
+});
+
 describe('PersistentGrokSession — asides that answer nothing', () => {
   it('fails an aside that came back empty', async () => {
     const s = await withConversation();
@@ -1161,6 +1190,20 @@ describe('grok quota', () => {
 });
 
 describe('grokAcpCall', () => {
+  it('keeps a character that arrives in two reads', async () => {
+    const p = fakeProc(['agent', 'stdio']);
+    mockSpawn.mockReturnValue(p);
+    p.stdin.write.mockImplementation((data: string) => {
+      const { id } = JSON.parse(data) as { id: number };
+      const out = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result: { text: '中' } }) + '\n');
+      const at = out.indexOf('中') + 1;
+      p.stdout.push(out.subarray(0, at));
+      p.stdout.push(out.subarray(at));
+      return true;
+    });
+    expect(await grokAcpCall('_x.ai/commands/list')).toEqual({ text: '中' });
+  });
+
   it('initializes, calls the method, skips notifications and kills the agent', async () => {
     const p = fakeProc(['agent', 'stdio']);
     mockSpawn.mockReturnValue(p);
