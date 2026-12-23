@@ -35,6 +35,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { SESSION_EVENT } from '../../constants.js';
 import {
   READ_ONLY_CLAUDE_GOAL,
@@ -97,7 +98,14 @@ export interface GoalSnapshot {
 export interface GoalSession {
   readonly codexThreadId: string | undefined;
   readonly goal: GoalSnapshot | null;
-  readonly lastError: { message: string; code: string | null; willRetry: boolean; at: string } | null;
+  /** `resetsAt`: when a usage limit lifts, where the engine says so outside the message. */
+  readonly lastError: {
+    message: string;
+    code: string | null;
+    willRetry: boolean;
+    at: string;
+    resetsAt?: string;
+  } | null;
   readonly turnActive: boolean;
   /**
    * `context` is read by Claude only: sent as an ordinary message before the
@@ -148,7 +156,11 @@ export interface GoalNodeData {
    * killed — is counted by the attempt that finally does.
    */
   reportedCostUsd?: number;
-  lastError?: { message: string; code: string | null; at: string };
+  /**
+   * The last error the engine did not retry itself. `resetsAt`: when the usage limit it names lifts.
+   * `recovered`: the goal worked on after it, so it says nothing about how the goal stands now.
+   */
+  lastError?: { message: string; code: string | null; at: string; resetsAt?: string; recovered?: boolean };
   /**
    * The evidence id of the red verdict in force when the current objective was
    * set, if there was one. A finished goal goes back to work only for a red
@@ -305,6 +317,14 @@ export function composeObjectiveKept(preface: string[], objective: string): { ob
 /** The first words of a forum digest, which hands over titles rather than posts. */
 const DIGEST_HEAD = 'New on the team forum since the last digest';
 const MAX_BACKOFF_MS = 15 * 60_000;
+/** The longest wait at a usage limit that names no reset: the default attempts then outlast a five-hour window. */
+const MAX_LIMIT_BACKOFF_MS = 30 * 60_000;
+/** Waited past a reset time, which engines give to the minute. */
+const RESET_MARGIN_MS = 60_000;
+/** The engine's command could not be spawned at all: not installed, or not executable. */
+const NOT_SPAWNED_RE = /\bspawn \S.* (?:ENOENT|EACCES)\b/;
+/** The most of the agent's last message a blocked goal's error quotes. */
+const BLOCKED_REASON_CHARS = 500;
 const DEFAULT_STALL_MS = 5 * 60_000;
 const TICK_MS = 1_000;
 /** Progress (tokens, seconds) is checkpointed at most this often; status changes always are. */
@@ -402,7 +422,11 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   // usage limit) was not finished; a process that died during the backoff picks
   // it up again, unless a new red verdict sends the node to repair instead.
   const capacityBlock =
-    codex && prior?.status === 'blocked' && TRANSIENT_ERRORS.has(prior?.lastError?.code ?? '') && !newRed;
+    codex &&
+    prior?.status === 'blocked' &&
+    !prior.lastError?.recovered &&
+    TRANSIENT_ERRORS.has(prior.lastError?.code ?? '') &&
+    !newRed;
   const finished = !!priorThread && TERMINAL.has(prior?.status ?? '') && !capacityBlock;
   const forum = resolveForum(ctx.record);
   const self = memberNameFor(forum ?? {}, spec.forumName ?? spec.id);
@@ -600,6 +624,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     publish(true);
     return { ok: false, error, data: checkpoint(), costUsd };
   };
+  /** The error the goal has not worked on past. */
+  const currentError = () => (data.lastError?.recovered ? undefined : data.lastError);
   /** The node's result for a goal in a terminal status; undefined while it is not in one. */
   const ended = (): NodeResult | undefined => {
     if (data.status === 'complete') {
@@ -615,7 +641,10 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       };
     }
     if (data.status === 'budgetLimited') return fail(`goal stopped: token budget spent (${data.tokensUsed} tokens)`);
-    if (data.status === 'blocked') return fail(`goal blocked${data.lastError ? `: ${data.lastError.message}` : ''}`);
+    if (data.status === 'blocked') {
+      const why = currentError()?.message ?? data.lastMessage?.trim().slice(-BLOCKED_REASON_CHARS);
+      return fail(`goal blocked${why ? `: ${why}` : ''}`);
+    }
     return undefined;
   };
 
@@ -743,6 +772,9 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   // problem; cleared by the next sign of life. Read on its own it would stay set
   // after the goal recovered and resume a healthy thread between two turns.
   let capacityError = false;
+  // The engine's command could not be spawned, on a thread that has run no turn: waiting does not install
+  // it. Once a turn ran, the CLI is being replaced by its own updater, and is back in a moment.
+  let notSpawned: string | undefined;
   let closed = false;
   // The loop naps between checks; any news from the session ends the nap early,
   // so a status change is acted on when it arrives, not on the next tick.
@@ -766,12 +798,25 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
   const onActivity = () => {
     lastNews = Date.now();
     capacityError = false;
+    notSpawned = undefined;
+    // Text outside a turn is the answer to a status query (Claude Code's bare `/goal`), not work.
+    if (session?.turnActive && data.lastError && !data.lastError.recovered)
+      data.lastError = { ...data.lastError, recovered: true };
   };
   const onError = (...args: unknown[]) => {
     const e = args[0] as GoalSession['lastError'];
     if (!e) return;
-    data.lastError = { message: e.message, code: e.code, at: e.at };
-    capacityError = !e.willRetry && TRANSIENT_ERRORS.has(e.code ?? '');
+    if (e.willRetry) {
+      // The engine is dealing with it: no reason for anything the goal does next.
+      capacityError = false;
+      return;
+    }
+    // Read now: a time of day ("try again at 3:05 PM") means tomorrow's once it has passed.
+    const resetsAt = e.resetsAt ?? classifyUsageLimit(engineName, { text: e.message })?.resetsAt;
+    data.lastError = { message: e.message, code: e.code, at: e.at, ...(resetsAt ? { resetsAt } : {}) };
+    capacityError = TRANSIENT_ERRORS.has(e.code ?? '');
+    const ranHere = data.tokensUsed > carried().tokensUsed;
+    notSpawned = NOT_SPAWNED_RE.test(e.message) && !ranHere ? e.message : undefined;
     publish(true);
     wake?.();
   };
@@ -904,6 +949,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     session = live;
     closed = false;
     capacityError = false;
+    notSpawned = undefined;
     lastNews = Date.now();
     live.on('goal:updated', onGoal);
     live.on(SESSION_EVENT.TEXT, onActivity);
@@ -1023,28 +1069,42 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     // ── Wait for the goal to finish ────────────────────────────────────────
     let lastPoll = Date.now();
     let retryAt: number | null = null;
+    // Engines set aside after a usage limit, until it lifts (an hour when the engine did not say).
+    const setAside = new Map<number, number>();
+    // Engines of the ring whose command could not be spawned.
+    const missing = new Set<number>();
     // One counter for every kind of recovery: counted when scheduled, not when
     // it succeeds, so a recovery that keeps failing still reaches the bound.
-    const spendRecovery = (why: string): NodeResult | undefined => {
+    // `limited`: at a usage limit, whose reset time is waited for when the engine gave it.
+    const spendRecovery = (why: string, limited = false): NodeResult | undefined => {
+      const error = currentError();
       data.resumes += 1;
       publish(true);
       if (data.resumes > retry.max) {
         return fail(
           `goal did not recover after ${retry.max} resume attempts (last: ${why}${
-            data.lastError ? `, ${data.lastError.code ?? data.lastError.message}` : ''
+            error ? `, ${error.code ?? error.message}` : ''
           })`,
         );
       }
-      const backoff = Math.min(MAX_BACKOFF_MS, retry.backoffMs * 2 ** Math.min(data.resumes - 1, 10));
-      retryAt = Date.now() + backoff;
+      const now = Date.now();
+      let backoff = Math.min(
+        limited ? MAX_LIMIT_BACKOFF_MS : MAX_BACKOFF_MS,
+        retry.backoffMs * 2 ** Math.min(data.resumes - 1, 10),
+      );
+      const resets = limited && error?.resetsAt ? Date.parse(error.resetsAt) : Number.NaN;
+      if (resets > now) {
+        // Or until another engine of the ring can take the goal again, when that is sooner.
+        const others = [...setAside].filter(([i, until]) => i !== at && until > now).map(([, until]) => until);
+        backoff = Math.max(backoff, Math.min(resets + RESET_MARGIN_MS, ...others) - now);
+      }
+      retryAt = now + backoff;
       ctx.logger.info(`[goal ${ctx.runId}/${spec.id}] ${why}; resuming in ${backoff}ms`);
       return undefined;
     };
 
-    // Engines set aside after a usage limit, until it lifts (an hour when the engine did not say).
-    const setAside = new Map<number, number>();
     /**
-     * The goal stopped on a usage limit: go on on the next engine of its ring
+     * The goal stopped on a usage limit, or its engine is not installed: go on on the next engine of its ring
      * that is not set aside — a goal there, with the objective and what this one
      * handed over (`goalCarryOver`), counted in this node, its spend added.
      * False when no engine is left or none starts; the goal is then back on the
@@ -1052,13 +1112,15 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
      */
     const failOver = async (): Promise<boolean> => {
       if (ring.length < 2) return false;
-      const words = data.lastError?.message ?? '';
+      const words = currentError()?.message ?? '';
+      const absent = notSpawned;
       const limit = classifyUsageLimit(engineName, { text: words }) ?? {
         kind: 'usage' as const,
         message: words || `${data.status === 'usageLimited' ? 'usage limited' : 'usage limit reached'}`,
       };
       const now = Date.now();
-      const resets = limit.resetsAt ? Date.parse(limit.resetsAt) : Number.NaN;
+      const resetsAt = currentError()?.resetsAt ?? limit.resetsAt;
+      const resets = resetsAt ? Date.parse(resetsAt) : Number.NaN;
       setAside.set(at, Number.isFinite(resets) && resets > now ? resets : now + SET_ASIDE_MS);
       readCost();
       const back = {
@@ -1071,12 +1133,15 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       };
       const from = fallbackLabel(ring[at]);
       const left = { engine: engineName as string, ...(data.model ? { model: data.model } : {}) };
-      const carryOver = goalCarryOver({
-        from: data.model ? `${engineName} (${data.model})` : engineName,
-        cwd: spec.cwd || ctx.cwd,
-        reason: limit.message,
-        lastMessage: data.lastMessage,
-      });
+      // An engine that never ran has only what it was handed itself to hand on.
+      const carryOver = absent
+        ? back.handedOver
+        : goalCarryOver({
+            from: data.model ? `${engineName} (${data.model})` : engineName,
+            cwd: spec.cwd || ctx.cwd,
+            reason: limit.message,
+            lastMessage: data.lastMessage,
+          });
       let released = false;
       for (let step = 1; step < ring.length; step++) {
         const next = (back.index + step) % ring.length;
@@ -1104,12 +1169,12 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         if (!problem) {
           try {
             const brief = red !== undefined ? goalRepairBrief(ctx, claude) : undefined;
-            const preface = [carryOver, ...(brief ? [brief] : [])];
+            const preface = [...(carryOver ? [carryOver] : []), ...(brief ? [brief] : [])];
             goal = claude
               ? await setObjective(session!, {
                   objective: spec.objective,
                   tokenBudget: budgetLeft(),
-                  context: preface.join('\n\n'),
+                  ...(preface.length ? { context: preface.join('\n\n') } : {}),
                 })
               : await setObjective(session!, {
                   objective: composeObjective(preface, spec.objective),
@@ -1134,7 +1199,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
           to: fallbackLabel(ring[next]),
           at: new Date().toISOString(),
           reason: limit.message,
-          ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}),
+          ...(resetsAt ? { resetsAt } : {}),
         };
         data.failovers = [...(data.failovers ?? []), record];
         data.fallback = next;
@@ -1145,7 +1210,9 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         beforeMove = undefined;
         absorb(goal);
         publish(true);
-        ctx.logger.info(`[goal ${ctx.runId}/${spec.id}] usage limit on ${from}; the goal goes on on ${record.to}`);
+        ctx.logger.info(
+          `[goal ${ctx.runId}/${spec.id}] ${absent ?? 'usage limit'} on ${from}; the goal goes on on ${record.to}`,
+        );
         return true;
       }
       // No engine took it: back to the thread the goal had, to wait out the limit there.
@@ -1228,7 +1295,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         handOver(item, item.digest ? 'digest' : 'push');
       }
 
-      if (Date.now() - lastPoll >= POLL_EVERY_MS) {
+      const polled = Date.now() - lastPoll >= POLL_EVERY_MS;
+      if (polled) {
         lastPoll = Date.now();
         absorb(await live.getGoal().catch(() => live.goal));
       }
@@ -1254,7 +1322,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       const capacityBlocked = codex && data.status === 'blocked' && capacityError;
       // A Codex goal blocked by an account limit (a spend cap too) goes on on the next engine, when it has one.
       const limitBlocked =
-        codex && data.status === 'blocked' && ring.length > 1 && isUsageLimitCode(data.lastError?.code);
+        codex && data.status === 'blocked' && ring.length > 1 && isUsageLimitCode(currentError()?.code);
       // The agent says the goal is met: with judges, they decide.
       if (judges && data.status === 'complete' && !data.judging?.accepted) {
         const verdict = await judgeGoal();
@@ -1290,10 +1358,19 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       const stalled = status === 'active' && !live.turnActive && (Date.now() - lastNews >= stallMs || capacityError);
       const needsResume =
         status === 'paused' || status === 'usageLimited' || stalled || capacityBlocked || limitBlocked;
+      const absent = needsResume ? notSpawned : undefined;
+      if (absent) {
+        const dir = spec.cwd || ctx.cwd;
+        // Node names the command, not the directory, when it is the directory that is missing.
+        if (!existsSync(dir))
+          return fail(`${engineName} could not be started: the working directory ${dir} does not exist`);
+        missing.add(at);
+      }
       if (!needsResume) {
         retryAt = null;
       } else if (
-        retryAt === null &&
+        // Asked again during a long wait: another account's limit may lift before this one's.
+        (retryAt === null || polled) &&
         claude &&
         status === 'usageLimited' &&
         (await manager.rotateClaudeAccount?.(sessionName).catch(() => false))
@@ -1302,15 +1379,21 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         // the goal goes on now rather than waiting for this account's limit to
         // reset. Bounded by the rotation: a spent account is not picked again.
         data.accountSwitches = (data.accountSwitches ?? 0) + 1;
+        retryAt = null;
         ctx.logger.info(`[goal ${ctx.runId}/${spec.id}] usage limit: moved to the next Claude account; resuming now`);
         lastNews = Date.now();
         absorb(await resumeGoal(live).catch(() => live.goal));
-      } else if (retryAt === null && (status === 'usageLimited' || limitBlocked) && (await failOver())) {
+      } else if (retryAt === null && (status === 'usageLimited' || limitBlocked || absent) && (await failOver())) {
         // On the next engine of `fallbackEngines`; nothing to wait for.
         retryAt = null;
+      } else if (absent && missing.size === ring.length) {
+        return fail(
+          `${engineName} could not be started: ${absent} (is it installed, and on the PATH clawo runs with?)`,
+        );
       } else if (retryAt === null) {
         const stop = spendRecovery(
           stalled ? 'stalled' : capacityBlocked ? `blocked by ${data.lastError?.code ?? 'a capacity error'}` : status,
+          status === 'usageLimited' || isUsageLimitCode(currentError()?.code),
         );
         if (stop) return stop;
       } else if (Date.now() >= retryAt) {

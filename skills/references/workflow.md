@@ -724,9 +724,13 @@ what an unattended run needs around that loop.
   `usageLimitExceeded`, `rateLimitExceeded`, `internalServerError`,
   `responseTooManyFailedAttempts`, or a failed or dropped connection), is set back
   to `active` after a backoff that starts at `capacityRetry.backoffMs` and doubles
-  to at most 15 min. Every attempt counts before it is made, reopening a dead
+  to at most 15 min, or 30 min at a usage limit; a usage limit that says when it lifts is waited out until
+  then, as one attempt. Every attempt counts before it is made, reopening a dead
   app-server included; past `capacityRetry.max` the node fails. The count is part
   of the checkpoint, so it carries across process restarts and repair visits.
+- **An engine that is not installed fails the node.** When the engine's command cannot be spawned and the
+  goal has run no turn there, the goal moves to the next of its `fallbackEngines`, and fails at once when it
+  has none left to try.
 - **A Claude Code goal under a rotation of accounts moves on instead of waiting.** With `claudeAccount`
   (`auto`, or an account in the accounts file's `rotation`), a turn the account refuses for its usage moves
   the session to the next available account, continuing the same conversation, and the goal resumes at once
@@ -758,7 +762,8 @@ resetsAt? }]`; `clawo workflow show` prints them. An engine left is set aside un
   errors (a model at capacity ends the turn with `serverOverloaded`); that goal is
   resumed the same way, on the same thread. A goal `blocked` for any other reason
   ends the node. The error is read from the turn itself as well as from `error`
-  notifications, so `lastError` names the cause either way.
+  notifications, so `lastError` names the cause either way; `recovered` is set on it once the goal works on,
+  and an error Codex retries itself is not kept.
 - **Repair on the same thread.** Revisited after a red verifier — a red verdict
   other than the one in force when its current objective was set — the node clears
   the finished goal and sets a new objective on the same thread, carrying the
@@ -797,7 +802,8 @@ resetsAt? }]`; `clawo workflow show` prints them. An engine left is set aside un
   user input) is answered with an error at once; the sandbox mode is the
   boundary.
 - **Ends.** `complete` succeeds. `budgetLimited` and `blocked` fail with the
-  reason. Cancel interrupts the running turn and pauses the goal, and so does a
+  reason (for a block without an error, the end of the agent's last message).
+  Cancel interrupts the running turn and pauses the goal, and so does a
   `timeoutMs` that runs out. Like `autoloop`, the node has no default timeout.
 
 ### On Claude Code

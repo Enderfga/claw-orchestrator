@@ -21,12 +21,15 @@ let url = '';
 let startedAt = 0;
 let streams = 0;
 
+let node: Record<string, unknown> = {};
+let lasts = 4000;
+
 const run = (state: string) => ({
   runId: 'run-1',
   workflow: 'fanout',
   state,
   outcome: state === 'completed' ? 'unverified' : undefined,
-  nodes: { fanout: { id: 'fanout', kind: 'fanout', state: state === 'completed' ? 'succeeded' : 'running' } },
+  nodes: { fanout: { id: 'fanout', kind: 'fanout', state: state === 'completed' ? 'succeeded' : 'running', ...node } },
 });
 
 beforeAll(async () => {
@@ -45,7 +48,7 @@ beforeAll(async () => {
       }
       if (req.url?.startsWith('/workflow/run-1/state')) {
         res.setHeader('content-type', 'application/json');
-        const done = Date.now() - startedAt > 4000;
+        const done = Date.now() - startedAt > lasts;
         return res.end(JSON.stringify({ ok: true, run: run(done ? 'completed' : 'running') }));
       }
       res.setHeader('content-type', 'application/json');
@@ -73,5 +76,19 @@ describe('clawo … --wait', () => {
     expect(result.ms).toBeGreaterThan(4000);
     expect(streams).toBeGreaterThan(1);
     expect(result.stdout).toContain('completed');
+  }, 60_000);
+
+  it('says why a goal is not getting on, once', async () => {
+    node = { kind: 'goal', state: 'running', data: { lastError: { message: 'You have hit your usage limit' } } };
+    lasts = 11_000;
+    const stdout = await new Promise<string>((resolve) => {
+      const child = spawn(TSX, [CLI, 'fanout', 'x', '--codex', '--wait'], {
+        env: { ...process.env, CLAWO_API_URL: url, CLAWO_AUTH_TOKEN: 'test-token' },
+      });
+      let out = '';
+      child.stdout.on('data', (d) => (out += d));
+      child.on('close', () => resolve(out));
+    });
+    expect(stdout.match(/running; last error: You have hit your usage limit/g)).toHaveLength(1);
   }, 60_000);
 });

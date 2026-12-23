@@ -8,7 +8,7 @@
  * red verifier sends the goal back to the same thread with the failing checks.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -237,6 +237,117 @@ describe('goal node', () => {
     expect(done!.nodes.goal.state).toBe('failed');
     expect(done!.nodes.goal.error).toBe('goal blocked: bad request');
     expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(0);
+  });
+
+  it('reports a block by what the agent said, not by an error the goal has since recovered from', async () => {
+    for (const [willRetry, code] of [
+      [true, 'responseStreamDisconnected'],
+      [false, 'usageLimitExceeded'],
+    ] as const) {
+      const m = fakeManager(() => {
+        const s = new FakeGoalSession('t');
+        s.onSet = (_p, self) => {
+          self.emit('codex:error', { message: 'Reconnecting... 1/5', code, willRetry, at: '' });
+          self.turnActive = true;
+          self.emit('text', 'back at work');
+          self.emit('result', { result: 'I need the staging password to go on.' });
+          self.move('blocked');
+        };
+        return s;
+      });
+      const kernel = kernelWith(m);
+      const done = await kernel.wait(
+        (
+          await kernel.start(
+            oneGoal({
+              sandboxMode: 'workspace-write',
+              fallbackEngines: ['agy'],
+              capacityRetry: { max: 1, backoffMs: 5 },
+            }),
+          )
+        ).runId,
+      );
+      expect(done!.nodes.goal.error).toBe('goal blocked: I need the staging password to go on.');
+      // Neither resumed as a capacity block nor moved to the fallback engine.
+      expect(m.starts).toHaveLength(1);
+      expect([...m.sessions.values()][0].sets).toHaveLength(1);
+      const data = done!.nodes.goal.data as GoalNodeData;
+      if (willRetry) expect(data.lastError).toBeUndefined();
+      else expect(data.lastError).toMatchObject({ code, recovered: true });
+    }
+  });
+
+  it('waits for the reset time a usage limit gives, as one attempt', async () => {
+    const real = Date.now;
+    let skew = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + skew);
+    try {
+      let limited = true;
+      const m = fakeManager(() => {
+        const s = new FakeGoalSession('t');
+        s.onSet = (_p, self) => {
+          if (!limited) return self.move('complete');
+          self.emit('codex:error', {
+            message: 'You have hit your usage limit. Try again in 5 hours',
+            code: 'usageLimitExceeded',
+            willRetry: false,
+            at: '',
+          });
+          self.move('usageLimited');
+        };
+        return s;
+      });
+      const kernel = kernelWith(m);
+      const run = await kernel.start(oneGoal({ capacityRetry: { max: 2, backoffMs: 5 } }));
+      const session = () => [...m.sessions.values()][0];
+      await new Promise((r) => setTimeout(r, 300));
+      // Well past the 5 ms backoff: the goal waits for the reset instead of spending its attempts.
+      expect(session().sets).toHaveLength(1);
+      const data = loadRun(run.runId)!.nodes.goal.data as GoalNodeData;
+      expect(data.resumes).toBe(1);
+      expect(Date.parse(data.lastError!.resetsAt!) - real()).toBeGreaterThan(4.9 * 3_600_000);
+      limited = false;
+      skew = 5 * 3_600_000 + 2 * 60_000;
+      const done = await kernel.wait(run.runId);
+      expect(done!.nodes.goal.state).toBe('succeeded');
+      expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('waits out more than a five-hour window of a usage limit that names no reset', async () => {
+    // Every pause is taken at once: the clock jumps to the end of each announced wait.
+    const real = Date.now;
+    let skew = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + skew);
+    try {
+      const m = fakeManager(() => {
+        const s = new FakeGoalSession('t');
+        s.onSet = (_p, self) => self.move('usageLimited');
+        return s;
+      });
+      const waits: number[] = [];
+      const logger = {
+        info: (msg: string) => {
+          const ms = /resuming in (\d+)ms/.exec(msg);
+          if (!ms) return;
+          waits.push(Number(ms[1]));
+          skew += Number(ms[1]);
+        },
+        warn: () => {},
+        error: () => {},
+        debug: () => {},
+      };
+      const kernel = registerDefaultExecutors(
+        new RunKernel({ manager: m as never, nodeTimeoutMs: 1e9, logger: logger as never }),
+      );
+      const done = await kernel.wait((await kernel.start(oneGoal())).runId);
+      expect(done!.nodes.goal.error).toContain('did not recover after 20 resume attempts');
+      expect(waits.reduce((a, b) => a + b, 0)).toBeGreaterThan(5 * 3_600_000);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('resumes a usage-limited goal after a backoff, within its bound', async () => {
@@ -1582,6 +1693,26 @@ describe("a Claude goal at its account's usage limit", () => {
     const done = await kernel.wait(run.runId);
     expect(done!.nodes.goal.state).toBe('failed');
     expect(done!.nodes.goal.error).toMatch(/did not recover after 0 resume attempts \(last: usageLimited/);
+  });
+
+  it('asks for another account again while it waits for this one’s reset', async () => {
+    const real = Date.now;
+    let skew = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + skew);
+    try {
+      let free = false;
+      const m = claudeGoal(async () => free);
+      const kernel = kernelWith(m);
+      const run = await kernel.start(oneGoal({ engine: 'claude', capacityRetry: { max: 1, backoffMs: 600_000 } }));
+      await vi.waitFor(() => expect((loadRun(run.runId)!.nodes.goal.data as GoalNodeData).resumes).toBe(1));
+      free = true;
+      skew = 61_000;
+      const done = await kernel.wait(run.runId);
+      expect(done!.nodes.goal.state).toBe('succeeded');
+      expect(done!.nodes.goal.data).toMatchObject({ accountSwitches: 1, resumes: 1 });
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('passes the account it was given to the session', async () => {

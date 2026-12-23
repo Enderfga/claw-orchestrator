@@ -23,6 +23,7 @@ class FakeClaudeHost extends EventEmitter {
   sessionId?: string;
   sent: Array<{ text: string; wait: boolean }> = [];
   interrupts = 0;
+  accountUsage?: { limited?: boolean; resetsAt?: number };
   /** What a bare `/goal` answers right now. */
   probe = 'No goal set. Usage: `/goal <condition>`';
   /** When set, a bare `/goal` answers only once this resolves. */
@@ -137,6 +138,23 @@ describe('ClaudeGoalSession', () => {
     expect(errors[0].code).toBe('usageLimitExceeded');
     expect(seen.at(-1)?.status).toBe('usageLimited');
     expect(s.lastError?.willRetry).toBe(false);
+  });
+
+  it('says when a spent account’s limit lifts, and not for a request that was only throttled', async () => {
+    const resetsAt = Date.parse('2026-12-25T03:00:00Z');
+    for (const [limited, expected] of [
+      [true, '2026-12-25T03:00:00.000Z'],
+      [false, undefined],
+    ] as const) {
+      const host = new FakeClaudeHost();
+      host.accountUsage = { limited, resetsAt };
+      const s = new ClaudeGoalSession(host);
+      await s.setGoal({ objective: 'x' });
+      host.end({ is_error: true, api_error_status: 429, result: "You've hit your weekly limit" });
+      await tick();
+      expect(s.goal?.status).toBe('usageLimited');
+      expect(s.lastError?.resetsAt).toBe(expected);
+    }
   });
 
   it('treats the result of a stop it asked for as a pause, not an error', async () => {
