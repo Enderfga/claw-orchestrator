@@ -55,7 +55,9 @@ Each check may also carry an `id` (default `<type>-<n>`, used in the evidence) a
 protectTests?, protectPaths?, checkEnv?, passEnv?, tamperChecks? }`. `forbidPaths` and `requirePaths` are path prefixes matched by
 whole segments (`src` covers `src/a.ts`, not `srcfoo/a.ts`), not globs, relative to the
 directory the checks run in: a run in `pkg/` writes `src` for `pkg/src`, and `../other`
-for a directory beside it. A `file`
+for a directory beside it. In such a run a `forbidPaths` entry also holds for the path it names from the repository
+root (`pkg/src`), unless it starts with `./` or `../`; a `requirePaths` entry that matches only from the root is not
+met, and the failure says so. A `file`
 check's `matches` is compiled with RE2, so matching takes linear time whatever
 the file holds; lookarounds and backreferences are refused as an invalid matcher.
 

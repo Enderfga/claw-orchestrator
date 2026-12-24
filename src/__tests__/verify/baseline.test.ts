@@ -236,6 +236,23 @@ describe('a directory below the repository root', () => {
     expect(results.map((r) => r.passed)).toEqual([false, true]);
   });
 
+  it('holds a forbidden path written from the repository root, and says why a required one is not met', async () => {
+    const base = await captureBaseline(repo);
+    fs.writeFileSync(path.join(repo, 'pkg/src/a.js'), 'a2\n');
+    const c = normalizeContract({
+      checks: [
+        { type: 'diff_policy', forbidPaths: ['pkg/src/a.js'] },
+        { type: 'diff_policy', forbidPaths: ['./pkg'] },
+        { type: 'diff_policy', requirePaths: ['pkg'] },
+      ],
+    })!;
+    const ctx = { cwd: path.join(repo, 'pkg'), artifactDir: path.join(repo, '.a'), baseSha: base };
+    const results = await runChecks(c, ctx);
+    expect(results.map((r) => r.passed)).toEqual([false, true, false]);
+    expect(results[0].detail).toContain('pkg/src/a.js (from the repository root)');
+    expect(results[2].detail).toContain('pkg matches only from the repository root');
+  });
+
   it("reads '.' as that directory, and '..' as the one above it with all it holds", async () => {
     const base = await captureBaseline(repo);
     const policy = async () => {
