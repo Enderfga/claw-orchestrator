@@ -4905,6 +4905,8 @@ export class SessionManager {
 
   /** What the mode runner (mode-runner.ts) needs of this manager. */
   private get _modeHost(): ModeHost {
+    // The sessions whose spend the mode reads: one stopped under it (a node's timeout, a cancel) is still read.
+    const measured = new Map<string, ManagedSession>();
     return {
       session: (name) => {
         const managed = this._getSession(name);
@@ -4969,12 +4971,16 @@ export class SessionManager {
             : this._sendTurn(name, message, options, onDispatch),
         );
       },
-      startChild: (parent, spec) => this._startModeChild(parent, spec.name, spec.target, spec.ultracode === true),
+      startChild: async (parent, spec) => {
+        await this._startModeChild(parent, spec.name, spec.target, spec.ultracode === true);
+        const child = this.sessions.get(spec.name);
+        if (child) measured.set(spec.name, child);
+      },
       sendChild: (name, message, options) => this._modeSend(name, () => this.sendMessage(name, message, options)),
       spend: (name) => {
-        // A child stopped with its session (a stop mid-mode) has handed its spend to the session already.
-        const managed = this.sessions.get(name);
+        const managed = measured.get(name) ?? this.sessions.get(name);
         if (!managed) return { tokensIn: 0, tokensOut: 0, costUsd: 0 };
+        measured.set(name, managed);
         const stats = this._statsSnapshot(managed);
         const model = this._ranModelOf(managed);
         return {

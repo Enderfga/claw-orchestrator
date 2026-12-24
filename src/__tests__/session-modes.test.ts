@@ -753,6 +753,21 @@ describe("a workflow's agent that runs as a mode", () => {
     expect(done.error).toMatch(/the run's budget is spent: .* before node 'c'/);
   });
 
+  it("counts what the mode's child spent when the node times out, and is not retried past the cap", async () => {
+    specs.set('engine:agy', { ...AGY, hold: true });
+    const started = await mgr.workflowStart({
+      name: 'modes',
+      cwd: ROOT,
+      maxBudgetUsd: 0.4,
+      nodes: [{ ...nodes('boost@agy')[0], timeoutMs: 300, retry: { max: 2, backoffMs: 5 } }],
+    } as never);
+    const done = (await mgr.kernel.wait(started.runId))!;
+    expect(done.nodes.a.error).toMatch(/timed out/);
+    expect(spent()).toBeCloseTo(0.5, 6);
+    expect(done.costUsd).toBeCloseTo(0.5, 6);
+    expect(done.nodes.a.attempts).toBe(1);
+  });
+
   it("counts what the mode's own run spent, under its cap", async () => {
     specs.set('engine:codex', { turnCost: 0.5 });
     const done = await run('deep-research@clawo', 0.8);
