@@ -228,6 +228,11 @@ export const DEFAULT_AGENT_TIMEOUT_MS = 1_800_000;
 export function isTurnTimeout(message: string): boolean {
   return /\btime(?:d)?\s?out\b|\btimeout\b/i.test(message);
 }
+
+/** A turn cut at its limit of agent steps (`--max-turns`), in clawo's or an engine's wording. */
+export function isTurnLimit(message: string): boolean {
+  return /\bmax(?:imum)?[-_ ](?:number of )?turns\b/i.test(message);
+}
 const DEFAULT_MAX_TURNS = 30;
 
 function agentMessage(spec: FanoutAgentSpec, task: string): string {

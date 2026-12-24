@@ -62,11 +62,13 @@ Every agent must include `[CONSENSUS: YES]` or `[CONSENSUS: NO]` at the end of e
 - **All agents vote YES** — consensus reached; status becomes `awaiting_user` (ready for review / accept / reject)
 - **Max rounds reached** — status `max_rounds`
 - **Every agent failed in a round** — no login, no quota, an unknown model; status `error`, with each agent's
-  error. A round in which an agent ran out of time does not end the council this way
+  error. A round in which an agent ran out of time or reached its turn limit does not end the council
+  this way
 - **Aborted** — user intervention; status `error`
 
 An agent that fails or errors in a round counts as a NO for that round, whatever it had written by then; a report
-it wrote before the error is kept. A loosely formatted vote (for example `CONSENSUS=YES` or `**Consensus:** YES`) is
+it wrote before the error is kept. An agent that reaches its turn limit with nothing written is asked once more for
+its report and vote, and that answer counts. A loosely formatted vote (for example `CONSENSUS=YES` or `**Consensus:** YES`) is
 still read, and a missing vote counts as NO. Votes are read from each agent's own reply only; a vote shown in a forum
 post is a copy for readers and is never counted.
 

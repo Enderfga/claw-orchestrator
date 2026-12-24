@@ -302,4 +302,39 @@ describe('a seat whose turn comes back with an error', { timeout: 30_000 }, () =
     expect(done.status).toBe('awaiting_user');
     expect(done.responses).toHaveLength(2);
   });
+
+  const LIMIT = 'the turn reached its max-turns limit (50) and stopped before it finished';
+
+  it('is asked for its report when it spent all its turns on tool calls', async () => {
+    let sends = 0;
+    const { session } = run(
+      { alice: () => (++sends <= 3 ? { output: '', error: LIMIT } : { output: report('YES') }) },
+      1,
+    );
+    const done = await session;
+    expect(done.status).toBe('awaiting_user');
+    expect(done.responses[0].content).toContain('Did the work.');
+    expect(sends).toBe(4);
+  });
+
+  it('carries on after a round in which every seat reached its turn limit', async () => {
+    const { session } = run({
+      alice: (round) => (round === 1 ? { output: '', error: LIMIT } : { output: report('YES') }),
+    });
+    const done = await session;
+    expect(done.status).toBe('awaiting_user');
+    expect(done.responses.map((r) => r.consensus)).toEqual([false, true]);
+  });
+
+  it('is a NO in the run record too, whatever its text votes', async () => {
+    const m = fakeManager(() => ({ output: report('YES'), error: 'timed out' }));
+    const kernel = registerDefaultExecutors(new RunKernel({ manager: m as never, logger: quiet }));
+    const { runId } = await kernel.start({
+      name: 'council',
+      cwd: repo,
+      nodes: [{ id: 'council', kind: 'council', task: 'build the thing', maxRounds: 1, agents: [seat('alice')] }],
+    });
+    await kernel.wait(runId);
+    expect(loadRun(runId)!.consensusVotes).toEqual([{ agent: 'alice', round: 1, vote: false, source: 'strict' }]);
+  });
 });

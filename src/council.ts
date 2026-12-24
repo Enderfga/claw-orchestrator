@@ -67,7 +67,7 @@ import { fenceForumText } from './kernel/forum.js';
 import { memberSendOptions, memberTurnTimeoutMs } from './member-run.js';
 import { heldPermissions, toolLimitsProblem } from './kernel/limits.js';
 import { failedSendCostUsd, sessionCostUsd } from './kernel/agent-step.js';
-import { isTurnTimeout } from './fanout.js';
+import { isTurnLimit, isTurnTimeout } from './fanout.js';
 
 // Forward-declare SessionManager to avoid circular imports at the type level.
 // The actual instance is injected via constructor.
@@ -965,7 +965,8 @@ export class Council extends EventEmitter {
         }
       }
 
-      if (failed()) throw new Error(turnError);
+      // A seat that spent its turns on tool calls has work to report: it is asked for the report below.
+      if (failed() && !isTurnLimit(turnError ?? '')) throw new Error(turnError);
       if (turnError) this.logger.warn?.(`[council] ${agent.name} round ${round}: ${turnError}`);
 
       // Follow-up if response is too short and has no consensus marker
@@ -1230,9 +1231,9 @@ export class Council extends EventEmitter {
         }
 
         // Another round would fail the same way (no login, no quota, an unknown model). Not so turns
-        // that ran out of time: the next round carries on with what they left in the worktrees.
+        // that ran out of time or steps: the next round carries on with what they left in the worktrees.
         const errors = roundResults.flatMap((r) => ('error' in r ? [`${r.agent}: ${r.error}`] : []));
-        if (errors.length === roundResults.length && !errors.some(isTurnTimeout)) {
+        if (errors.length === roundResults.length && !errors.some((e) => isTurnTimeout(e) || isTurnLimit(e))) {
           session.status = 'error';
           if (!this._stopped()) session.error = `every seat failed in round ${round}: ${errors.join('; ')}`;
           break;

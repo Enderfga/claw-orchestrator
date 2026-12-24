@@ -123,8 +123,13 @@ export async function executeCouncilNode(node: NodeSpec, ctx: NodeContext): Prom
   const session = await council.run(spec.task);
 
   const consensusVotes: ConsensusVote[] = session.responses.map((r) => {
-    const { vote, source } = parseConsensusWithSource(r.content ?? '');
-    return { agent: r.agent, round: r.round, vote, source };
+    // The vote as the council counted it: a failed turn's text may still say YES.
+    return {
+      agent: r.agent,
+      round: r.round,
+      vote: r.consensus,
+      source: parseConsensusWithSource(r.content ?? '').source,
+    };
   });
 
   // `error` is a real failure; every other terminal status means the council ran.
