@@ -37,7 +37,13 @@ import { loadRun, runDir } from '../store.js';
 import { sanitizeCwd } from '../../validation.js';
 import { boundedErrorReason } from '../../sanitize.js';
 import type { EngineType } from '../../types.js';
-import { attemptScope, finishAgentWorktree, prepareAgentWorktree, type AgentWorktree } from '../candidates.js';
+import {
+  attemptScope,
+  finishAgentWorktree,
+  prepareAgentWorktree,
+  restoreAgentWorktree,
+  type AgentWorktree,
+} from '../candidates.js';
 import { deniedToolsProblem, heldPermissions, limitsReadOnly } from '../limits.js';
 import { loadNodeSchema, settleStructured } from '../structured.js';
 import type { LoadedSchema } from '../../structured-output.js';
@@ -166,8 +172,9 @@ async function prepareAgents(
     const own = goals.scopes[a.name] ?? scope;
     if (a.objective?.trim()) goals.scopes[a.name] = own ?? '';
     if (a.workspace === 'worktree') {
+      const place = a.name in goals.runs ? restoreAgentWorktree : prepareAgentWorktree;
       try {
-        worktrees.set(a.name, await prepareAgentWorktree(projectDir, ctx.runId, spec.id, a.name, own));
+        worktrees.set(a.name, await place(projectDir, ctx.runId, spec.id, a.name, own));
       } catch (err) {
         refused.set(a.name, (err as Error).message);
         continue;

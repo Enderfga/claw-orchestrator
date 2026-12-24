@@ -19,6 +19,7 @@ import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
 import { composeObjective, GOAL_OBJECTIVE_MAX_CHARS } from '../../kernel/nodes/goal.js';
 import type { GoalSnapshot, GoalStatus, GoalNodeData } from '../../kernel/nodes/goal.js';
 import { fanoutAgentsBudget, fanoutWorkflow, goalWorkflow } from '../../kernel/templates/index.js';
+import { agentWorktreePlace } from '../../kernel/candidates.js';
 import { acquireLease, commit, loadRun, releaseLease } from '../../kernel/store.js';
 import type { FanoutNode, RunRecord, WorkflowSpec } from '../../kernel/types.js';
 import { ensureForumSpool, forumPost } from '../../kernel/forum.js';
@@ -1582,7 +1583,10 @@ describe('a goal agent in a worktree of its own', () => {
       encoding: 'utf8',
     }).trim();
 
-  it('goes on in that worktree, on its branch, after the parent process stopped', async () => {
+  it.each([
+    ['', false],
+    [', over which 8.15.1 had left a plain directory', true],
+  ])('goes on in that worktree, on its branch, after the parent process stopped%s', async (_name, leftover) => {
     git('init', '-q', '-b', 'main');
     fs.writeFileSync(path.join(tmp, '.gitignore'), 'wf/\nspool/\n');
     git('add', '-A');
@@ -1613,6 +1617,12 @@ describe('a goal agent in a worktree of its own', () => {
     });
     await atWork;
     await kernel.shutdown();
+    const { worktree } = agentWorktreePlace(run.runId, 'f', 'a');
+    expect(fs.existsSync(worktree)).toBe(false);
+    if (leftover) {
+      fs.mkdirSync(worktree);
+      fs.writeFileSync(path.join(worktree, 'late.txt'), 'x\n');
+    }
 
     const kernel2 = kernelWith(writes('second.txt', (s) => s.move('complete')));
     await kernel2.resume(run.runId);
@@ -1620,8 +1630,9 @@ describe('a goal agent in a worktree of its own', () => {
     expect(done.error).toBeUndefined();
     const [r] = (done.nodes.f.data as { results: Array<{ branch: string }> }).results;
     expect(git('ls-tree', '--name-only', r.branch).split('\n')).toEqual(
-      expect.arrayContaining(['first.txt', 'second.txt']),
+      expect.arrayContaining(['first.txt', 'second.txt', ...(leftover ? ['late.txt'] : [])]),
     );
+    expect(fs.existsSync(`${worktree}.left`)).toBe(false);
     expect(git('branch', '--list', 'clawo/*', '--format=%(refname:short)')).toBe(r.branch);
   });
 });

@@ -110,6 +110,37 @@ export async function prepareAgentWorktree(
   return { agent, repo: repo.repo, worktree: place.worktree, branch: place.branch, cwd: made.cwd, baseSha: repo.head };
 }
 
+/**
+ * The worktree a reattached goal goes on in. clawo 8.15.1 resumed a goal without it, and the engine's start made
+ * the path a plain directory the goal then worked in: those files are put over the branch's.
+ */
+export async function restoreAgentWorktree(
+  projectDir: string,
+  runId: string,
+  nodeId: string,
+  agent: string,
+  scope?: string,
+): Promise<AgentWorktree> {
+  const { worktree } = agentWorktreePlace(runId, nodeId, agent, scope);
+  // Beside it until the files are in the worktree, so a process that dies meanwhile loses none of them.
+  const aside = `${worktree}.left`;
+  if (fs.existsSync(worktree) && !fs.existsSync(path.join(worktree, '.git')) && !fs.existsSync(aside)) {
+    fs.renameSync(worktree, aside);
+  }
+  const w = await prepareAgentWorktree(projectDir, runId, nodeId, agent, scope);
+  if (fs.existsSync(aside)) {
+    const isLink = (p: string) => !!fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink();
+    // A directory in place of one the worktree links (node_modules) stays out: the project has it.
+    fs.cpSync(aside, worktree, {
+      recursive: true,
+      verbatimSymlinks: true,
+      filter: (from, to) => !(isLink(to) && fs.lstatSync(from).isDirectory()),
+    });
+    fs.rmSync(aside, { recursive: true, force: true });
+  }
+  return w;
+}
+
 /** Commit what the agent left to its branch and remove the worktree, kept when not all of it could be; the branch stays. */
 export async function finishAgentWorktree(
   w: AgentWorktree,
