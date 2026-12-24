@@ -101,7 +101,7 @@ export interface RunLedgerRow {
   /** Evidence bundle id under the run directory, when a contract ran. */
   evidenceId?: string;
   contractId?: string;
-  /** The kind of node this turn belonged to, when the caller said. Only fan-out does (`fanout`). */
+  /** The kind of work, when not a plain send: `fanout`, `swarm`, `compaction`, `aside`, or an SDK caller's own. */
   nodeKind?: string;
   /** Primary language detected from the repo's manifest. Detected, never guessed from prose. */
   repoLang?: string;

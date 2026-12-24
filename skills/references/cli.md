@@ -665,7 +665,7 @@ clawo forum post --dir <spool> --as <name> --title "FAIL @lighting: shadows flic
 clawo forum list --dir <spool> --as <name>       # who is running / finished / not started, then every title; NEW marks the unread
 clawo forum read p00012 --dir <spool> --as <name>
 
-# Anyone, afterwards: a run's forum (every run has one: its runtime's posts), or a session forum (fm-…)
+# Anyone, afterwards: a run's forum (every run has one: its runtime's posts), or a forum with no run (fm-…: fm-agents, a swarm's board)
 clawo forum show <runId | fm-id> [--json]
 clawo forum metrics <runId | fm-id>
 ```

@@ -33,7 +33,7 @@ Key options:
 
 | Option               | Description                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `engine`             | `'claude'`, `'codex'`, `'codex-app'`, `'agy'`, `'grok'`, `'opencode'`, `'acp'` (with `acpAgent`), or `'custom'` (with `customEngine`); omitted, the configured default engine (Claude Code out of the box; see [Defaults](#defaults)) — see [Multi-Engine](./multi-engine.md)                                                                                                                                                                       |
+| `engine`             | `'claude'`, `'codex'`, `'codex-app'`, `'agy'`, `'grok'`, `'cursor'`, `'opencode'`, `'acp'` (with `acpAgent`), `'a2a'` (with `a2aAgent`), or `'custom'` (with `customEngine`); omitted, the configured default engine (Claude Code out of the box; see [Defaults](#defaults)) — see [Multi-Engine](./multi-engine.md)                                                                                                                                |
 | `model`              | Model alias (`fable`, `opus`, `sonnet`, `haiku`, `agy-pro`, `agy-flash`, `grok`) or full name. A non-Claude model on the `claude` engine goes through the [multi-model proxy](#multi-model-proxy)                                                                                                                                                                                                                                                   |
 | `permissionMode`     | `acceptEdits` (default), `bypassPermissions`, `plan`, `auto`, `manual`, `dontAsk` (`default` = legacy alias for `manual`)                                                                                                                                                                                                                                                                                                                           |
 | `effort`             | `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `auto` (default) — each engine clamps to its own ladder (see [Multi-Engine](./multi-engine.md))                                                                                                                                                                                                                                                                                                   |
@@ -789,7 +789,7 @@ it to the worktree depends on its engine:
 A worker moves at a usage limit only to the coordinator's `fallbackEngines` the swarm's `engines` allow, and is held
 there as it was (on OpenCode, which cannot be held short of bypassing, it reads only). Every worker on Claude Code or
 Grok takes the coordinator's `disallowedTools`, and a writing one its `allowedTools` too; while the coordinator denies
-tools, an add on an engine that takes no tool list fails. A worker is not on the session forum and not in the
+tools, an add on an engine that takes no tool list fails. A worker is not on the standing forum and not in the
 registry, and takes nothing that widens what it may do from the defaults file — no `permissionMode`, `sandboxMode`,
 `allowedTools`, `addDir` or `instructionDirs`, as no agent started for another session's work does — and no
 `delegation` or `executor`: the swarm keeps what starting it again takes.
@@ -890,7 +890,7 @@ A session is recorded in the resume registry, `~/.openclaw/claude-sessions.json`
 
 - **Memory TTL**: an idle session is unloaded after `sessionTtlMinutes` (default 120; 60 under `clawo serve`), counted from the end of its last turn or other work; a session whose goal is active is not idle. Its registry entry stays.
 - **Disk TTL**: 7 days since the last activity.
-- **Auto-resume**: `startSession` with a registered name resumes that conversation, restoring its engine, model (a Claude Code alias such as `opus` as named), the agent of an `acp`, `custom` or `a2a` session when it was given as a preset id or a URL, working directory, `sandboxMode`, `autoCompactPercent` and `chrome`. Other options — permission mode, tool lists, system prompts — are not stored; pass them again, as an agent given as an inline config. Every clawo process reads the registry as it stands, so a session used through one is resumed by another.
+- **Auto-resume**: `startSession` with a registered name resumes that conversation, restoring its engine, model (a Claude Code alias such as `opus` as named), the agent of an `acp`, `custom` or `a2a` session when it was given as a preset id or a URL, working directory, `sandboxMode`, `autoCompactPercent`, `chrome`, `claudeAccount`, `executor`, `delegation`, `swarm` and `fallbackEngines`: such a session orchestrates, delegates and fails over as before. Other options — the spend cap (`maxBudgetUsd`), permission mode, tool lists, system prompts — are not stored; pass them again, as an agent given as an inline config. Every clawo process reads the registry as it stands, so a session used through one is resumed by another.
 - **Not recorded**: sessions started with `noSessionPersistence`, and sessions whose engine has not reported a resume id yet.
 
 ### Session Resume & Fork
@@ -971,7 +971,7 @@ new engine does not strand the conversation it was carrying.
 
 **Messages after a handoff.** The new session takes cross-session messages under its own name, like
 any session (see [inbox.md](./inbox.md)); messages already sent to the source stay the source's.
-The session forum records the handoff with an `INFO` post that is delivered to nobody.
+The standing forum records the handoff with an `INFO` post that is delivered to nobody.
 The new session keeps the source's `fallbackEngines`.
 
 ### Going on on another engine at a usage limit
@@ -1049,7 +1049,7 @@ gives with another engine fails the start, and a list from the registry or the d
 with a warning. The same holds for a Claude Code session with `tools` (other than `default`) or `restricted`, which
 moves only to other Claude Code entries. A delegating session's agent delegates on the next engine by the
 channels that engine has. On a session of your own (not
-one a run or an orchestrated session started) the session forum records each move with an `INFO`
+one a run or an orchestrated session started) the standing forum records each move with an `INFO`
 post. An executor takes a fallback list of its own (`executor.fallbackEngines`),
 and fan-out agents, council seats and workflow agent nodes take `fallbackEngines` in their specs.
 Goals move the same way between engines; see [workflow.md](./workflow.md#goal).

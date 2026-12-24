@@ -1469,7 +1469,7 @@ const plugin = {
           synthesisEngine: {
             type: 'string',
             enum: ENGINE_TYPES,
-            description: 'Engine for the synthesis pass (default claude).',
+            description: 'Engine for the synthesis pass (default: the configured default engine).',
           },
           synthesisAcpAgent: {
             ...ACP_AGENT_ID_SCHEMA,
@@ -1968,11 +1968,15 @@ const plugin = {
     registerTool({
       name: 'workflow_forum',
       description:
-        "Read or post to a workflow run's forum, the board of titled posts its agents share when the spec sets `forum`. Every run also keeps its runtime's posts there — steers, each agent's output (`DONE: <agent> output`), a gate's question and answer, the verifier's verdict — so `list`, `read` and `metrics` work on any run, and on a session forum (`fm-…`). `list` returns every post's title, author, authority (who it speaks for, as the forum's ledger has it), tags and score; `read` one post in full; `post` adds one to a run whose agents are on a forum, as the orchestrator by default or as the user (`author`), which agents get by the forum's push rules, and returns it with notes for its poster; `metrics` returns posts by agent and tag, the runtime's posts apart, ASKs with the time to their first answer, open ASKs, and how long each post that names an agent took to reach it.",
+        "Read or post to a workflow run's forum, the board of titled posts its agents share when the spec sets `forum`. Every run also keeps its runtime's posts there — steers, each agent's output (`DONE: <agent> output`), a gate's question and answer, the verifier's verdict — so `list`, `read` and `metrics` work on any run, and on a forum with no run (`fm-…`). `list` returns every post's title, author, authority (who it speaks for, as the forum's ledger has it), tags and score; `read` one post in full; `post` adds one to a run whose agents are on a forum, as the orchestrator by default or as the user (`author`), which agents get by the forum's push rules, and returns it with notes for its poster; `metrics` returns posts by agent and tag, the runtime's posts apart, ASKs with the time to their first answer, open ASKs, and how long each post that names an agent took to reach it.",
       parameters: {
         type: 'object',
         properties: {
-          runId: { type: 'string', description: 'The run id, or for list/read/metrics a session forum id (fm-…).' },
+          runId: {
+            type: 'string',
+            description:
+              'The run id, or for list/read/metrics the id of a forum with no run (fm-agents, the standing forum).',
+          },
           action: { type: 'string', enum: ['list', 'read', 'post', 'metrics'] },
           postId: { type: 'string', description: 'For `read`: the post id, e.g. p00012.' },
           title: {

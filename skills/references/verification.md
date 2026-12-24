@@ -16,16 +16,18 @@ self-grading with more steps. Nothing in the kernel reads a contract out of a
 node's result.
 
 The `contract` argument of `workflow_start`, `POST /workflow/new` and `verify_run`
-goes through `normalizeContract()`, which drops anything it does not recognise, so
-it carries no fields the executor did not model; one with no recognised check is
-refused before the run starts. That argument takes each check bare,
+goes through `normalizeContract()`, which drops fields it does not know, so
+it carries none the executor did not model. A check it cannot read (an unknown
+`type`, a missing field) refuses the whole contract before anything runs, and the
+error names the check; only one marked `required: false` is dropped instead. A
+contract left with no checks is refused too. That argument takes each check bare,
 `{ "type": "command", … }`, or wrapped, `{ "id"?, "spec": { … }, "required"? }`.
 
 A workflow start normalises every contract the run carries the same way: the
 `contract` start option, the spec's own `contract`, and each verifier node's
 inline `contract`. A check may be written bare (`{ "type": "command", "cmd": … }`)
-or wrapped (`{ "spec": { … }, "required": … }`) in any of them. A contract in
-which no check is recognised is refused at start rather than dropped.
+or wrapped (`{ "spec": { … }, "required": … }`) in any of them, and
+a contract that does not read is refused at start by the same rule.
 
 Concretely: there is no shell string anywhere. A `command` check is argv.
 
@@ -159,7 +161,8 @@ modifications only, so files an agent _created_ are invisible to it. Reading the
 change set, the patch and the tree fingerprint never writes the repository's index:
 they use the plumbing `git diff-index` and `git --no-optional-locks status`, so a
 commit running in the same repository at that moment cannot fail on `index.lock`
-because of them.
+because of them. The fingerprint counts a linked worktree of the same repository that
+sits inside the tree only as being there, so work in it leaves a verdict standing.
 
 `requirePaths: ["."]` means "the run must have changed something in the directory it works
 in". For a run in a subdirectory, a change elsewhere in the repository does not count, and
@@ -417,7 +420,7 @@ code inspects test runners on purpose).
 | **Council**                 | Caller-declared   | Through `workflow_start` (`template: "council"` or a spec); `council_start` takes none. Consensus votes are recorded on the run as advisory and do not decide completion.                           |
 | **Fanout**                  | Caller-declared   | Through `workflow_start` (`template: "fanout"` or a spec) or `clawo fanout --check`; `fanout_start` takes none. Per-agent `ok` is the engine's terminal verdict for its turn.                       |
 | **Ultrareview / Ultraplan** | None              | `ultrareview_start` and `ultraplan_start` take no contract.                                                                                                                                         |
-| **Autoloop**                | Not yet exposed   | Library-level only (the dispatcher's `contract` option); `autoloop_start` and the HTTP API do not accept one. See [`autoloop.md`](./autoloop.md#acceptance-contracts).                              |
+| **Autoloop**                | Caller-declared   | `contract` on `autoloop_start` or in the body of `POST /autoloop/new`: an `advance` stands only when it passes. Without one the Reviewer's verdict stands as it is. See [`autoloop.md`](./autoloop.md#acceptance-contracts). |
 | **Plain sessions**          | None              | Use `verify_run` to check work after the fact.                                                                                                                                                      |
 
 The visual gate is **advisory by default** so that a host without Chrome does not
@@ -439,9 +442,10 @@ older version. The contract is yours; nothing is read from agent output.
 runs the checks once — no fix-on-red, no protected-tests check — and returns the
 bundle. Pass `baseSha` so `diff_policy` sees tracked changes, and `label` to name
 the stored evidence: the bundle is written to
-`~/.claw-orchestrator/wf/<label>/evidence/verify-01/`, and `clawo verify <label>`
-reads it back. A later call with the same label writes over it. It writes no ledger
-row and starts no workflow run.
+`~/.claw-orchestrator/wf/<label>/evidence/verify-<NN>/`. Each call with the same label
+takes the next number and keeps the earlier bundles; `clawo verify <label>` reads the
+newest, `--evidence verify-01` an earlier one. A label that names a workflow run is
+refused. It writes no ledger row and starts no workflow run.
 
 ## Which rules a verdict was reached under
 

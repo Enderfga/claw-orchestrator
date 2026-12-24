@@ -177,8 +177,9 @@ names four things, and all four are checked on every durable write:
   process started at a different time: after a reboot, or once the owner exits,
   the pid can be reused by an unrelated process and would otherwise keep the run
   locked. Leases without these fields are judged by the pid alone.
-- **In-process too.** Starting a run whose id is already live retires the
-  previous run first. A lease cannot see inside one process, and two live runs
+- **One run per id.** Starting a run with the id of an existing run is refused and
+  leaves that run alone, live or finished. A run still live in this process whose
+  directory was deleted is stopped before its id is used again: two live runs
   sharing an id would write over each other's checkpoints.
 
 A second process trying to resume a run someone else is executing is refused by
@@ -205,7 +206,7 @@ is unrecoverable and reads back as "not found".
 | `agent`                             | One session, one turn. A new session per attempt unless `sessionName` pins one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `fanout`                            | N agents in parallel on a shared prompt, optional synthesis pass. Succeeds when at least one agent does. An agent also takes `jsonSchema` (its result's `structured`; the node's `structured` is the array of them), `workspace: 'worktree'` ([below](#worktree-agents-and-picking-a-winner)), `allowedTools` and `disallowedTools` (`claude` and `grok`), `ultracode` (a Claude Code agent's workflows) and `mode` or `command`; agents and the synthesis wait for the background work their turn launches, and return what it reported                                                                                                                                 |
 | `council`                           | The council engine; its votes are recorded as advisory. Fails only when the council itself errors                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `verifier`                          | Runs an acceptance contract, writes evidence — see [`verification.md`](./verification.md). `"contract": "run"` with no run-level contract passes through and verifies nothing; an inline contract with no recognised check is refused at start; `fixer.allowedTools` and `fixer.disallowedTools` (`claude` and `grok`); `commitFixes`, committing what each fix round changed on the directory's branch, so a later node's worktrees have the repair; `candidates` (a fan-out node whose agents worked in worktrees) and `select` (`{ metric?, judges? }`), to pick one of their branches and land it before the checks ([below](#worktree-agents-and-picking-a-winner)) |
+| `verifier`                          | Runs an acceptance contract, writes evidence — see [`verification.md`](./verification.md). `"contract": "run"` with no run-level contract passes through and verifies nothing; an inline contract with a required check that cannot be read, or with no checks left, is refused at start; `fixer.allowedTools` and `fixer.disallowedTools` (`claude` and `grok`); `commitFixes`, committing what each fix round changed on the directory's branch, so a later node's worktrees have the repair; `candidates` (a fan-out node whose agents worked in worktrees) and `select` (`{ metric?, judges? }`), to pick one of their branches and land it before the checks ([below](#worktree-agents-and-picking-a-winner)) |
 | `human_gate`                        | Parks the run until a person answers; a rejection fails the run. It asks as the orchestrator's `ASK @user` on the run's forum ([Control](#control))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `router`                            | Picks the next node from declarative conditions; a backwards route is the loop                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `subflow`                           | Runs another workflow as a child run and adopts its verdict, with the tree digest the verdict was taken against; a child that ends `unverified` hands up no verdict                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -1106,7 +1107,7 @@ post can address them (`ASK @user: …`).
 | A council round ends                     | `DONE: R<n> report — vote YES\|NO` per seat; a failed seat's `FAIL` | the seat / `orchestrator` |
 | An autoloop message                      | directive, acknowledgement, iteration summary, verdict, errors      | the role / `orchestrator` |
 | An autoloop chat                         | the chat                                                            | `user`                    |
-| A session message (session forum, below) | `MSG @<to>: <summary>`                                              | the sending session       |
+| A session message (standing forum, below) | `MSG @<to>: <summary>`                                              | the sending session       |
 
 Handovers go up when a node ends — a fan-out's when the whole fan-out ends — so agents of one
 fan-out never see each other's answers. `inputs` still reads a node's output from the run directory;
@@ -1188,11 +1189,10 @@ a node that took steers it could not hand over gives them back for the next one.
 ### Visibility and direct messages
 
 A post can be addressed to its recipients only (`visibility: "to"`): nobody else sees it in a listing,
-a read, a brief or an inbox. Plain sessions use this: each server process has one forum with no run,
-`fm-sessions-<pid>-<start>`, made by the first `session_send_to`, whose members are its plain sessions.
-A message is a post addressed to its recipient, delivered as before — an idle session gets a new turn,
-a busy Claude Code or `codex-app` session gets it mid-turn, any other waits unread for
-`session_deliver_inbox` — in the `<cross-session-message>` envelope, which says how to answer: a
+a read, a brief or an inbox. Plain sessions use this on the standing forum, `fm-agents`: one per user,
+shared by every clawo process, whose members are listed in [inbox.md](./inbox.md). A message is a post
+addressed to its recipient, delivered without a call of yours as soon as the recipient can take it, in
+the `<cross-session-message>` envelope, which says how to answer: a
 `<new-forum-post re="p…">` block in the reply goes back to the sender as a message. Sessions a run
 started belong to that run: broadcasts and `team_list` leave them out, `session_send_to` refuses them
 (post to the run's forum instead), and Claude Code sessions a mode started refuse native peer messages
@@ -1205,8 +1205,9 @@ The agents' CLI reads and writes a spool in the temp directory (`<tmp>/clawo-for
 outside its workspace every engine's sandbox lets a session write. The runtime's own posts are in
 `<run>/forum/` before the call that made them returns; agents' posts are copied there within a second while the
 forum has members. When a run ends its spool is copied in and removed; a resume or a later post puts it
-back from the store. Spools of finished or deleted runs, and session forums untouched for a week, are
-removed when a server starts. Session forums are stored under `~/.claw-orchestrator/forums/<id>/`. Deleting a run
+back from the store. The spools of finished or deleted runs, and those of forums with no run (the standing
+forum, a swarm's board) untouched for a week, are removed when a server starts. A forum with no run is stored
+under `~/.claw-orchestrator/forums/<id>/`. Deleting a run
 removes its spool, so a run that reuses the id starts on an empty forum. A post or a join waits at most a second
 for the forum's lock: a lock no live process holds is broken, and one a live process keeps holding makes the call
 fail with `The forum is busy`.
@@ -1221,7 +1222,7 @@ at most 300, `list` and a push show 60.
 
 ### Reading it from outside
 
-- `workflow_forum` — `list`, `read`, `metrics` on any run or session forum (`fm-…`), and `post` to a
+- `workflow_forum` — `list`, `read`, `metrics` on any run or any forum with no run (`fm-…`), and `post` to a
   run (`author`: `orchestrator` by default, or `user`; `re`, `to`). A post returns its notes; a listed
   post carries its `authority`.
 - `clawo forum show <id>` and `clawo forum metrics <id>`.
@@ -1290,8 +1291,9 @@ the whole record. The event stream opens with a `snapshot` (the
 run's `workflow_list` entry), then sends each kernel event as a `workflow-event`. `GET /workflow/list` and
 `workflow_list` filter by `workflow` and `state`, newest first, 25 by default.
 
-Cancel and steer reach a run only while it executes in this process. Answering a
-gate does not need that: a run parked by a process that has since exited is
+A steer reaches a run only while it executes in this process. A cancel also ends a
+run no live process holds; one another live process holds is cancelled there.
+Answering a gate needs neither: a run parked by a process that has since exited is
 resumed with the answer attached. `POST /workflow/<id>/approve` takes
 `{ approved: true | false, comment? }`; a body without a boolean `approved` gets 400. On the CLI, `clawo workflow approve <id>`
 approves, and `reject` (or `deny`, `no`, `false`) as its last argument rejects; a word that is neither an approval nor a
@@ -1325,20 +1327,22 @@ verifier node alone.
 
 ## Limits worth knowing
 
-- A node timeout stops the kernel waiting and marks the node failed. The
-  in-flight agent turn is owned by the session layer and finishes on its own
-  schedule; the kernel does not pretend to kill it. The abandoned attempt keeps
-  running, so agent nodes name their session per attempt
-  (`<runId>-<nodeId>-a<n>`, unless `sessionName` pins one), a verifier names
+- A node timeout stops the kernel waiting, marks the node failed and stops the
+  attempt's own work: an agent node's session, a goal's turn, the agents of a
+  fan-out, council, map or swarm, a subflow's child run, an autoloop, a verifier's
+  check and judges. A verifier's fixer turn in flight is not stopped, and other
+  work may take a moment to end, so an attempt can outlast its timeout. Agent nodes
+  therefore name their session per attempt (`<runId>-<nodeId>-v<visit>a<n>`; with
+  `continueConversation` `<runId>-<nodeId>`, `-a<n>` added on a retry; `sessionName`
+  when set), a verifier names
   its fixer sessions per visit and attempt (`<runId>-<nodeId>-v<visit>a<n>-fix-<round>`),
   and a fan-out its agents' and synthesis sessions
   (`<runId>-<nodeId>-v<visit>a<n>-<agent>`, `fanout_start`'s included, whose node is
   `main`) — otherwise the dying attempt's teardown would stop the retry's session.
   A fan-out's and a map's worktree agents get worktrees and branches per attempt too
   ([Worktree agents](#worktree-agents-and-picking-a-winner), [Map nodes](#map-nodes)).
-  A step never takes over a session of the same name that is already running. A
-  `goal` node is the exception: it watches its signal, so a timeout interrupts its
-  turn. A node that writes to a fixed path outside the run directory can still race
+  A step never takes over a session of the same name that is already running.
+  A node that writes to a fixed path outside the run directory can still race
   its own retry; scope such writes per attempt.
 
   Because such an attempt can still write, a run about to report `verified`

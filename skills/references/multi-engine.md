@@ -1156,7 +1156,9 @@ Tested with `cursor-agent` **2026.12.15**.
   complete message Cursor sends after them is not counted twice (unified: it carries a timestamp like a
   delta, and is told by repeating the deltas word for word).
 - Permissions:
-  - default (`bypassPermissions`): `--force`.
+  - `--force`, which runs every command unasked and unsandboxed, under every `permissionMode` but `auto` and
+    `plan`: `acceptEdits` (clawo's default), `manual`, `default` and `dontAsk` hold nothing here, any more than
+    `bypassPermissions` does. A `sandboxMode` (below) is what holds a Cursor session.
   - `permissionMode: 'auto'`: `--auto-review` instead — Cursor's server-side classifier runs safe
     tool calls and declines the rest; headless, a declined call is skipped, not waited on.
   - `sandboxMode: 'workspace-write'`: Cursor's OS sandbox (`--sandbox enabled`) and never `--force`,
@@ -1499,7 +1501,7 @@ engine that has it, or as clawo's own version on the workflow kernel. What each 
 | Codex (`codex`, `codex-app`) | `teamwork`      | The turn at effort `ultra`, told to split the task among sub-agents of Codex's own (`spawn_agent`, `wait_agent`), wait for every one and integrate their work; `n` caps how many run at once. Sub-agents run in the session's sandbox, so a read-only session's cannot write | yes, 0.177.1 |
 | Codex (`codex`, `codex-app`) | `boost`         | The turn at effort `ultra`: Codex does the task, then a sub-agent reviews and improves the work, `rounds` times (1 by default)                                                                                                                 | yes, 0.177.1 |
 | Codex (`codex`, `codex-app`) | `review`        | An RPC: the app-server's `review/start`, a reviewer agent of Codex's own over the change, the task as its instructions; 30 minutes by default. Not on an ephemeral session (`noSessionPersistence`)                                            | yes, 0.172.0 |
-| `codex-app`                  | `goal`          | The thread's own goal (`thread/goal/set`); not on an ephemeral thread                                                                                                                                                                          | no           |
+| `codex-app`                  | `goal`          | The thread's own goal (`thread/goal/set`); not on an ephemeral thread                                                                                                                                                                          | yes, 0.177.1 |
 | Antigravity                  | `boost`         | `/boost` as the turn's command; 60 minutes by default. A `/boost` review ran 12 minutes in a read-only session                                                                                                                                 | yes, 1.5.19  |
 | Antigravity                  | `teamwork`      | `/teamwork [skip-interview]`; 240 minutes by default. The team keeps state in agy's app data, outside clawo's sandbox                                                                                                                          | yes, 1.5.19  |
 | Antigravity                  | `swarm`         | `/swarm`; 120 minutes by default. Print mode returns once every worker has finished                                                                                                                                                            | yes, 1.5.25  |
@@ -1738,7 +1740,7 @@ Integrate **any** coding agent CLI without writing engine-specific code. You pro
 Two protocol modes:
 
 - **Persistent** (`persistent: true`) — long-running subprocess with stream-json I/O over stdin/stdout (like Claude Code). It keeps the conversation; `args.resume` passes `resumeSessionId` when a session is restarted
-- **One-shot** (`persistent: false`, default) — new process spawned per `send()`, with the message on the command line right after `args.print`. Nothing carries over between sends. On Windows, a CLI that runs through `cmd.exe` (an npm `.cmd` shim) cannot take a message containing a newline or an unbalanced double quote this way; use persistent mode
+- **One-shot** (`persistent: false`, default) — new process spawned per `send()`, with the message on the command line right after `args.print`. A send carries nothing over from the one before unless the config maps `args.resume` and the CLI reports its session id; the next send then resumes that conversation. On Windows, a CLI that runs through `cmd.exe` (an npm `.cmd` shim) cannot take a message containing a newline or an unbalanced double quote this way; use persistent mode
 
 `appendSystemPrompt` goes through `args.appendSystemPrompt` when the config maps it. Without that flag it is put at the top of the first message of a conversation: in one-shot mode every message, or only the first when the config maps `args.resume` and the CLI reports its session id, so later sends resume that conversation; in persistent mode the first one unless the session resumed through `args.resume`.
 
@@ -1811,7 +1813,7 @@ seconds, the wait is over. A writing turn keeps its workspace for as long.
 | `systemPrompt`           | `"--system-prompt"`            | System prompt override flag                |
 | `appendSystemPrompt`     | `"--append-system-prompt"`     | Append system prompt flag                  |
 | `maxTurns`               | `"--max-turns"`                | Max agent turns flag                       |
-| `resume`                 | `"--resume"`                   | Session resume flag (persistent only)      |
+| `resume`                 | `"--resume"`                   | Session resume flag; one-shot: passed with the session id the CLI reported |
 | `verbose`                | `"--verbose"`                  | Verbose output flag (persistent only)      |
 | `replayUserMessages`     | `"--replay-user-messages"`     | Replay user messages (persistent only)     |
 | `includePartialMessages` | `"--include-partial-messages"` | Include partial messages (persistent only) |

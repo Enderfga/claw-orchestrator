@@ -352,14 +352,3 @@ A build that was in flight when the process died, or when it stopped cleanly
 finished (see [The build is a workflow run](#the-build-is-a-workflow-run)), so a
 finished council is not paid for twice. A build started again after it completed,
 failed or was cancelled is a fresh run under the same id.
-
-## Known limitations
-
-- The interview, spec edits, file additions, builds, done-mode feedback and the
-  `events` stream work only on a run created by the running process. After a
-  restart they answer `unknown runId`; listing, reading, start / stop / delete
-  and promote still work.
-- The done-mode patcher loop occasionally hangs between
-  feedback classification and the start of the patcher's Claude Opus session;
-  cosmetic changes can be applied manually until the underlying race
-  is fixed.

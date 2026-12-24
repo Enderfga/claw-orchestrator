@@ -2036,7 +2036,7 @@ export class SessionManager {
    */
   private _pidMarks = new Map<number, Pick<PidEntry, 'command' | 'pidStart'>>();
   private _circuitBreaker = new CircuitBreaker();
-  /** Messages between plain sessions, on this manager's session forum (made by the first message). */
+  /** Messages between plain sessions and the other members of the standing forum. */
   private _messaging: Messaging;
   /** cwd → detected language, so the manifest probe runs once per directory. */
   private _repoLangCache = new Map<string, string | undefined>();
@@ -2047,7 +2047,6 @@ export class SessionManager {
 
   constructor(config?: Partial<PluginConfig>, logger?: Logger) {
     this.logger = logger || createConsoleLogger('SessionManager');
-    // The session forum of this manager, `fm-sessions-<pid>-<start>`: its id now, its files with the first message.
     this._messaging = new Messaging({ logger: this.logger });
     // This process delivers to the agents in terminals while it holds the forum's delivery lease.
     this._messaging.startTtyDelivery();
@@ -6380,7 +6379,7 @@ export class SessionManager {
     // it carries the whole conversation rather than only the part it has seen.
     target.transcript = cloneTranscript(record);
     target.pendingHandoff = rendered.text;
-    // The target is on the session forum under its own name (it joined as it started); the forum
+    // The target is on the standing forum under its own name (it joined as it started); the forum
     // records where the conversation went.
     if (!target.config.ownerRunId) {
       try {
@@ -7191,7 +7190,7 @@ export class SessionManager {
     if (this.sessions.has(name) && this.sessions.get(name) !== managed) return;
     // The next engine a failover was starting for it.
     this._startStops.get(name)?.();
-    // Off the session forum. Its unread mail was for this conversation: a stop that ends it ends
+    // Off the standing forum. Its unread mail was for this conversation: a stop that ends it ends
     // the mail too, so a later session that takes the name does not receive it; a stop that keeps
     // the session resumable leaves the mail waiting for it.
     this._messaging.leave(name, { expire: !opts.keepPersisted });
@@ -8737,7 +8736,7 @@ export class SessionManager {
       this.logger.info(`Stopped session: ${name}`);
     }
     this.sessions.clear();
-    // Every session off the session forum, and its spool retired; its record stays in the clawo home.
+    // Every session off the standing forum, whose store and spool stay for the other processes.
     this._messaging.close();
     for (const adapter of this._claudeGoals.values()) adapter.detach();
     this._claudeGoals.clear();

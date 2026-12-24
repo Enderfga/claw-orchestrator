@@ -959,7 +959,7 @@ export interface SendOptions {
    * run-ledger row so a multi-agent run can be reassembled from the ledger.
    */
   parentRunId?: string;
-  /** Kernel node kind this turn belongs to (`agent`, `council`, `verifier`, …). */
+  /** The kind of work this turn is, for its ledger row (`RunLedgerRow.nodeKind`). */
   nodeKind?: string;
   /**
    * An engine command for this send only (`/boost`, `/teamwork`, `/best-of-n`):
