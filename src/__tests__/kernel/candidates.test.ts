@@ -15,7 +15,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { RunKernel, validateSpec } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
-import { agentWorktreePlace, selectCandidate, type Candidate, type SelectArgs } from '../../kernel/candidates.js';
+import {
+  agentWorktreePlace,
+  finishAgentWorktree,
+  prepareAgentWorktree,
+  selectCandidate,
+  type Candidate,
+  type SelectArgs,
+} from '../../kernel/candidates.js';
 import { judgeTarget, type JudgeAnswer } from '../../kernel/judges.js';
 import { primitiveView } from '../../kernel/projections.js';
 import type { CandidateSelection } from '../../kernel/nodes/verifier.js';
@@ -158,6 +165,37 @@ describe('selectCandidate', () => {
     expect(empty.winner).toBeUndefined();
   });
 
+  it('picks none once cancelled, and holds an unfinished check against no candidate', async () => {
+    const signal = { aborted: false };
+    const checked = await selectCandidate(
+      args({
+        contract,
+        signal,
+        evaluate: async (c) => {
+          if (c.agent === 'b') signal.aborted = true;
+          return [result('tests', c.agent !== 'b'), result('speed', true, 1)];
+        },
+      }),
+    );
+    expect(checked.winner).toBeUndefined();
+    expect(checked).toMatchObject({ decidedBy: 'none', reason: 'cancelled' });
+    expect(checked.candidates.map((c) => c.passed)).toEqual([true, undefined, undefined]);
+
+    const judging = { aborted: false };
+    const judged = await selectCandidate(
+      args({
+        signal: judging,
+        judges: [{ engine: 'claude' }],
+        judge: async () => {
+          judging.aborted = true;
+          return { judge: 'j', engine: 'claude', costUsd: 1, value: { winner: 'a', reason: 'r' } };
+        },
+      }),
+    );
+    expect(judged.winner).toBeUndefined();
+    expect(judged).toMatchObject({ decidedBy: 'none', reason: 'cancelled', costUsd: 1 });
+  });
+
   it('counts the agents that failed or left no branch beside the candidates', async () => {
     // Two agents ran; one failed before it left a branch.
     const one = await selectCandidate(
@@ -254,6 +292,32 @@ const pickSpec = (): WorkflowSpec => ({
   ],
 });
 
+describe('finishing an agent worktree', () => {
+  // Windows and root read any file.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'keeps one with a file git cannot commit, the rest of the work on its branch',
+    async () => {
+      const w = await prepareAgentWorktree(repo, 'wf-kept', 'fan', 'a');
+      const locked = path.join(w.worktree, 'locked.txt');
+      try {
+        fs.writeFileSync(path.join(w.worktree, 'answer.txt'), '42\n');
+        fs.writeFileSync(locked, 'work\n', { mode: 0o000 });
+        const done = await finishAgentWorktree(w, 'work');
+        expect(done.error).toContain(w.worktree);
+        expect(done.error).toContain('locked.txt');
+        expect(git(repo, 'rev-parse', w.branch)).toBe(done.commit);
+        expect(git(repo, 'show', `${w.branch}:answer.txt`)).toBe('42');
+        fs.chmodSync(locked, 0o600);
+        expect((await finishAgentWorktree(w, 'the rest')).error).toBeUndefined();
+        expect(fs.existsSync(w.worktree)).toBe(false);
+        expect(git(repo, 'show', `${w.branch}:locked.txt`)).toBe('work');
+      } finally {
+        fs.rmSync(w.worktree, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
 describe('a fan-out in worktrees and a verifier with candidates', () => {
   it('gives each agent a branch, picks the one that passes, lands it, and says why', async () => {
     const m = writingManager();
@@ -297,6 +361,53 @@ describe('a fan-out in worktrees and a verifier with candidates', () => {
     const done = (await kernel.wait((await kernel.start(pickSpec())).runId))!;
     expect(done.nodes.pick.state).toBe('failed');
     expect(done.nodes.pick.error).toBe('no candidate to land: none of the 2 candidates passed the contract');
+    expect(fs.existsSync(path.join(repo, 'answer.txt'))).toBe(false);
+  });
+
+  it('lands nothing when the run is cancelled while the candidates are checked', async () => {
+    const m = writingManager();
+    const kernel = registerDefaultExecutors(new RunKernel({ manager: m as never, nodeTimeoutMs: 60_000 }));
+    const spec = pickSpec();
+    // The first candidate passes at once; the second's check is still running at the cancel.
+    const check = {
+      type: 'command',
+      cmd: 'sh',
+      args: ['-c', `grep -q 41 answer.txt || { touch ${repo}/.wf/at; sleep 20; }`],
+    };
+    (spec.nodes[1] as { contract: unknown }).contract = { checks: [{ spec: check, required: true }] };
+    const head = git(repo, 'rev-parse', 'HEAD');
+    const run = await kernel.start(spec);
+    while (!fs.existsSync(path.join(repo, '.wf', 'at'))) await new Promise((r) => setTimeout(r, 20));
+    kernel.cancel(run.runId);
+    const done = (await kernel.wait(run.runId))!;
+    expect(done.state).toBe('cancelled');
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(head);
+  });
+
+  it('lands nothing once the run is cancelled, and stops the judges that were choosing', async () => {
+    const m = writingManager();
+    const write = m.sendMessage.bind(m);
+    let judging!: () => void;
+    const began = new Promise<void>((r) => (judging = r));
+    const stop = new Map<string, () => void>();
+    m.sendMessage = (async (name: string) => {
+      if (!name.includes('-judge-')) return write(name);
+      judging();
+      return new Promise((_resolve, reject) => stop.set(name, () => reject(new Error('session stopped'))));
+    }) as never;
+    m.stopSession = (async (name: string) => stop.get(name)?.()) as never;
+    const spec = pickSpec();
+    const pick = spec.nodes[1] as unknown as Record<string, unknown>;
+    pick.contract = { checks: [{ spec: { type: 'file', path: 'answer.txt' }, required: true }] };
+    pick.select = { judges: [{ engine: 'claude' }] };
+    const head = git(repo, 'rev-parse', 'HEAD');
+    const kernel = registerDefaultExecutors(new RunKernel({ manager: m as never, nodeTimeoutMs: 60_000 }));
+    const run = await kernel.start(spec);
+    await began;
+    kernel.cancel(run.runId);
+    expect((await kernel.wait(run.runId))!.state).toBe('cancelled');
+    expect(stop.size).toBe(1);
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(head);
     expect(fs.existsSync(path.join(repo, 'answer.txt'))).toBe(false);
   });
 

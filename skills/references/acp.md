@@ -20,7 +20,7 @@ npx -y -p @enderfga/claw-orchestrator clawo-acp
 ```
 
 Requires Node ≥ 22 and at least one engine CLI (`claude`, `codex`, `agy`,
-`grok`) installed and logged in.
+`grok`, `cursor-agent`) installed and logged in.
 
 Both read the protocol from stdin and write it to stdout. **Stdout carries nothing
 but protocol frames** — all logging goes to stderr. The agent exits when the client
@@ -94,6 +94,9 @@ That is the only way to reach a mode in a client that does not draw the picker.
 A `council`, `ultraplan` or `ultrareview` turn gives up after 30 minutes; a council
 is aborted at that point.
 
+A single-agent turn that fails part-way (the engine process exits, a spend cap is reached) delivers the text it
+had, then ends the prompt with an `internal error` naming the reason.
+
 ### Council
 
 Council defaults here are deliberately far below the library's own — that config is
@@ -124,10 +127,10 @@ the decision becomes a slash command, advertised through `available_commands_upd
 Neither command merges anything: the agents merge their own work into the main branch
 during the rounds.
 
-| Command                        | Effect                                                                                                                                                   |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/council_accept`              | Accept the work the agents have merged on the main branch, and clean up: the worktrees, the `council/*` branches, `plan.md` and `reviews/` are removed.  |
-| `/council_reject [<feedback>]` | Reject the work: `plan.md` is rewritten with the feedback and committed. Worktrees and branches are kept so the council can retry. Feedback is optional. |
+| Command                        | Effect                                                                                                                                                                   |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/council_accept`              | Accept the work the agents have merged on the main branch, and clean up: the agents' worktrees, `council/<agent>` branches and review files, and `plan.md`, are removed. |
+| `/council_reject [<feedback>]` | Reject the work: `plan.md` is rewritten with the feedback and committed. Worktrees and branches are kept so the council can retry. Feedback is optional.                 |
 
 Any other prompt while a council is parked is answered with a reminder of these two
 commands and runs nothing, so a second run cannot start over the same worktrees.
@@ -147,8 +150,8 @@ carries on.
 
 `session/new` also returns a `category: "model"` config option whose values are
 **grouped by engine**, built from the shared registry in `src/models.ts`. One
-dropdown holds four engine groups at once: Claude Code, Codex, Antigravity and
-Grok Build. Changing it restarts the underlying session; the ACP session id is
+dropdown holds five engine groups at once: Claude Code, Codex, Antigravity,
+Grok Build and Cursor. Changing it restarts the underlying session; the ACP session id is
 unaffected. A model on the same engine continues the conversation; a model on
 another engine starts a new one, since one engine cannot read another's.
 
@@ -161,7 +164,7 @@ Other engines are absent for different reasons:
   in the registry to enumerate, and no model name routes to it (a `provider/model`
   string resolves to the Claude Code engine), so the ACP agent does not start
   opencode sessions.
-- **`acp`** — an ACP agent picks its own model.
+- **`acp`**, **`a2a`** — the agent picks its own model.
 
 ## Generated images
 
@@ -269,7 +272,8 @@ clawo session-start kimi -e acp --acp-agent kimi-code -d ./project
 clawo session-send kimi "Fix the failing test in tests/test_io.py"
 ```
 
-- `acpAgent` names the agent: a bundled preset id (`kimi-code`, `qwen-code`, `qoder`, `codebuddy`, `traecli`, `minimax-code`, `dsh`), or, from a
+- `acpAgent` names the agent: a bundled preset id (`kimi-code`, `qwen-code`, `qoder`, `codebuddy`, `traecli`, `minimax-code`, `dsh`,
+  `grok`, `cursor`, `agy-acp`), or, from a
   local caller only, an inline config (`name`, `command`, and optionally
   `commandEnv`, `args`, `env`, `contextWindow`, `pricing`).
 - One agent process per session; each send is one `session/prompt` on one ACP

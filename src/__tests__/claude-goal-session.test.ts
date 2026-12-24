@@ -23,6 +23,8 @@ class FakeClaudeHost extends EventEmitter {
   sessionId?: string;
   sent: Array<{ text: string; wait: boolean }> = [];
   interrupts = 0;
+  accountUsage?: { limited?: boolean; resetsAt?: number };
+  wakesItself = false;
   /** What a bare `/goal` answers right now. */
   probe = 'No goal set. Usage: `/goal <condition>`';
   /** When set, a bare `/goal` answers only once this resolves. */
@@ -125,6 +127,43 @@ describe('ClaudeGoalSession', () => {
     expect(host.sent.at(-1)).toEqual({ text: CLAUDE_GOAL_CONTINUE, wait: false });
   });
 
+  // Claude Code 2.1.354: a turn that ends with a background command running is not judged by the Stop hook; the CLI
+  // starts the next turn when the command ends, and that one may meet the goal.
+  it('stays active while a background task runs, and is met in the turn the CLI starts itself', async () => {
+    const host = new FakeClaudeHost();
+    const s = new ClaudeGoalSession(host);
+    await s.setGoal({ objective: 'build it' });
+    host.probe = 'Goal active: build it (not yet evaluated)';
+    host.wakesItself = true;
+    host.end({ subtype: 'success', result: 'waiting for the build' });
+    await tick();
+    expect((await s.getGoal())!.status).toBe('active');
+    expect(s.turnActive).toBe(false);
+
+    host.wakesItself = false;
+    host.emit('engine_turn_started');
+    expect(s.turnActive).toBe(true);
+    host.probe = 'No goal set. Usage: `/goal <condition>`';
+    const result = { type: 'result', subtype: 'success', result: 'built' };
+    host.emit('result', result);
+    host.emit('unsolicited_result', result);
+    await tick();
+    expect(s.goal!.status).toBe('complete');
+    expect(host.sent.filter((m) => m.text.startsWith('/goal build'))).toHaveLength(1);
+  });
+
+  it('is paused once the background task it waited for has ended and no turn came', async () => {
+    const host = new FakeClaudeHost();
+    const s = new ClaudeGoalSession(host);
+    await s.setGoal({ objective: 'build it' });
+    host.probe = 'Goal active: build it (not yet evaluated)';
+    host.wakesItself = true;
+    host.end({ subtype: 'success', result: 'waiting' });
+    await tick();
+    host.wakesItself = false;
+    expect((await s.getGoal())!.status).toBe('paused');
+  });
+
   it('turns a usage-limit failure into usageLimited with a transient error code', async () => {
     const host = new FakeClaudeHost();
     const s = new ClaudeGoalSession(host);
@@ -137,6 +176,23 @@ describe('ClaudeGoalSession', () => {
     expect(errors[0].code).toBe('usageLimitExceeded');
     expect(seen.at(-1)?.status).toBe('usageLimited');
     expect(s.lastError?.willRetry).toBe(false);
+  });
+
+  it('says when a spent account’s limit lifts, and not for a request that was only throttled', async () => {
+    const resetsAt = Date.parse('2026-12-25T03:00:00Z');
+    for (const [limited, expected] of [
+      [true, '2026-12-25T03:00:00.000Z'],
+      [false, undefined],
+    ] as const) {
+      const host = new FakeClaudeHost();
+      host.accountUsage = { limited, resetsAt };
+      const s = new ClaudeGoalSession(host);
+      await s.setGoal({ objective: 'x' });
+      host.end({ is_error: true, api_error_status: 429, result: "You've hit your weekly limit" });
+      await tick();
+      expect(s.goal?.status).toBe('usageLimited');
+      expect(s.lastError?.resetsAt).toBe(expected);
+    }
   });
 
   it('treats the result of a stop it asked for as a pause, not an error', async () => {
@@ -257,6 +313,23 @@ describe('ClaudeGoalSession', () => {
     expect(g?.tokensUsed).toBe(6100);
     expect(host.interrupts).toBe(1);
     expect(seen.at(-1)?.status).toBe('budgetLimited');
+  });
+
+  it('ends complete a goal met on the stretch that crossed its token budget, and only an unmet one budgetLimited', async () => {
+    for (const [probe, status] of [
+      ['No goal set. Usage: `/goal <condition>`', 'complete'],
+      ['Goal active: x (not yet evaluated)', 'budgetLimited'],
+    ] as const) {
+      const host = new FakeClaudeHost();
+      host.probe = probe;
+      const s = new ClaudeGoalSession(host);
+      const seen = updates(s);
+      await s.setGoal({ objective: 'x', tokenBudget: 1000 });
+      host.stats = { tokensIn: 1005, tokensOut: 0, cachedTokens: 0 };
+      host.end({ subtype: 'success', result: 'done' });
+      await tick();
+      expect(seen.map((g) => g.status)).toEqual([status]);
+    }
   });
 
   it('takes the token budget the node hands back with a resume, counted from where the thread was', async () => {

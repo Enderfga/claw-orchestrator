@@ -50,6 +50,7 @@ import { GOAL_ENGINES, type NodeSpec, type RunRecord, type SwarmNode, type Workf
 import {
   clawoRefusal,
   modeRouteContext,
+  outsideWorktree,
   resolveModeRoute,
   withUltracodeChild,
   type ModeDefaults,
@@ -143,6 +144,7 @@ export function sessionLimits(config: Partial<SessionConfig>, engine: EngineType
     ...(given ? { givenSandbox: given } : {}),
     ...(tools && config.allowedTools?.length ? { allowedTools: [...config.allowedTools] } : {}),
     ...(tools && config.disallowedTools?.length ? { disallowedTools: [...config.disallowedTools] } : {}),
+    ...(config.launcher?.length ? { launcher: [...config.launcher] } : {}),
   };
 }
 
@@ -460,13 +462,8 @@ function partialAnswer(
 
 /** The files a run's branch changed since the commit it started from. */
 async function branchChanges(repo: string, base: string, head: string): Promise<string[]> {
-  const r = await exec('git', ['-C', repo, 'diff', '--name-only', base, head], { timeoutMs: 60_000 });
-  return r.code === 0
-    ? r.out
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean)
-    : [];
+  const r = await exec('git', ['-C', repo, 'diff', '--name-only', '-z', base, head], { timeoutMs: 60_000 });
+  return r.code === 0 ? r.out.split('\0').filter(Boolean) : [];
 }
 
 /**
@@ -630,7 +627,7 @@ export async function decideModeRoute(
   }
   // Claude Code's workflows are a setting of the session: one started without it runs the
   // workflow in a child that has it.
-  return withUltracodeChild(decision, view.config.ultracode === true);
+  return withUltracodeChild(decision, view.config.ultracode === true, !!view.config.worktree);
 }
 
 /** What of a session seen as `view` its modes' routes depend on, its quota aside. */
@@ -642,6 +639,7 @@ export function modeSessionFacts(view: ModeSessionView): ModeSessionFacts {
     ...(view.allowedEngines ? { allowedEngines: view.allowedEngines } : {}),
     ...(view.limits?.disallowedTools?.length ? { deniesTools: true } : {}),
     ...(view.budgetLeftUsd !== undefined ? { capped: true } : {}),
+    ...(view.config.worktree ? { ownWorktree: true } : {}),
   };
 }
 
@@ -707,6 +705,7 @@ export async function runMode(
   // A goal runs as a workflow on every route, as clawo's route does.
   refuseWith(options, opts.verb === 'goal' ? 'clawo' : decision.kind, opts.verb);
   if (opts.verb !== 'goal' && backgroundBusy(decision, view, opts.verb)) {
+    if (view.config.worktree) throw new Error(outsideWorktree(opts.verb));
     try {
       ownTarget(view);
     } catch (err) {
@@ -743,10 +742,17 @@ async function runOnSession(
   startedAt: number,
   onDispatch?: () => void,
 ): Promise<SendResult> {
+  // The checks run in the session's directory, which the engine's worktree keeps its edits off.
+  if (opts.contract && view.config.worktree) {
+    throw new Error(
+      "contract and worktree cannot be combined: the contract's checks run in the session's directory, " +
+        "not in the worktree the session's engine made",
+    );
+  }
   const command = commandFor(decision, opts);
   // A writing mode under a contract tells its agent what the runtime checks and what it may not change.
   const checked = opts.contract && !view.readOnly ? normalizeContract(opts.contract) : undefined;
-  const noted = checked ? message + contractNote(checked) : message;
+  const noted = checked ? message + contractNote(checked, view.cwd) : message;
   const asked = decision.instruction ? `${noted}\n\n${instructionFor(decision.instruction, opts)}` : noted;
   const text = decision.setting === 'ultracode' ? workflowMessage(asked, opts) : asked;
   // A mode that is the engine at an effort (Codex's ultra) runs at it; another effort asked for is refused.
@@ -945,7 +951,9 @@ function checkAgentOf(
   decision: ModeRouteDecision,
 ): ModeCheckAgent {
   if (!child) {
-    const sandboxMode = heldPermissions({}, view.engine, view.limits).sandboxMode ?? view.config.sandboxMode;
+    const sandboxMode = view.readOnly
+      ? 'read-only'
+      : (heldPermissions({}, view.engine, view.limits).sandboxMode ?? view.config.sandboxMode);
     return {
       name,
       engine: view.engine,
@@ -1147,7 +1155,7 @@ export async function runAsWorkflow(
     ...judged,
     ...cut,
     ...(structured !== undefined ? { structured } : {}),
-    ...(iso?.branch ? { branch: iso.branch } : {}),
+    ...(iso?.branch ? { branch: iso.headBranch ?? iso.branch } : {}),
     ...(changedFiles ? { changedFiles } : {}),
     members,
     costUsd,

@@ -88,6 +88,7 @@ describe('Council post-processing', () => {
 
     const config: CouncilConfig = {
       ...getDefaultCouncilConfig(dir),
+      agents: ['Architect', 'Engineer'].map((name) => ({ name, emoji: '', persona: '' })),
       maxRounds: 3,
     };
     council = new Council(config, mockManager as Parameters<(typeof Council)['prototype']['constructor']>[1]);
@@ -220,6 +221,37 @@ describe('Council post-processing', () => {
       const result = await council.accept();
       expect(result.reviewsDeleted).toBe(true);
       expect(fs.existsSync(path.join(dir, 'reviews'))).toBe(false);
+    });
+
+    it("removes the seats' worktrees and nothing else under .worktrees/ and reviews/", async () => {
+      const git = (cmd: string) => execSync(`git ${cmd}`, { cwd: dir, stdio: 'pipe' });
+      git('worktree add -q .worktrees/Architect council/Architect');
+      git('worktree add -q .worktrees/my-feature -b my-feature');
+      git('worktree add -q .worktrees/Engineer -b mine');
+      git('branch council/of-another');
+      fs.writeFileSync(path.join(dir, '.worktrees', 'my-feature', 'precious.txt'), 'x\n');
+      fs.writeFileSync(path.join(dir, 'reviews', 'models.py'), 'x\n');
+
+      const review = await council.review();
+      const result = await council.accept();
+
+      const architect = path.join(fs.realpathSync(dir), '.worktrees', 'Architect');
+      expect(review.worktrees).toEqual([architect]);
+      expect(review.branches.sort()).toEqual(['council/Architect', 'council/Engineer']);
+      expect(result.worktreesRemoved).toEqual([architect]);
+      expect(result.branchesDeleted.sort()).toEqual(['council/Architect', 'council/Engineer']);
+      expect(fs.existsSync(path.join(dir, '.worktrees', 'Architect'))).toBe(false);
+      expect(fs.existsSync(path.join(dir, '.worktrees', 'my-feature', 'precious.txt'))).toBe(true);
+      // A seat's directory with another branch checked out is not the council's.
+      expect(fs.existsSync(path.join(dir, '.worktrees', 'Engineer'))).toBe(true);
+      expect(fs.readdirSync(path.join(dir, 'reviews'))).toEqual(['models.py']);
+      expect(execSync('git branch', { cwd: dir, encoding: 'utf-8' })).toContain('council/of-another');
+    });
+
+    it('removes .worktrees/ once nothing is left in it', async () => {
+      execSync('git worktree add -q .worktrees/Architect council/Architect', { cwd: dir, stdio: 'pipe' });
+      await council.accept();
+      expect(fs.existsSync(path.join(dir, '.worktrees'))).toBe(false);
     });
 
     it('sets council status to accepted', async () => {

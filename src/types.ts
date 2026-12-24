@@ -959,7 +959,7 @@ export interface SendOptions {
    * run-ledger row so a multi-agent run can be reassembled from the ledger.
    */
   parentRunId?: string;
-  /** Kernel node kind this turn belongs to (`agent`, `council`, `verifier`, …). */
+  /** The kind of work this turn is, for its ledger row (`RunLedgerRow.nodeKind`). */
   nodeKind?: string;
   /**
    * An engine command for this send only (`/boost`, `/teamwork`, `/best-of-n`):
@@ -991,6 +991,12 @@ export interface SendOptions {
    * its workspace. The turn's note says the earlier of the two.
    */
   deadlineAt?: number;
+  /**
+   * Set by clawo's own callers, not a tool parameter: aborted, it stops this
+   * send — its turn if that is running, never another send's; a send still
+   * waiting its turn is dropped.
+   */
+  signal?: AbortSignal;
 }
 
 // ─── Stream Events ───────────────────────────────────────────────────────────
@@ -1021,6 +1027,8 @@ export interface SessionInfo {
   /** The engine the session runs on: the one asked for, or the configured default. */
   engine?: EngineType;
   claudeSessionId?: string;
+  /** On a start: the name was live already, and this is that session, unchanged by the call. */
+  existing?: true;
   created: string;
   cwd: string;
   model?: string;
@@ -1169,6 +1177,11 @@ export interface SendResult {
    * message was sent again on each, and `output` is the last one's answer.
    */
   failovers?: FailoverRecord[];
+  /**
+   * Background work that ended unreported because the send moved the session off the engine process it
+   * ran in, to another account or engine, at a usage limit. Not an `error`: the turn sent again was answered.
+   */
+  backgroundLost?: string;
   /**
    * The turn was stopped while it ran because its session tree passed a
    * `maxBudgetUsd` (`LiveBudgetWatch`): `output` is what it had written,
@@ -1364,6 +1377,14 @@ export interface AsideOutcome {
   text: string;
 }
 
+/** What a side question the engine answered itself spent, as the session's stats counted it. */
+export interface AsideSpend {
+  tokensIn: number;
+  tokensOut: number;
+  cachedTokens: number;
+  costUsd: number;
+}
+
 export interface ContextBreakdown {
   totalTokens: number;
   windowTokens?: number;
@@ -1536,8 +1557,15 @@ export interface ISession {
   applyTurnCommand?(command: string, message: string): string;
   /** Compact, and resolve once the compaction is done. Preferred over `compact()` when present. */
   compactDetailed?(summary?: string): Promise<CompactOutcome>;
-  /** Answer a question from the conversation's context without adding to it. */
-  askAside?(question: string, opts?: { timeout?: number }): Promise<AsideOutcome>;
+  /**
+   * Answer a question from the conversation's context without adding to it. `onSpend` is called as
+   * its spend enters the session's stats, whether or not it got an answer; never on an engine that
+   * reports that spend with a later turn's (Claude Code).
+   */
+  askAside?(
+    question: string,
+    opts?: { timeout?: number; onSpend?: (spend: AsideSpend) => void },
+  ): Promise<AsideOutcome>;
   /**
    * Why clawo's side question (a throwaway read-only session of the same engine,
    * `capability-fallbacks.ts`) cannot run for this session, where it has no
@@ -1764,6 +1792,8 @@ export interface AgentResponse {
   consensus: boolean;
   sessionKey: string;
   timestamp: string;
+  /** Why the seat's turn failed, when it did after writing `content`; such a turn votes NO. */
+  error?: string;
 }
 
 export interface CouncilSession {

@@ -6,6 +6,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
+  aheadOfActions,
   blockRecipients,
   checkWorkerName,
   coordinatorCharter,
@@ -23,6 +24,7 @@ import {
   withoutSwarmBlocks,
   workerCharter,
   type SwarmState,
+  ownEngineAllowed,
 } from '../swarm.js';
 
 describe('the swarm spec', () => {
@@ -92,6 +94,14 @@ describe('blocks', () => {
     expect(swarmBlocks(text)).toEqual([]);
   });
 
+  it('is still a block after a line that starts with inline code in triple backticks', () => {
+    const text = ['```npm test``` passes.', '<swarm-done>all green</swarm-done>'].join('\n');
+    expect(swarmBlocks(text).map((b) => b.body)).toEqual(['all green']);
+    // A tilde fence may name anything, and a tag inside the inline code is still text.
+    expect(swarmBlocks('~~~a `b`\n<swarm-done>x</swarm-done>\n~~~')).toEqual([]);
+    expect(swarmBlocks('```<swarm-done>x</swarm-done>```')).toEqual([]);
+  });
+
   it('relays each complete post once as a reply streams in', () => {
     const relay = new SwarmPostRelay();
     expect(relay.take('<swarm-post to="a">hal')).toEqual([]);
@@ -101,6 +111,21 @@ describe('blocks', () => {
       relay.take('<swarm-post to="a">half done</swarm-post>\nmore\n<swarm-post to="b">two</swarm-post>'),
     ).toHaveLength(1);
     expect(relay.has(first[0])).toBe(true);
+  });
+
+  it('takes a post shown inside an action still being written as part of it, not as a post', () => {
+    const reply =
+      '<swarm-post to="a">go</swarm-post>\n<swarm-add name="w">\nWhen finished, end with\n' +
+      '<swarm-post to="verifier">[done] please check</swarm-post>\n</swarm-add>\n<swarm-post to="w">hi</swarm-post>';
+    const relay = new SwarmPostRelay();
+    const relayed: string[] = [];
+    for (let i = 4; i < reply.length + 4; i += 4) {
+      relayed.push(...relay.take(aheadOfActions(reply.slice(0, i))).map((b) => b.body));
+    }
+    expect(relayed).toEqual(['go']);
+    // Shown in code, an action's tag holds nothing back.
+    const shown = '```\n<swarm-add name="w">\n```\n<swarm-post to="a">x</swarm-post>';
+    expect(aheadOfActions(shown)).toBe(shown);
   });
 
   it('fences the bracket of a swarm tag in handed text, padding included', () => {
@@ -184,5 +209,15 @@ describe('the state file', () => {
     expect(openSwarmOf('lead')?.id).toBe('sw-c');
     expect(swarmsOf('lead').map((s) => s.id)).toEqual(['sw-c', 'sw-b', 'sw-a']);
     expect(openSwarmOf('nobody')).toBeUndefined();
+  });
+});
+
+describe('ownEngineAllowed', () => {
+  it('compares models by id, and presets and agents by the name they have', () => {
+    expect(ownEngineAllowed({ engine: 'claude', model: 'opus' }, ['claude:claude-opus-5-6'])).toBe(true);
+    // `grok` and `opus` are model aliases too.
+    expect(ownEngineAllowed({ engine: 'acp', acpAgent: 'grok' }, ['acp:grok'])).toBe(true);
+    expect(ownEngineAllowed({ engine: 'custom', customEngine: 'opus' }, ['custom:opus'])).toBe(true);
+    expect(ownEngineAllowed({ engine: 'acp', acpAgent: 'grok' }, ['acp:kimi'])).toBe(false);
   });
 });

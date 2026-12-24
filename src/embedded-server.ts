@@ -37,6 +37,7 @@ import { handleChatCompletion } from './openai-compat.js';
 import { getModelList } from './models.js';
 import { RUN_LIMITS, groupRunOutcomes, readRunOutcomes, type RunLimit, type RunOutcomeGrouping } from './run-ledger.js';
 import { MAX_UPLOAD_BODY_BYTES } from './ultraapp/files.js';
+import { answerText } from './ultraapp/manager.js';
 import { streamSend, wantsEventStream } from './turn-stream.js';
 import { A2A_MAX_BODY_BYTES, A2aServer, serveAgentCard, writeRpcError } from './a2a/server.js';
 import { A2A_ERROR, A2A_RPC_PATH, AGENT_CARD_PATH } from './a2a/protocol.js';
@@ -885,7 +886,9 @@ export class EmbeddedServer {
             : MAX_BODY_SIZE;
       let body = '';
       let aborted = false;
-      req.on('data', (chunk) => {
+      // A read can end inside a multi-byte character; the stream's decoder holds the rest back.
+      req.setEncoding('utf8');
+      req.on('data', (chunk: string) => {
         if (aborted) return;
         body += chunk;
         if (body.length > bodyLimit) {
@@ -2157,7 +2160,12 @@ export class EmbeddedServer {
           return;
         }
         if (seg1 && seg2 === 'answer') {
-          await ua.submitAnswer(seg1, body as { value: string; freeform?: string });
+          const answer = body as { value: string; freeform?: string };
+          if (answerText(answer) === undefined) {
+            json(400, { ok: false, error: 'answer requires value or freeform' });
+            return;
+          }
+          await ua.submitAnswer(seg1, answer);
           json(200, { ok: true });
           return;
         }
@@ -2167,7 +2175,7 @@ export class EmbeddedServer {
           return;
         }
         if (seg1 && seg2 === 'build' && seg3 === 'cancel') {
-          ua.cancelBuild(seg1);
+          await ua.cancelBuild(seg1);
           json(200, { ok: true });
           return;
         }

@@ -29,7 +29,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { execFileSync, spawn } from 'node:child_process';
-import type { ISession, SessionConfig } from '../types.js';
+import { pathToFileURL } from 'node:url';
+import type { ISession, SessionConfig, TurnResult } from '../types.js';
 
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-inv-home-'));
 process.env.HOME = HOME;
@@ -81,7 +82,7 @@ class FakeSession extends EventEmitter implements Partial<ISession> {
   async start(): Promise<unknown> {
     return this;
   }
-  async send(message: string): Promise<{ output: string; events: never[] }> {
+  async send(message: string): Promise<TurnResult> {
     this.stats.turns++;
     this.stats.turnsSucceeded++;
     this.stats.costUsd += fakeTurnCostUsd;
@@ -101,7 +102,7 @@ class FakeSession extends EventEmitter implements Partial<ISession> {
         /* directory may be gone */
       }
     }
-    return { output: `[${this.config.name}] ok\n[CONSENSUS: YES]`, events: [] };
+    return { text: `[${this.config.name}] ok\n[CONSENSUS: YES]`, event: { type: 'result' } };
   }
   stop(): void {}
   getStats(): typeof this.stats {
@@ -161,6 +162,100 @@ function runFiles(runId: string): string[] {
   return out;
 }
 
+const SOURCE = pathToFileURL(path.resolve('src') + path.sep).href;
+
+interface Child {
+  /** Resolves once the child printed `text`; rejects with its stderr when it ends first. */
+  said(text: string): Promise<void>;
+  /** Everything it printed, once it ended well; rejects with its stderr otherwise. */
+  finished: Promise<string>;
+  /** Hands the child the instant `startTogether()` waits for. */
+  startAt(ms: number): void;
+  /** Kills it and waits until it is gone. */
+  kill(): Promise<void>;
+}
+
+/**
+ * Run a snippet in a real other node process, on the source: a build may be
+ * missing or older than what is under test. The snippet loads modules with
+ * `load('kernel/store.ts')`.
+ */
+function child(body: string, env: NodeJS.ProcessEnv = {}): Child {
+  const src = `
+    const load = (module) => import(${JSON.stringify(SOURCE)} + module);
+    const startTogether = () => new Promise((resolve) => {
+      process.stdin.once('data', (d) => {
+        process.stdin.destroy();
+        const at = Number(d);
+        setTimeout(() => resolve(at), Math.max(0, at - Date.now()));
+      });
+      console.log('READY');
+    });
+    ${body}
+  `;
+  const proc = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', src], {
+    env: { ...process.env, CLAWO_WF_DIR: wfDir, ...env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  proc.stdin.on('error', () => undefined);
+  let out = '';
+  let err = '';
+  const waiting = new Set<() => void>();
+  proc.stdout.on('data', (d: Buffer) => {
+    out += d.toString();
+    for (const check of waiting) check();
+  });
+  proc.stderr.on('data', (d: Buffer) => (err += d.toString()));
+  const closed = new Promise<number | null>((resolve, reject) => {
+    proc.on('close', resolve);
+    proc.on('error', reject);
+  });
+  const ended = (code: number | null) => new Error(`child ended (${code}): ${err.trim().slice(0, 800)}`);
+  const finished = closed.then((code) => {
+    if (code !== 0) throw ended(code);
+    return out;
+  });
+  // A test that kills its child never reads this.
+  finished.catch(() => undefined);
+  return {
+    said: (text) =>
+      new Promise<void>((resolve, reject) => {
+        const check = (): void => {
+          if (!out.includes(text)) return;
+          waiting.delete(check);
+          resolve();
+        };
+        waiting.add(check);
+        check();
+        closed.then((code) => reject(ended(code)), reject);
+      }),
+    finished,
+    startAt: (ms) => void proc.stdin.write(`${ms}\n`),
+    kill: async () => {
+      proc.kill('SIGKILL');
+      await closed;
+    },
+  };
+}
+
+/**
+ * Run snippets that start their contested part at one instant. Each has loaded
+ * its modules and awaits `startTogether()`, which gives it that instant, before
+ * the instant is chosen. Returns the JSON each printed last.
+ */
+async function race<T>(...bodies: string[]): Promise<T[]> {
+  const children = bodies.map((b) => child(b));
+  try {
+    await Promise.all(children.map((c) => c.said('READY')));
+    const at = Date.now() + 200;
+    for (const c of children) c.startAt(at);
+    const outs = await Promise.all(children.map((c) => c.finished));
+    return outs.map((o) => JSON.parse(o.trim().split('\n').pop() ?? '') as T);
+  } finally {
+    await Promise.all(children.map((c) => c.kill()));
+  }
+}
+
 /**
  * Absolute lifetime for a spawned lock holder. Every test that uses one finishes
  * far inside this; it exists only so a holder cannot outlive the run that made it.
@@ -180,7 +275,7 @@ const HOLD_LOCK_MAX_MS = 30_000;
  */
 function holdLock(
   lockPath: string,
-  opts: { releaseOn: string; graceMs?: number },
+  opts: { releaseOn: string; graceMs?: number; maxMs?: number },
 ): {
   ready: Promise<void>;
   exited: Promise<void>;
@@ -198,7 +293,7 @@ function holdLock(
     const fs = await import('node:fs');
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const parentPid = ${process.pid};
-    const deadline = Date.now() + ${HOLD_LOCK_MAX_MS};
+    const deadline = Date.now() + ${opts.maxMs ?? HOLD_LOCK_MAX_MS};
     // Three ways out, not one. Waiting only on the release marker means a test
     // that crashes, times out, or is interrupted never writes it, and this
     // process holds the lock and its memory until the machine is rebooted —
@@ -482,6 +577,8 @@ describe('the legacy API contract survives the adapter', () => {
     expect(arch.config).toMatchObject({ engine: 'codex', model: 'm1', effort: 'high' });
     expect(arch.config.maxTurns).toBe(9);
     expect(arch.config.maxBudgetUsd).toBe(2.5);
+    // One send: the seat's reply was read. An empty one is asked again, after a wait.
+    expect(arch.messages).toHaveLength(1);
     // The persona reaches the agent through its system prompt, not the message.
     expect(String(arch.config.appendSystemPrompt ?? '')).toContain('ARCH PERSONA');
 
@@ -986,22 +1083,11 @@ describe('spec validation', () => {
 // ─── 7. Crash recovery, with a real process death ───────────────────────────
 
 describe('crash recovery', () => {
-  const DIST = path.resolve('dist/src');
-
-  /** Run a snippet in a real child node process. */
-  function child(src: string, opts: { detached?: boolean } = {}): ReturnType<typeof spawn> {
-    return spawn(process.execPath, ['--input-type=module', '-e', src], {
-      env: { ...process.env, CLAWO_WF_DIR: wfDir },
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: opts.detached,
-    });
-  }
-
   it('resumes after SIGKILL without re-running a node that already succeeded', async () => {
     const marker = path.join(wfDir, 'side-effects.log');
     const src = `
       const fs = await import('node:fs');
-      const { RunKernel } = await import(${JSON.stringify(`${DIST}/kernel/engine.js`)});
+      const { RunKernel } = await load('kernel/engine.ts');
       const k = new RunKernel({ nodeTimeoutMs: 60000 });
       k.setExecutor('agent', async (node) => {
         fs.appendFileSync(${JSON.stringify(marker)}, node.id + String.fromCharCode(10));
@@ -1019,19 +1105,8 @@ describe('crash recovery', () => {
       await new Promise(() => {});
     `;
     const proc = child(src);
-    await new Promise<void>((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('child never reached the second node')), 25_000);
-      proc.stdout!.on('data', (d: Buffer) => {
-        if (d.toString().includes('READY')) {
-          clearTimeout(t);
-          resolve();
-        }
-      });
-      proc.stderr!.on('data', (d: Buffer) => reject(new Error(`child stderr: ${d.toString().slice(0, 400)}`)));
-      proc.on('error', reject);
-    });
-    proc.kill('SIGKILL');
-    await new Promise((r) => proc.on('exit', r));
+    await proc.said('READY');
+    await proc.kill();
 
     expect(fs.readFileSync(marker, 'utf8').trim().split('\n')).toEqual(['first', 'second']);
 
@@ -1054,7 +1129,7 @@ describe('crash recovery', () => {
 
   it('refuses a second owner while one is alive', async () => {
     const src = `
-      const { RunKernel } = await import(${JSON.stringify(`${DIST}/kernel/engine.js`)});
+      const { RunKernel } = await load('kernel/engine.ts');
       const k = new RunKernel({ nodeTimeoutMs: 60000 });
       k.setExecutor('agent', async () => { console.log('READY'); await new Promise(() => {}); });
       await k.start({ name: 'owned', cwd: ${JSON.stringify(os.tmpdir())},
@@ -1063,16 +1138,7 @@ describe('crash recovery', () => {
     `;
     const proc = child(src);
     try {
-      await new Promise<void>((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error('child never started')), 25_000);
-        proc.stdout!.on('data', (d: Buffer) => {
-          if (d.toString().includes('READY')) {
-            clearTimeout(t);
-            resolve();
-          }
-        });
-        proc.on('error', reject);
-      });
+      await proc.said('READY');
 
       const { RunKernel } = await import('../kernel/engine.js');
       const kernel = new RunKernel();
@@ -1080,8 +1146,7 @@ describe('crash recovery', () => {
       // Two owners executing the same nodes would mean every side effect twice.
       await expect(kernel.resume('owned-run')).rejects.toThrow(/is owned by/);
     } finally {
-      proc.kill('SIGKILL');
-      await new Promise((r) => proc.on('exit', r));
+      await proc.kill();
     }
   }, 60_000);
 
@@ -1119,8 +1184,6 @@ describe('crash recovery', () => {
 // ─── 8. The boundary holds under the cases that broke it ────────────────────
 
 describe('single owner, enforced', () => {
-  const DIST2 = path.resolve('dist/src');
-
   /**
    * Put a run's lease into the state a legitimate cross-host takeover starts
    * from: the holder is on another machine and has stopped heartbeating.
@@ -1172,17 +1235,16 @@ describe('single owner, enforced', () => {
     // whether that guard was good enough to write with.
     const { readEvents } = await import('../kernel/store.js');
     await seedRun('race-run');
-    const startAt = Date.now() + 700;
 
     const src = (label: string) => `
-      const { acquireLease, commit } = await import(${JSON.stringify(`${DIST2}/kernel/store.js`)});
-      await new Promise((r) => setTimeout(r, Math.max(0, ${startAt} - Date.now())));
+      const { acquireLease, commit } = await load('kernel/store.ts');
+      const startAt = await startTogether();
       let held = false, commits = 0;
       // An absolute deadline, shared by both processes: a relative one let the
       // first process exit while the second was still trying, and the second
       // then legitimately took over a lease whose holder was gone — which is
       // correct behaviour, and made the test measure the wrong thing.
-      const until = ${startAt} + 1200;
+      const until = startAt + 1200;
       while (Date.now() < until) {
         try {
           const g = acquireLease('race-run', ${JSON.stringify(label)});
@@ -1192,28 +1254,11 @@ describe('single owner, enforced', () => {
         } catch { /* refused, which is the correct outcome for the loser */ }
       }
       // Outlive the other process, so neither can win by being last standing.
-      await new Promise((r) => setTimeout(r, Math.max(0, ${startAt + 2200} - Date.now())));
+      await new Promise((r) => setTimeout(r, Math.max(0, startAt + 2200 - Date.now())));
       console.log(JSON.stringify({ label: ${JSON.stringify(label)}, held, commits }));
     `;
-    const run = (label: string): Promise<{ label: string; held: boolean; commits: number }> =>
-      new Promise((resolve, reject) => {
-        const proc = spawn(process.execPath, ['--input-type=module', '-e', src(label)], {
-          env: { ...process.env, CLAWO_WF_DIR: wfDir },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        let out = '';
-        proc.stdout!.on('data', (d: Buffer) => (out += d.toString()));
-        proc.on('exit', () => {
-          try {
-            resolve(JSON.parse(out.trim().split('\n').pop() ?? '{}'));
-          } catch (e) {
-            reject(e);
-          }
-        });
-        proc.on('error', reject);
-      });
 
-    const results = await Promise.all([run('owner-a'), run('owner-b')]);
+    const results = await race<{ label: string; held: boolean; commits: number }>(src('owner-a'), src('owner-b'));
     const winners = results.filter((r) => r.held);
     expect(winners).toHaveLength(1);
     expect(results.filter((r) => r.commits > 0)).toHaveLength(1);
@@ -1443,10 +1488,9 @@ describe('single owner, enforced', () => {
     // given id.
     const { loadSpec } = await import('../kernel/store.js');
     const ids = Array.from({ length: 40 }, (_, i) => `dup-${i}`);
-    const startAt = Date.now() + 700;
     const src = (label: string) => `
-      const { createAndAcquire, releaseLease } = await import(${JSON.stringify(`${DIST2}/kernel/store.js`)});
-      await new Promise((r) => setTimeout(r, Math.max(0, ${startAt} - Date.now())));
+      const { createAndAcquire, releaseLease } = await load('kernel/store.ts');
+      const startAt = await startTogether();
       const created = [];
       for (const id of ${JSON.stringify(ids)}) {
         try {
@@ -1457,25 +1501,8 @@ describe('single owner, enforced', () => {
       }
       console.log(JSON.stringify({ label: ${JSON.stringify(label)}, created }));
     `;
-    const run = (label: string): Promise<{ label: string; created: string[] }> =>
-      new Promise((resolve, reject) => {
-        const proc = spawn(process.execPath, ['--input-type=module', '-e', src(label)], {
-          env: { ...process.env, CLAWO_WF_DIR: wfDir },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        let out = '';
-        proc.stdout!.on('data', (d: Buffer) => (out += d.toString()));
-        proc.on('exit', () => {
-          try {
-            resolve(JSON.parse(out.trim().split('\n').pop() ?? '{}'));
-          } catch (e) {
-            reject(e);
-          }
-        });
-        proc.on('error', reject);
-      });
 
-    const [a, b] = await Promise.all([run('workflow-a'), run('workflow-b')]);
+    const [a, b] = await race<{ label: string; created: string[] }>(src('workflow-a'), src('workflow-b'));
     const both = a.created.filter((id) => b.created.includes(id));
     expect(both).toEqual([]);
     expect([...a.created, ...b.created].sort()).toEqual([...ids].sort());
@@ -1652,14 +1679,13 @@ describe('single owner, enforced', () => {
     // run ends up permanently unreadable.
     const { readEvents } = await import('../kernel/store.js');
     await seedRun('exclusion-run');
-    const startAt = Date.now() + 700;
     const src = (label: string) => `
-      const { acquireLease, commit } = await import(${JSON.stringify(`${DIST2}/kernel/store.js`)});
-      await new Promise((r) => setTimeout(r, Math.max(0, ${startAt} - Date.now())));
+      const { acquireLease, commit } = await load('kernel/store.ts');
+      const startAt = await startTogether();
       const done = [];
       let i = 0;
       // One shared owner id: the lease is not what is under test here, the lock is.
-      while (Date.now() < ${startAt} + 1200) {
+      while (Date.now() < startAt + 1200) {
         const message = ${JSON.stringify(label)} + '-' + i++;
         try {
           const g = acquireLease('exclusion-run', 'shared-owner');
@@ -1668,28 +1694,11 @@ describe('single owner, enforced', () => {
           }
         } catch { /* contended */ }
       }
-      await new Promise((r) => setTimeout(r, Math.max(0, ${startAt + 2200} - Date.now())));
+      await new Promise((r) => setTimeout(r, Math.max(0, startAt + 2200 - Date.now())));
       console.log(JSON.stringify({ done }));
     `;
-    const run = (label: string): Promise<{ done: string[] }> =>
-      new Promise((resolve, reject) => {
-        const proc = spawn(process.execPath, ['--input-type=module', '-e', src(label)], {
-          env: { ...process.env, CLAWO_WF_DIR: wfDir },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        let out = '';
-        proc.stdout!.on('data', (d: Buffer) => (out += d.toString()));
-        proc.on('exit', () => {
-          try {
-            resolve(JSON.parse(out.trim().split('\n').pop() ?? '{"done":[]}'));
-          } catch (e) {
-            reject(e);
-          }
-        });
-        proc.on('error', reject);
-      });
 
-    const results = await Promise.all([run('a'), run('b'), run('c')]);
+    const results = await race<{ done: string[] }>(src('a'), src('b'), src('c'));
     const committed = results.flatMap((r) => r.done);
     expect(committed.length).toBeGreaterThan(20);
 
@@ -1923,32 +1932,6 @@ describe('the ultraapp build queue refuses work it does not own', () => {
 // ─── 9. The races the previous tests only claimed to cover ──────────────────
 
 describe('races that need real processes', () => {
-  const DIST3 = path.resolve('dist/src');
-
-  function child(src: string, env: NodeJS.ProcessEnv = {}): ReturnType<typeof spawn> {
-    return spawn(process.execPath, ['--input-type=module', '-e', src], {
-      env: { ...process.env, CLAWO_WF_DIR: wfDir, ...env },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-  }
-
-  function collect(proc: ReturnType<typeof spawn>): Promise<string> {
-    return new Promise((resolve, reject) => {
-      let out = '';
-      proc.stdout!.on('data', (d: Buffer) => (out += d.toString()));
-      proc.on('exit', () => resolve(out));
-      proc.on('error', reject);
-    });
-  }
-
-  function lastJson<T>(out: string): T | undefined {
-    try {
-      return JSON.parse(out.trim().split('\n').pop() ?? '') as T;
-    } catch {
-      return undefined;
-    }
-  }
-
   it('two processes claiming an EMPTY ultraapp queue: exactly one runs the build', async () => {
     // Two things were wrong with the earlier version. It pre-seeded an owner, so
     // it never exercised the case that actually broke — two constructors, no
@@ -1957,11 +1940,10 @@ describe('races that need real processes', () => {
     // passed. Both processes now construct at the same instant and stay alive
     // past each other, and the assertion is exactly one.
     const statePath = path.join(wfDir, 'contested-queue.json');
-    const startAt = Date.now() + 700;
     const src = (label: string) => `
-      const { UltraappBuildQueue } = await import(${JSON.stringify(`${DIST3}/ultraapp/build.js`)});
+      const { UltraappBuildQueue } = await load('ultraapp/build.ts');
       const seen = [];
-      await new Promise((r) => setTimeout(r, Math.max(0, ${startAt} - Date.now())));
+      const startAt = await startTogether();
       const q = new UltraappBuildQueue({
         statePath: ${JSON.stringify(statePath)},
         worker: async (id) => { seen.push(${JSON.stringify(label)} + ':' + id); },
@@ -1971,15 +1953,13 @@ describe('races that need real processes', () => {
       try { await q.enqueue('same-build'); } catch { refused = true; }
       await q.idle();
       // Outlive the other process, so neither can win by being the last one standing.
-      await new Promise((r) => setTimeout(r, Math.max(0, ${startAt + 2500} - Date.now())));
+      await new Promise((r) => setTimeout(r, Math.max(0, startAt + 2500 - Date.now())));
       console.log(JSON.stringify({ label: ${JSON.stringify(label)}, owns, refused, seen }));
     `;
-    const outs = await Promise.all([collect(child(src('p1'))), collect(child(src('p2')))]);
-    const results = outs.map((o) => lastJson<{ owns: boolean; refused: boolean; seen: string[] }>(o));
-    expect(results.every(Boolean)).toBe(true);
-    expect(results.filter((r) => r!.owns)).toHaveLength(1);
-    expect(results.filter((r) => r!.refused)).toHaveLength(1);
-    expect(results.flatMap((r) => r!.seen)).toHaveLength(1);
+    const results = await race<{ owns: boolean; refused: boolean; seen: string[] }>(src('p1'), src('p2'));
+    expect(results.filter((r) => r.owns)).toHaveLength(1);
+    expect(results.filter((r) => r.refused)).toHaveLength(1);
+    expect(results.flatMap((r) => r.seen)).toHaveLength(1);
   }, 60_000);
 
   it("a superseded queue owner's next write does not steal the queue back", async () => {
@@ -2102,8 +2082,8 @@ describe('races that need real processes', () => {
     releaseLease(fixture);
 
     const src = (withRef: boolean) => `
-      const { SessionManager } = await import(${JSON.stringify(`${DIST3}/session-manager.js`)});
-      const { resolveSecretRefs } = await import(${JSON.stringify(`${DIST3}/kernel/secrets.js`)});
+      const { SessionManager } = await load('session-manager.ts');
+      const { resolveSecretRefs } = await load('kernel/secrets.ts');
       const mgr = new SessionManager({ logger: { info(){}, warn(){}, error(){}, debug(){} } });
       const refs = ${withRef ? "resolveSecretRefs({ plannerCustomEngine: 'TEST_ENGINE' })" : '{}'};
       let err = '';
@@ -2121,14 +2101,14 @@ describe('races that need real processes', () => {
         env: { TOKEN: 'never-leaves-the-host' },
       }),
     };
-    const [without, withRef] = await Promise.all([collect(child(src(false), env)), collect(child(src(true), env))]);
-    const a = lastJson<{ err: string }>(without);
-    const b = lastJson<{ err: string }>(withRef);
-    expect(a?.err).toMatch(/[Pp]lanner custom engine config is required/);
+    const [a, b] = (await Promise.all([child(src(false), env).finished, child(src(true), env).finished])).map(
+      (out) => JSON.parse(out.trim().split('\n').pop() ?? '') as { err: string },
+    );
+    expect(a.err).toMatch(/[Pp]lanner custom engine config is required/);
     // The reference got the config all the way into the resume path: the same
     // call, in the same fresh process, no longer fails for want of it.
-    expect(b?.err ?? '').not.toMatch(/[Pp]lanner custom engine config is required/);
-    expect(b?.err ?? '').not.toMatch(/Unknown secret reference/);
+    expect(b.err).not.toMatch(/[Pp]lanner custom engine config is required/);
+    expect(b.err).not.toMatch(/Unknown secret reference/);
     // And the credential itself never went to disk.
     expect(runFiles(runId).join('\n')).not.toContain('never-leaves-the-host');
   }, 60_000);
@@ -2188,12 +2168,13 @@ describe('a spawned lock holder cannot become an orphan', () => {
     // case a release-marker-only wait can never recover from.
     const holder = holdLock(path.join(wfDir, 'deadline.lock'), {
       releaseOn: path.join(wfDir, 'marker-that-is-never-written'),
+      maxMs: 1_000,
     });
     await holder.ready;
     await expect(
       Promise.race([
         holder.exited.then(() => 'exited'),
-        new Promise((r) => setTimeout(() => r('still running'), HOLD_LOCK_MAX_MS + 5_000)),
+        new Promise((r) => setTimeout(() => r('still running'), 20_000)),
       ]),
     ).resolves.toBe('exited');
   }, 60_000);

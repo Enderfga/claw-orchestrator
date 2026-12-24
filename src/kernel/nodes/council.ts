@@ -19,7 +19,7 @@ import type { NodeContext, NodeResult, SteerEntry } from '../engine.js';
 import { parseConsensusWithSource, stripConsensusTags } from '../../consensus.js';
 import { councilHistoryEntries } from '../../council.js';
 import { DEFAULT_MAX_ROUNDS } from '../../constants.js';
-import type { AgentResponse, CouncilConfig, CouncilForumReview } from '../../types.js';
+import type { AgentResponse, CouncilConfig, CouncilForumReview, CouncilRoundResult } from '../../types.js';
 import type { CouncilNode, NodeSpec, RunRecord } from '../types.js';
 import type { ConsensusVote } from '../types.js';
 import {
@@ -123,8 +123,13 @@ export async function executeCouncilNode(node: NodeSpec, ctx: NodeContext): Prom
   const session = await council.run(spec.task);
 
   const consensusVotes: ConsensusVote[] = session.responses.map((r) => {
-    const { vote, source } = parseConsensusWithSource(r.content ?? '');
-    return { agent: r.agent, round: r.round, vote, source };
+    // The vote as the council counted it: a failed turn's text may still say YES.
+    return {
+      agent: r.agent,
+      round: r.round,
+      vote: r.consensus,
+      source: parseConsensusWithSource(r.content ?? '').source,
+    };
   });
 
   // `error` is a real failure; every other terminal status means the council ran.
@@ -137,7 +142,7 @@ export async function executeCouncilNode(node: NodeSpec, ctx: NodeContext): Prom
     output:
       session.finalSummary ??
       session.responses.map((r) => `## ${r.agent} (round ${r.round})\n\n${r.content}`).join('\n\n'),
-    error: ok ? undefined : 'council ended in error',
+    error: ok ? undefined : (session.error ?? 'council ended in error'),
     // What the agents spent, so the run's cost includes it.
     costUsd: session.costUsd,
     consensusVotes,
@@ -316,6 +321,11 @@ export function councilForumHooks(
   const seatNames = opts.seats.map((s) => memberOf(s.name) ?? s.name);
   let steerRound = 0;
   let steers: SteerEntry[] = [];
+  // What each seat was given of the steers this round, and what a seat whose round failed is given again.
+  const givenSteers = new Map<string, SteerEntry[]>();
+  const owedSteers = new Map<string, SteerEntry[]>();
+  /** By seat, the user's posts its prompt of this round carries whole, after its brief. */
+  const inPrompt = new Map<string, Set<string>>();
 
   const hooks: Partial<CouncilConfig> = {
     runId: ctx.runId,
@@ -338,9 +348,12 @@ export function councilForumHooks(
         warn(`could not read the user's posts for ${who}: ${(err as Error).message}`);
       }
       const ids = new Set(pending.map((p) => p.id));
+      inPrompt.set(agent, ids);
       const texts = pending.map(injectionText);
       for (const id of ids) handed[id] = round;
-      for (const s of steers) {
+      const toGive = [...(owedSteers.get(agent) ?? []), ...steers];
+      givenSteers.set(agent, toGive);
+      for (const s of toGive) {
         if (s.postId && (ids.has(s.postId) || had.has(s.postId))) continue;
         texts.push(s.text);
         if (s.postId) handed[s.postId] = round;
@@ -355,14 +368,29 @@ export function councilForumHooks(
       }
       return texts;
     },
+    onRoundEnd: async (round, results) => {
+      settleHanded(round, results);
+      if (named) await postRound(round, results);
+    },
   };
-  if (!named) return hooks;
+  // A turn that failed did nothing with the messages in its prompt: its seat gets them again next round.
+  const settleHanded = (round: number, results: CouncilRoundResult[]): void => {
+    for (const r of results) {
+      owedSteers.delete(r.agent);
+      if ('response' in r) continue;
+      owedSteers.set(r.agent, givenSteers.get(r.agent) ?? []);
+      const handed = ledger.handed[r.agent] ?? {};
+      for (const [id, at] of Object.entries(handed)) if (at === round) delete handed[id];
+    }
+  };
 
   // Each seat's round report, posted for it; the history block is built from
   // these. The vote it carries is a mirror: the count is taken from the replies.
-  hooks.onRoundEnd = async (round, results) => {
+  const postRound = async (round: number, results: CouncilRoundResult[]): Promise<void> => {
     for (const r of results) {
       const member = memberOf(r.agent)!;
+      // Set beside a response too: a turn that failed after writing one.
+      const error = 'response' in r ? r.response.error : r.error;
       if ('response' in r) {
         const vote = r.response.consensus;
         const post = await ctx.forumPost({
@@ -370,22 +398,26 @@ export function councilForumHooks(
           title: `DONE: R${round} report — vote ${vote ? 'YES' : 'NO'}`,
           body: roundReportBody(r.response.content),
           via: 'round',
+          // A report quotes and names seats; what is for one of them is a post of its own.
+          mentions: false,
           data: { round, vote, node: opts.nodeId, visit },
         });
         if (post) (ledger.reports[r.agent] ??= {})[String(round)] = post.id;
-        opts.onRoundReport?.({ round, agent: r.agent, vote, ...(post ? { postId: post.id } : {}) });
-      } else {
-        const line = r.error.split('\n')[0].trim();
+        if (!error) opts.onRoundReport?.({ round, agent: r.agent, vote, ...(post ? { postId: post.id } : {}) });
+      }
+      if (error) {
+        const line = error.split('\n')[0].trim();
         const post = await ctx.forumPost({
           from: 'orchestrator',
           title: `FAIL: R${round} @${member} errored: ${line}`,
-          body: r.error,
-          data: { round, agent: member, error: r.error, node: opts.nodeId, visit },
+          body: error,
+          data: { round, agent: member, error, node: opts.nodeId, visit },
         });
-        opts.onRoundReport?.({ round, agent: r.agent, error: r.error, ...(post ? { postId: post.id } : {}) });
+        opts.onRoundReport?.({ round, agent: r.agent, error, ...(post ? { postId: post.id } : {}) });
       }
     }
   };
+  if (!named) return hooks;
   hooks.history = (_round, responses) => {
     // A seat's report for a round is the post this council wrote for it, by
     // the id it recorded: not another post that claims the seat and round (an
@@ -410,6 +442,7 @@ export function councilForumHooks(
     try {
       return forumBrief(forum.id, self, forumTeamOf(forum.id), forum.config, {
         readOnly: readOnly(agent),
+        carried: inPrompt.get(agent),
         norms: councilForumNorms(readOnly(agent)),
       });
     } catch (err) {

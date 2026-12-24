@@ -14,7 +14,7 @@
  */
 
 import { structuredField } from './structured.js';
-import type { RouterCondition, RunRecord } from './types.js';
+import type { NodeRecord, RouterCondition, RunRecord } from './types.js';
 
 /**
  * Nesting bound. `and` is the one recursive form here, and a spec can arrive
@@ -35,7 +35,7 @@ export function evaluateCondition(record: RunRecord, cond: RouterCondition, dept
     case 'verified':
       return Boolean(record.nodes[cond.node]?.evidenceId) && record.outcome === 'verified';
     case 'visits_lt':
-      return (record.nodes[cond.node]?.visits ?? 0) < cond.n;
+      return loopVisits(record.nodes[cond.node]) < cond.n;
     case 'and':
       // Empty `all` is false, not true: a route that names no condition is a
       // spec mistake, and vacuous truth here means an unconditional loop.
@@ -49,6 +49,11 @@ export function evaluateCondition(record: RunRecord, cond: RouterCondition, dept
     default:
       return false;
   }
+}
+
+/** Times the workflow itself sent control to a node: what `visits_lt` and `maxNodeVisits` bound. */
+export function loopVisits(node: NodeRecord | undefined): number {
+  return Math.max(0, (node?.visits ?? 0) - (node?.resumedVisits ?? 0));
 }
 
 /** A JSON scalar: what `structured_eq` compares with. */

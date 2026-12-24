@@ -35,7 +35,7 @@ import {
   councilWorkflow,
   fanoutWorkflow,
   goalWorkflow,
-  MODE_TEMPLATE_NAMES,
+  TEMPLATE_NAMES,
   MODE_TEMPLATES,
   modeEngineEntry,
   modeTemplateDefaults,
@@ -767,7 +767,7 @@ const plugin = {
         // The identity note is said once, on msg_send; the other two point to it.
         description:
           tool.name === 'msg_send'
-            ? `${tool.description} Acts as the agent that runs this MCP server: an interactive Claude Code, Codex or Antigravity agent in a tmux pane, or the clawo session whose engine started it. From an orchestrator, use session_send_to.`
+            ? `${tool.description} Acts as the agent that runs this MCP server: an interactive Claude Code, Codex, Antigravity or Grok agent in a tmux pane, or the clawo session whose engine started it. From an orchestrator, use session_send_to.`
             : `${tool.description} Acts as the same agent as msg_send.`,
         parameters: tool.inputSchema as never,
         execute: async (_id, args) => {
@@ -1469,7 +1469,7 @@ const plugin = {
           synthesisEngine: {
             type: 'string',
             enum: ENGINE_TYPES,
-            description: 'Engine for the synthesis pass (default claude).',
+            description: 'Engine for the synthesis pass (default: the configured default engine).',
           },
           synthesisAcpAgent: {
             ...ACP_AGENT_ID_SCHEMA,
@@ -1559,7 +1559,7 @@ const plugin = {
           },
           template: {
             type: 'string',
-            enum: ['solve', 'council', 'fanout', 'goal', ...MODE_TEMPLATE_NAMES],
+            enum: [...TEMPLATE_NAMES],
             description:
               "Build a built-in workflow instead of supplying `spec`. `solve` = triage → implement → review → verify → repair-until-green. `goal` = a /goal on one Codex thread or Claude Code session (`task` is the objective) → verify → repair on the same thread. `mode-boost`, `mode-teamwork`, `mode-best-of-n`, `mode-deep-research` and `mode-review` = clawo's own versions of those modes, agents on any engines (see `modeOptions`).",
           },
@@ -1734,6 +1734,10 @@ const plugin = {
         let spec = args.spec as WorkflowSpec | undefined;
         if (!spec) {
           const template = (args.template as string) || 'solve';
+          // The schema's enum is not enforced on the way in, and `solve` writes code.
+          if (!(TEMPLATE_NAMES as readonly string[]).includes(template)) {
+            throw new Error(`Unknown template '${template}'; the templates are ${TEMPLATE_NAMES.join(', ')}`);
+          }
           const task = args.task as string;
           if (!task) throw new Error('workflow_start needs `spec`, or `template` with `task`');
           const agents = (args.agents as SolveArgs['scouts']) ?? [{ name: 'agent' }];
@@ -1743,6 +1747,7 @@ const plugin = {
               cwd,
               agents,
               maxRounds: args.maxRounds as number | undefined,
+              ...(typeof args.maxBudgetUsd === 'number' ? { maxBudgetUsd: args.maxBudgetUsd } : {}),
               ...(args.forum === undefined ? {} : { forum: args.forum as boolean }),
             });
           } else if (template === 'fanout') {
@@ -1963,11 +1968,15 @@ const plugin = {
     registerTool({
       name: 'workflow_forum',
       description:
-        "Read or post to a workflow run's forum, the board of titled posts its agents share when the spec sets `forum`. Every run also keeps its runtime's posts there — steers, each agent's output (`DONE: <agent> output`), a gate's question and answer, the verifier's verdict — so `list`, `read` and `metrics` work on any run, and on a session forum (`fm-…`). `list` returns every post's title, author, authority (who it speaks for, as the forum's ledger has it), tags and score; `read` one post in full; `post` adds one to a run whose agents are on a forum, as the orchestrator by default or as the user (`author`), which agents get by the forum's push rules, and returns it with notes for its poster; `metrics` returns posts by agent and tag, the runtime's posts apart, ASKs with the time to their first answer, open ASKs, and how long each post that names an agent took to reach it.",
+        "Read or post to a workflow run's forum, the board of titled posts its agents share when the spec sets `forum`. Every run also keeps its runtime's posts there — steers, each agent's output (`DONE: <agent> output`), a gate's question and answer, the verifier's verdict — so `list`, `read` and `metrics` work on any run, and on a forum with no run (`fm-…`). `list` returns every post's title, author, authority (who it speaks for, as the forum's ledger has it), tags and score; `read` one post in full; `post` adds one to a run whose agents are on a forum, as the orchestrator by default or as the user (`author`), which agents get by the forum's push rules, and returns it with notes for its poster; `metrics` returns posts by agent and tag, the runtime's posts apart, ASKs with the time to their first answer, open ASKs, and how long each post that names an agent took to reach it.",
       parameters: {
         type: 'object',
         properties: {
-          runId: { type: 'string', description: 'The run id, or for list/read/metrics a session forum id (fm-…).' },
+          runId: {
+            type: 'string',
+            description:
+              'The run id, or for list/read/metrics the id of a forum with no run (fm-agents, the standing forum).',
+          },
           action: { type: 'string', enum: ['list', 'read', 'post', 'metrics'] },
           postId: { type: 'string', description: 'For `read`: the post id, e.g. p00012.' },
           title: {
@@ -2268,7 +2277,7 @@ const plugin = {
     registerTool({
       name: 'council_accept',
       description:
-        'Accept and finalize council work. Cleans up all council scaffolding: removes worktrees, deletes council/* branches, removes plan.md and reviews/ directory. Only call after reviewing with council_review.',
+        "Accept and finalize council work. Cleans up what the council made: its agents' worktrees, council/<agent> branches and review files, and plan.md. Only call after reviewing with council_review.",
       parameters: {
         type: 'object',
         properties: { id: { type: 'string', description: 'Council session ID' } },
@@ -2308,7 +2317,7 @@ const plugin = {
     registerTool({
       name: 'session_send_to',
       description:
-        'Send a message from a session to another member of the standing forum: a session of this or another clawo process, an interactive Claude Code, Codex or Antigravity agent in a terminal, or a remote agent. It is handed over as soon as the recipient can take it: mid-turn where its engine takes it (Claude Code, codex-app, OpenCode 2, agy and Codex with clawo hooks), as a turn of its own when it is idle, or with its next turn. The recipient answers with a <new-forum-post> block in its reply (or clawo msg reply), and the answer comes back the same way, waking an idle sender. Use "*" to send to every other session of this server. Sessions that a council, autoloop or workflow run started are refused: reach them with workflow_forum post on their run.',
+        'Send a message from a session to another member of the standing forum: a session of this or another clawo process, an interactive Claude Code, Codex, Antigravity or Grok agent in a terminal, or a remote agent. It is handed over as soon as the recipient can take it: mid-turn where its engine takes it (Claude Code, codex-app, OpenCode 2, agy and Codex with clawo hooks), as a turn of its own when it is idle, or with its next turn. The recipient answers with a <new-forum-post> block in its reply (or clawo msg reply), and the answer comes back the same way, waking an idle sender. Use "*" to send to every other session of this server. Sessions that a council, autoloop or workflow run started are refused: reach them with workflow_forum post on their run.',
       parameters: {
         type: 'object',
         properties: {
@@ -3003,7 +3012,7 @@ const plugin = {
     registerTool({
       name: 'ultraapp_build_cancel',
       description:
-        "Cancel a queued or in-flight build. A queued build leaves the queue; an in-flight build's workflow run is cancelled, and the build stops at its next cancellation check.",
+        "Cancel a queued or in-flight build. A queued build leaves the queue; an in-flight build's workflow run is cancelled and its agents are stopped.",
       parameters: {
         type: 'object',
         properties: { runId: { type: 'string' } },
@@ -3011,7 +3020,7 @@ const plugin = {
       },
       execute: async (_id, args) => {
         const ua = getManager().getUltraappManager();
-        ua.cancelBuild(args.runId as string);
+        await ua.cancelBuild(args.runId as string);
         return { ok: true };
       },
     });

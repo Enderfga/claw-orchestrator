@@ -16,9 +16,9 @@
  */
 
 import { ChildProcess } from 'node:child_process';
+import { LineReader } from './line-reader.js';
 import { EngineProcessSet, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { EventEmitter } from 'node:events';
-import * as readline from 'node:readline';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -46,6 +46,7 @@ import {
   FALLBACK_MODEL,
 } from './models.js';
 import { buildSanitizer } from './sanitize.js';
+import { StderrTail } from './stderr-tail.js';
 import { resolveCustomEngine } from './engine-presets.js';
 import { customPlanMode } from './workspace-lock.js';
 import { withPlanInstruction } from './capability-fallbacks.js';
@@ -78,11 +79,64 @@ function getModelPricing(model: string | undefined, engineConfig: CustomEngineCo
   return _getModelPricingBase(model, FALLBACK_MODEL);
 }
 
-/** A request's prompt in tokens: its input, cached reads and cache writes (0 without usage). */
-function promptTokens(usage: Record<string, unknown> | undefined): number {
-  if (!usage) return 0;
-  const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
-  return num(usage.input_tokens) + num(usage.cache_read_input_tokens) + num(usage.cache_creation_input_tokens);
+interface TokenCounts {
+  /** The whole prompt: uncached input, cached reads and cache writes. */
+  in: number;
+  out: number;
+  cached: number;
+}
+
+/**
+ * What a CLI's `usage` counts, under the Anthropic, OpenAI or camelCase names.
+ *
+ * The Anthropic API leaves cache reads and writes out of `input_tokens`, but a
+ * CLI can print its names with an input that holds them. The figures tell: a
+ * total of input plus output means they are inside; cache writes named, or more
+ * cached reads than input, mean they are not. Otherwise they are taken as inside.
+ */
+function readUsage(usage: Record<string, unknown> | undefined): TokenCounts {
+  const num = (...names: string[]): number => {
+    for (const name of names) {
+      const v = usage?.[name];
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v;
+    }
+    return 0;
+  };
+  const input = num('input_tokens', 'inputTokens', 'prompt_tokens');
+  const out = num('output_tokens', 'outputTokens', 'completion_tokens');
+  const read = num('cache_read_input_tokens');
+  const write = num('cache_creation_input_tokens');
+  const inside = num('total_tokens') === input + out && input + out > 0;
+  if (!inside && (usage?.cache_creation_input_tokens !== undefined || read > input)) {
+    return { in: input + read + write, out, cached: read };
+  }
+  return { in: input, out, cached: read || num('cached_tokens', 'cacheReadTokens') };
+}
+
+/** The reason an `error` event gives, wherever the CLI put it. */
+function errorEventText(event: Record<string, unknown>): string {
+  const nested = (event.error as { message?: unknown } | null | undefined)?.message;
+  const said = [event.error, nested, event.message].find((v) => typeof v === 'string' && v.trim());
+  return (said as string | undefined) ?? JSON.stringify(event);
+}
+
+/** How long after an `error` event a turn's `result` may still come, when nothing else shows the turn going on. */
+const RESULT_AFTER_ERROR_MS = 30_000;
+
+/** What a one-shot turn's events have said so far. */
+interface OneShotTurn {
+  text: string;
+  /** Text streamed ahead of an answer that comes whole in the result (ZCode): all there is of a turn cut off. */
+  streamed: string;
+  /** Usage of the requests that ended, which the turn's result reports again: all there is of a turn cut off. */
+  requests: TokenCounts;
+  gotUsage: boolean;
+  /** The turn's last answer ended in this error; an answer after it (the CLI retried) clears it. */
+  failure?: string;
+  /** An `error` event's reason. It need not be fatal, so it counts only when the turn gave no answer or failed. */
+  errorEvent?: string;
+  /** Takes the turn's estimated usage back, for usage reported after the turn was cut. */
+  dropEstimate?: () => void;
 }
 
 /** The config's `commands` as engine commands; throws on a config that cannot take them. */
@@ -129,11 +183,24 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
   // Persistent mode state
   private proc: ChildProcess | null = null;
-  private _rl: readline.Interface | null = null;
+  private _rl: LineReader | null = null;
+  /** The persistent process's last words on stderr. */
+  private _stderrTail?: StderrTail;
   private _streamCallbacks: StreamCallbacks | null = null;
   private _contextHighFired = false;
   /** Prompt of the turn in flight's latest request, from its `assistant` event (0 until one reports usage). */
   private _turnRequestPromptTokens = 0;
+  /** What the turn in flight's `message_delta` events added; its `result` reports the same tokens again. */
+  private _turnApplied: TokenCounts = { in: 0, out: 0, cached: 0 };
+  /** The turn in flight is a `/compact`: its prompt is the conversation it replaces. */
+  private _turnCompacts = false;
+  /**
+   * A message was written whose result no send waits for (its send timed out,
+   * ended on an `error` event, or did not wait). Results name no message, so the
+   * next send lets that one arrive before it writes: it would take it for its own
+   * answer. `giveUp` runs after an `error` event, which some CLIs end a turn with.
+   */
+  private _owedResult?: { arrived: Promise<void>; settle: () => void; giveUp?: ReturnType<typeof setTimeout> };
   /** Set when `appendSystemPrompt` has no flag and must lead the first message. */
   private _instructionsPending = false;
 
@@ -141,7 +208,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   private currentProc: ChildProcess | null = null;
   /** One-shot processes until each closes; see `EngineProcessSet`. */
   private readonly oneShotProcs = new EngineProcessSet();
-  private _currentRl: readline.Interface | null = null;
+  private _currentRl: LineReader | null = null;
 
   // Shared state
   private _isReady = false;
@@ -156,7 +223,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   private _cliSessionId?: string;
   /** A one-shot send has carried the instructions the CLI has no flag for into the conversation it resumes. */
   private _instructionsSent = false;
-  /** The prompt of the last request a one-shot turn reported (input, cache reads and writes): the context's size. */
+  /** The prompt of the last request reported (input, cache reads and writes): the context's size. */
   private _lastPromptTokens = 0;
   /** Cost the CLI reported itself, and the tokens it covers, which are then not priced again. */
   private _reported = { costUsd: 0, tokensIn: 0, tokensOut: 0, cachedTokens: 0 };
@@ -226,6 +293,14 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   get isBusy(): boolean {
     // A timed-out one-shot turn has returned, but its process may still be running.
     return this._isBusy || this.oneShotProcs.stopping;
+  }
+  /**
+   * Persistent mode: a turn is running. A send that timed out only stopped waiting for it, and one that ended
+   * on an `error` event may have too (`_oweResultAfterError`). Undefined for a one-shot engine, whose turn is
+   * its process (`isBusy`).
+   */
+  get turnRunning(): boolean | undefined {
+    return this.engineConfig.persistent ? this._isBusy || !!this._owedResult : undefined;
   }
   /** The engine's executable, as `binEnv` / `bin` name it. */
   get engineBinary(): string {
@@ -354,8 +429,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     this.proc.unref();
 
     // Parse stdout line-by-line
-    this._rl = readline.createInterface({ input: this.proc.stdout!, crlfDelay: Infinity });
-    this._rl.on('line', (line) => {
+    const onLine = (line: string): void => {
       if (!line.trim()) return;
       try {
         const event = JSON.parse(line) as StreamEvent;
@@ -365,12 +439,17 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         // same way stderr is before logging.
         this.emit(SESSION_EVENT.LOG, `[${this.engineConfig.name}-stdout] ${this.sanitize(line)}`);
       }
-    });
-    this._rl.on('error', (err: Error) => {
-      this._emitError(new Error(`readline error: ${err.message}`));
+    };
+    this._rl = new LineReader(this.proc.stdout, onLine, (err) => {
+      // No result can be read any more.
+      this._settleOwedResult();
+      this._emitError(new Error(`stdout error: ${err.message}`));
     });
 
+    const stderrTail = new StderrTail(this.sanitize);
+    this._stderrTail = stderrTail;
     this.proc.stderr?.on('data', (data: Buffer) => {
+      stderrTail.add(data);
       this.emit(SESSION_EVENT.LOG, `[${this.engineConfig.name}-stderr] ${this.sanitize(data.toString())}`);
     });
     // Writing to a CLI that has just died raises 'error' on stdin as well as in
@@ -379,11 +458,13 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
     this.proc.on('close', (code) => {
       this._isReady = false;
+      this._settleOwedResult();
       this.emit(SESSION_EVENT.CLOSE, code);
     });
 
     this.proc.on('error', (err) => {
       this._isReady = false;
+      this._settleOwedResult();
       try {
         this._rl?.close();
       } catch {
@@ -415,7 +496,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
           clearTimeout(timeout);
           reject(
             new Error(
-              `${this.engineConfig.name} process exited prematurely with code ${code}. Session failed to start.`,
+              `${this.engineConfig.name} process exited prematurely with code ${code}. Session failed to start${stderrTail.suffix() || '.'}`,
             ),
           );
         }
@@ -437,7 +518,11 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         if (this.proc?.killed || this.proc?.exitCode !== null) {
           clearTimeout(timeout);
           this.removeListener(SESSION_EVENT.CLOSE, onCloseBeforeReady);
-          reject(new Error(`${this.engineConfig.name} CLI crashed on startup. Fallback timer aborted.`));
+          reject(
+            new Error(
+              `${this.engineConfig.name} CLI crashed on startup. Fallback timer aborted${stderrTail.suffix() || '.'}`,
+            ),
+          );
           return;
         }
         if (!this._isReady) {
@@ -486,9 +571,81 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     message: string | unknown[],
     options: SessionSendOptions,
   ): Promise<TurnResult | { requestId: number; sent: boolean }> {
-    if (!this.proc) throw new Error('Session not ready. Call start() first.');
-
     const requestId = ++this.currentRequestId;
+    if (!options.waitForComplete) {
+      this._writeMessage(message, options);
+      this._oweResult();
+      return { requestId, sent: true };
+    }
+
+    this._isBusy = true;
+    try {
+      const deadline = Date.now() + (options.timeout || TURN_TIMEOUT_MS);
+      if (this._owedResult) await this._awaitOwedResult(deadline - Date.now());
+      this._turnApplied = { in: 0, out: 0, cached: 0 };
+      this._turnRequestPromptTokens = 0;
+      this._turnCompacts = typeof message === 'string' && /^\/compact(?:\s|$)/.test(message);
+      this._writeMessage(message, options);
+      return await this._waitForTurnComplete(Math.max(1, deadline - Date.now()));
+    } finally {
+      this._isBusy = false;
+      if (options.callbacks) this._streamCallbacks = null;
+    }
+  }
+
+  private _oweResult(): void {
+    if (this._owedResult) return;
+    let settle = (): void => {};
+    const arrived = new Promise<void>((resolve) => (settle = resolve));
+    this._owedResult = { arrived, settle };
+  }
+
+  /** The result owed arrived, or it never will. */
+  private _settleOwedResult(): void {
+    clearTimeout(this._owedResult?.giveUp);
+    this._owedResult?.settle();
+    this._owedResult = undefined;
+  }
+
+  /**
+   * The turn reported an error: a notice it goes on after (a retry) and a result
+   * to come, or its end with no result at all. Nothing tells them apart but what
+   * follows, so the result is owed for a while only.
+   */
+  private _oweResultAfterError(): void {
+    if (this._isBusy) this._oweResult();
+    const owed = this._owedResult;
+    if (!owed) return;
+    clearTimeout(owed.giveUp);
+    owed.giveUp = setTimeout(() => this._settleOwedResult(), RESULT_AFTER_ERROR_MS);
+    owed.giveUp.unref?.();
+  }
+
+  private async _awaitOwedResult(timeoutMs: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new Error(
+              `the previous turn is still running on custom engine '${this.engineConfig.name}', so this message was not sent`,
+            ),
+          ),
+        timeoutMs,
+      );
+    });
+    try {
+      await Promise.race([this._owedResult?.arrived, late]);
+    } finally {
+      clearTimeout(timer);
+    }
+    // The process may have ended, or stop() run, while this send waited.
+    if (!this._isReady) throw new Error('Session not ready. Call start() first.');
+  }
+
+  /** Write one user message to the CLI's stdin. */
+  private _writeMessage(message: string | unknown[], options: SessionSendOptions): void {
+    if (!this.proc) throw new Error('Session not ready. Call start() first.');
 
     // No plan mode: SessionManager asks for a plan in the message itself (no `planPerSend`), and a
     // direct caller's `plan` gets the same instruction, once.
@@ -517,22 +674,12 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       throw new Error('Session stdin is not writable (process may have exited). Call start() first.');
     }
     stdin.write(JSON.stringify(payload) + '\n', (err) => {
-      if (err) this._emitError(new Error(`Failed to write to stdin: ${err.message}`));
+      if (!err) return;
+      this._settleOwedResult();
+      this._emitError(new Error(`Failed to write to stdin: ${err.message}`));
     });
 
     if (options.callbacks) this._streamCallbacks = options.callbacks;
-
-    if (options.waitForComplete) {
-      this._isBusy = true;
-      try {
-        return await this._waitForTurnComplete(options.timeout || TURN_TIMEOUT_MS);
-      } finally {
-        this._isBusy = false;
-        if (options.callbacks) this._streamCallbacks = null;
-      }
-    }
-
-    return { requestId, sent: true };
   }
 
   // ── One-shot mode send ──────────────────────────────────────────────────
@@ -630,10 +777,14 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     };
 
     return new Promise<TurnResult>((resolve, reject) => {
-      const resultText = { value: '' };
+      const turn: OneShotTurn = {
+        text: '',
+        streamed: '',
+        requests: { in: 0, out: 0, cached: 0 },
+        gotUsage: false,
+      };
       let stderr = '';
       let settled = false;
-      let gotUsageFromEvents = false;
 
       const proc = spawnEngine(this.engineBin, args, {
         launcher: this.options.launcher,
@@ -644,26 +795,42 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       this.currentProc = proc;
       this.oneShotProcs.track(proc);
 
+      /** Count the turn by its requests, or else by its text, when the CLI reported no usage for the whole of it. */
+      const estimateUsage = () => {
+        const text = turn.text || turn.streamed;
+        const { requests } = turn;
+        const measured = requests.in + requests.out > 0;
+        if (turn.gotUsage || !(measured || text)) return;
+        const counts = measured
+          ? { ...requests }
+          : { in: estimateTokens(prompt), out: estimateTokens(text), cached: 0 };
+        this._addTokens(counts);
+        this._stats.tokensEstimated = true;
+        turn.dropEstimate = () => {
+          this._addTokens({ in: -counts.in, out: -counts.out, cached: -counts.cached });
+          this._stats.tokensEstimated = false;
+        };
+      };
+
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
           killEngineTree(proc);
+          estimateUsage();
+          // The request cut short reported nothing, so what the others reported is a lower bound.
+          if (turn.gotUsage) this._stats.tokensEstimated = true;
           reject(new Error(`Timeout waiting for ${this.engineConfig.name} response`));
         }
       }, timeout);
 
-      const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
-      this._currentRl = rl;
-      rl.on('line', (line: string) => {
+      const rl = new LineReader(proc.stdout, (line) => {
         if (!line.trim()) return;
         try {
           const event = JSON.parse(line) as Record<string, unknown>;
-          this._handleOneShotEvent(event, options, resultText, () => {
-            gotUsageFromEvents = true;
-          });
+          this._handleOneShotEvent(event, options, turn);
         } catch {
           // Non-JSON line — treat as plain text
-          resultText.value += line + '\n';
+          turn.text += line + '\n';
           try {
             options.callbacks?.onText?.(line + '\n');
           } catch {
@@ -672,6 +839,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
           this.emit(SESSION_EVENT.TEXT, line + '\n');
         }
       });
+      this._currentRl = rl;
 
       proc.stderr?.on('data', (data: Buffer) => {
         const sanitized = this.sanitize(data.toString());
@@ -693,39 +861,30 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         const now = new Date().toISOString();
         // One expression for the outcome, feeding the counter here and the
         // `stop_reason` below.
-        const ok = code === 0;
+        const failure = turn.failure ?? (code !== 0 || !turn.text ? turn.errorEvent : undefined);
+        const ok = code === 0 && failure === undefined;
         this._stats.turns++;
         if (ok) this._stats.turnsSucceeded++;
         if (ok && carry) this._instructionsSent = true;
         this._stats.lastActivity = now;
         if (ok) this._checkContextHigh(this._lastPromptTokens);
 
-        if (!gotUsageFromEvents && resultText.value.length > 0) {
-          this._stats.tokensIn += estimateTokens(prompt);
-          this._stats.tokensOut += estimateTokens(resultText.value);
-          this._updateCost();
-          this._stats.tokensEstimated = true;
-        }
+        estimateUsage();
 
-        this._history.push({ time: now, type: 'result', event: { text: resultText.value, code } });
+        this._history.push({ time: now, type: 'result', event: { text: turn.text, code } });
         if (this._history.length > MAX_HISTORY_ITEMS) this._history.shift();
 
         const event: StreamEvent = {
           type: 'result',
-          result: resultText.value,
+          result: turn.text,
           stop_reason: ok ? 'end_turn' : 'error',
         };
 
         this.emit(SESSION_EVENT.RESULT, event);
         this.emit(SESSION_EVENT.TURN_COMPLETE, event);
 
-        if (code !== 0 && !resultText.value) {
-          reject(new Error(stderr || `${this.engineConfig.name} exited with code ${code}`));
-        } else if (code !== 0) {
-          reject(new Error(stderr || `${this.engineConfig.name} exited with code ${code}`));
-        } else {
-          resolve({ text: resultText.value, event });
-        }
+        if (ok) resolve({ text: turn.text, event });
+        else reject(new Error(failure || stderr || `${this.engineConfig.name} exited with code ${code}`));
       });
 
       proc.on('error', (err) => {
@@ -746,6 +905,11 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
     this._history.push({ time: this._stats.lastActivity, type, event });
     if (this._history.length > MAX_HISTORY_ITEMS) this._history.shift();
+
+    // The turn works on after its error, so its result will come.
+    if (type === 'stream_event' || type === 'assistant' || type === 'tool_use' || type === 'tool_result') {
+      clearTimeout(this._owedResult?.giveUp);
+    }
 
     switch (type) {
       case 'system':
@@ -775,12 +939,13 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
             this.emit(SESSION_EVENT.TEXT, delta.text);
           }
         } else if (innerType === 'message_delta') {
-          const usage = (inner as Record<string, unknown>).usage as Record<string, number> | undefined;
+          const usage = (inner as Record<string, unknown>).usage as Record<string, unknown> | undefined;
           if (usage) {
-            this._stats.tokensIn += usage.input_tokens || 0;
-            this._stats.tokensOut += usage.output_tokens || 0;
-            this._stats.cachedTokens += usage.cache_read_input_tokens || 0;
-            this._updateCost();
+            const counts = readUsage(usage);
+            this._addTokens(counts);
+            this._turnApplied.in += counts.in;
+            this._turnApplied.out += counts.out;
+            this._turnApplied.cached += counts.cached;
           }
         }
         this.emit(SESSION_EVENT.STREAM_EVENT, event);
@@ -796,7 +961,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         this.emit(SESSION_EVENT.ASSISTANT, event);
         // Each request's own usage: its prompt is the context's size. A subagent's
         // request (`parent_tool_use_id`) measures the subagent's context, not this one.
-        const prompt = promptTokens(event.message?.usage);
+        const prompt = readUsage(event.message?.usage as Record<string, unknown> | undefined).in;
         if (prompt > 0 && !(event as Record<string, unknown>).parent_tool_use_id) {
           this._turnRequestPromptTokens = prompt;
         }
@@ -845,17 +1010,16 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         break;
 
       case 'error':
-        this._emitError(new Error(String((event as Record<string, unknown>).error) || JSON.stringify(event)));
+        this._oweResultAfterError();
+        this._emitError(new Error(this.sanitize(errorEventText(event as Record<string, unknown>))));
         break;
 
       case 'result': {
-        const usage = (event as Record<string, unknown>).usage as Record<string, number> | undefined;
-        if (usage) {
-          this._stats.tokensIn += usage.input_tokens || 0;
-          this._stats.tokensOut += usage.output_tokens || 0;
-          this._stats.cachedTokens += usage.cache_read_input_tokens || 0;
-          this._updateCost();
-        }
+        const counts = readUsage((event as Record<string, unknown>).usage as Record<string, unknown> | undefined);
+        // The result's figures are the turn's own and take the place of what its deltas added.
+        const beyond = (key: keyof TokenCounts) => (counts[key] ? counts[key] - this._turnApplied[key] : 0);
+        this._addTokens({ in: beyond('in'), out: beyond('out'), cached: beyond('cached') });
+        this._turnApplied = { in: 0, out: 0, cached: 0 };
         // The result event is the only place the outcome is known, and it arrives once
         // per send — unlike the `user` echo that drives `turns`, which the CLI also
         // emits per tool-result batch. `is_error` is read as truthy on purpose: for a
@@ -863,6 +1027,15 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         if (!(event.is_error || event.stop_reason === 'error')) {
           this._stats.turnsSucceeded++;
         }
+
+        const contextTokens = this._turnRequestPromptTokens || counts.in;
+        this._turnRequestPromptTokens = 0;
+        // The next turn's prompt is the compacted conversation, whose size is not known yet.
+        if (this._turnCompacts) this._lastPromptTokens = 0;
+        else if (contextTokens > 0) this._lastPromptTokens = contextTokens;
+        this._turnCompacts = false;
+
+        this._settleOwedResult();
         this.emit(SESSION_EVENT.RESULT, event);
         this.emit(SESSION_EVENT.TURN_COMPLETE, event);
 
@@ -871,8 +1044,6 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         // usage. Not the session's summed tokens, which count the replayed history
         // once per turn. It fires at CONTEXT_HIGH_RATIO of the window when it is
         // known: the config's, else the registry's for the model.
-        const contextTokens = this._turnRequestPromptTokens || promptTokens(usage);
-        this._turnRequestPromptTokens = 0;
         this._checkContextHigh(contextTokens);
         break;
       }
@@ -884,13 +1055,13 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
   // ─── Event Handling (One-shot mode) ─────────────────────────────────────
 
-  private _handleOneShotEvent(
-    event: Record<string, unknown>,
-    options: SessionSendOptions,
-    resultText: { value: string },
-    markUsageReceived: () => void,
-  ): void {
+  private _handleOneShotEvent(event: Record<string, unknown>, options: SessionSendOptions, turn: OneShotTurn): void {
     const type = event.type as string;
+    const markUsageReceived = () => {
+      turn.gotUsage = true;
+      turn.dropEstimate?.();
+      turn.dropEstimate = undefined;
+    };
 
     switch (type) {
       case 'system':
@@ -918,7 +1089,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         if (contentArr) {
           for (const block of contentArr) {
             if (block.type === 'text' && block.text) {
-              resultText.value += block.text;
+              turn.text += block.text;
               try {
                 options.callbacks?.onText?.(block.text);
               } catch {
@@ -935,7 +1106,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         if (event.role === 'user') break;
         const text = (event.content as string) || '';
         if (text) {
-          resultText.value += text;
+          turn.text += text;
           try {
             options.callbacks?.onText?.(text);
           } catch {
@@ -953,7 +1124,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         if (Array.isArray(contentArr)) {
           for (const block of contentArr) {
             if (block.type === 'text' && block.text) {
-              resultText.value += block.text;
+              turn.text += block.text;
               try {
                 options.callbacks?.onText?.(block.text);
               } catch {
@@ -989,9 +1160,12 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
             markUsageReceived();
           }
         }
-        if (msg.stopReason === 'error' && msg.errorMessage) {
-          this.emit(SESSION_EVENT.LOG, `[${this.engineConfig.name}-error] ${String(msg.errorMessage)}`);
-        }
+        // pi's JSON mode exits 0 on a refused or aborted request: only this event says the turn failed.
+        turn.failure =
+          msg.stopReason === 'error' || msg.stopReason === 'aborted'
+            ? this.sanitize(String(msg.errorMessage || `Request ${msg.stopReason}`))
+            : undefined;
+        if (turn.failure) this.emit(SESSION_EVENT.LOG, `[${this.engineConfig.name}-error] ${turn.failure}`);
         break;
       }
 
@@ -1018,23 +1192,19 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         break;
 
       case 'result': {
-        const usage = event.usage as Record<string, number> | undefined;
+        const usage = event.usage as Record<string, unknown> | undefined;
         if (usage) {
-          this._stats.tokensIn += usage.input_tokens || usage.inputTokens || usage.prompt_tokens || 0;
-          this._stats.tokensOut += usage.output_tokens || usage.outputTokens || usage.completion_tokens || 0;
-          const cached =
-            (usage.cache_read_input_tokens as number) ||
-            (usage.cached_tokens as number) ||
-            (usage.cacheReadTokens as number) ||
-            0;
-          if (cached) this._stats.cachedTokens += cached;
-          this._updateCost();
+          this._addTokens(readUsage(usage));
           markUsageReceived();
         }
         const resultStr = event.result as string | undefined;
-        if (resultStr && !resultText.value) resultText.value = resultStr;
+        if (resultStr && !turn.text) turn.text = resultStr;
+        turn.failure =
+          event.is_error || event.stop_reason === 'error'
+            ? this.sanitize(resultStr || (event.error ? errorEventText(event) : 'the turn ended in an error'))
+            : undefined;
         // ZCode's result line: its answer in `response`, the session in `sessionId`.
-        if (typeof event.response === 'string' && !resultText.value) resultText.value = event.response;
+        if (typeof event.response === 'string' && !turn.text) turn.text = event.response;
         if (typeof event.sessionId === 'string' && event.sessionId) {
           this.sessionId = event.sessionId;
           this._cliSessionId = event.sessionId;
@@ -1046,6 +1216,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       case 'model.streaming': {
         const payload = event.payload as { kind?: string; delta?: string } | undefined;
         if (payload?.kind === 'text_delta' && payload.delta) {
+          turn.streamed += payload.delta;
           try {
             options.callbacks?.onText?.(payload.delta);
           } catch {
@@ -1058,10 +1229,11 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
       case 'session.updated': {
         // Each model request's usage, as it ends: its prompt (cached reads and writes included) is the context.
-        const usage = (event.payload as { usage?: Record<string, number> } | undefined)?.usage;
-        if (usage && typeof usage.inputTokens === 'number' && usage.inputTokens > 0) {
-          this._lastPromptTokens = usage.inputTokens;
-        }
+        const usage = readUsage((event.payload as { usage?: Record<string, unknown> } | undefined)?.usage);
+        if (usage.in > 0) this._lastPromptTokens = usage.in;
+        turn.requests.in += usage.in;
+        turn.requests.out += usage.out;
+        turn.requests.cached += usage.cached;
         break;
       }
 
@@ -1093,7 +1265,8 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       }
 
       case 'error':
-        this.emit(SESSION_EVENT.LOG, `[${this.engineConfig.name}-error] ${event.error || JSON.stringify(event)}`);
+        turn.errorEvent = this.sanitize(errorEventText(event));
+        this.emit(SESSION_EVENT.LOG, `[${this.engineConfig.name}-error] ${turn.errorEvent}`);
         break;
 
       default:
@@ -1144,6 +1317,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         if (settled) return;
         settled = true;
         cleanup();
+        this._oweResult();
         reject(new Error('Timeout waiting for response'));
       }, timeout);
 
@@ -1179,6 +1353,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
             result: text,
             stop_reason: 'process_exit',
             exit_code: code,
+            stderr_tail: this._stderrTail?.suffix() ?? '',
           } as StreamEvent,
         });
       };
@@ -1205,9 +1380,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       isReady: this._isReady,
       startTime: this._startTime,
       lastActivity: this._stats.lastActivity,
-      contextPercent: this.engineConfig.persistent
-        ? Math.min(100, Math.round(((this._stats.tokensIn + this._stats.tokensOut) / ctxWindow) * 100))
-        : Math.min(100, Math.round((this._lastPromptTokens / ctxWindow) * 100)),
+      contextPercent: Math.min(100, Math.round((this._lastPromptTokens / ctxWindow) * 100)),
       retries: 0,
       tokensEstimated: this._stats.tokensEstimated,
       sessionId: this.sessionId,
@@ -1325,6 +1498,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
     this._isReady = false;
     this._isPaused = false;
+    this._settleOwedResult();
     this.emit(SESSION_EVENT.CLOSE, 143);
   }
 
@@ -1379,6 +1553,13 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     // Map mode name if the engine uses different names
     const mapped = this.engineConfig.permissionModes?.[mode] ?? mode;
     args.push(a.permissionMode, mapped);
+  }
+
+  private _addTokens(counts: TokenCounts): void {
+    this._stats.tokensIn += counts.in;
+    this._stats.tokensOut += counts.out;
+    this._stats.cachedTokens += counts.cached;
+    this._updateCost();
   }
 
   private _updateCost(): void {

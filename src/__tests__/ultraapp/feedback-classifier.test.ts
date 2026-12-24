@@ -60,16 +60,11 @@ describe('classifyFeedback', () => {
     expect(r.reason).toMatch(/fallback|malformed/i);
   });
 
-  it('falls back when LLM call rejects', async () => {
+  it('throws when the LLM call rejects: that says nothing about the feedback', async () => {
     const llm = vi.fn().mockRejectedValue(new Error('rate limited'));
-    const r = await classifyFeedback({
-      text: 'huh',
-      currentSpec: spec,
-      language: 'en',
-      llmCall: llm,
-    });
-    expect(r.class).toBe('spec-delta');
-    expect(r.reason).toMatch(/rate limited|fallback/i);
+    await expect(classifyFeedback({ text: 'huh', currentSpec: spec, language: 'en', llmCall: llm })).rejects.toThrow(
+      /rate limited/,
+    );
   });
 
   it('falls back when JSON parses but class is invalid', async () => {

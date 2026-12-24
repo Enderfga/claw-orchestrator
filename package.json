@@ -1,6 +1,6 @@
 {
   "name": "@enderfga/claw-orchestrator",
-  "version": "8.15.1",
+  "version": "8.16.0",
   "description": "Claw Orchestrator — run Claude Code, Codex, Antigravity, Grok Build, OpenCode, any ACP agent and custom coding CLIs as one unified runtime. Drop into Hermes Agent, Claude Desktop, Cursor, Cline, Continue, Zed, Windsurf, Goose or any Model Context Protocol (MCP) host, serve editors as an ACP agent, install as an OpenClaw plugin, or run standalone. Persistent sessions, durable resumable workflows, acceptance checks the runtime runs itself, fan-out, multi-agent council, Codex /goal runs, autoloop, ultraplan, ultrareview, and a per-turn cost ledger with spend caps.",
   "type": "module",
   "main": "./dist/src/index.js",
@@ -127,6 +127,11 @@
   "peerDependencies": {
     "openclaw": ">=2026.3.0"
   },
+  "peerDependenciesMeta": {
+    "openclaw": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@eslint/js": "^9.15.0",
     "@types/cross-spawn": "^6.0.6",
@@ -135,6 +140,7 @@
     "@vitest/coverage-v8": "^3.1.0",
     "eslint": "^9.15.0",
     "eslint-config-prettier": "^10.1.0",
+    "openclaw": "2026.6.8",
     "prettier": "^3.5.0",
     "tsx": "^4.19.0",
     "typescript": "^5.7.0",

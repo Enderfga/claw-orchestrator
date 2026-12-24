@@ -68,9 +68,11 @@ describe('which agents worked in a sandbox', () => {
           ],
         },
         { id: 'g', kind: 'verifier' },
+        { id: 'h', kind: 'autoloop', config: { coderEngine: 'codex' } },
+        { id: 'i', kind: 'autoloop', config: {} },
       ],
     };
-    expect(sandboxedAgents(spec)).toEqual(['a', 'd', 'e', 'f/y']);
+    expect(sandboxedAgents(spec)).toEqual(['a', 'd', 'e', 'f/y', 'h/coder']);
   });
 
   it('the contract decides when it says, either way', () => {
@@ -80,6 +82,8 @@ describe('which agents worked in a sandbox', () => {
     const inherited = chooseCheckEnv({}, open, SERVER);
     expect(inherited.mode).toBe('inherit');
     expect(inherited.env).toBeUndefined();
+    // A run whose agents all work under the launcher of the session it is for.
+    expect(chooseCheckEnv({}, { ...open, launcher: ['/opt/sandbox.sh'] }, SERVER).mode).toBe('minimal');
     expect(chooseCheckEnv({ checkEnv: 'inherit' }, boxed, SERVER).mode).toBe('inherit');
     expect(chooseCheckEnv({ checkEnv: 'minimal' }, open, SERVER).env?.OPENAI_API_KEY).toBeUndefined();
     expect(chooseCheckEnv({}, undefined, SERVER).mode).toBe('inherit');

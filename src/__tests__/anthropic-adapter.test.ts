@@ -257,6 +257,17 @@ describe('convertOpenAIToAnthropic', () => {
     expect(result.usage.output_tokens).toBe(5);
   });
 
+  it('counts cached prompt tokens apart from the input, as Anthropic does', () => {
+    const { usage } = convertOpenAIToAnthropic(
+      {
+        choices: [{ message: { content: 'hi' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 80 } },
+      },
+      'gpt-5.5',
+    );
+    expect(usage).toMatchObject({ input_tokens: 20, cache_read_input_tokens: 80, output_tokens: 5 });
+  });
+
   it('converts tool call response', () => {
     const resp: OpenAIResponse = {
       choices: [
@@ -372,6 +383,22 @@ describe('convertStreamOpenAIToAnthropic — interleaved text and tool calls', (
       .join('');
 
     expect(text).toBe('let me lookhere is what I found');
+  });
+
+  it('reports the tokens of the stream, whichever chunk carries them', async () => {
+    const usageOf = async (...chunks: unknown[]) => {
+      const events = await collect(convertStreamOpenAIToAnthropic(lines(...chunks), 'gpt-5.5'));
+      return events.find((e) => e.event === 'message_delta')?.data.usage;
+    };
+    const usage = { prompt_tokens: 5000, completion_tokens: 70, prompt_tokens_details: { cached_tokens: 4000 } };
+    const expected = { input_tokens: 1000, cache_read_input_tokens: 4000, output_tokens: 70 };
+    const text = { choices: [{ delta: { content: 'hi' } }] };
+    expect(await usageOf(text, { choices: [], usage })).toEqual(expected);
+    expect(await usageOf(text, { choices: [{ delta: {}, finish_reason: 'stop' }], usage })).toEqual(expected);
+    expect(await usageOf(text, { choices: [{ finish_reason: 'stop' }], usage })).toEqual(expected);
+    // Running totals: the last one counts. A chunk without usage changes nothing.
+    const early = { ...text, usage: { prompt_tokens: 5000, completion_tokens: 1 } };
+    expect(await usageOf(early, { ...text, usage }, { ...text, usage: null })).toEqual(expected);
   });
 
   it('gives the trailing text its own block, after the tool block closes', async () => {

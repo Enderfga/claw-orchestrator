@@ -12,8 +12,8 @@
  */
 
 import type { ChildProcess } from 'node:child_process';
+import { LineReader } from './line-reader.js';
 import { killEngineTree, spawnEngine } from './engine-spawn.js';
-import * as readline from 'node:readline';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -29,12 +29,12 @@ import type {
   TurnResult,
   GoalSessionOpen,
 } from './types.js';
-import { estimateTokens, getContextWindow, getModelPricing } from './models.js';
+import { getContextWindow, getModelPricing } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
-import { CursorConfigMirror } from './cursor-config-dir.js';
-import { cursorMcpAllowRules, removeMcpSecretDir, writeCursorMcpPlugin } from './mcp-servers.js';
+import { CursorConfigMirror, cursorConfigHome } from './cursor-config-dir.js';
+import { cursorMcpAllowRules, holdTempDir, removeTempDir, writeCursorMcpPlugin } from './mcp-servers.js';
 import { cursorModelForEffort, cursorModelIds, cursorPricingModel } from './cursor-models.js';
 
 export { cursorPricingModel };
@@ -369,7 +369,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
   /** The build `applyEngineVersion` was given. */
   private _versionKind?: GrokCliKind;
 
-  private _currentRl: readline.Interface | null = null;
+  private _currentRl: LineReader | null = null;
   /** Throwaway dir holding the read-only `.cursor/cli.json`; removed on stop(). */
   private _roConfigDir?: string;
   /** The plugin directory the session's `agents` are written to, once; removed on stop(). */
@@ -536,7 +536,8 @@ export class PersistentCursorSession extends BaseOneShotSession {
   override interruptRun(): boolean {
     const run = this._loop ?? this._runState;
     const proc = run?.proc ?? this.currentProc;
-    if (!proc || proc.exitCode != null || proc.signalCode != null) return false;
+    const starting = this._interruptStarting();
+    if (!proc || proc.exitCode != null || proc.signalCode != null) return starting;
     if (run) run.interrupted = true;
     const end = () => {
       killEngineTree(proc);
@@ -563,18 +564,14 @@ export class PersistentCursorSession extends BaseOneShotSession {
   override stop(): void {
     super.stop();
     this._loop = undefined;
-    // Removed once every process signalled above has exited, so nothing it still writes is lost.
-    const dirs = [this._mirror, this._agentsDir];
-    const mcpDir = this._mcpDir;
+    // Removed once every process signalled above has exited, so nothing it still writes is lost;
+    // or as this process exits, if it does first.
+    const dirs = [this._mirror?.dir, this._agentsDir, this._mcpDir];
     this._mirror = undefined;
     this._agentsDir = undefined;
     this._mcpDir = undefined;
     const remove = () => {
-      for (const dir of dirs) {
-        if (dir instanceof CursorConfigMirror) dir.remove();
-        else if (dir) fs.rmSync(dir, { recursive: true, force: true });
-      }
-      if (mcpDir) removeMcpSecretDir(mcpDir);
+      for (const dir of dirs) if (dir) removeTempDir(dir);
     };
     if (this._liveProcs.size === 0) remove();
     else for (const proc of this._liveProcs) proc.once('close', () => this._liveProcs.size === 0 && remove());
@@ -639,8 +636,8 @@ export class PersistentCursorSession extends BaseOneShotSession {
   }
 
   protected async _run(message: string, options: CursorSendOptions): Promise<TurnResult> {
-    // agent -p <prompt> [--mode plan | --mode ask | --sandbox enabled | --force] [--auto-review] --trust
-    //   --output-format stream-json --stream-partial-output --model <id>
+    // agent -p [--mode plan | --mode ask | --sandbox enabled | --force] [--auto-review] --trust
+    //   --output-format stream-json --stream-partial-output --model <id>, the prompt on stdin
     if (this._loop) {
       throw new Error(
         'a /loop is running on this Cursor session; end it with session_interrupt (or session_stop) before sending',
@@ -676,6 +673,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
       // stop() may have run while the model list was read.
       if (!this.isReady) throw new Error('Session not ready. Call start() first.');
     }
+    this._throwIfInterrupted();
     // Plan mode is a read-only turn whose answer is a plan; any other read-only
     // turn asks Cursor's Ask mode, which always answers in text.
     const plan = options.plan === true || this.options.permissionMode === 'plan';
@@ -692,7 +690,9 @@ export class PersistentCursorSession extends BaseOneShotSession {
       const refusal = grokSandboxRefusal(sandboxMode, this.options.cwd, 'Cursor (on the unified Grok CLI)');
       if (refusal) throw refusal;
     }
-    const args: string[] = ['-p', message];
+    // The message goes on stdin, never as an argument: one that starts with `-` would be read as an
+    // option, one that is only a subcommand's name (`status`) as that subcommand.
+    const args: string[] = ['-p'];
     if (readOnly) {
       // The mode steers the model toward read-only behavior; the binding
       // guarantee comes from the deny config injected via the process cwd below
@@ -721,6 +721,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
     if (this.options.agents && Object.keys(this.options.agents).length > 0) {
       if (!this._agentsDir) {
         this._agentsDir = path.join(os.tmpdir(), `claw-cursor-agents-${this.sessionId}`);
+        holdTempDir(this._agentsDir);
         writeCursorAgentsPlugin(this._agentsDir, this.options.agents);
       }
       args.push('--plugin-dir', this._agentsDir);
@@ -761,12 +762,20 @@ export class PersistentCursorSession extends BaseOneShotSession {
       allow: cursorMcpAllowRules(this.options.mcpServers),
     });
     const configDir = this._mirror.prepare();
+    holdTempDir(this._mirror.dir);
+    if (!configDir && fs.existsSync(cursorConfigHome())) {
+      this.emit(
+        SESSION_EVENT.LOG,
+        "[cursor] no config directory of the session's own could be made: this turn's model becomes the user's Cursor default",
+      );
+    }
     this._turnModel = model;
 
     return new Promise<TurnResult>((resolve, reject) => {
       let stderr = '';
       let settled = false;
       let gotUsageFromEvents = false;
+      let dropEstimate: (() => void) | undefined;
       let settleTimer: ReturnType<typeof setTimeout> | undefined;
 
       const proc = spawnEngine(this.engineBin, args, {
@@ -778,6 +787,9 @@ export class PersistentCursorSession extends BaseOneShotSession {
       this.currentProc = proc;
       this._liveProcs.add(proc);
       proc.once('close', () => this._liveProcs.delete(proc));
+      // Cursor can exit before it reads stdin (a refused flag); the exit says why, not the EPIPE.
+      proc.stdin?.on('error', () => {});
+      proc.stdin?.end(message);
       const run: CursorRun = {
         proc,
         text: '',
@@ -795,10 +807,16 @@ export class PersistentCursorSession extends BaseOneShotSession {
       };
       this._runState = run;
 
+      /** Count the turn by its text when the engine reported no usage for it. */
+      const estimateUsage = () => {
+        if (!gotUsageFromEvents && run.text.length > 0) dropEstimate = this._estimateTurnUsage(message, run.text);
+      };
+
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
           killEngineTree(proc);
+          estimateUsage();
           reject(new Error('Timeout waiting for Cursor response'));
         }
       }, timeout);
@@ -857,9 +875,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
       };
 
       // Parse stream-json output line by line
-      const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
-      this._currentRl = rl;
-      rl.on('line', (line: string) => {
+      const rl = new LineReader(proc.stdout, (line) => {
         run.lastEventAt = Date.now();
         if (!line.trim()) return;
         let event: Record<string, unknown>;
@@ -880,10 +896,13 @@ export class PersistentCursorSession extends BaseOneShotSession {
         }
         this._handleStreamEvent(event, run, run.detached ? {} : options, appendText, () => {
           gotUsageFromEvents = true;
+          dropEstimate?.();
+          dropEstimate = undefined;
           run.usageSinceTick = true;
         });
         rearmSettle();
       });
+      this._currentRl = rl;
 
       proc.stderr?.on('data', (data: Buffer) => {
         const sanitized = sanitizeSecrets(data.toString());
@@ -930,13 +949,7 @@ export class PersistentCursorSession extends BaseOneShotSession {
         const ok = code === 0 && !run.interrupted;
         this._recordTurnComplete(ok);
 
-        // Fallback: estimate tokens if stream events didn't provide usage
-        if (!gotUsageFromEvents && run.text.length > 0) {
-          this._stats.tokensIn += estimateTokens(message);
-          this._stats.tokensOut += estimateTokens(run.text);
-          this._updateCost();
-          this._markTurnEstimated();
-        }
+        estimateUsage();
 
         this._addHistory({ text: run.text, code });
 

@@ -15,6 +15,8 @@ import { Fanout, DEFAULT_AGENT_TIMEOUT_MS, type FanoutConfig } from '../fanout.j
 import { Council } from '../council.js';
 import { memberRunMs, memberRunProblem, memberSendOptions, memberTurnTimeoutMs } from '../member-run.js';
 import { runAgentStep } from '../kernel/agent-step.js';
+import { runJudge } from '../kernel/judges.js';
+import { appendRunRow, type RunLedgerRow } from '../run-ledger.js';
 import { RunKernel, fanoutAgentsBudget, mapItemTimeoutMs, validateSpec } from '../kernel/engine.js';
 import { registerDefaultExecutors } from '../kernel/nodes/index.js';
 import { normalizeAgentSpec } from '../kernel/agent-spec.js';
@@ -152,6 +154,96 @@ describe('the agent step', () => {
       [undefined, '/boost'],
       [undefined, undefined],
     ]);
+  });
+});
+
+describe('what a failed turn spent', () => {
+  /** A session whose turn streams $1.40 and fails; `stopped`: its stats are gone by then, as after a stop. */
+  function failing(stopped = false) {
+    const cost = new Map<string, number>();
+    return {
+      async startSession(config: { name?: string }) {
+        cost.set(config.name!, 0.1);
+        return { name: config.name } as never;
+      },
+      async sendMessage(name: string, _m: string, options: Partial<SendOptions> = {}): Promise<never> {
+        cost.set(name, 1.5);
+        if (stopped) {
+          cost.delete(name);
+          appendRunRow({
+            ts: new Date().toISOString(),
+            session: name,
+            engine: 'claude',
+            costUsd: 1.4,
+            ...(options.parentRunId ? { parent: options.parentRunId } : {}),
+          } as RunLedgerRow);
+        }
+        throw new Error('Timeout waiting for response');
+      },
+      async stopSession() {},
+      getStatus(name: string) {
+        if (!cost.has(name)) throw new Error('no such session');
+        return { stats: { turns: 0, turnsSucceeded: 0, costUsd: cost.get(name) } } as never;
+      },
+    };
+  }
+
+  it.each([false, true])('is on the result of the agent step (session already stopped: %s)', async (stopped) => {
+    const r = await runAgentStep({
+      manager: failing(stopped),
+      sessionName: `spent-${stopped}`,
+      prompt: 'x',
+      parentRunId: 'run-1',
+    });
+    expect(r).toMatchObject({ ok: false, error: 'Timeout waiting for response' });
+    expect(r.costUsd).toBeCloseTo(1.4, 6);
+  });
+
+  it("is on a fan-out agent's result and in the fan-out's total, its synthesis included", async () => {
+    const manager = failing();
+    const fail = manager.sendMessage;
+    const agents = ['a', 'b', 'c'].map((name) => ({ name, engine: 'claude' as const }));
+    const session = await new Fanout({ runId: 'fo', task: 't', projectDir: '/tmp/p', agents, synthesize: true }, {
+      ...manager,
+      async sendMessage(name: string, m: string, o?: Partial<SendOptions>) {
+        if (name.endsWith('-a') || name.endsWith('synthesis')) return fail(name, m, o);
+        return { output: 'ok', events: [], usage: { tokensIn: 1, tokensOut: 1, costUsd: 0.2 } } as never;
+      },
+    } as never).run();
+    expect(session.results.map((r) => r.costUsd)).toEqual([expect.closeTo(1.4, 6), 0.2, 0.2]);
+    expect(session.synthesisError).toMatch(/Timeout/);
+    expect(session.costUsd).toBeCloseTo(3.2, 6);
+  });
+
+  it("is in the council's total", async () => {
+    const council = new Council({ agents: [], maxRounds: 1, projectDir: '/tmp/p' }, failing() as never);
+    const session = council.init('a task long enough for a council');
+    const seat: AgentPersona = { name: 's', emoji: '', persona: 'p', engine: 'claude' };
+    await expect(
+      (council as unknown as { runSingleAgent(...a: unknown[]): Promise<unknown> }).runSingleAgent(
+        seat,
+        'prompt',
+        'charter',
+        '/tmp/p',
+        1,
+        'council-x',
+      ),
+    ).rejects.toThrow(/Timeout/);
+    expect(session.costUsd).toBeCloseTo(1.4, 6);
+  });
+
+  it("is a judge's cost", async () => {
+    const answer = await runJudge({
+      manager: failing(),
+      sessionName: 'judge',
+      cwd: '/tmp',
+      target: { engine: 'claude' },
+      prompt: 'x',
+      schema: { type: 'object' },
+      runId: 'r',
+    });
+    expect(answer.error).toMatch(/Timeout/);
+    expect(answer.costUsd).toBeCloseTo(1.4, 6);
   });
 });
 

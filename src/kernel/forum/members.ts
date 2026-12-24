@@ -98,14 +98,6 @@ export function upsertMember(id: string, rec: Omit<MemberRecord, 'joinedAt' | 'l
   return out;
 }
 
-/** Note that a member was seen now. */
-export function touchMember(id: string, name: string): void {
-  updateMembers(id, (members) => {
-    const m = members[name];
-    if (m) m.lastSeen = new Date().toISOString();
-  });
-}
-
 /** Take a member off the record. Its posts stay on the forum. */
 export function removeMember(id: string, name: string): void {
   updateMembers(id, (members) => {

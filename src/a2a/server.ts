@@ -433,6 +433,8 @@ type Listener = (event: StreamResponse) => void;
 
 interface TaskRecord {
   task: Task;
+  /** The message that started it (`receipt`), to know the same one sent again. */
+  received?: string;
   sessionName: string;
   /** The text the turn is sent, grown by messages that arrive while the task waits. */
   input: string;
@@ -904,9 +906,9 @@ export class A2aServer {
 
   /**
    * Take a message: into the task it names, or as a new task of its context.
-   * Validation errors throw before anything starts.
-   */
-  /**
+   * Validation errors throw before anything starts. A message sent again, by a
+   * client that lost the response to it, is answered with the task it started.
+   *
    * `begin` queues the new task's turn: the caller calls it once its response is
    * ready to carry the task's events, so none is emitted before it listens.
    */
@@ -932,6 +934,14 @@ export class A2aServer {
       throw invalid(
         'message.contextId must be 1-128 letters, digits, ".", "_" or "-", starting with a letter or digit',
       );
+    }
+    const received = this.receipt(msg, ext);
+    for (const known of this.tasks.values()) {
+      if (!received || known.received !== received) continue;
+      // One that failed or was cancelled may be asked for again.
+      const { state } = known.task.status;
+      if (!isTerminal(state) || state === 'TASK_STATE_COMPLETED')
+        return { record: known, extensionUsed, begin: () => undefined };
     }
     contextId ??= crypto.randomUUID();
 
@@ -969,6 +979,7 @@ export class A2aServer {
         history: [stored],
         metadata: {},
       },
+      received,
       sessionName: context.sessionName,
       input: parts.text,
       images: parts.images,
@@ -992,6 +1003,18 @@ export class A2aServer {
       .catch(() => undefined)
       .finally(() => context.active--);
     return { record, extensionUsed, begin };
+  }
+
+  /**
+   * What makes two messages the same one sent twice: the id alone does not, since not every client makes it unique,
+   * and one that names no context asks for a new conversation each time. A forum's door leaves the context out: a
+   * peer sends again in another context of the pair when the first is busy.
+   */
+  private receipt(msg: Message, ext: SessionExtension): string | undefined {
+    if (msg.contextId === undefined) return undefined;
+    const context = this.catalog.sessionFields ? [msg.contextId] : [];
+    const what = JSON.stringify([msg.messageId, ext, msg.parts, ...context]);
+    return crypto.createHash('sha256').update(what).digest('hex');
   }
 
   /** The context `id`, made on its first message. */
@@ -1090,6 +1113,9 @@ export class A2aServer {
     if (msg.contextId !== undefined && msg.contextId !== task.contextId) {
       throw invalid(`task ${task.id} belongs to context ${task.contextId}, not ${String(msg.contextId)}`);
     }
+    // Sent again after its response was lost: the task has it, even when it has ended since.
+    const again = JSON.stringify(msg.parts);
+    if (task.history?.some((h) => h.messageId === msg.messageId && JSON.stringify(h.parts) === again)) return record;
     if (isTerminal(task.status.state)) {
       throw new A2aError(
         A2A_ERROR.UnsupportedOperation,

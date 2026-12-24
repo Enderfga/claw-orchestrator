@@ -28,6 +28,7 @@ const commands = await import('../grok-commands.js');
 const { GrokGoalSession, grokGoalCommand } = await import('../grok-goal-session.js');
 const { latestGrokRefusal, grokTurnRefusal, grokQuotaFrom, readGrokQuota } = await import('../grok-quota.js');
 const { grokAcpCall } = await import('../grok-acp-client.js');
+const { getModelPricing } = await import('../models.js');
 const { classifyTurnError } = await import('../turn-goal-session.js');
 const { SESSION_EVENT } = await import('../constants.js');
 
@@ -610,7 +611,9 @@ describe('PersistentGrokSession — asides', () => {
     const s = await withConversation();
     const before = s.getStats();
     const procs = script((_a, p) => finish(p, modelTurn('two files', 0.03)));
-    expect(await s.askAside('/which files changed?')).toEqual({ text: 'two files' });
+    const spent: unknown[] = [];
+    expect(await s.askAside('/which files changed?', { onSpend: (x) => spent.push(x) })).toEqual({ text: 'two files' });
+    expect(spent).toMatchObject([{ costUsd: 0.03 }]);
     const args = printRuns(procs)[0].args;
     expect(args).toEqual(
       expect.arrayContaining(['--resume', SID, '--fork-session', '--max-turns', '1', '--no-subagents', '--verbatim']),
@@ -624,6 +627,34 @@ describe('PersistentGrokSession — asides', () => {
     expect(after.costUsd).toBeCloseTo(before.costUsd + 0.03, 6);
     // The conversation is still the session's own.
     expect(after.grokSessionId).toBe(SID);
+  });
+});
+
+describe('PersistentGrokSession — side runs', () => {
+  it('prices an aside from its tokens when grok reports no cost', async () => {
+    const s = await withConversation();
+    const before = s.getStats().costUsd;
+    const modelUsage = { 'composer-2.5': { inputTokens: 1_000_000, outputTokens: 0 } };
+    script((_a, p) => finish(p, modelTurn('yes', undefined, { total_cost_usd: undefined, modelUsage })));
+    await s.askAside('done?');
+    expect(s.getStats().costUsd).toBeCloseTo(before + getModelPricing('composer-2.5').input, 4);
+  });
+
+  it('keeps a character that arrives in two reads', async () => {
+    const s = await withConversation();
+    script((_a, p) => {
+      const out = Buffer.from(
+        modelTurn('中文回答')
+          .map((l) => JSON.stringify(l) + '\n')
+          .join(''),
+      );
+      const at = out.indexOf('中') + 1;
+      p.stdout.push(out.subarray(0, at));
+      p.stdout.push(out.subarray(at));
+      p.stdout.push(null);
+      setTimeout(() => p.emit('close', 0), 5);
+    });
+    expect((await s.askAside('哪个?')).text).toBe('中文回答');
   });
 });
 
@@ -906,6 +937,16 @@ describe('GrokGoalSession', () => {
     expect(host.turns.at(-1)).toBe('/goal resume');
   });
 
+  it('sets the goal again when its first turn was refused before grok had a conversation', async () => {
+    const host = new FakeHost();
+    const goal = new GrokGoalSession(host);
+    await goal.setGoal({ objective: 'x', tokenBudget: 500 });
+    await host.fail('429: rate limit reached, try later');
+    expect(goal.goal?.status).toBe('usageLimited');
+    await goal.setGoal({ status: 'active', tokenBudget: 500 });
+    expect(host.turns).toEqual(['/goal x --budget 500', '/goal x --budget 500']);
+  });
+
   it("is paused, with grok's message, when grok paused it for another reason", async () => {
     const host = new FakeHost();
     const goal = new GrokGoalSession(host);
@@ -1161,6 +1202,20 @@ describe('grok quota', () => {
 });
 
 describe('grokAcpCall', () => {
+  it('keeps a character that arrives in two reads', async () => {
+    const p = fakeProc(['agent', 'stdio']);
+    mockSpawn.mockReturnValue(p);
+    p.stdin.write.mockImplementation((data: string) => {
+      const { id } = JSON.parse(data) as { id: number };
+      const out = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result: { text: '中' } }) + '\n');
+      const at = out.indexOf('中') + 1;
+      p.stdout.push(out.subarray(0, at));
+      p.stdout.push(out.subarray(at));
+      return true;
+    });
+    expect(await grokAcpCall('_x.ai/commands/list')).toEqual({ text: '中' });
+  });
+
   it('initializes, calls the method, skips notifications and kills the agent', async () => {
     const p = fakeProc(['agent', 'stdio']);
     mockSpawn.mockReturnValue(p);

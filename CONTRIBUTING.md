@@ -86,8 +86,9 @@ community tier is for.
 
 ### Preset shapes
 
-A preset carries exactly one of two blocks: `engine` (a `CustomEngineConfig`, started with
-engine `custom`) or `acp` (an Agent Client Protocol agent, started with engine `acp`).
+A preset carries exactly one of three blocks: `engine` (a `CustomEngineConfig`, started with
+engine `custom`), `acp` (an Agent Client Protocol agent, started with engine `acp`) or `a2a` (a remote
+Agent2Agent agent, reached with engine `a2a`).
 
 **A — preset only.** Your CLI already speaks something `CustomEngineConfig` can
 describe: a print/non-interactive flag, text or JSON on stdout, optionally a
@@ -105,6 +106,9 @@ preset without owning a protocol it cannot test.
 protocol. `configs/engines/kimi-code.json` and `configs/engines/dsh.json` are
 working examples.
 
+**D — a remote A2A agent.** The preset carries an `a2a` block — `name` and an https `url`; its agent card says
+the rest ([A2A agents](configs/engines/README.md#a2a-agents)).
+
 Do not open a PR that puts protocol translation for an untestable engine into
 `src/`. It will be declined for the reason above, not for its quality.
 
@@ -113,7 +117,7 @@ Do not open a PR that puts protocol translation for an untestable engine into
 A preset is accepted on a falsifiable claim, so `provenance` must carry one.
 Drop your preset into `configs/engines/` in a checkout
 (`configs/engines/zcode.json` and `configs/engines/kimi-code.json` are working
-examples; `configs/engines/README.md` shows the full shape of both blocks), build,
+examples; `configs/engines/README.md` shows the full shape of each block), build,
 and run:
 
 ```bash
@@ -125,6 +129,7 @@ clawo serve &                          # the server from this checkout
 # 1. two turns, to prove the session actually carries context
 clawo session-start preset-smoke -e custom --custom-engine <your-preset-id>   # an `engine` preset
 clawo session-start preset-smoke -e acp --acp-agent <your-preset-id>          # or an `acp` preset
+clawo session-start preset-smoke --a2a <your-preset-id>                       # or an `a2a` preset
 clawo session-send preset-smoke "Remember the number 4173. Reply with just OK."
 clawo session-send preset-smoke "What number did I ask you to remember?"   # must answer 4173
 clawo session-stop preset-smoke
@@ -154,8 +159,8 @@ Schema only, because schema is all that can be checked without your engine's
 credentials: id shape and filename match, tier, a provenance block with
 `maintainer`, `verifiedAgainst` and an ISO `verifiedOn` date (`smokeUrl` is
 expected in review but not enforced by CI), and exactly one of an `engine` block
-(`name`, a non-absolute `bin`, `args`) or an `acp` block (`name`, a non-absolute
-`command`, string `args`). A preset that passes CI has not been shown to work.
+(`name`, a non-absolute `bin`, `args`), an `acp` block (`name`, a non-absolute
+`command`, string `args`) or an `a2a` block (`name`, an https `url`). A preset that passes CI has not been shown to work.
 
 ## Issue Guidelines
 

@@ -120,8 +120,8 @@ export interface SwapArgs {
   toVersion: string;
   slug: string;
   router: { register: (slug: string, port: number) => void; deregister: (slug: string) => void };
-  startContainer: (containerName: string) => Promise<{ ok: boolean; error?: string }>;
-  stopContainer: (containerName: string) => Promise<{ ok: boolean; error?: string }>;
+  startContainer: (containerName: string, port: number) => Promise<{ ok: boolean; error?: string }>;
+  stopContainer: (containerName: string, port: number) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export async function swapVersion(args: SwapArgs): Promise<{ ok: boolean; error?: string }> {
@@ -133,15 +133,15 @@ export async function swapVersion(args: SwapArgs): Promise<{ ok: boolean; error?
   }
   args.router.deregister(args.slug);
   if (from?.deploy) {
-    await args.stopContainer(from.deploy.containerName).catch(() => {
+    await args.stopContainer(from.deploy.containerName, from.deploy.port).catch(() => {
       /* best effort */
     });
   }
-  const r = await args.startContainer(to.deploy.containerName);
+  const r = await args.startContainer(to.deploy.containerName, to.deploy.port);
   if (!r.ok) {
     // Leave the app on the version it was serving rather than on nothing.
     if (from?.deploy) {
-      const back = await args.startContainer(from.deploy.containerName).catch(() => ({ ok: false }));
+      const back = await args.startContainer(from.deploy.containerName, from.deploy.port).catch(() => ({ ok: false }));
       if (back.ok) args.router.register(args.slug, from.deploy.port);
     }
     return { ok: false, error: r.error };

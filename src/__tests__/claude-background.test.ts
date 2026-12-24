@@ -278,6 +278,71 @@ describe('background work of a Claude Code session', () => {
     expect(session.getStats().costUsd).toBeCloseTo(2.15, 9);
   });
 
+  const budgetStop = (usd: string) =>
+    proc.stderr.emit('data', Buffer.from(`Budget limit reached ($${usd} of $2); stopping background agents.\n`));
+  const costResult = (total: number) =>
+    proc.emitLine({ type: 'result', subtype: 'success', result: 'r', total_cost_usd: total });
+
+  it("takes the cap's rounded figure for no more than what it adds to the total already reported", async () => {
+    const session = await started();
+    costResult(2.1534);
+    budgetStop('2.15');
+    expect(session.getStats().costUsd).toBeCloseTo(2.1534, 6);
+    // Spent since the last result, and rounded up: the next total is a little below it.
+    budgetStop('2.35');
+    expect(session.getStats().costUsd).toBeCloseTo(2.35, 6);
+    costResult(2.3461);
+    expect(session.getStats().costUsd).toBeCloseTo(2.35, 6);
+    costResult(2.4461);
+    expect(session.getStats().costUsd).toBeCloseTo(2.45, 6);
+  });
+
+  it("counts the cap's figure from the start of a resumed process, not on the scale of its total", async () => {
+    const session = new PersistentClaudeSession({
+      name: 'bg',
+      cwd: '/tmp/clawo-claude-bg',
+      permissionMode: 'acceptEdits',
+      resumeSessionId: 's1',
+    });
+    const p = session.start();
+    proc.emitLine({ type: 'system', subtype: 'init', session_id: 's1' });
+    await p;
+    costResult(10.2);
+    budgetStop('2.15');
+    expect(session.getStats().costUsd).toBeCloseTo(2.15, 6);
+    costResult(12.15);
+    expect(session.getStats().costUsd).toBeCloseTo(2.15, 1);
+    expect(session.getStats().costUsd).toBeLessThan(2.4);
+  });
+
+  const agentWorks = () =>
+    proc.emitLine({
+      type: 'assistant',
+      parent_tool_use_id: 'tu_ag',
+      message: { role: 'assistant', content: [{ type: 'tool_use', id: 'x', name: 'Read', input: {} }] },
+    });
+
+  it('is idle while its agent works, and settled as soon as the turn that reports it ends', async () => {
+    const session = await started();
+    await turn(session, () => call('tu_ag', 'Agent', agentLaunch('a1')));
+    agentWorks();
+    expect(session.turnRunning).toBe(false);
+    proc.emitLine({ type: 'system', subtype: 'task_notification', task_id: 'a1', status: 'completed' });
+    reportTurn('report');
+    expect(session.pendingBackground()).toBe(0);
+  });
+
+  it('leaves the count when an agent that had worked is stopped with no report', async () => {
+    const session = await started();
+    await turn(session, () => call('tu_ag', 'Agent', agentLaunch('a1')));
+    agentWorks();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    proc.emitLine({ type: 'system', subtype: 'task_notification', task_id: 'a1', status: 'stopped' });
+    vi.advanceTimersByTime(60_000);
+    expect(session.pendingBackground()).toBe(0);
+    expect(session.turnRunning).toBe(false);
+  });
+
   it('waits for the turn a notification queued behind the running turn starts', async () => {
     const session = await started();
     const seen = record(session);

@@ -136,6 +136,9 @@ interface HttpResponse {
   flushHeaders?(): void;
 }
 
+/** A stream reports no usage unless asked, and the session's cost is priced from it. */
+const STREAM_USAGE = { stream_options: { include_usage: true } };
+
 // ─── Extract Real Model from URL ─────────────────────────────────────────────
 
 /**
@@ -323,7 +326,13 @@ async function forwardToGateway(
   };
 
   if (isStream) {
-    const resp = await fetch(`${env.gatewayUrl}/chat/completions`, gatewayInit);
+    const url = `${env.gatewayUrl}/chat/completions`;
+    let resp = await fetch(url, { ...gatewayInit, body: JSON.stringify({ ...openaiReq, ...STREAM_USAGE }) });
+    // A gateway may refuse a field it does not know: the turn matters more than its usage.
+    if (resp.status === 400) {
+      await resp.body?.cancel().catch(() => {});
+      resp = await fetch(url, gatewayInit);
+    }
 
     if (!resp.ok) {
       const err = await resp.text();
@@ -418,7 +427,7 @@ async function handleStreamingResponse(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`,
       },
-      body: JSON.stringify(Object.assign({}, openaiReq as object, { stream: true })),
+      body: JSON.stringify({ ...(openaiReq as object), stream: true, ...STREAM_USAGE }),
       signal: fetchSignal(),
     },
     1,

@@ -26,12 +26,17 @@ info "Installing ${NPM_PACKAGE} via npm..."
 # uninstall (the operator may have scripts pinned to the old name during a
 # migration window); just surface the deprecation and the one-liner to clean
 # it up at their convenience.
-if npm ls -g --depth=0 --json 2>/dev/null | grep -q "\"${LEGACY_PACKAGE}\""; then
+#
+# Output is captured before it is matched, here and below: under pipefail,
+# `cmd | grep -q` fails when cmd writes on after the match, or exits non-zero.
+installed="$(npm ls -g --depth=0 --json 2>/dev/null || true)"
+if grep -qF "\"${LEGACY_PACKAGE}\"" <<<"${installed}"; then
     warn "${LEGACY_PACKAGE} is still installed globally. After this script finishes, run:"
     warn "    npm uninstall -g ${LEGACY_PACKAGE}"
 fi
 
-npm install -g "${NPM_PACKAGE}" --silent 2>&1 | tail -1
+npm install -g "${NPM_PACKAGE}" --loglevel=error \
+    || fail "npm install failed (see above). For a permission error, use a Node version manager or an npm prefix you own."
 
 PKG_PATH="$(npm root -g)/${NPM_PACKAGE}"
 [ -d "${PKG_PATH}" ] || fail "npm install succeeded but package not found at ${PKG_PATH}"
@@ -103,7 +108,8 @@ fi
 # ── Step 3: Restart gateway ──────────────────────────────
 echo ""
 info "Restarting OpenClaw gateway..."
-if openclaw gateway restart 2>&1 | grep -q "Restarted"; then
+restarted="$(openclaw gateway restart 2>&1 || true)"
+if grep -q "Restarted" <<<"${restarted}"; then
     ok "Gateway restarted"
 else
     warn "Gateway restart may have failed — try: openclaw gateway restart"
@@ -112,7 +118,8 @@ fi
 # ── Step 4: Verify ───────────────────────────────────────
 sleep 2
 info "Verifying..."
-if openclaw plugins list 2>/dev/null | grep -q "claw-orchestrator"; then
+plugins="$(openclaw plugins list 2>/dev/null || true)"
+if grep -q "claw-orchestrator" <<<"${plugins}"; then
     ok "Claw Orchestrator is loaded and ready!"
 else
     warn "Plugin may need a moment to load. Check with: openclaw plugins list"

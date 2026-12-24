@@ -19,18 +19,25 @@ import type { SwarmNodeData } from '../../kernel/nodes/swarm.js';
 import { primitiveView } from '../../kernel/projections.js';
 import { saveSwarm, type SwarmState } from '../../swarm.js';
 import type { WorkflowSpec } from '../../kernel/types.js';
+import { appendRunRow, type RunLedgerRow } from '../../run-ledger.js';
 
 let tmp: string;
-const saved = { wf: process.env.CLAWO_WF_DIR, swarms: process.env.CLAWO_SWARMS_DIR };
+const saved = {
+  wf: process.env.CLAWO_WF_DIR,
+  swarms: process.env.CLAWO_SWARMS_DIR,
+  runs: process.env.CLAWO_RUNS_DIR,
+};
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-swarm-node-'));
   process.env.CLAWO_WF_DIR = path.join(tmp, 'wf');
   process.env.CLAWO_SWARMS_DIR = path.join(tmp, 'swarms');
+  process.env.CLAWO_RUNS_DIR = path.join(tmp, 'runs');
 });
 afterEach(() => {
   for (const [key, v] of [
     ['CLAWO_WF_DIR', saved.wf],
     ['CLAWO_SWARMS_DIR', saved.swarms],
+    ['CLAWO_RUNS_DIR', saved.runs],
   ] as const) {
     if (v === undefined) delete process.env[key];
     else process.env[key] = v;
@@ -161,6 +168,38 @@ describe('swarm node', () => {
     const done = (await kernel.wait(run.runId))!;
     expect(done.state).toBe('cancelled');
     expect(m.stopped).toContain(String(m.starts[0].name));
+  });
+
+  it("counts the coordinator's turn a timeout cut short, and is not retried past the run's cap", async () => {
+    const m = manager('never');
+    let end: (() => void) | undefined;
+    let live = false;
+    const start = m.startSession.bind(m);
+    m.startSession = async (config) => ((live = true), start(config));
+    m.sendMessage = async () => {
+      await new Promise<void>((r) => (end = r));
+      throw new Error('stopped');
+    };
+    // The turn's cost is on its ledger row, written as the stop ends it; the session is gone by then.
+    m.stopSession = async (name: string) => {
+      if (!live) throw new Error(`Session '${name}' not found`);
+      live = false;
+      m.stopped.push(name);
+      setTimeout(() => {
+        appendRunRow({ ts: new Date().toISOString(), session: name, costUsd: 1.4 } as RunLedgerRow);
+        end?.();
+      }, 20);
+    };
+    m.getStatus = (name: string) => {
+      if (!live || name.endsWith('-parser')) throw new Error(`Session '${name}' not found`);
+      return { costUsd: 0, stats: { costUsd: 0 } } as never;
+    };
+    const kernel = kernelWith(m);
+    const spec = { ...swarmSpec({ timeoutMs: 200, retry: { max: 2, backoffMs: 5 } }), maxBudgetUsd: 1 };
+    const done = (await kernel.wait((await kernel.start(spec)).runId))!;
+    expect(done.nodes.team.error).toMatch(/timed out/);
+    expect(done.costUsd).toBeCloseTo(1.4);
+    expect(m.starts).toHaveLength(1);
   });
 
   it('is checked at start', () => {

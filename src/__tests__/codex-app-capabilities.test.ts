@@ -11,6 +11,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { toolStream } from './helpers/tool-stream.js';
+import type { AsideSpend } from '../types.js';
 
 // Rollouts are read from here: nothing of the user's.
 process.env.CODEX_HOME = '/nonexistent/clawo-test-codex-home';
@@ -617,7 +618,11 @@ describe('codex-app — capabilities and commands', () => {
     const turnId = lastTurnId();
     notify(proc, 'turn/completed', { threadId: 'T', turn: { id: turnId, status: 'completed' } });
     await sent;
-    const aside = await session.askAside('What was this about?');
+    const costBefore = session.getStats().costUsd;
+    const spent: AsideSpend[] = [];
+    const aside = await session.askAside('What was this about?', { onSpend: (s) => spent.push(s) });
+    expect(spent).toMatchObject([{ tokensIn: 1000 }]);
+    expect(spent[0].costUsd).toBeCloseTo(session.getStats().costUsd - costBefore, 4);
     expect(aside.text).toBe('About printing hi.');
     expect(proc.written.find((m) => m.method === 'thread/sample')?.params).toEqual({
       threadId: 'T',
@@ -800,6 +805,27 @@ describe('codex-app — capabilities and commands', () => {
     });
     await expect(session.rewind({ messageId: 'm' })).rejects.toThrow(/by turns/);
     await expect(session.rewind({ turns: 1, files: true })).rejects.toThrow(/omit files/);
+  });
+
+  it('asks a side question, and shows a diff, after a rewind without the turn that was dropped', async () => {
+    const proc = createMockProc(
+      responder((msg) => {
+        if (msg.method === 'thread/turns/list')
+          return { data: [{ id: 'kept', status: 'completed' }], nextCursor: null };
+        return msg.method === 'thread/sample' ? { text: 'yes' } : undefined;
+      }),
+    );
+    const session = await start(proc);
+    const sent = session.send('hi', { waitForComplete: true });
+    await tick();
+    const dropped = lastTurnId();
+    notify(proc, 'turn/diff/updated', { threadId: 'T', turnId: dropped, diff: '+x' });
+    notify(proc, 'turn/completed', { threadId: 'T', turn: { id: dropped, status: 'completed' } });
+    await sent;
+    await session.rewind({ turns: 1 });
+    await session.askAside('still there?');
+    expect(proc.written.find((m) => m.method === 'thread/sample')?.params).toMatchObject({ expectedTurnId: 'kept' });
+    expect((await session.runCommand('diff')).text).toBe('the last turn changed no files');
   });
 
   it('refuses a goal on an ephemeral thread before asking the server', async () => {

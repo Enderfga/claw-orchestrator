@@ -14,9 +14,11 @@
 
 import { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import * as readline from 'node:readline';
 
-import { killEngineTree, signalEngineGroup, spawnEngine, STOPPED_ENGINE_GRACE_MS } from './engine-spawn.js';
+import { codexCostUsd, type CodexTokenTotals } from './codex-rollout.js';
+import type { AsideSpend } from './types.js';
+import { LineReader } from './line-reader.js';
+import { killEngineGroupLater, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { sanitizeSecrets } from './sanitize.js';
 
 /**
@@ -39,6 +41,40 @@ export function codexInitializeParams(): Record<string, unknown> {
     clientInfo: { name: 'claw-orchestrator', title: null, version: '3.0.0' },
     capabilities: { experimentalApi: true },
   };
+}
+
+/** A `thread/sample` response. */
+export interface CodexSample {
+  text?: string | null;
+  inputTokens?: number | null;
+  cachedInputTokens?: number | null;
+  outputTokens?: number | null;
+}
+
+/** What a sample used, and that at `model`'s rates as a side question's spend. */
+export function codexSampleSpend(
+  sample: CodexSample | undefined,
+  model: string | undefined,
+): { usage: CodexTokenTotals; spend: AsideSpend } {
+  const usage = {
+    input: sample?.inputTokens ?? 0,
+    cached: sample?.cachedInputTokens ?? 0,
+    output: sample?.outputTokens ?? 0,
+  };
+  return {
+    usage,
+    spend: {
+      tokensIn: usage.input,
+      tokensOut: usage.output,
+      cachedTokens: usage.cached,
+      costUsd: codexCostUsd(model, usage),
+    },
+  };
+}
+
+export function codexSampleText(sample: CodexSample | undefined): string {
+  if (typeof sample?.text === 'string') return sample.text;
+  throw new Error('the side question got no text answer: the model tried to call a tool, which a side question cannot');
 }
 
 export interface CodexAppClientOptions {
@@ -66,7 +102,7 @@ const REQUEST_TIMEOUT_MS = 60_000;
 
 export class CodexAppClient extends EventEmitter implements CodexRpc {
   private proc: ChildProcess;
-  private rl: readline.Interface;
+  private rl: LineReader;
   private nextId = 1;
   private pending = new Map<number, Pending>();
   private closed = false;
@@ -75,9 +111,7 @@ export class CodexAppClient extends EventEmitter implements CodexRpc {
   private constructor(proc: ChildProcess) {
     super();
     this.proc = proc;
-    this.rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
-    this.rl.on('line', (line) => this.handleLine(line));
-    this.rl.on('error', () => {});
+    this.rl = new LineReader(proc.stdout, (line) => this.handleLine(line));
     proc.stderr?.on('data', (data: Buffer) => {
       this.stderrTail = (this.stderrTail + sanitizeSecrets(data.toString())).slice(-2000);
     });
@@ -191,17 +225,8 @@ export class CodexAppClient extends EventEmitter implements CodexRpc {
     const ended = this.closed;
     this.end('was closed');
     if (ended && this.proc.exitCode !== null) return;
-    const proc = this.proc;
-    killEngineTree(proc);
-    const escalate = setTimeout(() => {
-      try {
-        signalEngineGroup(proc, 'SIGKILL');
-      } catch {
-        // Already gone.
-      }
-    }, STOPPED_ENGINE_GRACE_MS);
-    escalate.unref?.();
-    proc.once('exit', () => clearTimeout(escalate));
+    killEngineTree(this.proc);
+    killEngineGroupLater(this.proc);
   }
 
   private handleLine(line: string): void {

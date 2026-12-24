@@ -10,6 +10,8 @@ startSession() → sendMessage() → sendMessage() → ... → stopSession()
 
 A session that sits idle past the memory TTL is unloaded, and one whose server restarts is gone from memory. Both stay in the resume registry for 7 days, and `startSession()` with the same name resumes the conversation. `stopSession()` ends a session for good: it removes the registry entry too, so the same name later starts a new conversation. See [Session Persistence](#session-persistence).
 
+When an engine's process exits between turns (a crash, a kill, out of memory), the next send, engine command or `startSession()` under that name starts it again on the same conversation; the session's spend and counts carry on. A session whose process exits before its first turn starts again on the conversation it was to resume or fork. A conversation that cannot be resumed goes on in a new one, with clawo's record of it in front of the next message. When the engine cannot be started again, the send fails and says so, and the next one tries again.
+
 ### Starting a Session
 
 ```typescript
@@ -25,13 +27,13 @@ const info = await manager.startSession({
 });
 ```
 
-Starting a name that is already live returns that session's info unchanged. The number of live sessions is capped by `maxConcurrentSessions` (default 5; 32 under `clawo serve`).
+Starting a name that is already live returns that session's info with `existing: true`; the options of the second start are not applied. The number of live sessions is capped by `maxConcurrentSessions` (default 5; 32 under `clawo serve`).
 
 Key options:
 
 | Option               | Description                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `engine`             | `'claude'`, `'codex'`, `'codex-app'`, `'agy'`, `'grok'`, `'opencode'`, `'acp'` (with `acpAgent`), or `'custom'` (with `customEngine`); omitted, the configured default engine (Claude Code out of the box; see [Defaults](#defaults)) — see [Multi-Engine](./multi-engine.md)                                                                                                                                                                       |
+| `engine`             | `'claude'`, `'codex'`, `'codex-app'`, `'agy'`, `'grok'`, `'cursor'`, `'opencode'`, `'acp'` (with `acpAgent`), `'a2a'` (with `a2aAgent`), or `'custom'` (with `customEngine`); omitted, the configured default engine (Claude Code out of the box; see [Defaults](#defaults)) — see [Multi-Engine](./multi-engine.md)                                                                                                                                |
 | `model`              | Model alias (`fable`, `opus`, `sonnet`, `haiku`, `agy-pro`, `agy-flash`, `grok`) or full name. A non-Claude model on the `claude` engine goes through the [multi-model proxy](#multi-model-proxy)                                                                                                                                                                                                                                                   |
 | `permissionMode`     | `acceptEdits` (default), `bypassPermissions`, `plan`, `auto`, `manual`, `dontAsk` (`default` = legacy alias for `manual`)                                                                                                                                                                                                                                                                                                                           |
 | `effort`             | `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `auto` (default) — each engine clamps to its own ladder (see [Multi-Engine](./multi-engine.md))                                                                                                                                                                                                                                                                                                   |
@@ -53,6 +55,8 @@ const result = await manager.sendMessage('my-task', 'Fix the auth bug', {
 
 console.log(result.output);
 ```
+
+A start that hangs, on an agent waiting for a login for example, can be ended with `stopSession()` under the session's name. `codex-app` gives its app-server 30 seconds to answer and 5 minutes to open the thread, and `acp` gives the agent 5 minutes for each step; under a `launcher`, which may queue the process, the first answer has no limit.
 
 Sends to one session run one at a time: a second `sendMessage()` waits for the first to finish. On the engines that start one process per message (Codex, Antigravity, Grok, Cursor, OpenCode and one-shot custom engines), a send that times out returns at once, but its process is only asked to stop: the session stays busy until that process has exited, and the next send waits for it. A process still running 5 seconds after the timeout gets SIGKILL; if it still has not exited 2 seconds later, the next send fails instead of starting a second process beside it. A process counts as running until its output closes, so one whose own children are still running keeps the session busy. SIGKILL goes to the engine's process group, so it reaches those children too, except a child that has left the group; on Windows it reaches the process itself only. `plan` runs the turn in the engine's plan mode where its sends take one (`ISession.planPerSend`), and is sent in clawo's session extension to an A2A agent that declares it; on every engine whose sends take no `plan` (`codex`, a custom engine, an ACP agent with no plan mode, an A2A agent without the extension), a plan-only instruction goes in front of the message and the permission mode is unchanged — on an engine that takes `sandboxMode: 'read-only'`, start the session with it to enforce read-only. The result carries `output`, the engine's resume id as `sessionId`, `error` when the engine reported the turn as failed, `permissionDenials` / `images` when the turn had any, and `workspaceWaitMs` when it waited for another session's writing turn in its workspace ([Workspace turns](#workspace-turns)).
 
@@ -85,8 +89,8 @@ Spend: about $1.84 is left under this session's spend cap.
 - The spend line is there only under a `maxBudgetUsd`: the least of what is left under the session's own cap and
   those of the sessions it works for (a delegating session, an orchestrated session, the session a run was started
   for).
-- The note says when the limit ends, not what happens then. The limits are enforced as before: on Claude Code and
-  `codex-app` a timeout ends the send's wait while the engine's turn goes on, and on an engine that reports no spend
+- The note says when the limit ends, not what happens then. The limits are enforced as before: on Claude Code,
+  `codex-app` and a persistent `custom` engine a timeout ends the send's wait while the engine's turn goes on, and on an engine that reports no spend
   mid-turn a cap refuses the next turn rather than stopping this one.
 
 The note follows the message and a `plan` instruction, and comes before the `jsonSchema` instruction, so "reply with
@@ -392,6 +396,10 @@ works in a git worktree of the repository's HEAD and commits what it leaves to a
 is refused, since those work in the session's directory. `review`, `deep-research` and a session that only reads
 ignore it.
 
+A session started with `worktree` (its engine works in a worktree it made for itself) takes only a native route, and
+no `contract`: a child, a run, a goal and a contract's checks work in the session's directory, not in that worktree.
+Any other route is refused.
+
 **How the agents are held to the session.** No agent a mode starts goes further than the session may itself. The
 same rule holds every agent a session's work starts: a mode's child or run, a delegate, a goal's agent and its
 judges, a swarm's coordinator and through it its workers, a verifier's fixer, and every agent of a run started for
@@ -413,8 +421,11 @@ the session (`RunRecord.permissionLimits`, [workflow.md](./workflow.md#runs-star
   its allowed tools to the agents there that write. A session that denies tools refuses an agent on any other
   engine, which would run with those tools all the same, and one whose `fallbackEngines` names such an engine; and
   `auto` calls no such engine.
+- A `launcher` on the session: every agent runs under it too, on whatever engine, a swarm's workers and an
+  executor included, and a contract an agent wrote runs no check on the host. `restricted` and `tools` shape the
+  session they are set on and are not passed on; deny a tool with `disallowedTools` to hold the agents as well.
 - The defaults file: an agent started for another session's work takes none of its `permissionMode`,
-  `sandboxMode`, `allowedTools`, `addDir` or `instructionDirs` (its instruction directories are its parent's), so a
+  `acpMode`, `sandboxMode`, `allowedTools`, `addDir` or `instructionDirs` (its instruction directories are its parent's), so a
   default cannot take it further than the session it works for.
 - Failover: an agent that writes and moves engine at a usage limit is held on the engine it moves to as it was held
   (a writer moving to OpenCode only reads there).
@@ -577,7 +588,7 @@ A task block may say how the task runs: `<executor-task engine="codex" mode="boo
 
 The planner reads but does not change the workspace: it runs read-only (`sandboxMode: 'read-only'`); on Claude Code under `permissionMode: 'dontAsk'`, since Claude Code's read-only mode is plan mode, which presents a plan for approval instead of handing it on; on an ACP agent, and on a custom engine that maps `plan` to a flag of its CLI, under `permissionMode: 'plan'`. An A2A agent, a custom engine with no such flag and the legacy gemini engine cannot be held to reading: there the brief alone tells the planner not to change the workspace. A Claude Code planner under `dontAsk` gets no tool of the session's MCP servers approved, so it runs none that `allowedTools` does not name ([MCP servers](#mcp-servers)); clawo's delegation tools stay approved, since the agents a planner delegates to are read-only. A `sandboxMode` or `permissionMode` given for the session, or in the defaults file, is kept. A question that needs no work is answered by the planner alone.
 
-`executor` is refused together with `jsonSchema` (the planner hands out work in its reply's text) and with `worktree` (the executor works in the session's directory, not in a worktree the planner's engine makes for itself). An executor takes its settings from its planner and its spec only: `executor` and `delegation` in the defaults file do not apply to it.
+`executor` is refused together with `jsonSchema` (the planner hands out work in its reply's text) and with `worktree` (the executor works in the session's directory, not in a worktree the planner's engine makes for itself). An executor takes its settings from its planner and its spec only: `executor` and `delegation` in the defaults file do not apply to it. The tools the session denies (`disallowedTools`) are denied to the planner only, as its read-only mode is: denying it `Edit` and `Write` leaves the executor able to work. An executor on an engine that takes tool lists (`claude`, `grok`) is denied the tools that engine's defaults in the defaults file deny.
 
 What else holds:
 
@@ -710,7 +721,8 @@ code block, so every engine can:
 The caller sees the reply without its blocks. A worker's reply with no `<swarm-post>` is posted to the coordinator;
 the coordinator's own reply is for the user and wakes nobody. Only a block's `to=` wakes anyone: an `@name` in the
 text does not. A post block is posted as soon as the reply streams it; the other blocks run after the turn, in the
-reply's order, so a post that follows an add reaches the worker it adds.
+reply's order, so a post that follows an add reaches the worker it adds. A block shown inside another block's body (a
+brief that says how to report) is text.
 
 **Delivery.** The board is a forum of its own (`fm-swarm-<id>`); clawo writes every post for the member it is from,
 so no agent posts as another, and the board's own record says who was handed what. A post that names a member is
@@ -721,8 +733,9 @@ A user's message to the coordinator carries the posts for it too, except a send'
 is itself a command, whose turn leaves the posts for the next one; a swarm turn never starts while a send to the
 member is in flight or waiting.
 
-**Members.** A worker is the session `<coordinator>-<name>`, `swarmOf` the coordinator. It runs on the engine the add
-names, else on the coordinator's engine and model, with the coordinator's `fallbackEngines`, so a worker at a usage
+**Members.** A worker is the session `<coordinator>-<name>`, `swarmOf` the coordinator; the add fails when another
+session has that name. It runs on the engine the add
+names, else on the coordinator's engine and model (refused when the swarm's `engines` leave them out), with the coordinator's `fallbackEngines`, so a worker at a usage
 limit moves engine as any session does. The add may also give it `model` and `effort`, and `mode` or `command` for each
 of its turns: `<swarm-add name="hardener" engine="agy" mode="boost">brief</swarm-add>`. A mode worker runs every turn as
 that mode ([Modes](#modes)), with the board's posts as its task; a command worker runs every turn through the command,
@@ -776,26 +789,31 @@ it to the worktree depends on its engine:
 A worker moves at a usage limit only to the coordinator's `fallbackEngines` the swarm's `engines` allow, and is held
 there as it was (on OpenCode, which cannot be held short of bypassing, it reads only). Every worker on Claude Code or
 Grok takes the coordinator's `disallowedTools`, and a writing one its `allowedTools` too; while the coordinator denies
-tools, an add on an engine that takes no tool list fails. A worker is not on the session forum and not in the
+tools, an add on an engine that takes no tool list fails. A worker is not on the standing forum and not in the
 registry, and takes nothing that widens what it may do from the defaults file — no `permissionMode`, `sandboxMode`,
 `allowedTools`, `addDir` or `instructionDirs`, as no agent started for another session's work does — and no
 `delegation` or `executor`: the swarm keeps what starting it again takes.
 
 **Landing.** `<swarm-land>` commits what the worker left uncommitted, then checks the merge without touching any
 tree (`git merge-tree`). A conflict is not merged: clawo merges the coordinator's HEAD into the worker's branch
-instead and hands the conflicting files to the worker to resolve, then the coordinator lands again. A merge that
+instead and hands the conflicting files to the worker to resolve, then the coordinator lands again. Until they are
+resolved a land is refused, and clawo commits none of git's conflict markers; a conflicting file without markers (a
+binary one, one `.gitattributes` keeps git from merging, or one a side deleted) counts as resolved once it changed or `git add` took it. A merge that
 would write a file with uncommitted changes in the coordinator's directory is refused, as is a land after the
 coordinator's directory moved to another branch. The land holds the coordinator's workspace and the worker's sends.
 Git runs with hooks, fsmonitor and submodule recursion off. Stopping a worker or ending the swarm never deletes a
-branch; the end lists the branches nobody landed.
+branch, and removes a worktree only once its work is committed: one with an unresolved conflict, or with work git
+could not commit, is kept and named. The end lists the branches with commits nobody landed.
 
 **Limits and the end.** `true`, or `{ engines?, maxWorkers?, maxTurns?, turnTimeoutMs?, unattended? }`: the engines
 workers may run on (all when absent); workers at a time (default 4, at most 16); turns of all members together
 (default 200; the last runs to its end, and the swarm ends `failed` rather than start one more); how long one turn
 may run (default 30 minutes, then it is interrupted). The coordinator's
 `maxBudgetUsd` covers every worker, stopped ones included. Two workers trading more than six posts without the
-coordinator in between have the next one sent to the coordinator. A member whose turns fail twice in a row is
-`failing`, and the coordinator is told; one at a usage limit with no engine left waits until it lifts.
+coordinator in between have the next one sent to the coordinator. The posts a failed turn carried are handed again
+after 30 seconds, except when a person interrupted the turn or stopped the worker. A member whose turns fail twice in a row is `failing`,
+and the coordinator is told: posts to it are held until the coordinator posts to it, and a worker that posts to it
+hears so. One at a usage limit with no engine left waits until it lifts, its posts too.
 The swarm ends `done` (`<swarm-done>`), `budget`, `failed` (its turns, or a coordinator whose turns keep failing),
 `stopped` (`session_stop`) or `stalled`: with `unattended` (as `clawo swarm` runs it), when every member is idle
 with nothing to read the coordinator is told once, and a coordinator that then does nothing ends the swarm.
@@ -809,8 +827,10 @@ effort, mode or command, state, workspace, branch, landed commits, waiting posts
 board's last post — and
 `swarmOf` on a worker. `clawo swarm status` and `clawo swarm board` read them over HTTP (`/swarm/status`,
 `/swarm/board`). The swarm is kept in `~/.claw-orchestrator/swarms/<id>.json`. A coordinator stopped to be resumed
-(an idle cleanup, a server shutdown, `keepPersisted`) puts its swarm to sleep with the workers' worktrees; started
-again by name, it goes on, and a worker starts again on its own conversation when a post names it. A post handed in
+(an idle cleanup, a server shutdown, `keepPersisted`) puts its swarm to sleep with the workers' worktrees
+(`asleep: true` in its status); started again by name, it goes on (give `maxBudgetUsd` and `permissionMode` again: a
+session started again by name does not keep them), and a worker starts again on its own conversation when a post names
+it (a new one when the conversation is on another engine than it starts on). A post handed in
 a turn that never ended is handed again, once. A swarm with work in flight is not idled out.
 
 `swarm` is not a `clawo config` default, and is refused with `delegation`, `executor`, `worktree` and `jsonSchema`.
@@ -821,8 +841,8 @@ Antigravity's own `/swarm` is a different thing: it runs inside one agy conversa
 ### Messages from other agents
 
 A plain session is on the standing forum from its start to its stop (`messaging: false` keeps it off), so any
-other agent — a session of this or another clawo process, an interactive Claude Code, Codex or Antigravity agent
-in a terminal, a remote agent — can send it a message, and it answers with a `<new-forum-post re="…">` block in
+other agent — a session of this or another clawo process, an interactive Claude Code, Codex, Antigravity or Grok
+agent in a terminal, a remote agent — can send it a message, and it answers with a `<new-forum-post re="…">` block in
 its reply. Every turn of the session carries the messages waiting for it; between turns they reach it mid-turn
 where its engine takes them, or as a turn of its own when it is idle (the wake rules allow). On a session whose
 messages go through a `turnCommand` they go after the user's task, inside the command's turn, so the command stays
@@ -838,7 +858,7 @@ waiting. See [inbox.md](./inbox.md).
 
 Sessions that can write to the same workspace take turns, so two agents never edit the same files at once. A workspace is one git work tree — the top level of the session's directory, symlinks resolved — or, outside git, the directory itself. Separate worktrees of one repository are separate workspaces, so a council's members and a run with `isolation: "worktree"` never wait for each other.
 
-A writing turn holds its workspace from just before it is dispatched until it ends, failed or not. Another writing turn in that workspace waits for it, first come first served, and the waits are shared by every clawo process on the machine: the holds and the queue are a small file per workspace under `~/.claw-orchestrator/workspaces` (`CLAWO_WORKSPACES_DIR` to move it), changed under a file lock. A hold whose process is gone — not running, started under another boot, or a pid now running a process started at another time — is dropped by the next process that looks; a stopped session lets go of its holds and its waits at once. Where that directory cannot be written, the turns of one process still take turns among themselves.
+A writing turn holds its workspace from just before it is dispatched until it ends, failed or not. On Claude Code, `codex-app` and a persistent `custom` engine, where a send's timeout ends only its wait, that is when the engine's turn ends. Another writing turn in that workspace waits for it, first come first served, and the waits are shared by every clawo process on the machine: the holds and the queue are a small file per workspace under `~/.claw-orchestrator/workspaces` (`CLAWO_WORKSPACES_DIR` to move it), changed under a file lock. A hold whose process is gone — not running, started under another boot, or a pid now running a process started at another time — is dropped by the next process that looks; a stopped session lets go of its holds and its waits at once. Where that directory cannot be written, the turns of one process still take turns among themselves.
 
 What waits and what does not:
 
@@ -868,9 +888,9 @@ Some turns start without a send: a `/loop` tick, a scheduled wakeup, a backgroun
 
 A session is recorded in the resume registry, `~/.openclaw/claude-sessions.json` (the directory can be moved with `CLAWO_SESSIONS_DIR`), once its engine has reported a resume id:
 
-- **Memory TTL**: an idle session is unloaded after `sessionTtlMinutes` (default 120; 60 under `clawo serve`). Its registry entry stays.
+- **Memory TTL**: an idle session is unloaded after `sessionTtlMinutes` (default 120; 60 under `clawo serve`), counted from the end of its last turn or other work; a session whose goal is active is not idle. Its registry entry stays.
 - **Disk TTL**: 7 days since the last activity.
-- **Auto-resume**: `startSession` with a registered name resumes that conversation, restoring its engine, model, working directory, `sandboxMode`, `autoCompactPercent` and `chrome`. Other options — permission mode, tool lists, system prompts — are not stored; pass them again.
+- **Auto-resume**: `startSession` with a registered name resumes that conversation, restoring its engine, model (a Claude Code alias such as `opus` as named), the agent of an `acp`, `custom` or `a2a` session when it was given as a preset id or a URL, working directory, `sandboxMode`, `autoCompactPercent`, `chrome`, `claudeAccount`, `executor`, `delegation`, `swarm` and `fallbackEngines`: such a session orchestrates, delegates and fails over as before. Other options — the spend cap (`maxBudgetUsd`), permission mode, tool lists, system prompts — are not stored; pass them again, as an agent given as an inline config. Every clawo process reads the registry as it stands, so a session used through one is resumed by another.
 - **Not recorded**: sessions started with `noSessionPersistence`, and sessions whose engine has not reported a resume id yet.
 
 ### Session Resume & Fork
@@ -924,8 +944,11 @@ store.
 recorded per session as it happens. The session's own history buffer is not used for this — it is
 capped by event count, and on a long session the opening request is the first thing it loses. The
 new session inherits the source's working directory and its engine-neutral settings (permission and
-sandbox mode, effort, spend cap, auto-compact threshold, system prompts, extra directories, `turnNote`). It does
-not inherit anything written for the source engine — its model, tool allowlists in that engine's
+sandbox mode, effort, spend cap, turn limit, auto-compact threshold, system prompts, extra directories, `launcher`,
+`turnNote`) and the tools it denies (`disallowedTools`); a handoff of a session that denies tools to an engine that takes no
+tool list (any but Claude Code and Grok) is refused, since the new session would run with them. A Claude Code
+session's `tools`, `restricted` and `strictMcpConfig` go to another Claude Code session only. It does not
+inherit anything written for the source engine — its model, tool allowlists in that engine's
 tool names, resume ids, profiles.
 
 **What does not.** The source engine's hidden reasoning, which no engine exposes, and the detail of
@@ -948,7 +971,7 @@ new engine does not strand the conversation it was carrying.
 
 **Messages after a handoff.** The new session takes cross-session messages under its own name, like
 any session (see [inbox.md](./inbox.md)); messages already sent to the source stay the source's.
-The session forum records the handoff with an `INFO` post that is delivered to nobody.
+The standing forum records the handoff with an `INFO` post that is delivered to nobody.
 The new session keeps the source's `fallbackEngines`.
 
 ### Going on on another engine at a usage limit
@@ -981,9 +1004,11 @@ limit:
    limit, system prompts, `launcher`, `mcpServers`, `jsonSchema`, `delegation`, `mode`, `awaitBackground`, `turnNote`, workspace turns, the
    run it belongs to, its executor and its fallback list), its `allowedTools` and `disallowedTools` when the new
    engine is Claude Code or Grok (which take Claude Code's tool names), and nothing written for the engine it
-   leaves (model, tool lists on any other engine, resume ids, profiles, `turnCommand`). A
+   leaves (model, tool lists on any other engine, resume ids, profiles, `turnCommand`). Another Claude Code entry
+   also keeps `tools`, `restricted` and `strictMcpConfig`. A
    session that reads only — read-only, or in a plan mode — runs read-only on the new engine
-   (`sandboxMode: 'read-only'`), whatever way the engine it left had of holding it there; and a turn
+   (`sandboxMode: 'read-only'`), whatever way the engine it left had of holding it there, and takes no
+   `acpMode` from the defaults file on an ACP agent; and a turn
    that writes on the new engine where it did not on the old (a plan send the new engine takes as an
    instruction) waits for its workspace and holds it.
 3. The conversation goes with it as the handoff record (see [Handing off to another
@@ -1009,18 +1034,22 @@ spend cap). A context limit, a turn limit, a disk quota, a limit that names noth
 call limit reached"), an auth failure or a crash is not a usage limit, and moves nothing.
 
 After the move the session is the new engine's: `coding_session_status` shows its `engine` and the
-moves in `failovers`, its `stats` and `costUsd` add up every engine it ran on, and the registry entry
-names the new engine, so resuming the session by name resumes there, with the engine it started on
-still first in its list.
+moves in `failovers`, its `stats` and `costUsd` add up every engine it ran on, and once the new engine
+has answered a turn the registry entry names it, so resuming the session by name resumes there, with
+the engine it started on still first in its list. Until then, as when every engine is at its limit, the
+entry stays with the engine that holds the conversation. An engine the session comes back to, in the same clawo
+process, runs with the settings the session had there (its agents, `settings`, `instructionDirs`, `turnCommand`,
+allowed tools, …), on the model it was last switched to there, with an effort or a tool list changed since.
 
 The list is checked when the session starts: an engine that could never take the session — one that
 takes no MCP servers when the session has `mcpServers` — fails the start, and so does a list on a session with
 `worktree` (the worktree is its engine's own). A session that denies tools (`disallowedTools`) moves only to
 engines that take tool lists (Claude Code, Grok), or it would run with those tools after a limit: a list the caller
 gives with another engine fails the start, and a list from the registry or the defaults file loses those entries,
-with a warning. A delegating session's agent delegates on the next engine by the
+with a warning. The same holds for a Claude Code session with `tools` (other than `default`) or `restricted`, which
+moves only to other Claude Code entries. A delegating session's agent delegates on the next engine by the
 channels that engine has. On a session of your own (not
-one a run or an orchestrated session started) the session forum records each move with an `INFO`
+one a run or an orchestrated session started) the standing forum records each move with an `INFO`
 post. An executor takes a fallback list of its own (`executor.fallbackEngines`),
 and fan-out agents, council seats and workflow agent nodes take `fallbackEngines` in their specs.
 Goals move the same way between engines; see [workflow.md](./workflow.md#goal).
@@ -1152,9 +1181,10 @@ console.log(`Context: ${status.stats.contextPercent}%`);
 
 `contextPercent` is how full the live context is right now — the current turn's
 prompt over the window the engine actually enforces — so it rises and falls with
-the conversation. A persistent `custom` engine is the exception: there it is the
-session's cumulative tokens over the engine config's `contextWindow` (200,000 when
-unset), so it only grows (and a one-shot `custom` engine reports 0).
+the conversation. A `custom` engine's is the prompt of the last request it reported
+over the config's `contextWindow` (200,000 when unset): 0 while the CLI reports no
+usage for a request or, on a persistent engine, a turn, and after a `/compact` until
+the next turn.
 `stats.tokensIn` is the different question of how many input tokens the session
 has been billed for in total, which only ever grows.
 
@@ -1263,11 +1293,11 @@ If the process that owns the sessions exits without stopping them, their engine 
 1. Reads the PID file left by earlier runs
 2. Skips entries whose owning SessionManager is still alive, and old-format entries that name no owner
 3. For each remaining PID, checks if the process is alive (`kill -0`)
-4. Verifies the process command line names a known engine binary — `claude`, `codex`, `agy`, `grok`, `cursor-agent`, `opencode`, or the legacy `gemini` / `agent` — so a recycled PID is never killed
+4. Verifies the process started when the recorded one did, so another process that got its PID later, the user's own agent CLI included, is left alone. Without a recorded start time (an entry of an earlier version, or a system whose `ps` does not say), the command line must be the recorded one or name a known engine binary — `claude`, `codex`, `agy`, `grok`, `cursor-agent`, `opencode`, or the legacy `gemini` / `agent`
 5. Sends SIGTERM to the process group and the process, then SIGKILL after 3 seconds
 6. Rewrites the PID file without the stale entries
 
-The one-shot engines have no process running when a session starts, so they have no PID to record. ACP agents and persistent custom engines are recorded, but their binaries are not in the known list, so an orphaned one is left running.
+The one-shot engines have no process running when a session starts, so they have no PID to record. ACP agents and persistent custom engines are recorded and cleaned up like the others.
 
 ## Stats & Monitoring
 

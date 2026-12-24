@@ -43,6 +43,8 @@ export interface PermissionLimits {
   sandboxMode?: SandboxMode;
   allowedTools?: string[];
   disallowedTools?: string[];
+  /** The argv prefix its engine runs under: the session manager starts every agent of the run under it. */
+  launcher?: string[];
 }
 
 /** An agent's own permission fields, as a node, a fan-out agent or a fixer states them. */
@@ -136,7 +138,9 @@ const union = (a: string[] | undefined, b: string[] | undefined): string[] | und
 /**
  * What an agent that asks for `own`, on `engine`, runs with under `limits`: never
  * further than they let it, and `bypassPermissions` where it says nothing and the
- * limits allow it. Undefined limits leave it as it asked.
+ * limits allow it. Undefined limits leave it as it asked. An ACP agent takes no
+ * sandbox: one that is to read only is held by `plan`, as `readOnlyOn` holds it;
+ * one that asked for a read-only sandbox alone keeps it, and is refused.
  */
 export function heldPermissions(
   own: AgentPermissions,
@@ -145,7 +149,9 @@ export function heldPermissions(
 ): AgentPermissions & { permissionMode: string } {
   const out: AgentPermissions & { permissionMode: string } = {
     permissionMode: own.permissionMode ?? 'bypassPermissions',
-    ...(own.sandboxMode ? { sandboxMode: own.sandboxMode } : {}),
+    ...(own.sandboxMode && !(engine === 'acp' && own.permissionMode === 'plan' && own.sandboxMode === 'read-only')
+      ? { sandboxMode: own.sandboxMode }
+      : {}),
     ...(own.allowedTools?.length ? { allowedTools: own.allowedTools } : {}),
     ...(own.disallowedTools?.length ? { disallowedTools: own.disallowedTools } : {}),
   };
@@ -159,7 +165,8 @@ export function heldPermissions(
   });
   if (limitsReadOnly(limits) || (!limitsBypass(limits) && UNHELD_WRITER_ENGINES.has(engine ?? ''))) {
     out.permissionMode = 'plan';
-    out.sandboxMode = 'read-only';
+    if (engine === 'acp') delete out.sandboxMode;
+    else out.sandboxMode = 'read-only';
   } else if (!limitsBypass(limits) && ownReadOnly) {
     // It reads: a sandbox it names beside that reads too (an ACP agent takes none, and reads by `plan`).
     if (out.sandboxMode && out.sandboxMode !== 'read-only') {
@@ -269,6 +276,12 @@ export function normalizePermissionLimits(raw: unknown, where: string): Permissi
       throw new Error(`${where}.${key} must be a list of tool names`);
     }
     if (list.length) out[key] = [...(list as string[])];
+  }
+  if (r.launcher !== undefined) {
+    if (!Array.isArray(r.launcher) || r.launcher.some((a) => typeof a !== 'string')) {
+      throw new Error(`${where}.launcher must be a list of arguments`);
+    }
+    if (r.launcher.length) out.launcher = [...(r.launcher as string[])];
   }
   return Object.keys(out).length ? out : undefined;
 }

@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { BudgetExceededError, checkBudget, isBudgetExceeded } from '../budget.js';
+import { BudgetExceededError, isBudgetExceeded } from '../budget.js';
 
 const CTX = { session: 'test-session', engine: 'codex' };
 
@@ -42,33 +42,21 @@ describe('isBudgetExceeded', () => {
   });
 });
 
-describe('checkBudget', () => {
-  it('returns quietly when under the cap', () => {
-    expect(() => checkBudget(0.5, 1, CTX)).not.toThrow();
-  });
+describe('BudgetExceededError', () => {
+  const err = new BudgetExceededError(CTX, 2.25, 1.5);
 
-  it('returns quietly when no cap is set', () => {
-    expect(() => checkBudget(1000, undefined, CTX)).not.toThrow();
-  });
-
-  it('throws a typed error carrying spend, cap, session and engine', () => {
-    let caught: unknown;
-    try {
-      checkBudget(2.25, 1.5, CTX);
-    } catch (err) {
-      caught = err;
-    }
-    expect(caught).toBeInstanceOf(BudgetExceededError);
-    const err = caught as BudgetExceededError;
-    expect(err.code).toBe('BUDGET_EXCEEDED');
-    expect(err.spentUsd).toBe(2.25);
-    expect(err.capUsd).toBe(1.5);
-    expect(err.session).toBe('test-session');
-    expect(err.engine).toBe('codex');
+  it('carries spend, cap, session and engine', () => {
+    expect(err).toMatchObject({
+      code: 'BUDGET_EXCEEDED',
+      spentUsd: 2.25,
+      capUsd: 1.5,
+      session: 'test-session',
+      engine: 'codex',
+    });
   });
 
   it('names the numbers in the message so the caller can act on it', () => {
-    expect(() => checkBudget(2.25, 1.5, CTX)).toThrow(/\$2\.2500 of \$1\.5000/);
-    expect(() => checkBudget(2.25, 1.5, CTX)).toThrow(/test-session/);
+    expect(err.message).toMatch(/\$2\.2500 of \$1\.5000/);
+    expect(err.message).toMatch(/test-session/);
   });
 });

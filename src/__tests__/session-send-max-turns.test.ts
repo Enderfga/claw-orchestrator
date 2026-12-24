@@ -29,7 +29,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (mode === 'max-turns') {
     emit({ type: 'result', subtype: 'error_max_turns', is_error: true, num_turns: 30, session_id: id });
   } else {
-    emit({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: id });
+    const errors = mode === 'reason' ? ['[ede_diagnostic] result_type=user', 'Subscription access is disabled.'] : undefined;
+    emit({ type: 'result', subtype: 'error_during_execution', is_error: true, errors, session_id: id });
   }
 });
 `;
@@ -69,7 +70,7 @@ afterAll(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-async function sendOnce(mode: 'max-turns' | 'other-error', maxTurns?: number) {
+async function sendOnce(mode: 'max-turns' | 'other-error' | 'reason', maxTurns?: number) {
   const name = `turns-${mode}-${maxTurns ?? 0}`;
   await tool('session_start').execute('start', {
     name,
@@ -99,6 +100,13 @@ describe('session_send when a Claude turn stops at its max-turns limit', () => {
   it('names the limit without a number when the session set none', async () => {
     const r = await sendOnce('max-turns');
     expect(r.error).toBe('the turn reached its max-turns limit and stopped before it finished');
+  }, 30_000);
+
+  it("gives the reason in the result's errors, and keeps the streamed text as output", async () => {
+    const r = await sendOnce('reason');
+    expect(r.ok).toBe(false);
+    expect(r.error).toBe('Subscription access is disabled.');
+    expect(r.output).toBe('Checked two sources so far.');
   }, 30_000);
 
   it('leaves the error of another failed turn with no text of its own as before', async () => {

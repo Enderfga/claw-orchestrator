@@ -48,7 +48,8 @@ async function startFor(args: Record<string, unknown>): Promise<{ spec: Workflow
   const { tool, stop } = register();
   try {
     await tool.execute('t', args);
-    return { spec: start.mock.calls[0][0] as WorkflowSpec, opts: start.mock.calls[0][1] as Record<string, unknown> };
+    const [spec, opts] = start.mock.lastCall!;
+    return { spec: spec as WorkflowSpec, opts: opts as Record<string, unknown> };
   } finally {
     stop();
   }
@@ -116,5 +117,23 @@ describe('workflow_start with a mode template', () => {
     const { spec } = await startFor({ template: 'mode-deep-research', task: 'what changed in X?', cwd: process.cwd() });
     const engines = new Set(spec.nodes.filter((n) => n.kind === 'agent').map((n) => (n as AgentNode).engine));
     expect([...engines]).toEqual([defaultEngine()]);
+  });
+});
+
+describe('workflow_start template names and budget', () => {
+  it('refuses a template it does not know, naming the ones it does', async () => {
+    for (const template of ['review', 'mode_review', 'mode-goal']) {
+      await expect(startFor({ template, task: 'review the parser' })).rejects.toThrow(
+        /unknown template .*solve.*mode-review/i,
+      );
+    }
+    expect((await startFor({ task: 'fix the parser' })).spec.name).toBe('solve');
+  });
+
+  it("caps a council run at maxBudgetUsd, as the other templates' runs", async () => {
+    for (const template of ['solve', 'council', 'fanout', 'goal', 'mode-review']) {
+      const { spec } = await startFor({ template, task: 't', agents: [{ name: 'a' }, { name: 'b' }], maxBudgetUsd: 5 });
+      expect(spec.maxBudgetUsd, template).toBe(5);
+    }
   });
 });

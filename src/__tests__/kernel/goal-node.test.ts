@@ -8,7 +8,8 @@
  * red verifier sends the goal back to the same thread with the failing checks.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -18,6 +19,7 @@ import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
 import { composeObjective, GOAL_OBJECTIVE_MAX_CHARS } from '../../kernel/nodes/goal.js';
 import type { GoalSnapshot, GoalStatus, GoalNodeData } from '../../kernel/nodes/goal.js';
 import { fanoutAgentsBudget, fanoutWorkflow, goalWorkflow } from '../../kernel/templates/index.js';
+import { agentWorktreePlace } from '../../kernel/candidates.js';
 import { acquireLease, commit, loadRun, releaseLease } from '../../kernel/store.js';
 import type { FanoutNode, RunRecord, WorkflowSpec } from '../../kernel/types.js';
 import { ensureForumSpool, forumPost } from '../../kernel/forum.js';
@@ -239,6 +241,138 @@ describe('goal node', () => {
     expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(0);
   });
 
+  it('reports a block by what the agent said, not by an error the goal has since recovered from', async () => {
+    for (const [willRetry, code] of [
+      [true, 'responseStreamDisconnected'],
+      [false, 'usageLimitExceeded'],
+    ] as const) {
+      const m = fakeManager(() => {
+        const s = new FakeGoalSession('t');
+        s.onSet = (_p, self) => {
+          self.emit('codex:error', { message: 'Reconnecting... 1/5', code, willRetry, at: '' });
+          self.turnActive = true;
+          self.emit('text', 'back at work');
+          self.emit('result', { result: 'I need the staging password to go on.' });
+          self.move('blocked');
+        };
+        return s;
+      });
+      const kernel = kernelWith(m);
+      const done = await kernel.wait(
+        (
+          await kernel.start(
+            oneGoal({
+              sandboxMode: 'workspace-write',
+              fallbackEngines: ['agy'],
+              capacityRetry: { max: 1, backoffMs: 5 },
+            }),
+          )
+        ).runId,
+      );
+      expect(done!.nodes.goal.error).toBe('goal blocked: I need the staging password to go on.');
+      // Neither resumed as a capacity block nor moved to the fallback engine.
+      expect(m.starts).toHaveLength(1);
+      expect([...m.sessions.values()][0].sets).toHaveLength(1);
+      const data = done!.nodes.goal.data as GoalNodeData;
+      if (willRetry) expect(data.lastError).toBeUndefined();
+      else expect(data.lastError).toMatchObject({ code, recovered: true });
+    }
+  });
+
+  it('resumes a goal codex blocked at a usage limit whose session closed during the wait', async () => {
+    const goal = { objective: 'make it faster', tokenBudget: null, tokensUsed: 10, timeUsedSeconds: 1 };
+    const m = fakeManager((_config, n) => {
+      const s = new FakeGoalSession('t');
+      if (n > 1) s.goal = { ...goal, status: 'blocked' };
+      s.onSet = (_p, self) => {
+        if (n > 1) return self.move('complete');
+        const message = "You've hit your usage limit";
+        self.emit('codex:error', { message, code: 'usageLimitExceeded', willRetry: false, at: '' });
+        self.move('blocked');
+        setTimeout(() => self.emit('close', 0), 100);
+      };
+      return s;
+    });
+    const kernel = kernelWith(m);
+    const done = await kernel.wait((await kernel.start(oneGoal({ capacityRetry: { max: 2, backoffMs: 300 } }))).runId);
+    expect(done!.nodes.goal.error).toBeUndefined();
+    expect([...m.sessions.values()][1].sets).toEqual([{ status: 'active' }]);
+    expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(1);
+  });
+
+  it('waits for the reset time a usage limit gives, as one attempt', async () => {
+    const real = Date.now;
+    let skew = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + skew);
+    try {
+      let limited = true;
+      const m = fakeManager(() => {
+        const s = new FakeGoalSession('t');
+        s.onSet = (_p, self) => {
+          if (!limited) return self.move('complete');
+          self.emit('codex:error', {
+            message: 'You have hit your usage limit. Try again in 5 hours',
+            code: 'usageLimitExceeded',
+            willRetry: false,
+            at: '',
+          });
+          self.move('usageLimited');
+        };
+        return s;
+      });
+      const kernel = kernelWith(m);
+      const run = await kernel.start(oneGoal({ capacityRetry: { max: 2, backoffMs: 5 } }));
+      const session = () => [...m.sessions.values()][0];
+      await new Promise((r) => setTimeout(r, 300));
+      // Well past the 5 ms backoff: the goal waits for the reset instead of spending its attempts.
+      expect(session().sets).toHaveLength(1);
+      const data = loadRun(run.runId)!.nodes.goal.data as GoalNodeData;
+      expect(data.resumes).toBe(1);
+      expect(Date.parse(data.lastError!.resetsAt!) - real()).toBeGreaterThan(4.9 * 3_600_000);
+      limited = false;
+      skew = 5 * 3_600_000 + 2 * 60_000;
+      const done = await kernel.wait(run.runId);
+      expect(done!.nodes.goal.state).toBe('succeeded');
+      expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('waits out more than a five-hour window of a usage limit that names no reset', async () => {
+    // Every pause is taken at once: the clock jumps to the end of each announced wait.
+    const real = Date.now;
+    let skew = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + skew);
+    try {
+      const m = fakeManager(() => {
+        const s = new FakeGoalSession('t');
+        s.onSet = (_p, self) => self.move('usageLimited');
+        return s;
+      });
+      const waits: number[] = [];
+      const logger = {
+        info: (msg: string) => {
+          const ms = /resuming in (\d+)ms/.exec(msg);
+          if (!ms) return;
+          waits.push(Number(ms[1]));
+          skew += Number(ms[1]);
+        },
+        warn: () => {},
+        error: () => {},
+        debug: () => {},
+      };
+      const kernel = registerDefaultExecutors(
+        new RunKernel({ manager: m as never, nodeTimeoutMs: 1e9, logger: logger as never }),
+      );
+      const done = await kernel.wait((await kernel.start(oneGoal())).runId);
+      expect(done!.nodes.goal.error).toContain('did not recover after 20 resume attempts');
+      expect(waits.reduce((a, b) => a + b, 0)).toBeGreaterThan(5 * 3_600_000);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('resumes a usage-limited goal after a backoff, within its bound', async () => {
     let limits = 2;
     const m = fakeManager(() => {
@@ -379,6 +513,30 @@ describe('goal node', () => {
     expect(session.sets.at(-1)).toEqual({ status: 'paused' });
   });
 
+  it('on cancel, counts what the turn it cut short spent, known only once the turn has ended', async () => {
+    let cost = 0;
+    const m = Object.assign(
+      fakeManager(() => {
+        const s = new FakeGoalSession('t');
+        s.onSet = (p, self) => void (self.turnActive = p.status !== 'paused' || self.turnActive);
+        s.interrupt = async () => {
+          setTimeout(() => {
+            cost = 2.6;
+            s.turnActive = false;
+          }, 300);
+          return { interrupted: true };
+        };
+        return s;
+      }),
+      { getStatus: () => ({ model: 'gpt-5.5', stats: { costUsd: cost } }) as never },
+    );
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal());
+    await new Promise((r) => setTimeout(r, 50));
+    kernel.cancel(run.runId);
+    expect((await kernel.wait(run.runId))!.costUsd).toBeCloseTo(2.6);
+  });
+
   it('on cancel, calls off a wait for the workspace the goal is still in', async () => {
     // setGoal does not return while the session's turn waits for its workspace.
     let release!: () => void;
@@ -494,6 +652,40 @@ describe('goal workflow', () => {
     expect(second.sets[0].objective).toMatch(/---\n\ncreate done\.txt$/);
   });
 
+  it('repairs on a new conversation when the checkpoint holds a session label, which resumes nothing', async () => {
+    const cwd = path.join(tmp, 'repo');
+    fs.mkdirSync(cwd);
+    const m = fakeManager((_c, n) => {
+      const s = new FakeGoalSession(n === 1 ? 'cursor-1798049596656-dz84' : 'cursor-live-chat');
+      s.onSet = (p, self) => {
+        // Second objective: the repair. Only then is the work actually done.
+        if (p.objective?.includes('did not pass the acceptance checks'))
+          fs.writeFileSync(path.join(cwd, 'done.txt'), 'x');
+        self.move('complete');
+      };
+      return s;
+    });
+    const contract = {
+      checks: [
+        {
+          id: 'done-file',
+          type: 'command' as const,
+          cmd: process.execPath,
+          args: ['-e', "process.exit(require('fs').existsSync('done.txt') ? 0 : 1)"],
+        },
+      ],
+    };
+    const spec = goalWorkflow({ task: 'create done.txt', cwd, contract, maxRepairs: 1, engine: 'cursor' });
+    const kernel = kernelWith(m);
+    const done = await kernel.wait((await kernel.start(spec, { contract } as never)).runId);
+
+    expect(done!.state).toBe('completed');
+    expect(done!.outcome).toBe('verified');
+    expect(m.starts).toHaveLength(2);
+    expect(m.starts[1].resumeSessionId).toBeUndefined();
+    expect([...m.sessions.values()][1].sets[0].objective).toContain('done-file');
+  });
+
   it('sizes the verifier from the checks, so an hours-long judge is not cut at 30 minutes', () => {
     const spec = goalWorkflow({
       task: 't',
@@ -547,6 +739,26 @@ describe('goal node after a crash', () => {
     expect(m2.starts).toHaveLength(0);
     expect(done!.nodes.goal.state).toBe('succeeded');
     expect(done!.state).toBe('completed');
+  });
+
+  it('counts what the turn a killed process left had spent', async () => {
+    const m = finishesAnyGoal('thread-K');
+    const kernel = kernelWith(m);
+    const first = await kernel.start(oneGoal());
+    await kernel.wait(first.runId);
+    // The checkpoint of a process killed in a turn: $1 recorded, $0.75 in flight, nothing reported to the run.
+    await crashedInGoal(first.runId, (r) =>
+      Object.assign(r.nodes.goal.data as object, {
+        status: 'active',
+        costUsd: 1,
+        inFlightUsd: 0.75,
+        reportedCostUsd: 0,
+      }),
+    );
+    const m2 = Object.assign(finishesAnyGoal('thread-K'), { getStatus: () => ({ stats: { costUsd: 0.25 } }) as never });
+    const kernel2 = kernelWith(m2);
+    await kernel2.resume(first.runId);
+    expect((await kernel2.wait(first.runId))!.costUsd).toBeCloseTo(2);
   });
 
   it('takes a finished goal up again, on its thread, when the forum has a post for it that it has not seen', async () => {
@@ -782,8 +994,9 @@ describe('goal node after a crash', () => {
 describe('goal node spend', () => {
   it('reports the thread spend once, including an attempt that never returned', async () => {
     // Session 1 has spent 0.30 on the thread when its app-server dies; session 2
-    // resumes the same thread, whose total reaches 0.50, and completes.
-    const costs = [0.3, 0.5];
+    // resumes the same thread, spends 0.20 more, and completes. A session reports
+    // only its own spend, also on a thread it resumed.
+    const costs = [0.3, 0.2];
     const m = fakeManager((_c, n) => {
       const s = new FakeGoalSession('thread-$');
       if (n === 1) s.onSet = (_p, self) => setTimeout(() => self.emit('close', 1), 5);
@@ -807,6 +1020,44 @@ describe('goal node spend', () => {
     expect(done!.nodes.goal.state).toBe('succeeded');
     expect(done!.costUsd).toBeCloseTo(0.5, 6);
     expect((done!.nodes.goal.data as GoalNodeData).reportedCostUsd).toBeCloseTo(0.5, 6);
+  });
+
+  /** A goal whose checks pass on the third visit, each visit's session spending the next of `costs`. */
+  async function repairRun(costs: number[], maxBudgetUsd?: number) {
+    const cwd = path.join(tmp, 'repo');
+    fs.mkdirSync(cwd);
+    const sessionCost = new Map<string, number>();
+    const m = fakeManager((config, n) => {
+      const s = new FakeGoalSession('thread-R');
+      s.onSet = (p, self) => {
+        if (p.objective === undefined) return;
+        sessionCost.set(String(config.name), costs[n - 1] ?? 0);
+        if (n === 3) fs.writeFileSync(path.join(cwd, 'done.txt'), 'x');
+        self.move('complete');
+      };
+      return s;
+    });
+    Object.assign(m, { getStatus: (name: string) => ({ stats: { costUsd: sessionCost.get(name) ?? 0 } }) });
+    const contract = { checks: [{ id: 'done-file', type: 'file' as const, path: 'done.txt' }] };
+    const spec = {
+      ...goalWorkflow({ task: 'create done.txt', cwd, contract, maxRepairs: 2, engine: 'codex' }),
+      ...(maxBudgetUsd !== undefined ? { maxBudgetUsd } : {}),
+    };
+    const kernel = kernelWith(m);
+    return (await kernel.wait((await kernel.start(spec, { contract } as never)).runId))!;
+  }
+
+  it('adds up the spend of every repair round', async () => {
+    const done = await repairRun([5, 3, 2]);
+    expect(done.outcome).toBe('verified');
+    expect(done.nodes.goal.visits).toBe(3);
+    expect(done.costUsd).toBeCloseTo(10, 6);
+  });
+
+  it('holds the repair rounds together to the run’s spend cap', async () => {
+    const done = await repairRun([5, 3, 2], 7);
+    expect(done.outcome).not.toBe('verified');
+    expect(done.costUsd).toBeCloseTo(8, 6);
   });
 });
 
@@ -1136,6 +1387,23 @@ describe('goal node on claude', () => {
     });
   });
 
+  it('runs the claude session in the sandbox the goal asks for, or the session it is for has', async () => {
+    const m = fakeManager(() => {
+      const s = new FakeGoalSession('thread-S');
+      s.onSet = (_p, self) => self.move('complete');
+      return s;
+    });
+    Object.assign(m, { goalSession: (name: string) => m.sessions.get(name) });
+    const kernel = kernelWith(m);
+    await kernel.wait((await kernel.start(oneGoal({ engine: 'claude', sandboxMode: 'workspace-write' }))).runId);
+    expect(m.starts[0]).toMatchObject({ engine: 'claude', sandboxMode: 'workspace-write' });
+    const limits = { permissionLimits: { permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' } } as const;
+    await kernel.wait((await kernel.start(oneGoal({ engine: 'claude' }), limits)).runId);
+    expect(m.starts[1]).toMatchObject({ permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' });
+    await kernel.wait((await kernel.start(oneGoal({ engine: 'claude' }))).runId);
+    expect(m.starts[2].sandboxMode).toBeUndefined();
+  });
+
   it('refuses at start a goal on an engine that runs no goal, instead of running it on codex', async () => {
     const m = fakeManager(() => {
       const s = new FakeGoalSession('t');
@@ -1329,6 +1597,102 @@ describe('fan-out agents that run goals', () => {
   });
 });
 
+describe('a goal agent in a worktree of its own', () => {
+  const git = (...a: string[]) =>
+    execFileSync('git', ['-C', tmp, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], {
+      encoding: 'utf8',
+    }).trim();
+
+  it.each([
+    ['', false],
+    [', over which 8.15.1 had left a plain directory', true],
+  ])('goes on in that worktree, on its branch, after the parent process stopped%s', async (_name, leftover) => {
+    git('init', '-q', '-b', 'main');
+    fs.writeFileSync(path.join(tmp, '.gitignore'), 'wf/\nspool/\n');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'init');
+    const writes = (file: string, then: (s: FakeGoalSession) => void) =>
+      fakeManager((config) => {
+        const s = new FakeGoalSession('thread-W');
+        s.onSet = (_p, self) => {
+          fs.writeFileSync(path.join(String(config.cwd), file), 'x\n');
+          then(self);
+        };
+        return s;
+      });
+    let working = () => {};
+    const atWork = new Promise<void>((r) => (working = r));
+    const kernel = kernelWith(writes('first.txt', () => working()));
+    const run = await kernel.start({
+      name: 'wt-goal',
+      cwd: tmp,
+      nodes: [
+        {
+          id: 'f',
+          kind: 'fanout',
+          prompt: 'x',
+          agents: [{ name: 'a', engine: 'codex', objective: 'build it', workspace: 'worktree' }],
+        } as never,
+      ],
+    });
+    await atWork;
+    await kernel.shutdown();
+    const { worktree } = agentWorktreePlace(run.runId, 'f', 'a');
+    expect(fs.existsSync(worktree)).toBe(false);
+    if (leftover) {
+      fs.mkdirSync(worktree);
+      fs.writeFileSync(path.join(worktree, 'late.txt'), 'x\n');
+    }
+
+    const kernel2 = kernelWith(writes('second.txt', (s) => s.move('complete')));
+    await kernel2.resume(run.runId);
+    const done = (await kernel2.wait(run.runId))!;
+    expect(done.error).toBeUndefined();
+    const [r] = (done.nodes.f.data as { results: Array<{ branch: string }> }).results;
+    expect(git('ls-tree', '--name-only', r.branch).split('\n')).toEqual(
+      expect.arrayContaining(['first.txt', 'second.txt', ...(leftover ? ['late.txt'] : [])]),
+    );
+    expect(fs.existsSync(`${worktree}.left`)).toBe(false);
+    expect(git('branch', '--list', 'clawo/*', '--format=%(refname:short)')).toBe(r.branch);
+  });
+});
+
+describe('what the goals of a fan-out spent', () => {
+  it('is that of every goal run a retry or another visit starts, each counted once', async () => {
+    const m = fakeManager((_c, n) => {
+      const s = new FakeGoalSession(`thread-${n}`);
+      s.onSet = (_p, self) => self.move('blocked');
+      return s;
+    });
+    Object.assign(m, { getStatus: () => ({ stats: { costUsd: 2 } }) });
+    const kernel = kernelWith(m);
+    const agents = [{ name: 'alpha', engine: 'codex', objective: 'build it' }];
+    const done = await kernel.wait(
+      (
+        await kernel.start({
+          name: 'f',
+          cwd: tmp,
+          nodes: [
+            {
+              id: 'f',
+              kind: 'fanout',
+              prompt: 'x',
+              agents,
+              retry: { max: 1, backoffMs: 1 },
+              onFailure: 'continue',
+            } as never,
+            { id: 'r', kind: 'router', routes: [{ when: { type: 'visits_lt', node: 'f', n: 2 }, to: 'f' }] },
+          ],
+        })
+      ).runId,
+    );
+    expect(done!.nodes.f.visits).toBe(2);
+    // Two visits of two attempts, each with a goal run of its own.
+    expect(m.starts).toHaveLength(4);
+    expect(done!.costUsd).toBeCloseTo(8, 6);
+  });
+});
+
 describe("a goal under the run's spend cap", () => {
   it('stops, paused, once it has spent what was left of the cap', async () => {
     const m = fakeManager(() => new FakeGoalSession('thread-$'));
@@ -1340,6 +1704,15 @@ describe("a goal under the run's spend cap", () => {
     expect(done!.nodes.goal.error).toMatch(/the run's budget is spent: this goal cost \$2\.50 of the \$2\.00 left/);
     const session = [...m.sessions.values()][0];
     expect(session.sets.at(-1)).toEqual({ status: 'paused' });
+  });
+
+  it('counts the turn in flight, whose cost comes only when it ends', async () => {
+    const m = fakeManager(() => new FakeGoalSession('thread-$'));
+    const running = { ...m, getStatus: () => ({ stats: { costUsd: 0.5 } }), inFlightSpendUsd: () => 1.75 };
+    const kernel = kernelWith(running as never);
+    const run = await kernel.start({ ...oneGoal(), maxBudgetUsd: 2 });
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.goal.error).toMatch(/this goal cost \$2\.25 of the \$2\.00 left/);
   });
 
   it('holds a fan-out goal agent to what is left of the cap, or to the fan-out’s own per-agent cap when lower', async () => {
@@ -1449,6 +1822,40 @@ describe('a goal on a forum', () => {
       { from: 'goal', title: 'DONE: goal output', via: 'output' },
     ]);
   });
+
+  it('has room for the posts that name it in an objective of 4,000 characters, on every engine', async () => {
+    const { forumRuntimePost } = await import('../../kernel/forum.js');
+    let runId = '';
+    const m = fakeManager(() => {
+      const s = new FakeGoalSession(`chat-${m.sessions.size}`);
+      s.onSet = async (_p, self) => {
+        if (m.sessions.size === 1) {
+          await forumRuntimePost(runId, { from: 'user', title: 'INFO: rules', body: 'must hold. '.repeat(300) });
+          await forumRuntimePost(runId, { from: 'orchestrator', title: 'INFO @second: port', body: 'use port 8081' });
+        }
+        self.move('complete', { tokensUsed: 1, timeUsedSeconds: 1 });
+      };
+      return s;
+    });
+    Object.assign(m, { goalSession: (name: string) => m.sessions.get(name) });
+    const kernel = kernelWith(m);
+    const goal = { kind: 'goal', engine: 'cursor', sandboxMode: 'read-only', objective: 'do it' };
+    const run = await kernel.start({
+      name: 'two',
+      cwd: tmp,
+      forum: true,
+      nodes: [
+        { ...goal, id: 'first', next: 'second' },
+        { ...goal, id: 'second' },
+      ],
+    } as WorkflowSpec);
+    runId = run.runId;
+    expect((await kernel.wait(runId))!.state).toBe('completed');
+    const objective = String(([...m.sessions.values()][1] as FakeGoalSession).sets[0].objective);
+    expect(objective).toContain('use port 8081');
+    expect(objective).toContain("the user's posts whole: ");
+    expect(objective).not.toContain('[cut to fit');
+  });
 });
 
 describe('a goal on Cursor', () => {
@@ -1526,6 +1933,26 @@ describe("a Claude goal at its account's usage limit", () => {
     const done = await kernel.wait(run.runId);
     expect(done!.nodes.goal.state).toBe('failed');
     expect(done!.nodes.goal.error).toMatch(/did not recover after 0 resume attempts \(last: usageLimited/);
+  });
+
+  it('asks for another account again while it waits for this one’s reset', async () => {
+    const real = Date.now;
+    let skew = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + skew);
+    try {
+      let free = false;
+      const m = claudeGoal(async () => free);
+      const kernel = kernelWith(m);
+      const run = await kernel.start(oneGoal({ engine: 'claude', capacityRetry: { max: 1, backoffMs: 600_000 } }));
+      await vi.waitFor(() => expect((loadRun(run.runId)!.nodes.goal.data as GoalNodeData).resumes).toBe(1));
+      free = true;
+      skew = 61_000;
+      const done = await kernel.wait(run.runId);
+      expect(done!.nodes.goal.state).toBe('succeeded');
+      expect(done!.nodes.goal.data).toMatchObject({ accountSwitches: 1, resumes: 1 });
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('passes the account it was given to the session', async () => {

@@ -16,16 +16,18 @@ self-grading with more steps. Nothing in the kernel reads a contract out of a
 node's result.
 
 The `contract` argument of `workflow_start`, `POST /workflow/new` and `verify_run`
-goes through `normalizeContract()`, which drops anything it does not recognise, so
-it carries no fields the executor did not model; one with no recognised check is
-refused before the run starts. That argument takes each check bare,
+goes through `normalizeContract()`, which drops fields it does not know, so
+it carries none the executor did not model. A check it cannot read (an unknown
+`type`, a missing field) refuses the whole contract before anything runs, and the
+error names the check; only one marked `required: false` is dropped instead. A
+contract left with no checks is refused too. That argument takes each check bare,
 `{ "type": "command", … }`, or wrapped, `{ "id"?, "spec": { … }, "required"? }`.
 
 A workflow start normalises every contract the run carries the same way: the
 `contract` start option, the spec's own `contract`, and each verifier node's
 inline `contract`. A check may be written bare (`{ "type": "command", "cmd": … }`)
-or wrapped (`{ "spec": { … }, "required": … }`) in any of them. A contract in
-which no check is recognised is refused at start rather than dropped.
+or wrapped (`{ "spec": { … }, "required": … }`) in any of them, and
+a contract that does not read is refused at start by the same rule.
 
 Concretely: there is no shell string anywhere. A `command` check is argv.
 
@@ -53,7 +55,11 @@ a mode's result reads `verdict: 'self-assessed'`. A contract the caller supplies
 Each check may also carry an `id` (default `<type>-<n>`, used in the evidence) and
 `required`. The contract itself is `{ id?, checks, fixOnFailureRounds?,
 protectTests?, protectPaths?, checkEnv?, passEnv?, tamperChecks? }`. `forbidPaths` and `requirePaths` are path prefixes matched by
-whole segments (`src` covers `src/a.ts`, not `srcfoo/a.ts`), not globs. A `file`
+whole segments (`src` covers `src/a.ts`, not `srcfoo/a.ts`), not globs, relative to the
+directory the checks run in: a run in `pkg/` writes `src` for `pkg/src`, and `../other`
+for a directory beside it. In such a run a `forbidPaths` entry also holds for the path it names from the repository
+root (`pkg/src`), unless it starts with `./` or `../`; a `requirePaths` entry that matches only from the root is not
+met, and the failure says so. A `file`
 check's `matches` is compiled with RE2, so matching takes linear time whatever
 the file holds; lookarounds and backreferences are refused as an invalid matcher.
 
@@ -86,7 +92,8 @@ and `maxRegression`.
 `minDelta` and `maxRegression` compare against the **base commit**: the commit the run started
 from (the per-iteration commit in Autoloop, `base` in `verify_run`). The same command runs in
 a temporary detached worktree of that commit — never the candidate's tree, never your checkout —
-with the candidate's untracked `node_modules`/`.venv` linked in, from the same subdirectory and
+with the candidate's untracked `node_modules`/`.venv`/`venv` linked in (ignored ones at any
+depth, so `web/node_modules` too), from the same subdirectory and
 with an absolute `cwd` moved to the same place, so both measurements run under the same tools.
 The base value is measured once per run and check and kept beside the run
 (`metric-baselines.json`), so repair rounds do not measure it again. A run with no base commit
@@ -124,7 +131,9 @@ blocking.
 check, and 60 seconds per viewport for a `screenshot`. A command or browser that
 overruns is killed (its whole process group, with SIGKILL); an overrunning command,
 and an `http` check that never saw the expected status, are recorded as failed with
-`timedOut: true`. `diff_policy` and `file` take no `timeoutMs`.
+`timedOut: true`. `diff_policy` and `file` take no `timeoutMs`. A command ends when its
+own process does: what it leaves running with its output open is waited for two more
+seconds, then its process group is killed.
 
 ### What `screenshot` does and does not claim
 
@@ -146,14 +155,19 @@ untracked files only.
 
 The change set is **tracked changes ∪ untracked files**: `git diff-index <base>` (so
 commits made during the run count too) plus every untracked file that
-`.gitignore` does not exclude. That union matters: a bare `git diff` lists tracked
+`.gitignore` does not exclude, across the whole repository even when the run works in a
+subdirectory. That union matters: a bare `git diff` lists tracked
 modifications only, so files an agent _created_ are invisible to it. Reading the
 change set, the patch and the tree fingerprint never writes the repository's index:
 they use the plumbing `git diff-index` and `git --no-optional-locks status`, so a
 commit running in the same repository at that moment cannot fail on `index.lock`
-because of them.
+because of them. The fingerprint counts a linked worktree of the same repository that
+sits inside the tree only as being there, so work in it leaves a verdict standing.
 
-`requirePaths: ["."]` means "the run must have changed something".
+`requirePaths: ["."]` means "the run must have changed something in the directory it works
+in". For a run in a subdirectory, a change elsewhere in the repository does not count, and
+`forbidPaths: ["."]` does not cover it either; `..` is the directory above, with everything
+in it.
 
 ## Evidence bundles
 
@@ -169,7 +183,8 @@ attempt share its bundle, which records how many were used:
   bundle.json        verdict, per-check results, fix rounds, changed files,
                      base/head SHA, tree digest, contract id and fingerprint
   checks/<id>.log    output tail for each failed check
-  diff.patch         the patch the run produced, new files included
+  diff.patch         the patch the run produced, new files included; past 8 MB it holds
+                     whole files only and its first line names the ones left out
   shot-<label>.png   screenshots, when a screenshot check ran
 ```
 
@@ -269,12 +284,17 @@ whether it passed or not and runs again before every fixer round.
   `.eslintrc*`, `.eslintignore`, `.prettierrc*`, `prettier.config.*`, `.prettierignore`,
   `biome.json(c)`, `ruff.toml`/`.ruff.toml`, `mypy.ini`, `.flake8`, `.pylintrc`,
   `.golangci.y(a)ml` and `.stylelintrc*` — edited, deleted, or added anywhere (a new
-  `.eslintrc` in a subdirectory loosens the rules there). Loosening one is the cheapest
+  `.eslintrc` in a subdirectory loosens the rules there). A `tsconfig*.json`/`jsconfig*.json`
+  added where the run started with no JavaScript or TypeScript, at or below its directory,
+  is allowed: a new package brings its own. Loosening one is the cheapest
   way to turn a lint or type check green.
 - **Named by the contract:** `protectPaths`, files or directories relative to the run's
   directory (a judge's config, its fixtures), and every repository file a command check
   runs by path — `node eval/judge.mjs`, `bash scripts/check.sh`, `./run.sh` — so a judge
-  cannot be rewritten to exit 0. A contract with `protectPaths` is protected even without a
+  cannot be rewritten to exit 0. The files such a command is given are protected too
+  (`eval/expected.json`), except what a linter, formatter or type checker reads
+  (`npx eslint src/foo.ts`, `ruff check`, `tsc`, `mypy`), whose settings file stays
+  protected. A contract with `protectPaths` is protected even without a
   command check.
 - **Allowed:** adding test files, packages, and test configuration that governs no test
   the run started with (a new package with its own `jest.config.ts`). New configuration
@@ -284,7 +304,7 @@ whether it passed or not and runs again before every fixer round.
   `site-packages/`, `.venv/`), which ship their own tests and configs.
 - **Told to the agents:** in a mode that writes under a contract, on every route, the
   agents are told what the contract checks and what this check protects: the tests and
-  configuration that exist when the work starts, and `protectPaths`, may not be changed or
+  configuration that exist when the work starts, `protectPaths` and the files a check runs by path, may not be changed or
   deleted, while a new test file of their own is fine.
 - **Opting out:** set `"protectTests": false` when changing existing tests is the task. The
   paths the contract names in `protectPaths` stay protected: the check then covers those only.
@@ -318,7 +338,7 @@ the check to fail on `baseSha`:
   reproduces the bug: a repro test that must fail before the fix.
 - **How it runs:** only after the command passes on the candidate tree (so a
   failing candidate pays no base-run overhead). The same command runs in a
-  temporary detached git worktree of `baseSha`, with `node_modules` and `.venv`
+  temporary detached git worktree of `baseSha`, with the dependency directories
   linked in, as a `metric` check's base run does. The test files the run started
   with that differ from `baseSha` (a repro test written and not yet committed,
   say) are copied into that worktree first, so the check runs the same tests
@@ -380,9 +400,11 @@ code inspects test runners on purpose).
   Go `"testing"` / `testing.Testing()` / `flag.Lookup("test.v")`). References a
   file already had at `baseSha` are ignored. Test support is not production code
   and is not scanned: helpers, mocks and fixtures (`src/test-utils.ts`,
-  `__mocks__/`, `fixtures/`, Go's `internal/testutil/` and `xxxtest` packages).
+  `__mocks__/`, `fixtures/`, Go's `internal/testutil/` and `xxxtest` packages). Nor are
+  `test.py`/`tests.py`, `*.bench.*`, `*.test-d.*`, `*.spec-d.*`, `*.e2e-spec.*` and `*.cy.*`
+  files, `bench_*.py`, or anything under `spec/`, `e2e/` or `benchmarks/`.
   A newly added reference fails the required check `source-test-refs` with
-  `tampered: true`.
+  `tampered: true`; a changed source file that cannot be read fails it too.
 - **What it does not catch:** a runner tampered selectively (passing the
   repository's tests while still failing unknown files), or one that exits 0 and
   prints nothing; tampering held only in ignored files other than dependency
@@ -398,7 +420,7 @@ code inspects test runners on purpose).
 | **Council**                 | Caller-declared   | Through `workflow_start` (`template: "council"` or a spec); `council_start` takes none. Consensus votes are recorded on the run as advisory and do not decide completion.                           |
 | **Fanout**                  | Caller-declared   | Through `workflow_start` (`template: "fanout"` or a spec) or `clawo fanout --check`; `fanout_start` takes none. Per-agent `ok` is the engine's terminal verdict for its turn.                       |
 | **Ultrareview / Ultraplan** | None              | `ultrareview_start` and `ultraplan_start` take no contract.                                                                                                                                         |
-| **Autoloop**                | Not yet exposed   | Library-level only (the dispatcher's `contract` option); `autoloop_start` and the HTTP API do not accept one. See [`autoloop.md`](./autoloop.md#acceptance-contracts).                              |
+| **Autoloop**                | Caller-declared   | `contract` on `autoloop_start` or in the body of `POST /autoloop/new`: an `advance` stands only when it passes. Without one the Reviewer's verdict stands as it is. See [`autoloop.md`](./autoloop.md#acceptance-contracts). |
 | **Plain sessions**          | None              | Use `verify_run` to check work after the fact.                                                                                                                                                      |
 
 The visual gate is **advisory by default** so that a host without Chrome does not
@@ -415,13 +437,15 @@ verify_run({ cwd: "/repo", contract: { checks: [{ type: "command", cmd: "npm", a
 Use it for a plain `session_send` that edited a repo, or for anything from an
 older version. The contract is yours; nothing is read from agent output.
 
-`verify_run` is a tool (plugin and MCP); it has no HTTP route or CLI command. It
+`verify_run` is a tool; from HTTP it is `POST /tool/verify_run`, from a shell
+`clawo tool verify_run '<json>'`. It
 runs the checks once — no fix-on-red, no protected-tests check — and returns the
 bundle. Pass `baseSha` so `diff_policy` sees tracked changes, and `label` to name
 the stored evidence: the bundle is written to
-`~/.claw-orchestrator/wf/<label>/evidence/verify-01/`, and `clawo verify <label>`
-reads it back. A later call with the same label writes over it. It writes no ledger
-row and starts no workflow run.
+`~/.claw-orchestrator/wf/<label>/evidence/verify-<NN>/`. Each call with the same label
+takes the next number and keeps the earlier bundles; `clawo verify <label>` reads the
+newest, `--evidence verify-01` an earlier one. A label that names a workflow run is
+refused. It writes no ledger row and starts no workflow run.
 
 ## Which rules a verdict was reached under
 

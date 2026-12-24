@@ -1913,7 +1913,10 @@ describe('PersistentAgySession', () => {
       );
       setTimeout(() => closeProc(mockProc, 0), 10);
 
-      expect(((await observed) as Error).message).toContain('Timeout waiting for Antigravity response');
+      expect(await observed).toMatchObject({
+        text: 'Half',
+        event: { is_error: true, result: 'Timeout waiting for Antigravity response' },
+      });
       expect(session.getStats().turnsSucceeded).toBe(0);
       expect(session.conversationId).toBe('c1');
     });
@@ -1961,7 +1964,10 @@ describe('PersistentAgySession', () => {
       );
       setTimeout(() => closeProc(mockProc, 0), 10);
 
-      expect(((await observed) as Error).message).toContain('Timeout waiting for Antigravity response');
+      expect(await observed).toMatchObject({
+        text: 'Half',
+        event: { is_error: true, result: 'Timeout waiting for Antigravity response' },
+      });
       expect(session.getStats().turnsSucceeded).toBe(0);
     });
 
@@ -2057,7 +2063,10 @@ describe('PersistentAgySession', () => {
 
         const outcome = await observed;
         if (verdict === 'fails') {
-          expect((outcome as Error).message).toContain('Timeout waiting for Antigravity response');
+          expect(outcome).toMatchObject({
+            text: 'Partial',
+            event: { is_error: true, result: 'Timeout waiting for Antigravity response' },
+          });
           expect(session.getStats().turnsSucceeded).toBe(0);
         } else {
           expect((outcome as { text: string }).text).toBe('Partial');

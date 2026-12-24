@@ -7,6 +7,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { chooseCheckEnv } from '../../verify/check-env.js';
+import type { AcceptanceContract } from '../../verify/contract.js';
+import type { AutoloopNodeData } from '../nodes/autoloop.js';
+import type { RunRecord } from '../types.js';
+import { withoutServerCredential } from '../secrets.js';
 import { loadRun } from '../store.js';
 import { agentBlocks, BlockRelay, blockRecipients, type AgentBlock } from './grammar.js';
 import { liveHubs } from './registry.js';
@@ -16,6 +21,7 @@ import {
   copySpoolToStore,
   ensureForumSpool,
   EVENTS,
+  forumRuntimeEvents,
   forumSpoolDir,
   forumTimestamp,
   isStandaloneForumId,
@@ -24,11 +30,10 @@ import {
   oneLineTitle,
   POSTS,
   readJsonl,
-  readPosts,
   readSpoolConfig,
+  recordedConfig,
   validForumName,
   withForumLock,
-  withVouchedPosts,
   type SpoolConfig,
 } from './store.js';
 import {
@@ -51,7 +56,7 @@ import {
 } from './types.js';
 import { memberStates } from './view.js';
 
-function readScore(source: ForumScoreSource | undefined, cwd: string): unknown {
+function readScore(source: ForumScoreSource | undefined, cwd: string, env: NodeJS.ProcessEnv): unknown {
   if (!source) return undefined;
   let text: string | undefined;
   try {
@@ -64,6 +69,7 @@ function readScore(source: ForumScoreSource | undefined, cwd: string): unknown {
       const [cmd, ...args] = source.command;
       text = execFileSync(cmd, args, {
         cwd,
+        env,
         encoding: 'utf8',
         timeout: source.timeoutMs ?? 30_000,
         stdio: ['ignore', 'pipe', 'ignore'],
@@ -118,14 +124,55 @@ function checkedRecipients(names: string[] | undefined, config: SpoolConfig): st
   return out;
 }
 
-/** The directory `as` last joined the forum from: where its score is. */
-function joinedCwd(dir: string, as: string): string | undefined {
-  const events = readJsonl<ForumEvent>(path.join(dir, EVENTS));
+/** The directory `as` last joined the forum from, as the runtime recorded it: where its score is. */
+function joinedCwd(id: string, as: string): string | undefined {
+  const events = forumRuntimeEvents(id);
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
     if (e.type === 'join' && e.who === as) return e.cwd;
   }
   return undefined;
+}
+
+/**
+ * The environment the checks of `run` get. An autoloop keeps its contract in its node's config, and
+ * its Coder may have moved to another engine since the start.
+ */
+function checkEnvOf(run: RunRecord | undefined): NodeJS.ProcessEnv {
+  let contract = run?.spec.contract;
+  const nodes = (run?.spec.nodes ?? []).map((node) => {
+    if (node.kind !== 'autoloop') return node;
+    contract ??= node.config.contract as AcceptanceContract | undefined;
+    const now = (run?.nodes[node.id]?.data as AutoloopNodeData | undefined)?.roleSelection?.coder as
+      | { engine?: string }
+      | undefined;
+    return { ...node, config: { ...node.config, ...(now?.engine ? { coderEngine: now.engine } : {}) } };
+  });
+  const launcher = run?.permissionLimits?.launcher;
+  return (
+    chooseCheckEnv(contract ?? {}, { nodes, ...(launcher ? { launcher } : {}) }).env ??
+    withoutServerCredential(process.env)
+  );
+}
+
+/**
+ * The score a post by `as` carries. Its source is the forum's as the runtime
+ * recorded it, whoever posts: this runs in the server, or in an agent less
+ * confined than the one that may have edited the spool. A command runs code from
+ * the agents' workspace, so it gets the environment the run's checks get.
+ */
+function scoreFor(
+  id: string,
+  as: string,
+  recorded: ReturnType<typeof recordedConfig>,
+  spooled: SpoolConfig,
+  cwd: string | undefined,
+): unknown {
+  if (!recorded) {
+    return spooled.score ? { error: 'score unavailable: the record of this run cannot be read from here' } : undefined;
+  }
+  if (!recorded.config.score) return undefined;
+  return readScore(recorded.config.score, joinedCwd(id, as) ?? cwd ?? process.cwd(), checkEnvOf(recorded.run));
 }
 
 /**
@@ -138,7 +185,9 @@ export function forumPost(
   input: { title: string; body?: string; re?: string[]; cwd?: string; via?: 'reply'; direct?: string[] },
 ): ForumPost {
   if (isReservedForumName(as)) throw new Error(`"${as}" is reserved for the orchestrator`);
-  const config = readSpoolConfig(dir);
+  const spooled = readSpoolConfig(dir);
+  const recorded = recordedConfig(dir);
+  const config = recorded?.config ?? spooled;
   if (!validForumName(config, as)) throw new Error(`Invalid forum name ${JSON.stringify(as)}`);
   const title = input.title.replace(/[\s\p{Cc}]+/gu, ' ').trim();
   if (!title) throw new Error('A post needs a title');
@@ -146,12 +195,10 @@ export function forumPost(
   const body = (input.body ?? '').trimEnd();
   if (body.length > MAX_BODY_CHARS) throw new Error(`A body is at most ${MAX_BODY_CHARS} characters`);
   const direct = checkedRecipients(input.direct, config).filter((n) => n !== as);
-  const score = readScore(config.score, joinedCwd(dir, as) ?? input.cwd ?? process.cwd());
+  const score = scoreFor(path.basename(dir), as, recorded, spooled, input.cwd);
   const text = `${title}\n${body}`;
   return withForumLock(dir, () => {
-    // The runtime's posts count even where the spool lost them, so no id is given out twice.
-    const posts = withVouchedPosts(config.runId, readPosts(path.join(dir, POSTS)));
-    const id = nextPostId(posts);
+    const id = nextPostId(dir);
     const re = [...new Set([...(input.re ?? []), ...parseRefs(text)])].filter((r) => r !== id);
     const named = addressees(text, as, config.team);
     const post: ForumPost = {
@@ -281,7 +328,7 @@ export interface ForumRuntimeWrite {
  */
 export function forumRuntimeAppend(id: string, input: ForumRuntimePostInput): ForumRuntimeWrite {
   const dir = runtimeSpool(id);
-  const config = readSpoolConfig(dir);
+  const config = recordedConfig(dir)?.config ?? readSpoolConfig(dir);
   const reserved = isReservedForumName(input.from);
   if (!reserved && !validForumName(config, input.from)) {
     throw new Error(`Invalid forum name ${JSON.stringify(input.from)}`);
@@ -293,8 +340,7 @@ export function forumRuntimeAppend(id: string, input: ForumRuntimePostInput): Fo
   const to = checkedRecipients(input.to, config).filter((n) => n !== input.from);
   const text = `${title}\n${body}`;
   const post = withForumLock(dir, () => {
-    const posts = withVouchedPosts(id, readPosts(path.join(dir, POSTS)));
-    const postId = nextPostId(posts);
+    const postId = nextPostId(dir);
     const re = [...new Set([...(input.re ?? []), ...parseRefs(text)])].filter((r) => r !== postId);
     // As every reader will read it (a reference that is not a post id dropped),
     // so the post read back is the one vouched for, and the one routed now.
@@ -327,7 +373,14 @@ export function forumRuntimeAppend(id: string, input: ForumRuntimePostInput): Fo
   // The hub marks the post routed before its first await, so a sync cannot route it again.
   const hub = liveHubs.get(id);
   const routed = hub ? hub.routeNow(post).catch(() => undefined) : Promise.resolve(undefined);
-  return { post, notes: forumPostNotes(dir, post), routed };
+  return {
+    post,
+    // Read when asked for: most callers have no poster to tell.
+    get notes() {
+      return forumPostNotes(dir, post);
+    },
+    routed,
+  };
 }
 
 /**
@@ -344,8 +397,9 @@ export async function forumRuntimePost(
   input: ForumRuntimePostInput,
 ): Promise<{ post: ForumPost; notes: string[]; routed?: Record<string, ForumRouteOutcome> }> {
   const write = forumRuntimeAppend(id, input);
+  const { post, notes } = write;
   const routed = await write.routed;
-  return { post: write.post, notes: write.notes, ...(routed ? { routed } : {}) };
+  return { post, notes, ...(routed ? { routed } : {}) };
 }
 
 // ─── Posting by reply ───────────────────────────────────────────────────────
@@ -368,10 +422,21 @@ export interface ReplyBlock {
 /** The reply-block tag an agent posts with. */
 export const NEW_POST_TAG = 'new-forum-post';
 
-/** One `<new-forum-post>` block as a post: a title (the attribute, or the body's first line), a body, references, recipients. */
+/** The title attribute of a block as one line; `''` when it has none. */
+const titleAttr = (b: AgentBlock): string => (b.attrs.title ?? '').replace(/\s+/g, ' ').trim();
+
+/** All a `<new-forum-post>` block says, uncut: its title attribute, if any, then its body as written. */
+export function blockText(b: AgentBlock): string {
+  return [titleAttr(b), b.body].filter(Boolean).join('\n\n');
+}
+
+/**
+ * One `<new-forum-post>` block as a post: a title (the attribute, or the body's first line), a body, references,
+ * recipients. A title too long for one is cut, and the body then starts with all of it.
+ */
 export function replyBlockOf(b: AgentBlock): ReplyBlock | undefined {
   let body = b.body;
-  let title = (b.attrs.title ?? '').replace(/\s+/g, ' ').trim();
+  let title = titleAttr(b);
   if (!title) {
     // No title attribute: the first line is the title.
     const nl = body.indexOf('\n');
@@ -379,7 +444,10 @@ export function replyBlockOf(b: AgentBlock): ReplyBlock | undefined {
     body = nl < 0 ? '' : body.slice(nl + 1).trim();
   }
   if (!title) return undefined;
-  if (title.length > MAX_TITLE_CHARS) title = `${title.slice(0, MAX_TITLE_CHARS - 1)}…`;
+  if (title.length > MAX_TITLE_CHARS) {
+    title = `${title.slice(0, MAX_TITLE_CHARS - 1)}…`;
+    body = blockText(b);
+  }
   if (body.length > MAX_BODY_CHARS) body = body.slice(0, MAX_BODY_CHARS);
   const re = (b.attrs.re ?? '').split(/[\s,]+/).filter((r) => /^p\d{5,}$/.test(r));
   const to = blockRecipients(b);

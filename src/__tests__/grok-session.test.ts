@@ -1053,3 +1053,212 @@ describe('PersistentGrokSession — worktree', () => {
     expect(valuesOf(mockSpawn.mock.calls[1][1] as string[], '--cwd')).toEqual(['/tmp']);
   });
 });
+
+describe('PersistentGrokSession — forks once', () => {
+  it('forks on the first turn only, and keeps the id of the latest conversation', async () => {
+    const s = new PersistentGrokSession({
+      name: 't',
+      cwd: '/tmp',
+      resumeSessionId: 'orig',
+      forkSession: true,
+      customSessionId: 'mine',
+    });
+    await s.start();
+    const turn = async (sessionId: string | undefined, code = 0) => {
+      mockProc = createMockProcess();
+      mockSpawn.mockReturnValue(mockProc);
+      const p = s.send('hi', { waitForComplete: true });
+      setTimeout(() => (sessionId ? reply({ ...OK_RESULT, sessionId }, code) : reply({ error: 'down' }, 1)), 5);
+      await p.catch(() => undefined);
+      return (mockSpawn.mock.lastCall![1] as string[]).join(' ');
+    };
+    // A first turn that failed before it made the fork leaves it to the next one.
+    expect(await turn(undefined)).toContain('--resume orig --');
+    const first = await turn('mine');
+    expect(first).toContain('--resume orig');
+    expect(first).toContain('--fork-session --session-id mine');
+    const second = await turn('later');
+    expect(second).toContain('--resume mine');
+    expect(second).not.toMatch(/--fork-session|--session-id/);
+    expect(s.sessionId).toBe('grok-live-later');
+  });
+});
+
+describe('PersistentGrokSession — turns with no result', () => {
+  const request = {
+    type: 'usage',
+    usage: { input_tokens: 100_000, output_tokens: 1000, cache_read_input_tokens: 50_000 },
+  };
+  const stream = (lines: unknown[]) => mockProc.stdout.push(lines.map((l) => JSON.stringify(l) + '\n').join(''));
+  const started = async () => {
+    const s = new PersistentGrokSession({ name: 't', cwd: '/tmp', model: 'grok-4.6' });
+    await s.start();
+    return s;
+  };
+  const spent = {
+    turns: 1,
+    turnsSucceeded: 0,
+    toolCalls: 1,
+    tokensIn: 200_000,
+    tokensOut: 2000,
+    cachedTokens: 100_000,
+    tokensEstimated: true,
+  };
+  const price = getModelPricing('grok-4.6');
+  const cost = (200_000 * price.input + 100_000 * (price.cached ?? price.input) + 2000 * price.output) / 1e6;
+
+  it('records what the requests of a timed-out turn used', async () => {
+    const s = await started();
+    const p = s.send('hi', { waitForComplete: true, timeout: 40 });
+    setTimeout(() => stream([{ type: 'tool_call', toolCallId: 'c1', status: 'pending' }, request, request]), 5);
+    await expect(p).rejects.toThrow(/Timeout waiting for Grok/);
+    expect(s.getStats()).toMatchObject(spent);
+    expect(s.getStats().costUsd).toBeCloseTo(cost, 3);
+    mockProc.stdout.push(null);
+    mockProc.emit('close', null, 'SIGTERM');
+    expect(s.getStats()).toMatchObject(spent);
+  });
+
+  it('records what the requests of a killed turn used, and names the signal', async () => {
+    const s = await started();
+    const p = s.send('hi', { waitForComplete: true });
+    setTimeout(() => {
+      stream([{ type: 'tool_call', toolCallId: 'c1', status: 'pending' }, request, request]);
+      setTimeout(() => mockProc.emit('close', null, 'SIGTERM'), 5);
+    }, 5);
+    await expect(p).rejects.toThrow('Grok was ended by SIGTERM and gave no JSON result');
+    expect(s.getStats()).toMatchObject(spent);
+    expect(s.getStats().costUsd).toBeCloseTo(cost, 3);
+  });
+
+  it('gives the exit code, not a startup warning, as the reason', async () => {
+    const fail = async (stderr: string) => {
+      mockProc = createMockProcess();
+      mockSpawn.mockReturnValue(mockProc);
+      const s = await started();
+      const p = s.send('hi', { waitForComplete: true });
+      setTimeout(() => {
+        mockProc.stderr.emit('data', Buffer.from(stderr));
+        mockProc.emit('close', 1, null);
+      }, 5);
+      return p.then(
+        () => '',
+        (err: Error) => err.message,
+      );
+    };
+    const warning = "warning: on macOS the 'read-only' sandbox profile does not block a command's network\n";
+    expect(await fail(warning)).toBe('Grok exited with code 1 and no JSON result');
+    expect(await fail(`${warning}panic: out of memory\n`)).toBe('panic: out of memory (exit code 1)');
+  });
+});
+
+describe('PersistentGrokSession — a first turn cut short', () => {
+  const lines = (list: unknown[]) => mockProc.stdout.push(list.map((l) => JSON.stringify(l) + '\n').join(''));
+  const working = { type: 'tool_call', toolCallId: 'c1', status: 'pending' };
+  /** One send; `during` drives its process. Returns its argv. */
+  const turn = async (
+    s: InstanceType<typeof PersistentGrokSession>,
+    during: () => void,
+    opts: Record<string, unknown> = {},
+  ) => {
+    mockProc = createMockProcess();
+    mockSpawn.mockReturnValue(mockProc);
+    const sent = s.send('hi', { waitForComplete: true, ...opts }).then(
+      () => '',
+      (err: Error) => err.message,
+    );
+    setTimeout(during, 5);
+    const error = await sent;
+    const args = mockSpawn.mock.lastCall![1] as string[];
+    const flag = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+    // Let a turn that timed out close its process, as the kill would.
+    mockProc.emit('close', null, 'SIGTERM');
+    return { error, resume: flag('--resume'), newId: flag('--session-id') };
+  };
+  const started = async (extra: Record<string, unknown> = {}) => {
+    const s = new PersistentGrokSession({ name: 't', cwd: '/tmp', ...extra });
+    await s.start();
+    return s;
+  };
+
+  it('is resumed by the next send after a timeout', async () => {
+    const s = await started();
+    const first = await turn(s, () => lines([working]), { timeout: 40 });
+    expect(first.error).toMatch(/Timeout/);
+    expect(first.newId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(s.sessionId).toBe(`grok-live-${first.newId}`);
+    const second = await turn(s, () => reply({ ...OK_RESULT, sessionId: first.newId }));
+    expect(second).toEqual({ error: '', resume: first.newId, newId: undefined });
+  });
+
+  it('is resumed after an interrupt, under the id the caller chose too', async () => {
+    const s = await started({ customSessionId: '11111111-2222-3333-4444-555555555555' });
+    const first = await turn(s, () => {
+      lines([working]);
+      setTimeout(() => {
+        expect(s.interruptRun()).toBe(true);
+        mockProc.emit('close', null, 'SIGTERM');
+      }, 5);
+    });
+    expect(first.newId).toBe('11111111-2222-3333-4444-555555555555');
+    const second = await turn(s, () => reply(OK_RESULT));
+    expect(second).toEqual({ error: '', resume: first.newId, newId: undefined });
+  });
+
+  it('is not resumed when the model had not started: the next send opens a conversation of its own', async () => {
+    const s = await started();
+    const first = await turn(s, () => mockProc.emit('close', null, 'SIGTERM'));
+    const second = await turn(s, () => reply(OK_RESULT));
+    expect(second.resume).toBeUndefined();
+    expect(second.newId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(second.newId).not.toBe(first.newId);
+  });
+
+  it('says so when grok had not saved it, and then starts over', async () => {
+    const s = await started();
+    const first = await turn(s, () => lines([working]), { timeout: 40 });
+    const second = await turn(s, () => {
+      mockProc.stderr.emit('data', Buffer.from(`Error: session ${first.newId} not found\n`));
+      mockProc.emit('close', 1, null);
+    });
+    expect(second.resume).toBe(first.newId);
+    expect(second.error).toMatch(/not found.*the next message starts a new conversation/);
+    expect((await turn(s, () => reply(OK_RESULT))).resume).toBeUndefined();
+  });
+
+  it('learns the worktree it made from the next turn that ends', async () => {
+    const s = await started({ worktree: 'feat' });
+    const first = await turn(s, () => lines([working]), { timeout: 40 });
+    expect(s.getStats().grokWorktreePath).toBeUndefined();
+    await turn(s, () => reply({ ...OK_RESULT, sessionId: first.newId, cwd: '/wt/feat' }));
+    expect(s.getStats().grokWorktreePath).toBe('/wt/feat');
+    await turn(s, () => reply({ ...OK_RESULT, sessionId: first.newId, cwd: '/wt/feat' }));
+    const args = mockSpawn.mock.lastCall![1] as string[];
+    expect(args[args.indexOf('--cwd') + 1]).toBe('/wt/feat');
+  });
+
+  it('counts the requests of a turn whose closing line leaves the cut-off turn out', async () => {
+    const s = await started({ model: 'grok-4.6' });
+    const usage = { input_tokens: 1_000_000, output_tokens: 0, cache_read_input_tokens: 0 };
+    await turn(s, () => {
+      lines([
+        { type: 'usage', usage },
+        {
+          type: 'end',
+          stopReason: 'cancelled',
+          sessionId: OK_RESULT.sessionId,
+          usage_is_incomplete: true,
+          usage: { input_tokens: 0, output_tokens: 0 },
+        },
+      ]);
+      mockProc.stdout.push(null);
+      mockProc.emit('close', 143);
+      // What the turn cost by grok's own record is asked for next; it has none.
+      const record = createMockProcess();
+      mockSpawn.mockReturnValue(record);
+      setTimeout(() => record.emit('close', 1), 10);
+    });
+    expect(s.getStats()).toMatchObject({ tokensIn: 1_000_000, tokensEstimated: true });
+    expect(s.getStats().costUsd).toBeCloseTo(getModelPricing('grok-4.6').input, 4);
+  });
+});

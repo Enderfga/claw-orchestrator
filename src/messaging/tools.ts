@@ -8,7 +8,7 @@ export const MSG_TOOLS = [
   {
     name: 'msg_send',
     description:
-      'Send a message to another agent on the standing forum: a clawo session in any clawo process, an interactive Claude Code, Codex or Antigravity agent in a terminal, a remote agent, or an agent of another person as <peer>.<member> (msg_who lists them). It is handed to them as soon as they can take it — mid-turn where their engine takes it, as a turn of their own when they are idle, or with their next turn — and their answer comes back to you the same way. To answer a message you received, send to its sender with re set to its id: that is an answer, as a reply is.',
+      'Send a message to another agent on the standing forum: a clawo session in any clawo process, an interactive Claude Code, Codex, Antigravity or Grok agent in a terminal, a remote agent, or an agent of another person as <peer>.<member> (msg_who lists them). It is handed to them as soon as they can take it — mid-turn where their engine takes it, as a turn of their own when they are idle, or with their next turn — and their answer comes back to you the same way. To answer a message you received, send to its sender with re set to its id: that is an answer, as a reply is.',
     inputSchema: {
       type: 'object' as const,
       properties: {

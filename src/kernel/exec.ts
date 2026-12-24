@@ -49,6 +49,9 @@ export interface ExecOptions {
 /** How often a running command looks at its `signal`. */
 const SIGNAL_POLL_MS = 200;
 
+/** How long after the command exits, or is killed, its output may stay open. */
+const OUTPUT_GRACE_MS = 2_000;
+
 /** Only the tail of output is ever used, so a runaway printer cannot OOM us. */
 export const MAX_CAPTURE_BYTES = 512 * 1024;
 export const DEFAULT_EXEC_TIMEOUT_MS = 10 * 60_000;
@@ -61,8 +64,9 @@ function appendCapped(buf: string, chunk: string, cap: number): string {
 /**
  * Kill the child's whole process group, falling back to the bare pid when the
  * platform refused to give us a group (Windows, or a spawn that never started).
+ * `groupOnly`: the child has ended, and its pid may be another process by now.
  */
-function killTree(pid: number | undefined): void {
+function killTree(pid: number | undefined, groupOnly = false): void {
   if (!pid) return;
   try {
     process.kill(-pid, 'SIGKILL');
@@ -70,6 +74,7 @@ function killTree(pid: number | undefined): void {
   } catch {
     // No process group — fall through to the direct kill.
   }
+  if (groupOnly) return;
   try {
     process.kill(pid, 'SIGKILL');
   } catch {
@@ -97,12 +102,15 @@ export function exec(cmd: string, args: string[] = [], opts: ExecOptions = {}): 
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let poll: ReturnType<typeof setInterval> | undefined;
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    let exitCode: number | null = null;
 
     const finish = (code: number | null): void => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       if (poll) clearInterval(poll);
+      if (grace) clearTimeout(grace);
       resolve({ code, out, err, timedOut, durationMs: Date.now() - startedAt });
     };
 
@@ -124,11 +132,27 @@ export function exec(cmd: string, args: string[] = [], opts: ExecOptions = {}): 
       return;
     }
 
+    // 'close' waits for every process that holds the output open, and one in a session of its own
+    // outlives the kill of the group. So the wait for it is bounded once the command has ended.
+    const closeSoon = (): void => {
+      grace ??= setTimeout(() => {
+        // After a poll phase: output that arrived while this process was busy is read first.
+        setImmediate(() => {
+          if (settled) return;
+          killTree(child.pid, child.exitCode !== null || child.signalCode !== null);
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(exitCode);
+        });
+      }, OUTPUT_GRACE_MS);
+    };
+
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
         timedOut = true;
         err = appendCapped(err, `\n[exec] timed out after ${timeoutMs}ms — killed\n`, cap);
         killTree(child.pid);
+        closeSoon();
       }, timeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
     }
@@ -137,6 +161,7 @@ export function exec(cmd: string, args: string[] = [], opts: ExecOptions = {}): 
       const stop = (): void => {
         err = appendCapped(err, `\n[exec] cancelled — killed\n`, cap);
         killTree(child.pid);
+        closeSoon();
       };
       if (signal.aborted) stop();
       else {
@@ -159,6 +184,13 @@ export function exec(cmd: string, args: string[] = [], opts: ExecOptions = {}): 
       err = appendCapped(err, e.message, cap);
       finish(null);
     });
+    child.on('exit', (code: number | null) => {
+      // The command has ended: neither its timeout nor a cancel applies to what it left behind.
+      exitCode = code;
+      if (timer) clearTimeout(timer);
+      if (poll) clearInterval(poll);
+      closeSoon();
+    });
     child.on('close', (code: number | null) => {
       out = appendCapped(out, outDecoder.end(), cap);
       err = appendCapped(err, errDecoder.end(), cap);
@@ -173,12 +205,6 @@ export function exec(cmd: string, args: string[] = [], opts: ExecOptions = {}): 
       child.stdin.end(opts.input);
     }
   });
-}
-
-/** Convenience for the common "did it exit 0" question. */
-export async function execOk(cmd: string, args: string[] = [], opts: ExecOptions = {}): Promise<boolean> {
-  const r = await exec(cmd, args, opts);
-  return r.code === 0;
 }
 
 /** Last N lines of a string — the shape every failure tail wants. */

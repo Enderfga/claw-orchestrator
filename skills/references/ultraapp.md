@@ -73,7 +73,8 @@ are the forum's members: each is briefed for its round, can ask the others with
 `ASK @agent-B`, and has its round report posted for it. The council's sessions
 carry the build run's id. Each round report becomes a `council-round` build
 event (`{ round, agentName, vote }`, the vote read from the seat's reply), which
-the narrator turns into chat between `build-start` and `council-consensus`.
+the narrator turns into chat between `build-start` and `council-consensus`. When a
+build fails, its phase and reason are written to the chat as well, without the narrator.
 
 The interview and the done-mode conversation are deliberately not workflows.
 They are user-driven and open-ended, with no predetermined sequence of steps;
@@ -111,7 +112,10 @@ clawo serve --ultraapp-runtime docker  # opt-in
 | `host`   | `npm install && npm run build` | `npm start` (detached, `setsid`-equivalent) | Zero extra deps; works anywhere Node works; faster start. | No process isolation; deps installed under the user. |
 | `docker` | `docker build .`               | `docker run -d --restart unless-stopped`    | Per-app isolation, restart policy, image is the artefact. | Requires a running Docker daemon.                    |
 
-Both modes allocate a backend port in `[19100, 19999]`. The reverse-
+Both modes allocate a backend port in `[19100, 19999]` that no version of any app
+was deployed on and nothing listens on. A version keeps its port, and in `host`
+mode starting it again is refused while another process listens there. A deploy
+whose health check fails is removed, which frees its port. The reverse-
 proxy router runs at port `19000` (auto-fallback up to `19099` if
 taken) and maps `/forge/<slug>/*` to the right backend. In `docker` mode the
 backend port is published on `127.0.0.1` only (`-p 127.0.0.1:<port>:3000`), since
@@ -172,7 +176,8 @@ Run ids have the form `ua-<timestamp>-<hex>`. The build queue
 directories, in `~/.claw-orchestrator/ultraapps/`. A run is read back from its
 directory on first use, so every route works on a run started before the
 orchestrator restarted; its interview session is restarted by name on the run's
-next turn, which resumes the persisted conversation.
+next turn, which resumes the persisted conversation. The same happens when the
+session was unloaded for being idle.
 
 ## HTTP routes (drive headlessly)
 
@@ -185,16 +190,16 @@ are JSON (`Content-Type: application/json`) and capped at 5 MB.
 | `GET /ultraapp/list`                  | All runs (runId, title, mode, createdAt, updatedAt), newest first.                                                                     |
 | `POST /ultraapp/new`                  | No body. Returns `{ runId }`.                                                                                                          |
 | `GET /ultraapp/<id>`                  | Full snapshot: spec + chat + state.                                                                                                    |
-| `POST /ultraapp/<id>/answer`          | Body: `{ value, freeform? }`. Submit interview answer.                                                                                 |
+| `POST /ultraapp/<id>/answer`          | Body: `{ value, freeform? }`. Submit interview answer; 400 when both are blank.                                                        |
 | `POST /ultraapp/<id>/spec-edit`       | Body: `{ patch: [...] }` (RFC 6902 ops). Edit the spec mid-interview.                                                                  |
 | `POST /ultraapp/<id>/files`           | Add an example file: body `{ filename, dataB64 }` or `{ absolutePath }` (below).                                                       |
 | `GET /ultraapp/<id>/events`           | SSE stream of `ultraapp` events: questions, spec updates, chat, completeness, interview completion, build events, the app URL, errors. |
-| `POST /ultraapp/<id>/build`           | Validate spec strictly + enqueue.                                                                                                      |
+| `POST /ultraapp/<id>/build`           | Validate spec strictly + enqueue. Refused in the cases [below](#durable-build-queue).                                                  |
 | `POST /ultraapp/<id>/build/cancel`    | Cancel a queued or in-flight build.                                                                                                    |
 | `GET /ultraapp/<id>/artifacts`        | List `versions/vN/`.                                                                                                                   |
 | `POST /ultraapp/<id>/start`           | Start the deployed container/process of the live version and re-register its route.                                                    |
 | `POST /ultraapp/<id>/stop`            | Stop without deleting; the route is deregistered until `start`.                                                                        |
-| `POST /ultraapp/<id>/delete`          | Stop every deployed version, remove the images, and delete all per-run state.                                                          |
+| `POST /ultraapp/<id>/delete`          | Cancel the run's build, stop every deployed version, remove the images, and delete all per-run state. A `warning` names what could not be removed. |
 | `POST /ultraapp/<id>/feedback`        | Body: `{ text }`. Done-mode classifier routes cosmetic / spec-delta / structural.                                                      |
 | `POST /ultraapp/<id>/promote-version` | Body: `{ version: "vN" }`. Make that version live, deploying it first if it never was.                                                 |
 
@@ -223,12 +228,14 @@ ultraapp_start_container ultraapp_stop_container ultraapp_delete
 
 ## Done-mode feedback classification
 
-After the run reaches `done`, chat input goes to a per-run Haiku
-classifier. Three classes:
+After the run reaches `done`, each chat message goes to a Haiku classifier
+session of its own. When that session fails, the chat says so and nothing is
+changed. When the turn that opens a focused interview fails, the run goes back to
+`done`; send the feedback again. Three classes:
 
 | Class        | Routes to         | Behaviour                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | ------------ | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cosmetic`   | Patcher           | Copies the live version's codebase to the next `versions/vN/`, then a Claude Opus session generates a unified diff against the copy → `applyUnifiedDiff` (every file it names must resolve inside the copy, symlinks included, and a diff with one refused or conflicting file applies nothing) → validate via fix-on-failure. On success the copy is recorded as `vN` (not deployed; the live app is untouched until you promote it); on any failure the copy is discarded and the reason posted to chat. |
+| `cosmetic`   | Patcher           | Copies the live version's codebase to the next `versions/vN/`, then a Claude Opus session, working in the copy, reads it and returns a unified diff (its own edits are undone) → `applyUnifiedDiff` (every file it names must resolve inside the copy, symlinks included, and a diff with one refused or conflicting file applies nothing) → run the build contract on the copy, without repair rounds. On success the copy is recorded as `vN` (not deployed; the live app is untouched until you promote it); on any failure the copy is discarded and the reason posted to chat. |
 | `spec-delta` | Focused interview | Flips mode back to `interview` with a bootstrap message that names the field(s) being changed. Completion auto-triggers a fresh `startBuild`, which builds the next `vN`, deploys it in place of the live version and stops the one it replaced.                                                                                                                                                                                                                                                           |
 | `structural` | Suggestion only   | Posts a narrator note: "this sounds like a different app — click + New".                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
@@ -328,7 +335,16 @@ the usual macOS app paths, then `PATH`.
 The build queue is persisted to `~/.claw-orchestrator/ultraapps/build-queue.json`
 and restored on startup. Builds run one at a time, first in, first out. Only one
 process owns the queue: restoring it takes a lease, and a process that cannot
-take the lease starts with an empty queue.
+take the lease starts with an empty queue. A build started there is refused while
+the owner lives; once it is gone, the next build started takes the queue over, with
+the builds left in it.
+
+Starting a build is refused when the spec is invalid or incomplete, when the run is
+being built already (wait for it, or cancel it first), and when another run has an
+app of the same `meta.name` deployed, queued or building, since the name is the
+app's route: rename the app or delete the other run. The deploy checks the name
+again. A run already waiting in the queue is not added twice; its spec is read when
+its build starts.
 
 A build that was in flight when the process died, or when it stopped cleanly
 (SIGTERM, SIGINT: the build's run is suspended, not cancelled), goes back to the
@@ -336,14 +352,3 @@ A build that was in flight when the process died, or when it stopped cleanly
 finished (see [The build is a workflow run](#the-build-is-a-workflow-run)), so a
 finished council is not paid for twice. A build started again after it completed,
 failed or was cancelled is a fresh run under the same id.
-
-## Known limitations
-
-- The interview, spec edits, file additions, builds, done-mode feedback and the
-  `events` stream work only on a run created by the running process. After a
-  restart they answer `unknown runId`; listing, reading, start / stop / delete
-  and promote still work.
-- The done-mode patcher loop occasionally hangs between
-  feedback classification and the start of the patcher's Claude Opus session;
-  cosmetic changes can be applied manually until the underlying race
-  is fixed.

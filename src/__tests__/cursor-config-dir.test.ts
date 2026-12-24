@@ -6,6 +6,8 @@ import { describe, it, expect, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { CursorConfigMirror, cursorConfigHome } from '../cursor-config-dir.js';
 
 const made: string[] = [];
@@ -51,6 +53,15 @@ describe('CursorConfigMirror', () => {
     expect(fs.readFileSync(copy, 'utf8')).toContain('auto-smart');
   });
 
+  it('passes over a link that leads nowhere, the chats link included', () => {
+    const home = userHome();
+    fs.symlinkSync('/nonexistent/commands', path.join(home, 'commands'));
+    fs.symlinkSync('/nonexistent/chats', path.join(home, 'chats'));
+    const dir = path.join(tmp('cursor-mirror-'), 'm');
+    expect(new CursorConfigMirror(dir, { source: home }).prepare()).toBe(dir);
+    expect(fs.readdirSync(dir).sort()).toEqual(['acp-sessions', 'cli-config.json', 'mcp.json', 'skills']);
+  });
+
   it('removes its links and never what they point at', () => {
     const home = userHome();
     const dir = path.join(tmp('cursor-mirror-'), 'm');
@@ -77,6 +88,30 @@ describe('CursorConfigMirror', () => {
     expect(new CursorConfigMirror(dir, { source: path.join(dir, 'absent') }).prepare()).toBeUndefined();
     expect(fs.existsSync(dir)).toBe(false);
   });
+
+  it("is gone, with the session's agents plugin, when this process exits before a stopped turn's agent has", () => {
+    const home = userHome();
+    const work = tmp('cursor-exit-');
+    const bin = path.join(work, 'cursor-agent');
+    fs.writeFileSync(bin, '#!/bin/sh\n[ "$1" = --version ] && echo 2026.12.15-99da7c2 && exit 0\nexec sleep 20\n', {
+      mode: 0o755,
+    });
+    const tmpDir = path.join(work, 'tmp');
+    fs.mkdirSync(tmpDir);
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const child = spawnSync(
+      path.join(root, 'node_modules', '.bin', 'tsx'),
+      [fileURLToPath(new URL('./fixtures/cursor-exit-child.ts', import.meta.url)), work],
+      {
+        encoding: 'utf8',
+        timeout: 30_000,
+        env: { ...process.env, CURSOR_BIN: bin, CURSOR_CONFIG_DIR: home, TMPDIR: tmpDir },
+      },
+    );
+    // The mirror and the agents plugin were there while the turn ran.
+    expect(child.stdout.trim()).toBe('2');
+    expect(fs.readdirSync(tmpDir).filter((f) => f.startsWith('claw-cursor-'))).toEqual([]);
+  }, 40_000);
 
   it('finds the user directory as Cursor does', () => {
     expect(cursorConfigHome({ CURSOR_CONFIG_DIR: '/x/cfg' })).toBe('/x/cfg');

@@ -88,6 +88,8 @@ Output modes: `text/plain` and the same image types.
 - A message without `contextId` opens a context with a new UUID; the response names it. A client may choose
   its own `contextId` (1–128 letters, digits, `.`, `_`, `-`, starting with a letter or digit); another one is
   refused with `InvalidParams`.
+- A message sent again in its context — the same `messageId` and parts, after its response was lost — is
+  answered with the task the first one started, unless that task failed or was canceled.
 - Tasks of one context run one at a time, in the order they arrived; each later one waits `SUBMITTED`.
 - A context that names no `cwd` works in a directory of its own, `~/.claw-orchestrator/a2a/a2a-<contextId>`
   (`CLAWO_A2A_DIR` moves the root), created mode 0700.
@@ -326,10 +328,10 @@ agent keeps the conversation:
 
 - With `capabilities.streaming` on the card, the message goes by `SendStreamingMessage` and the reply streams
   as the agent sends artifact chunks. Otherwise it goes by `SendMessage` with `returnImmediately`, and the task
-  is polled with `GetTask` (after 250 ms, 500 ms, then every second) until it ends. A stream that closes
-  before its task ends is followed the same way, by `GetTask`, until the task ends or the turn times out; a
-  turn whose task cannot be followed (`GetTask` refused, or no task named) fails, naming the state it was
-  left in.
+  is polled with `GetTask` (after 250 ms, 500 ms, then every second) until it ends. A stream that closes or is
+  cut before its task ends is followed the same way, by `GetTask`, until the task ends or the turn times out.
+  A poll that gets no answer, or a gateway's 5xx, is tried again, for up to five minutes. A turn whose task cannot be followed
+  (`GetTask` refused, or no task named) fails, naming the state it was left in, and its task is cancelled.
 - The reply is the text of the task's artifacts; with none, a direct `Message` reply or the last status
   message.
 - `COMPLETED` is a successful turn. `FAILED`, `REJECTED` and `CANCELED` fail it with the agent's status
@@ -338,7 +340,8 @@ agent keeps the conversation:
   `AUTH_REQUIRED` fails the turn (nothing here can authorize), and the next send also goes to that task.
 - An interrupt (`clawo session-interrupt`, `POST /session/interrupt`) sends `CancelTask` for the task in flight, as soon as the agent has named it; the turn
   ends `interrupted` when the agent reports the task canceled, or after 15 seconds, or when the cancel cannot
-  be sent. A turn past its timeout is cancelled the same way.
+  be sent. A turn past its timeout, or whose session is stopped, ends at once and its task is cancelled the same
+  way; a server that shuts down waits up to two seconds for those cancels to be sent.
 - A message mid-turn (`deliverMidTurn`: inbox deliveries, a goal's steer) is a `SendMessage` naming the
   running task; an agent that refuses it gets the message as the next turn instead.
 - Images (`session_send` `images`) go as raw parts when the card's `defaultInputModes` take their type;

@@ -2201,6 +2201,7 @@ function fakeRes() {
     end: () => {},
     setHeader: () => {},
     write: () => true,
+    on: () => {},
   } as unknown as Parameters<typeof handleChatCompletion>[3];
 }
 

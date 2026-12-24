@@ -76,7 +76,7 @@ interface SessionManagerLike {
       onChunk?: (chunk: string) => void;
       onEvent?: (event: { type: string; tool?: { name?: string; input?: unknown }; result?: string }) => void;
     },
-  ): Promise<{ output: string; sessionId?: string; images?: Array<{ path: string }> }>;
+  ): Promise<{ output: string; sessionId?: string; images?: Array<{ path: string }>; error?: string }>;
   stopSession(name: string, opts?: { keepPersisted?: boolean }): Promise<void>;
   /** Whether the session is live in memory; one idle past the manager's TTL is not. */
   hasSession?(name: string): boolean;
@@ -776,6 +776,10 @@ export function createAcpAgent(manager: SessionManagerLike, options: AcpAgentOpt
         }
         await emitImages((raced as { images?: Array<{ path: string }> }).images, emit);
         await emitUsage(manager, state, emit);
+        if (cancelled) return { stopReason: 'cancelled' };
+        // A turn that failed part-way (the engine died, a spend cap) returns what it had, with the error beside it.
+        const { error } = raced as { error?: string };
+        if (error) throw new Error(error);
         return { stopReason: 'end_turn' };
       } catch (err) {
         if (cancelled) return { stopReason: 'cancelled' };

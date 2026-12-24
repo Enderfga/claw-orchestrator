@@ -32,6 +32,7 @@ import {
 } from '../../kernel/templates/index.js';
 import { Fanout } from '../../fanout.js';
 import { Council } from '../../council.js';
+import { PersistentAcpSession } from '../../persistent-acp-session.js';
 import type { WorkflowSpec } from '../../kernel/types.js';
 
 let tmp: string;
@@ -100,6 +101,23 @@ describe('heldPermissions', () => {
         sandboxMode: 'read-only',
       });
     }
+  });
+
+  it('holds a reader on an ACP agent by plan alone: it takes no sandbox', () => {
+    const pair = { permissionMode: 'plan', sandboxMode: 'read-only' } as const;
+    for (const limits of [undefined, { permissionMode: 'bypassPermissions' }, { permissionMode: 'acceptEdits' }]) {
+      expect(heldPermissions(pair, 'acp', limits as PermissionLimits | undefined)).toEqual({ permissionMode: 'plan' });
+    }
+    for (const limits of [{ sandboxMode: 'read-only' }, { permissionMode: 'plan' }] as PermissionLimits[]) {
+      for (const own of [{}, pair, { sandboxMode: 'read-only' as const }]) {
+        expect(heldPermissions(own, 'acp', limits)).toEqual({ permissionMode: 'plan' });
+      }
+    }
+    // Asked for the sandbox alone, it keeps it, and the session refuses to start.
+    expect(heldPermissions({ sandboxMode: 'read-only' }, 'acp', undefined).sandboxMode).toBe('read-only');
+    expect(heldPermissions({ sandboxMode: 'read-only' }, 'acp', { permissionMode: 'acceptEdits' }).sandboxMode).toBe(
+      'read-only',
+    );
   });
 
   it('lets an agent bypass permissions only where the session bypasses them unsandboxed', () => {
@@ -257,6 +275,24 @@ describe('mode templates under the session’s limits', () => {
     }
   });
 
+  it('every agent of a mode on an ACP engine can start, and its readers still count as sandboxed', () => {
+    for (const over of [{}, { permissionMode: 'acceptEdits' as const }, { permissionMode: 'plan' as const }]) {
+      for (const build of BUILDERS) {
+        const spec = build(input({ ...over, engines: ['acp:kimi-code'] }));
+        const agents = agentsOf(spec);
+        // The checks' environment is chosen from what the spec says (`sandboxedAgents`).
+        if (over.permissionMode === 'plan') for (const a of agents) expect(reads(a.obj), a.where).toBe(true);
+        for (const a of agents) {
+          const held = heldPermissions(a.obj, 'acp', over);
+          expect(
+            () => new PersistentAcpSession({ name: a.where, cwd: tmp, acpAgent: 'kimi-code', ...held } as never),
+            `${spec.name} ${a.where}`,
+          ).not.toThrow();
+        }
+      }
+    }
+  });
+
   it("hands the session's tool lists to the agents, and refuses an engine that cannot hold its denied tools", () => {
     const limits = {
       permissionMode: 'acceptEdits' as const,
@@ -306,6 +342,34 @@ const kernelWith = (m: unknown) =>
   registerDefaultExecutors(new RunKernel({ manager: m as never, nodeTimeoutMs: 30_000 }));
 
 describe("the kernel holds a run's agents to its permissionLimits", () => {
+  it('a fan-out goal on an ACP agent that asks to read only is refused, not run writable', async () => {
+    const m = recorder();
+    const kernel = kernelWith({ ...m, goalSession: () => undefined });
+    const run = await kernel.start({
+      name: 'goal',
+      cwd: tmp,
+      nodes: [
+        {
+          id: 'fan',
+          kind: 'fanout',
+          prompt: 'look',
+          agents: [
+            {
+              name: 'a1',
+              engine: 'acp',
+              acpAgent: 'kimi-code',
+              objective: 'review it',
+              permissionMode: 'plan',
+              sandboxMode: 'read-only',
+            },
+          ],
+        },
+      ],
+    });
+    await kernel.wait(run.runId);
+    expect(m.configs[0]).toMatchObject({ engine: 'acp', sandboxMode: 'read-only' });
+  });
+
   const limits: PermissionLimits = { permissionMode: 'acceptEdits', disallowedTools: ['WebFetch'] };
 
   it('agent, map and fan-out sessions with no permissions of their own: no bypass, sandboxed, tools denied', async () => {
@@ -364,6 +428,29 @@ describe("the kernel holds a run's agents to its permissionLimits", () => {
     expect(m.configs).toHaveLength(0);
   });
 
+  it('tells fan-out agents the limits hold read-only to post by blocks, not in a shell', async () => {
+    const m = recorder();
+    const told: string[] = [];
+    const kernel = kernelWith({
+      ...m,
+      async sendMessage(_name: string, message: string) {
+        told.push(message);
+        return { output: 'ok', events: [] } as never;
+      },
+    });
+    const agents = ['fa', 'fb'].map((name) => ({ name, engine: 'claude' as const }));
+    const run = await kernel.start(
+      { name: 'brief', cwd: tmp, forum: {}, nodes: [{ id: 'fan', kind: 'fanout', prompt: 'look', agents }] },
+      { permissionLimits: { permissionMode: 'plan' } },
+    );
+    await kernel.wait(run.runId);
+    expect(told).toHaveLength(2);
+    for (const text of told) {
+      expect(text).toContain('This session is read-only');
+      expect(text).not.toContain('run them in a shell');
+    }
+  });
+
   it('carries the limits into a subflow, whose agents are held too', async () => {
     const m = recorder();
     const kernel = kernelWith(m);
@@ -417,6 +504,77 @@ describe('Fanout and Council hold their default to the limits', () => {
       error: expect.stringMatching(/not supported on engine 'codex'/),
     });
     expect(m.configs).toHaveLength(0);
+  });
+
+  it('holds the synthesis pass to the tools the session denies', async () => {
+    const permissionLimits = { disallowedTools: ['WebFetch'] };
+    const run = async (synthesisEngine?: 'claude' | 'codex') => {
+      const m = recorder();
+      const done = await new Fanout(
+        {
+          task: 't',
+          projectDir: tmp,
+          agents: [
+            { name: 'a', engine: 'grok' },
+            { name: 'b', engine: 'claude' },
+          ],
+          synthesize: true,
+          ...(synthesisEngine ? { synthesisEngine } : {}),
+          permissionLimits,
+        },
+        m as never,
+      ).run();
+      return { m, done };
+    };
+    const claude = await run('claude');
+    expect(claude.done.synthesis).toBe('ok');
+    expect(claude.m.of('-synthesis')[0]).toMatchObject({ engine: 'claude', disallowedTools: ['WebFetch'] });
+
+    // An engine that cannot hold them is refused before any agent is paid for.
+    const codex = await run('codex');
+    expect(codex.done.status).toBe('error');
+    expect(codex.done.error).toMatch(/synthesis: the session denies tools \(WebFetch\)/);
+    expect(codex.m.configs).toHaveLength(0);
+
+    // Unnamed, the pass goes to an agent's engine when the default one cannot hold them.
+    const savedConfig = process.env.CLAWO_CONFIG;
+    process.env.CLAWO_CONFIG = path.join(tmp, 'config.json');
+    fs.writeFileSync(process.env.CLAWO_CONFIG, JSON.stringify({ defaults: { engine: 'codex' } }));
+    try {
+      const unnamed = await run();
+      expect(unnamed.m.of('-synthesis')[0]).toMatchObject({ engine: 'grok', disallowedTools: ['WebFetch'] });
+    } finally {
+      if (savedConfig === undefined) delete process.env.CLAWO_CONFIG;
+      else process.env.CLAWO_CONFIG = savedConfig;
+    }
+  });
+
+  it('a fan-out node whose synthesis is refused says why', async () => {
+    const m = recorder();
+    const kernel = kernelWith(m);
+    const run = await kernel.start(
+      {
+        name: 'f',
+        cwd: tmp,
+        nodes: [
+          {
+            id: 'f',
+            kind: 'fanout',
+            prompt: 'go',
+            agents: [
+              { name: 'a', engine: 'claude' },
+              { name: 'b', engine: 'claude' },
+            ],
+            synthesize: true,
+            synthesisEngine: 'codex',
+          },
+        ],
+      },
+      { permissionLimits: { disallowedTools: ['WebFetch'] } },
+    );
+    const done = (await kernel.wait(run.runId))!;
+    expect(done.state).toBe('failed');
+    expect(done.nodes.f.error).toMatch(/synthesis: the session denies tools/);
   });
 
   it('a fan-out agent with no permission mode bypasses only where the session does', async () => {

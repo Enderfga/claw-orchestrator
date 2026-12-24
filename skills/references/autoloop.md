@@ -28,11 +28,11 @@ This page is the operator reference.
 | **Coder**    | claude / sonnet | workspace                                      | code changes, eval execution                     |
 | **Reviewer** | claude / sonnet | `<workspace>/tasks/<run_id>/reviewer_sandbox/` | distrust audit; advance / hold / rollback        |
 
-Each role can use any built-in engine except `acp`, or a `custom` engine config
+Each role can use any built-in engine except `acp` and `a2a`, or a `custom` engine config
 supplied by a local caller (custom engines name an executable, so the HTTP API
-does not accept them — see [tools.md](./tools.md)). `acp` is refused for every
-role: a role is configured by engine name alone and has no field for the ACP
-agent to start. If a non-Claude role omits `model`, that CLI uses its own default
+does not accept them — see [tools.md](./tools.md)). `acp` and `a2a` are refused
+for every role: a role is configured by engine name alone and has no field for
+the agent to use. If a non-Claude role omits `model`, that CLI uses its own default
 model rather than receiving the Claude `opus` / `sonnet` defaults. Claude receives
 each role's instructions as its system prompt; every other engine receives them
 in-band, at the top of each message to that role.
@@ -143,18 +143,19 @@ carry it, and only on an engine that takes messages mid-turn (Claude Code,
 **What the loop posts.** Each envelope is posted once, under the role that sent
 it, or as `orchestrator` when the runner or an operator sent it:
 
-| Envelope                       | Post                                                                                                                     |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
-| user chat                      | The user's post `INFO @planner: …` to the Planner alone (its @names address no other role), handed over as its turn.     |
-| `directive`                    | `INFO @coder: iter N directive — <goal>`, with constraints and criteria; the Coder's turn.                               |
-| `directive_ack`                | `ASK @planner: iter N — <question>` when the Coder needs a clarification; the Planner's turn.                            |
-| `iter_artifacts`               | `DONE: iter N — <summary>`: files changed, the evaluation, paths to `diff.patch` and `eval_output.json`; never the diff. |
-| `review_verdict`               | `WIN: iter N advance` or `FAIL: iter N hold/rollback`, with the audit notes and the acceptance result, for the Planner.  |
-| `phase_error`, `send_timeout`  | `FAIL @planner: …` with the error.                                                                                       |
-| `pause`, `resume`, `terminate` | `INFO: loop paused / resumed / terminated — <reason>`, for the user.                                                     |
-| `push_user`                    | `INFO`, `FAIL` or `ASK` for the user, as the push goes out (a repeat the push dedup drops is not posted).                |
+| Envelope                       | Post                                                                                                                      |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| user chat                      | The user's post `INFO @planner: …` to the Planner alone (its @names address no other role), handed over as its turn.      |
+| `directive`                    | `INFO @coder: iter N directive — <goal>`, with constraints and criteria; the Coder's turn.                                |
+| `directive_ack`                | `ASK @planner: iter N — <question>` when the Coder needs a clarification; the Planner's turn.                             |
+| `iter_artifacts`               | `DONE: iter N — <summary>`: files changed, the evaluation, paths to `diff.patch` and `eval_output.json`; never the diff.  |
+| `review_verdict`               | `WIN: iter N advance` or `FAIL: iter N hold/rollback`, with the audit notes and the acceptance result, for the Planner.   |
+| `phase_error`, `send_timeout`  | `FAIL @planner: …` with the error.                                                                                        |
+| `pause`, `resume`, `terminate` | `INFO: loop paused / resumed / terminated — <reason>`, for the user.                                                      |
+| `push_user`                    | `INFO`, `FAIL` or `ASK` (a decision the Planner asks for), as the push goes out (a repeat the dedup drops is not posted). |
 
-`review_request` and `iter_done` are not posted. A Planner turn whose controls
+The next `directive` answers the clarifications still open, and the user's next chat the last decision the Planner
+asked for, so neither stays listed as an open ASK. `review_request` and `iter_done` are not posted. A Planner turn whose controls
 were refused also posts `FAIL @planner: control rejected (iter N)` with the
 diagnostic, so the Planner sees it with its next turn. Each `coder_log` entry is
 also an `INFO` post by the Coder (`coder_log.jsonl` is still written). Reply blocks
@@ -327,8 +328,8 @@ curl http://127.0.0.1:18796/autoloop/my-run/state -H "Authorization: Bearer $TOK
 curl -N http://127.0.0.1:18796/autoloop/my-run/events -H "Authorization: Bearer $TOKEN"
 ```
 
-Resetting or rebinding an agent and stopping a run have no HTTP route; call the tools
-(plugin or MCP):
+Resetting or rebinding an agent and stopping a run have no route of their own; call the tools (plugin, MCP,
+`POST /tool/<name>` or `clawo tool <name> '<json>'`):
 
 ```jsonc
 // Reset the Coder if it drifts (lazy by default; eager_restart starts a fresh session now)
@@ -453,13 +454,15 @@ for the `CustomEngineConfig` shape.
 | on_stall_30min         | warn / wechat                                         |
 | on_decision_needed     | decision / both                                       |
 
-The runtime fires five of these itself: `on_stall_30min` (30 minutes without
-activity), `on_metric_regression_2` (two `rollback` verdicts in a row),
+The runtime fires six of these itself: `on_stall_30min` (30 minutes without
+activity, once per idle period and during a long turn too; also when the
+activity lease expires and pauses the run), `on_decision_needed` when a send
+timeout pauses the run (the push names the dispatch and the timeout a resume
+has to exceed), `on_metric_regression_2` (two `rollback` verdicts in a row),
 `on_reviewer_reject_2` (two `hold` or `rollback` verdicts in a row),
 `on_phase_error`, and `on_target_hit` (only when an acceptance contract passes,
-see [Acceptance contracts](#acceptance-contracts)). `on_start`,
-`on_iter_done_ok` and `on_decision_needed` are policy entries for the Planner's
-own `notify_user` calls.
+see [Acceptance contracts](#acceptance-contracts)). `on_start` and
+`on_iter_done_ok` are policy entries for the Planner's own `notify_user` calls.
 
 A 5-minute dedup on (level, summary) prevents duplicate pushes from the same
 event. Channels: `auto` and `both` walk WeChat → WhatsApp → email and stop at
@@ -483,28 +486,34 @@ pushes are recorded in `push_log.jsonl` only.
 ## Auto-compact
 
 Each agent's context is monitored after every turn. When `getStats().contextPercent`
-crosses the per-agent threshold the dispatcher invokes `/compact` with a
-role-tuned hint (`compactSummaryFor`). Defaults: Planner 80 %, Coder 70 %,
+crosses the per-agent threshold the dispatcher compacts the session, as
+[`session_compact`](./sessions.md#context-management) does, with a role-tuned hint
+(`compactSummaryFor`). Defaults: Planner 80 %, Coder 70 %,
 Reviewer 70 %. The dispatcher's `compactThresholds` option overrides them; it
 is library-level only and not exposed through `autoloop_start` or the HTTP
 API. A 30 s debounce
 prevents re-fire while post-compact stats settle. Events: `compact` is
 emitted on the dispatcher EventEmitter AND appended to `decisions.jsonl`.
 
-One-shot engines (`codex`, `agy`, `grok`, `opencode`) cannot compact — their
-CLIs expose no such command. The threshold is still meaningful there because
-`contextPercent` tracks real occupancy, but crossing it cannot free space:
-the session emits a single warning on its log channel the first time compaction
-is requested, then the thread keeps growing until the CLI refuses the request.
-Treat that warning as the signal to start a fresh session. `codex-app` does
-compact, through the app-server's own thread compaction.
+Claude Code, both Codex engines, agy, Grok, OpenCode 2 and a persistent custom
+engine compact the conversation themselves. On Cursor and OpenCode 1 clawo does:
+a turn writes a summary, and the role goes on in a new conversation that starts
+with it. A one-shot custom engine keeps no conversation, so there is nothing to
+compact. The hint reaches Claude Code, a persistent custom engine and clawo's
+summary turn; the other engines compact with their own prompt. A compaction that
+fails is logged, and the role goes on in the conversation as it was.
 
 ## Phase-error circuit
 
-Subprocess deaths (Claude session lost), failed `git commit` in an iter, and
+Subprocess deaths (Claude session lost), a Coder or Reviewer session that
+cannot be started, failed `git commit` in an iter, and
 other phase-bound failures surface as `phase_error` messages instead of
 silently masquerading as a "clarification request". An empty or whitespace-only
-Coder reply is also a phase error. A non-empty Coder reply without a valid
+Coder reply is also a phase error. So is a Planner turn on an `iter_done` or a
+`directive_ack` that fails, after one more try, with no control in its reply, or
+with none that sends a message to the loop (`notify_user` and the tools that
+write files or set the push policy do not); a chat whose
+Planner turn fails is not: `autoloop_chat` returns the error. A non-empty Coder reply without a valid
 `iter_complete` returns `directive_ack` (`understood: false`) without review or
 iteration advance. Structured `request_clarification` keeps a short
 `clarification` question. Any other incomplete turn puts fixed status/decision
@@ -526,7 +535,12 @@ path does the same: a reply without a valid `review_complete` is still a
 `phase_error`s and:
 
 1. Fires `on_phase_error` on each one (defaults to error / both channels).
-2. After `phaseErrorCircuit` consecutive errors (default **3**) emits a
+2. Below the threshold, gives the loop its next turn: a Coder error goes to the
+   Planner as a `directive_ack` (`understood: false`) naming the failure. After a
+   Reviewer error the same iteration is reviewed again, and a message whose
+   Planner turn failed is sent to the Planner again, after 1 minute, then 5,
+   unless the Planner has sent a directive meanwhile.
+3. After `phaseErrorCircuit` consecutive errors (default **3**) emits a
    `decision`-level push and an automatic `terminate { reason:
 'phase_error_circuit' }`.
 

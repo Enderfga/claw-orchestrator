@@ -64,12 +64,13 @@
  * a command as `run --command <name>`.
  */
 
+import { LineReader } from './line-reader.js';
 import { execEngine, killEngineTree, spawnEngine } from './engine-spawn.js';
-import * as readline from 'node:readline';
 import type { ChildProcess } from 'node:child_process';
 
 import type {
   AsideOutcome,
+  AsideSpend,
   CommandOutcome,
   CompactOutcome,
   ContextBreakdown,
@@ -83,10 +84,10 @@ import type {
   StreamEvent,
   TurnResult,
 } from './types.js';
-import { estimateTokens, FALLBACK_MODEL } from './models.js';
+import { FALLBACK_MODEL } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { AUX_TIMEOUT_MS, SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
-import { BaseOneShotSession } from './base-oneshot-session.js';
+import { BaseOneShotSession, type TokenCounts } from './base-oneshot-session.js';
 import {
   OPENCODE_BUILTIN_COMMANDS,
   OpencodeApiError,
@@ -301,6 +302,8 @@ interface TurnState {
   /** Tool callIDs that ended in error state. */
   erroredTools: Set<string>;
   gotUsage: boolean;
+  /** Takes the turn's estimated usage back, for a step reported after the turn was cut. */
+  dropEstimate?: () => void;
   /** The message of the last `error` event, so a failed turn says why. */
   errorMessage?: string;
   /** OpenCode 2 refused the `#variant` this turn asked for (`Variant unavailable`). */
@@ -331,17 +334,25 @@ function errorEventMessage(event: Record<string, unknown>): string | undefined {
 
 /**
  * What `opencode --version` says, once per binary per process. `undefined`
- * when it could not be read — a check that cannot run blocks nothing.
+ * when it could not be read twice in a row — a check that cannot run blocks
+ * nothing. That is not kept: it would run every later OpenCode 2 session as V1.
  */
 const versionCache = new Map<string, Promise<string | undefined>>();
 
 function opencodeVersion(bin: string): Promise<string | undefined> {
   let v = versionCache.get(bin);
   if (!v) {
-    v = execEngine(bin, ['--version'], { timeout: 15_000 }).then(
-      (r) => `${r.stdout}${r.stderr}`.trim() || undefined,
-      () => undefined,
-    );
+    const read = () =>
+      execEngine(bin, ['--version'], { timeout: 15_000 }).then(
+        (r) => `${r.stdout}${r.stderr}`.trim() || undefined,
+        () => undefined,
+      );
+    v = read()
+      .then((version) => version ?? read())
+      .then((version) => {
+        if (version === undefined) versionCache.delete(bin);
+        return version;
+      });
     versionCache.set(bin, v);
   }
   return v;
@@ -388,7 +399,7 @@ export const OPENCODE_NATIVE_MODES: NativeModes = {
 // ─── PersistentOpencodeSession ──────────────────────────────────────────────
 
 export class PersistentOpencodeSession extends BaseOneShotSession {
-  private _currentRl: readline.Interface | null = null;
+  private _currentRl: LineReader | null = null;
 
   /**
    * OpenCode's own session id, once the first turn has announced one.
@@ -408,6 +419,14 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
    * registry charged a free default model at Sonnet rates.
    */
   private _reportedCostUsd?: number;
+
+  /** The usage `_reportedCostUsd` covers; the rest of the session's is priced from the registry. */
+  private readonly _reportedUsage: TokenCounts = {
+    tokensIn: 0,
+    tokensOut: 0,
+    cachedTokens: 0,
+    cacheCreationTokens: 0,
+  };
 
   /** Set by start() from `opencode --version`. An unreadable version runs as V1, as before. */
   private _v2 = false;
@@ -489,7 +508,10 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
 
   // Capabilities that only OpenCode 2's server has; set by start() on a 2.x binary (`applyEngineVersion`).
   compactDetailed?: (summary?: string) => Promise<CompactOutcome>;
-  askAside?: (question: string, opts?: { timeout?: number }) => Promise<AsideOutcome>;
+  askAside?: (
+    question: string,
+    opts?: { timeout?: number; onSpend?: (spend: AsideSpend) => void },
+  ) => Promise<AsideOutcome>;
   rewind?: (target: RewindTarget) => Promise<RewindOutcome>;
   rewindTargets?: ReadonlyArray<'turns' | 'messageId' | 'files'>;
   listCommands?: () => Promise<EngineCommand[]>;
@@ -583,7 +605,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
       defaultModel: FALLBACK_MODEL,
       defaultModelDisplay: 'opencode-default',
       supportsCachedTokens: true,
-      // `tokens.total` is input + output + cache.read + cache.write, so
+      // `tokens.total` is input + output + reasoning + cache.read + cache.write, so
       // `tokens.input` holds only the uncached remainder. On a resumed turn
       // that remainder is tiny next to the cached part (58 vs 26240), which is
       // exactly where subtracting one from the other goes wrong.
@@ -702,6 +724,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
           this._noteOnce('modelAfterOverride', "the turns after a send's own model keep running on that model");
         }
       }
+      this._throwIfInterrupted();
       return await this._runProcess(message, options, lease?.server);
     } finally {
       // A turn that failed or was stopped is recorded and billed as well: read what it ran on either way.
@@ -887,9 +910,21 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
       proc.stdin?.on('error', () => {});
       proc.stdin?.end(message);
 
+      /** Count the turn's tool calls, and its tokens by its text when no step reported them. */
+      const countTurn = (text: string): void => {
+        this._stats.toolCalls += state.seenTools.size;
+        this._stats.toolErrors += state.erroredTools.size;
+        if (!state.gotUsage && text.length > 0) state.dropEstimate = this._estimateTurnUsage(message, text);
+      };
+      // Per-part text snapshots as a single string, in insertion order.
+      const replyText = (): string => Array.from(state.textParts.values()).join('');
+
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
+          countTurn(replyText());
+          // The step cut short reported nothing, so what the others reported is a lower bound.
+          if (state.gotUsage) this._markTurnEstimated();
           // On the held server the turn runs in the server: stop it there too.
           if (server) this._stopServerTurn(proc);
           killEngineTree(proc);
@@ -920,9 +955,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
         );
       };
 
-      const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
-      this._currentRl = rl;
-      rl.on('line', (line: string) => {
+      const rl = new LineReader(proc.stdout, (line) => {
         if (!line.trim()) return;
         try {
           const event = JSON.parse(line) as Record<string, unknown>;
@@ -943,6 +976,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
           this.emit(SESSION_EVENT.TEXT, fallback);
         }
       });
+      this._currentRl = rl;
 
       proc.stderr?.on('data', (data: Buffer) => {
         const sanitized = sanitizeSecrets(data.toString());
@@ -978,25 +1012,13 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
           return;
         }
 
-        // Collapse per-part text snapshots to a single string in insertion order.
-        const finalText = Array.from(state.textParts.values()).join('');
-
-        // Account tool usage stats (count uniques only).
-        this._stats.toolCalls += state.seenTools.size;
-        this._stats.toolErrors += state.erroredTools.size;
+        const finalText = replyText();
+        countTurn(finalText);
 
         // One expression for the outcome, feeding the counter here and the
         // `stop_reason` below.
         const ok = code === 0;
         this._recordTurnComplete(ok);
-
-        // Fallback: estimate tokens if step_finish never arrived.
-        if (!state.gotUsage && finalText.length > 0) {
-          this._stats.tokensIn += estimateTokens(message);
-          this._stats.tokensOut += estimateTokens(finalText);
-          this._markTurnEstimated();
-          this._updateCost();
-        }
 
         this._addHistory({ text: finalText, code });
 
@@ -1136,6 +1158,8 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
         if (tokens) {
           this._addUsage(tokens, part.cost, true);
           state.gotUsage = true;
+          state.dropEstimate?.();
+          state.dropEstimate = undefined;
         }
         break;
       }
@@ -1176,12 +1200,14 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
    * call's prompt is the conversation as it now stands.
    */
   private _addUsage(tokens: OpencodeTokens, cost: unknown, context: boolean): void {
-    const cacheRead = tokens.cache?.read || 0;
-    const cacheWrite = tokens.cache?.write || 0;
-    this._stats.tokensIn += tokens.input || 0;
-    this._stats.tokensOut += tokens.output || 0;
-    this._stats.cachedTokens += cacheRead;
-    this._stats.cacheCreationTokens += cacheWrite;
+    const add = (to: TokenCounts): void => {
+      to.tokensIn += tokens.input || 0;
+      // OpenCode reports reasoning tokens beside `output`, not in it.
+      to.tokensOut += (tokens.output || 0) + (tokens.reasoning || 0);
+      to.cachedTokens += tokens.cache?.read || 0;
+      to.cacheCreationTokens += tokens.cache?.write || 0;
+    };
+    add(this._stats);
     if (context) {
       // `tokens.input` is only the uncached remainder, so the context this
       // call actually filled is the whole input side.
@@ -1191,6 +1217,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
     }
     if (typeof cost === 'number' && Number.isFinite(cost)) {
       this._reportedCostUsd = (this._reportedCostUsd ?? 0) + cost;
+      add(this._reportedUsage);
     }
     this._updateCost();
   }
@@ -1294,7 +1321,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
     this._clearServerIdle();
     this._serverIdleTimer = setTimeout(() => {
       this._serverIdleTimer = null;
-      if (this._serverLeases === 0) this._dropServer();
+      if (this._serverLeases === 0) this._dropServer({ idle: true });
     }, this.serverIdleMs);
     this._serverIdleTimer.unref?.();
   }
@@ -1305,12 +1332,12 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
   }
 
   /** Stop the held server now, with whatever it is running. */
-  private _dropServer(): void {
+  private _dropServer(opts?: { idle?: boolean }): void {
     this._clearServerIdle();
     const server = this._server;
     this._server = null;
     this._engineCommands = undefined;
-    server?.stop();
+    server?.stop(opts);
   }
 
   /**
@@ -1338,10 +1365,11 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
    * Stop the server-side execution of a turn whose `run` client is going away:
    * `/interrupt` once the conversation id is known, else the whole server (the
    * execution is the server's alone, and a new one starts for the next use).
+   * Until a fork has reported its own id, the id held is its parent's.
    */
   private _stopServerTurn(proc?: ChildProcess): void {
     const server = this._server;
-    const id = this.opencodeSessionId;
+    const id = this._forkPending ? undefined : this.opencodeSessionId;
     if (server?.alive && id) {
       void server
         .call<{ interrupted?: boolean }>('POST', `/api/session/${id}/interrupt`)
@@ -1366,6 +1394,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
   override interruptRun(): boolean {
     const onServer = !!this._server?.alive && (this._turnOnServer || this._serverWork > 0);
     if (!onServer) return super.interruptRun();
+    this._interruptStarting();
     this._stopServerTurn(this._turnOnServer ? (this.currentProc ?? undefined) : undefined);
     return true;
   }
@@ -1373,12 +1402,13 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
   /**
    * Hand `text` to the turn in flight on the held server (`/prompt`, delivery
    * `steer`): the agent reads it before its next model call. False when no turn
-   * runs there, as on `--standalone`. OpenCode 1 has no server, so no `deliverMidTurn`.
+   * runs there, as on `--standalone`, or its conversation is a fork whose id is not
+   * known yet. OpenCode 1 has no server, so no `deliverMidTurn`.
    */
   private async _deliverMidTurn(text: string): Promise<boolean> {
     const server = this._server;
     const id = this.opencodeSessionId;
-    if (!server?.alive || !id || !(this._turnOnServer || this._serverWork > 0)) return false;
+    if (!server?.alive || !id || this._forkPending || !(this._turnOnServer || this._serverWork > 0)) return false;
     await server.call('POST', `/api/session/${id}/prompt`, { text, delivery: 'steer' });
     return true;
   }
@@ -1523,7 +1553,12 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
    */
   private async _followOnServer(
     start: (server: OpencodeServer, id: string) => Promise<void>,
-    opts: { timeout: number; callbacks?: StreamCallbacks; model?: boolean },
+    opts: {
+      timeout: number;
+      callbacks?: StreamCallbacks;
+      model?: boolean;
+      waiting?: (server: OpencodeServer, id: string) => Promise<boolean>;
+    },
   ): Promise<{ id: string; result: Awaited<ReturnType<typeof followSessionWork>> }> {
     const lease = await this._lease();
     this._serverWork++;
@@ -1532,13 +1567,18 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
       const { server } = lease;
       const id = await this._ensureConversation(server);
       if (opts.model !== false) await this._syncConversation(server, id);
-      const result = await followSessionWork(server, id, () => start(server, id), {
+      const startWork = async (): Promise<void> => {
+        this._throwIfInterrupted();
+        await start(server, id);
+      };
+      const result = await followSessionWork(server, id, startWork, {
         timeoutMs: opts.timeout,
         pollMs: this.serverPollMs,
         allowPermissions: !!this.options.dangerouslySkipPermissions && this.options.sandboxMode !== 'read-only',
         onMessage: (m) => this._absorbMessage(m, opts.callbacks, counts),
         log: (msg) => this.emit(SESSION_EVENT.LOG, msg),
         cancelled: () => !this.isReady,
+        ...(opts.waiting ? { waiting: () => opts.waiting!(server, id) } : {}),
       });
       return { id, result };
     } finally {
@@ -1628,7 +1668,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
       // clawo's operations are no agent turn (a compaction, a shell command, a listing).
       if (!shadowed) return this._runOperation(name, args, opts.timeout || AUX_TIMEOUT_MS);
     }
-    return this._runServerCommand(name, args, { timeout, callbacks: opts.callbacks });
+    return this._whileStarting(() => this._runServerCommand(name, args, { timeout, callbacks: opts.callbacks }));
   }
 
   /** `session.command` on the held server, followed until the session is idle again. */
@@ -1654,9 +1694,18 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
     }
     let followed: Awaited<ReturnType<PersistentOpencodeSession['_followOnServer']>>;
     try {
-      followed = await this._followOnServer(async (server, id) => {
-        await server.call('POST', `/api/session/${id}/command`, { name, text });
-      }, opts);
+      followed = await this._followOnServer(
+        async (server, id) => {
+          await server.call('POST', `/api/session/${id}/command`, { name, text });
+        },
+        {
+          ...opts,
+          // Idle and still active: the goal waits for background work of its own, which would end with the server.
+          ...(name === 'goal'
+            ? { waiting: async (server, id) => (await this._goalStateOn(server, id))?.status === 'active' }
+            : {}),
+        },
+      );
     } catch (err) {
       // Refused before it ran (no such command, bad arguments): not a turn.
       if (err instanceof OpencodeApiError) {
@@ -1909,7 +1958,10 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
    * `session.generate`: an answer from the conversation's context, which stays
    * as it was. No tools run. Its tokens and cost are the session's.
    */
-  private async _askAside(question: string, opts: { timeout?: number } = {}): Promise<AsideOutcome> {
+  private async _askAside(
+    question: string,
+    opts: { timeout?: number; onSpend?: (spend: AsideSpend) => void } = {},
+  ): Promise<AsideOutcome> {
     const id = this.opencodeSessionId;
     if (!id) throw new Error('a side question needs a conversation, and this session has had no turn yet');
     const lease = await this._lease();
@@ -1920,7 +1972,17 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
         { prompt: question },
         { timeoutMs: opts.timeout || AUX_TIMEOUT_MS },
       );
-      if (r?.data?.tokens) this._addUsage(r.data.tokens, r.data.cost, false);
+      const tokens = r?.data?.tokens;
+      if (tokens) {
+        const before = this._stats.costUsd;
+        this._addUsage(tokens, r?.data?.cost, false);
+        opts.onSpend?.({
+          tokensIn: tokens.input || 0,
+          tokensOut: (tokens.output || 0) + (tokens.reasoning || 0),
+          cachedTokens: tokens.cache?.read || 0,
+          costUsd: Math.max(0, this._stats.costUsd - before),
+        });
+      }
       return { text: r?.data?.text ?? '' };
     } finally {
       lease.release();
@@ -2016,7 +2078,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
 
   /**
    * `/goal <args>`: an objective or `resume` is followed until the goal stops
-   * (it runs its rounds with no idle between them); `pause` and `clear` return
+   * (a goal idle while it waits for background work is still followed); `pause` and `clear` return
    * at once.
    */
   goalCommand(args: string, opts: { timeout: number; callbacks?: StreamCallbacks }): Promise<CommandOutcome> {
@@ -2046,8 +2108,16 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
   }
 
   protected override _updateCost(): void {
-    if (this._reportedCostUsd !== undefined) this._stats.costUsd = this._reportedCostUsd;
-    else super._updateCost();
+    const all = this._stats;
+    const reported = this._reportedUsage;
+    this._stats.costUsd =
+      (this._reportedCostUsd ?? 0) +
+      this._registryCost({
+        tokensIn: all.tokensIn - reported.tokensIn,
+        tokensOut: all.tokensOut - reported.tokensOut,
+        cachedTokens: all.cachedTokens - reported.cachedTokens,
+        cacheCreationTokens: all.cacheCreationTokens - reported.cacheCreationTokens,
+      });
   }
 
   /**

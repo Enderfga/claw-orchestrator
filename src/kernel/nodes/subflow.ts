@@ -10,7 +10,27 @@
 import type { NodeContext, NodeResult } from '../engine.js';
 import type { RunKernel } from '../engine.js';
 import type { NodeSpec, SubflowNode, WorkflowSpec } from '../types.js';
+import { loadRun } from '../store.js';
 import { resolveForum, subflowForumPrefix, type ForumBinding } from '../forum.js';
+
+/** Checkpointed on the node: the last child whose result, and spend, the parent has taken. */
+interface SubflowNodeData {
+  settledRun?: string;
+}
+
+/**
+ * The child run to go on with: the one that was still the parent's to wait for
+ * when its process died. A retry or another visit starts a new one, and so does
+ * a cancelled child, which has nothing to go on with. `interrupted` stays set
+ * through the retries of a resumed visit, so only its first attempt looks.
+ */
+function heldChild(ctx: NodeContext, nodeId: string): string | undefined {
+  const rec = ctx.record.nodes[nodeId];
+  if (!rec?.interrupted || ctx.attempt > 1 || !rec.childRunId) return undefined;
+  if ((rec.data as SubflowNodeData | undefined)?.settledRun === rec.childRunId) return undefined;
+  const run = loadRun(rec.childRunId);
+  return run && run.state !== 'cancelled' ? run.runId : undefined;
+}
 
 export type WorkflowResolver = (name: string) => WorkflowSpec | undefined;
 
@@ -37,9 +57,15 @@ export function makeSubflowExecutor(kernel: RunKernel, resolve?: WorkflowResolve
   kernel.setSubflowResolver(resolve);
   return async function executeSubflowNode(node: NodeSpec, ctx: NodeContext): Promise<NodeResult> {
     const spec = node as SubflowNode;
+    const held = heldChild(ctx, spec.id);
     const child = typeof spec.workflow === 'string' ? resolve?.(spec.workflow) : spec.workflow;
-    if (!child) {
+    if (!held && !child) {
       return { ok: false, error: `unknown workflow '${String(spec.workflow)}'` };
+    }
+
+    // The cap bounds the whole run, so the child may spend what is left of it.
+    if (!held && ctx.budgetUsd !== undefined && ctx.budgetUsd <= 0) {
+      return { ok: false, error: "the run's budget is spent (maxBudgetUsd)" };
     }
 
     // Secrets travel with the child. They are the custom-engine configs the
@@ -48,19 +74,31 @@ export function makeSubflowExecutor(kernel: RunKernel, resolve?: WorkflowResolve
     // `kernel/nodes/council.ts` reads them straight out of `ctx.secrets`.
     const forum = childBinding(ctx, spec.id);
     // A subflow of an agent's workflow is the agent's too, whatever it says of itself.
-    const authored = ctx.record.spec.authoredBy === 'agent' ? { ...child, authoredBy: 'agent' as const } : child;
-    const record = await kernel.start(authored, {
-      cwd: ctx.cwd,
-      secrets: ctx.secrets,
-      // The child works in the parent's tree; the tests as the parent found them are the reference.
-      baseTests: ctx.record.baseTests,
-      // On a parent whose agents share a forum, the child's agents are on it too.
-      ...(forum ? { forum } : {}),
-      // The session that started the parent run counts the child in its tree too.
-      ...(ctx.parentSession ? { parentSession: ctx.parentSession } : {}),
-      // And the child's agents are held to what that session may do.
-      ...(ctx.record.permissionLimits ? { permissionLimits: ctx.record.permissionLimits } : {}),
-    });
+    const start = (workflow: WorkflowSpec) =>
+      kernel.start(
+        {
+          ...workflow,
+          ...(ctx.record.spec.authoredBy === 'agent' ? { authoredBy: 'agent' as const } : {}),
+          ...(ctx.budgetUsd === undefined
+            ? {}
+            : { maxBudgetUsd: Math.min(workflow.maxBudgetUsd ?? Infinity, ctx.budgetUsd) }),
+        },
+        {
+          cwd: ctx.cwd,
+          secrets: ctx.secrets,
+          // The child works in the parent's tree; the tests as the parent found them are the reference.
+          baseTests: ctx.record.baseTests,
+          // On a parent whose agents share a forum, the child's agents are on it too.
+          ...(forum ? { forum } : {}),
+          // The session that started the parent run counts the child in its tree too.
+          ...(ctx.parentSession ? { parentSession: ctx.parentSession } : {}),
+          // And the child's agents are held to what that session may do.
+          ...(ctx.record.permissionLimits ? { permissionLimits: ctx.record.permissionLimits } : {}),
+        },
+      );
+    const record = held ? await kernel.resume(held, { secrets: ctx.secrets }) : await start(child!);
+    // A cancel of the parent finds the child by its id; an attempt that times out has only this.
+    ctx.setHandle({ abort: () => kernel.cancel(record.runId) });
     // Recorded now, not with the result: a parent cancelled while the child is
     // still running has to be able to find it.
     ctx.setChild(record.runId);
@@ -86,6 +124,8 @@ export function makeSubflowExecutor(kernel: RunKernel, resolve?: WorkflowResolve
     });
 
     const finished = (await kernel.wait(record.runId)) ?? record;
+    // Before the result: a resume must not take this child's spend again.
+    ctx.publish({ settledRun: record.runId } satisfies SubflowNodeData);
     // Only a verdict that stands is adopted. A child that ended `unverified`
     // has none — its checks may have passed on a tree that moved since — and
     // reporting its evidence as not passed would make the parent `refuted`.

@@ -40,8 +40,10 @@ Every state transition is checkpointed **before the next step begins**:
 Splitting the immutable spec from the mutable checkpoint is what makes recovery
 total: if `run.json` is missing or half-written, state is rebuilt by replaying
 `events.jsonl` against `spec.json`: the run's state and outcome, and each node's
-state, attempts, visits, output preview and evidence id. Node payloads (`data`),
-cost, consensus votes, the base commit and the test snapshot are only in
+state, attempts, visits, output preview and evidence id, with the directory, session,
+limits, forum, worktree and contract fingerprints the run started with. A log from before those
+were kept, of a run whose spec names no `cwd`, does not say where the run worked, and
+its resume is refused. Node payloads (`data`), cost, consensus votes, the base commit and the test snapshot are only in
 `run.json`. The atomic rewrite makes that path rare; the replay makes it
 survivable anyway.
 
@@ -49,7 +51,9 @@ A kernel resumes at a **node boundary**, never mid-node, and at the node the run
 was on — not at the first pending node, since a node on a branch the run never
 took stays pending. Nodes already marked succeeded are not re-run; the node that
 was in flight when the process died is retried from the start, because a
-half-finished node left no result to trust. A node that had finished just before
+half-finished node left no result to trust. A `subflow` node goes on with the child
+run it was waiting for instead, and a fan-out with its goal agents' runs, in the
+worktrees they had; a child that was cancelled is started anew. A node that had finished just before
 the process died continues at its successor; a router is evaluated again, since
 its choice is not recorded. A run parked at a `human_gate` parks there again.
 
@@ -75,7 +79,10 @@ there (`cancelled: false` here).
 Steers survive a restart. They are logged when they arrive and recorded as
 consumed when the node that took them finishes, so on resume every steer no
 finished node consumed is queued again — including one a node was holding when
-it died, which goes to that node's retry. A `goal` node delivers steers into
+it died, which goes to that node's retry. When an attempt fails after it took a
+steer, the next attempt is given the steer again: it starts a new session that
+has not seen it. An `agent` node with a `sessionName` goes on in the same
+session, so its agent may see the steer twice. A `goal` node delivers steers into
 the running turn as they arrive, so one delivered before a crash is delivered
 again after the resume; one it took and never handed over (the goal ended with
 no turn running) goes back to the queue when the node ends, for the next node,
@@ -170,8 +177,9 @@ names four things, and all four are checked on every durable write:
   process started at a different time: after a reboot, or once the owner exits,
   the pid can be reused by an unrelated process and would otherwise keep the run
   locked. Leases without these fields are judged by the pid alone.
-- **In-process too.** Starting a run whose id is already live retires the
-  previous run first. A lease cannot see inside one process, and two live runs
+- **One run per id.** Starting a run with the id of an existing run is refused and
+  leaves that run alone, live or finished. A run still live in this process whose
+  directory was deleted is stopped before its id is used again: two live runs
   sharing an id would write over each other's checkpoints.
 
 A second process trying to resume a run someone else is executing is refused by
@@ -198,7 +206,7 @@ is unrecoverable and reads back as "not found".
 | `agent`                             | One session, one turn. A new session per attempt unless `sessionName` pins one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `fanout`                            | N agents in parallel on a shared prompt, optional synthesis pass. Succeeds when at least one agent does. An agent also takes `jsonSchema` (its result's `structured`; the node's `structured` is the array of them), `workspace: 'worktree'` ([below](#worktree-agents-and-picking-a-winner)), `allowedTools` and `disallowedTools` (`claude` and `grok`), `ultracode` (a Claude Code agent's workflows) and `mode` or `command`; agents and the synthesis wait for the background work their turn launches, and return what it reported                                                                                                                                 |
 | `council`                           | The council engine; its votes are recorded as advisory. Fails only when the council itself errors                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `verifier`                          | Runs an acceptance contract, writes evidence — see [`verification.md`](./verification.md). `"contract": "run"` with no run-level contract passes through and verifies nothing; an inline contract with no recognised check is refused at start; `fixer.allowedTools` and `fixer.disallowedTools` (`claude` and `grok`); `commitFixes`, committing what each fix round changed on the directory's branch, so a later node's worktrees have the repair; `candidates` (a fan-out node whose agents worked in worktrees) and `select` (`{ metric?, judges? }`), to pick one of their branches and land it before the checks ([below](#worktree-agents-and-picking-a-winner)) |
+| `verifier`                          | Runs an acceptance contract, writes evidence — see [`verification.md`](./verification.md). `"contract": "run"` with no run-level contract passes through and verifies nothing; an inline contract with a required check that cannot be read, or with no checks left, is refused at start; `fixer.allowedTools` and `fixer.disallowedTools` (`claude` and `grok`); `commitFixes`, committing what each fix round changed on the directory's branch, so a later node's worktrees have the repair; `candidates` (a fan-out node whose agents worked in worktrees) and `select` (`{ metric?, judges? }`), to pick one of their branches and land it before the checks ([below](#worktree-agents-and-picking-a-winner)) |
 | `human_gate`                        | Parks the run until a person answers; a rejection fails the run. It asks as the orchestrator's `ASK @user` on the run's forum ([Control](#control))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `router`                            | Picks the next node from declarative conditions; a backwards route is the loop                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `subflow`                           | Runs another workflow as a child run and adopts its verdict, with the tree digest the verdict was taken against; a child that ends `unverified` hands up no verdict                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -233,19 +241,19 @@ With a run-level contract the kernel appends one more node, the verifier
 
 Every node has an `id` and a `kind`, plus these optional fields:
 
-| Field       | Default                                                                                         | Meaning                                                                                                       |
-| ----------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `next`      | the next node in `nodes` order                                                                  | Explicit successor; a router ignores it and uses `default`. The run ends after the last node in `nodes` order |
-| `retry`     | `{ "max": 0 }`                                                                                  | `max` extra attempts per visit, waiting `backoffMs` (default 1000) × the attempt number between them          |
-| `timeoutMs` | 30 min; none for `autoloop` and `goal` nodes; on `fanout`, its agents one after another (below) | Wall clock for one attempt                                                                                    |
-| `onFailure` | `fail`                                                                                          | `fail` ends the run; `continue` records the failure and moves on                                              |
+| Field       | Default                                                                                                    | Meaning                                                                                                       |
+| ----------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `next`      | the next node in `nodes` order                                                                             | Explicit successor; a router ignores it and uses `default`. The run ends after the last node in `nodes` order |
+| `retry`     | `{ "max": 0 }`                                                                                             | `max` extra attempts per visit, waiting `backoffMs` (default 1000) × the attempt number between them          |
+| `timeoutMs` | 30 min; none for `autoloop`, `goal` and `subflow` nodes; on `fanout`, its agents one after another (below) | Wall clock for one attempt                                                                                    |
+| `onFailure` | `fail`                                                                                                     | `fail` ends the run; `continue` records the failure and moves on                                              |
 
 The kind-specific fields:
 
 | Kind                                | Fields                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `agent`                             | `prompt` (required); `engine`, `model`, `effort`, `acpAgent` (a bundled ACP preset id, for `engine: "acp"`), `a2aAgent` (an A2A agent's preset id or URL, for `engine: "a2a"`); `cwd` (default: the run's); `inputs`, nodes whose output it reads before its prompt (framed as data, at most 12,000 characters each with the path of the whole; a map's items and a fan-out's agents each apart, with an even share of 96,000 characters, between 3,000 and 12,000 each, and a map item's whole reply read from its file; a node that has not run is left out; an agent or goal node's output is read from the handover it posted on the run's forum); `continueConversation`, to keep one conversation across this node's visits without naming it; `sessionName`, to keep one conversation across visits and nodes (each turn's process stops, and the next start under the name resumes the conversation; the name outlives the run, so make it unique to the run; a name of a session already running fails the step, which never takes over a session it did not start); `permissionMode` (default `bypassPermissions`, held to the session a run is for — [below](#runs-started-for-a-session)); `appendSystemPrompt`, standing instructions for the session; `allowedTools`, tools the session runs without asking, and `disallowedTools`, tools it may not use (engines `claude` and `grok`; `allowedTools` is ignored on the others, `disallowedTools` refused at start); `jsonSchema`, a reply that is a JSON value conforming to it, which becomes the node's `structured` output ([below](#structured-output)); `mode` or `command`, its turn as a mode or through an engine command ([below](#modes-and-commands-on-members)); `mergeBranchesOf`, map or fan-out nodes whose agents worked in worktrees, whose branches are listed in the prompt in full and must each (every item or agent that succeeded) be merged into the directory's HEAD once the turn ends, else the node fails naming the one that is not; `commitTurn`, committing what a turn that succeeded changed on the directory's branch, so a later node's worktrees, which start from HEAD, have it (files that were uncommitted before the turn and that it left alone are not part of the commit); `fallbackEngines`, engines the session goes on on when a turn hits a usage limit (see [sessions.md](./sessions.md#going-on-on-another-engine-at-a-usage-limit)) |
-| `fanout`                            | `prompt` (required, the shared task) and `agents` (required); `synthesize`, `synthesisEngine` (default: the configured default engine), `synthesisModel`, `synthesisAcpAgent`, `synthesisA2aAgent`, `synthesisPermissionMode` (ignored — it runs read-only); `maxTurnsPerAgent` and `maxBudgetUsd`, per agent; `cwd`; `agentTimeoutMs`. An agent's own `cwd` (absolute, or relative to the node's) starts it in a directory of its own, so agents that each write code do not edit the same files; every result records the `cwd` it ran in. An agent with an `objective` runs as a goal instead of one turn (on any goal engine, `acp` with `acpAgent`, `a2a` with `a2aAgent`; omitted, the configured default if it runs goals; `tokenBudget`, `timeoutMs`, `stallMs`, `capacityRetry`, `fallbackEngines` as on a goal node). A turn agent's `fallbackEngines` moves its session on a usage limit, as a session's does: each goal runs in a child run of one `goal` node, checkpointed in `data.goalRuns`, so a resumed parent reattaches to it instead of starting it again, and its result carries `goal: { runId, status, tokensUsed, threadId }`. Goal agents start beside the turn agents, and take turns with the other writing agents that share their workspace like any writing agent (see below); `synthesize` is refused with them. A goal agent's `timeoutMs` counts from when the fan-out starts it, a wait for its workspace included; without one, the node's timeout bounds it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `fanout`                            | `prompt` (required, the shared task) and `agents` (required); `synthesize`, `synthesisEngine` (default: the configured default engine), `synthesisModel`, `synthesisAcpAgent`, `synthesisA2aAgent`, `synthesisPermissionMode` (ignored — it runs read-only); `maxTurnsPerAgent` and `maxBudgetUsd`, per agent; `cwd`; `agentTimeoutMs`. An agent's own `cwd` (absolute, or relative to the node's) starts it in a directory of its own, so agents that each write code do not edit the same files; every result records the `cwd` it ran in. An agent with an `objective` runs as a goal instead of one turn (on any goal engine, `acp` with `acpAgent`, `a2a` with `a2aAgent`; omitted, the configured default if it runs goals; `tokenBudget`, `timeoutMs`, `stallMs`, `capacityRetry`, `fallbackEngines` as on a goal node). A turn agent's `fallbackEngines` moves its session on a usage limit, as a session's does: each goal runs in a child run of one `goal` node, checkpointed in `data.goalRuns`, so a resumed parent reattaches to it instead of starting it again (a retry or a later visit of the node starts new ones), and its result carries `goal: { runId, status, tokensUsed, threadId }`. Goal agents start beside the turn agents, and take turns with the other writing agents that share their workspace like any writing agent (see below); `synthesize` is refused with them. A goal agent's `timeoutMs` counts from when the fan-out starts it, a wait for its workspace included; without one, the node's timeout bounds it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `council`                           | `task` (required) and `agents` (required); `projectDir` (default: the run's cwd); `maxRounds` (default 15, as for `council_start`); `maxTurnsPerAgent` and `maxBudgetUsd`, per agent; `defaultPermissionMode`; `agentTimeoutMs`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `verifier`                          | `contract` (required): an inline contract, or `"run"` for the run-level one; `cwd` (default: the run's); `fixer`, the engine, model, permissions and sandbox of a fix-on-red session (default: the default engine, written into the spec when the run starts, and `bypassPermissions`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `human_gate`                        | `prompt` (required)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -273,7 +281,14 @@ credentials — so custom engines reach a run in memory, through `fanout_start` 
 A fan-out's synthesis pass always runs read-only — `permissionMode: "plan"` and
 `sandboxMode: "read-only"` (`plan` alone on `acp`, which cannot be held to a
 sandbox) — whatever `synthesisPermissionMode` says: it reads the agents' answers
-and writes one of its own, in the directory the agents shared.
+and writes one of its own, in the directory the agents shared. In a run started for
+a session that denies tools it is denied them too: a `synthesisEngine` that cannot be
+held to that fails the node before its agents start, and with none named an agent's
+engine that can stands in for the default.
+
+Any other agent on `acp` that is to read only, because it sets both `permissionMode: "plan"` and
+`sandboxMode: "read-only"` or because the run is for a session that only reads, runs under `plan` alone as well. One
+that sets `sandboxMode: "read-only"` by itself is refused, and so is a goal on `acp` that sets it.
 
 A council agent's `persona` is its role; one with no `persona` uses its `prompt`
 instead. Fan-out agents may also set `persona` for role instructions. When no non-empty
@@ -290,7 +305,8 @@ fan-out agent's) is checked at start as a session's is, so a system or credentia
 
 On `fanout` and `council`, `timeoutMs` bounds the whole node and `agentTimeoutMs` one
 agent's send (30 minutes by default on both). A fan-out writes each agent's output, and the synthesis, to
-`outputs/<agent>.md` and `outputs/synthesis.md` in the run directory, and its results name them (`outputFile`,
+`outputs/<agent>.md` and `outputs/synthesis.md` in the run directory (`outputs/<node>/<agent>.md` and
+`outputs/<node>/synthesis.md` in a workflow with more than one fan-out), and its results name them (`outputFile`,
 `synthesisFile`); an agent whose send timed out is `timedOut: true`, with what it had streamed as its output. They differ because agents beyond the free session slots wait for one, and writing agents that share a workspace take turns, so
 the node can run several agents' worth of time. Without `agentTimeoutMs`, `timeoutMs`
 serves as both. A `fanout` node without `timeoutMs` is bounded for the worst case — each turn agent's
@@ -403,7 +419,7 @@ denies.
 
 A fan-out agent with `workspace: 'worktree'` runs in a git worktree of its own, on a branch of its own from the
 fan-out directory's HEAD (`clawo/fanout-<run>/<node>-<agent>`, the worktree under `~/.claw-orchestrator/worktrees`). What it leaves is committed to the branch when it ends and
-the worktree removed; its result names `branch`, `commit` and `worktree`. It is refused with the agent's own `cwd`.
+the worktree removed (kept, with a warning in the log, when git could not commit all of it); its result names `branch`, `commit` and `worktree`. It is refused with the agent's own `cwd`.
 A retry or a revisit of the node works on a branch and in a worktree of its own,
 `clawo/fanout-<run>/<node>-v<visit>a<attempt>-<agent>`, started from HEAD as it is then, so it never works where the
 attempt the kernel gave up on may still be running; the first attempt of the first visit keeps the plain name.
@@ -450,7 +466,7 @@ stop and interrupt, which cancel the run; its workspace lineage. The run's outco
 Such a run also carries the session's limits, `permissionLimits` (`StartOptions.permissionLimits`, set from the
 session when none is given), into its subflows and fan-out goal runs. Every agent its nodes start without
 permissions of its own — fan-out and council agents, agent and map sessions, a verifier's fixer — is held to them:
-never further than the session may go ([sessions.md](./sessions.md#modes), how the agents are held). Fan-out agents,
+never further than the session may go, and under its `launcher` ([sessions.md](./sessions.md#modes), how the agents are held). Fan-out agents,
 council seats and fixers that name no permission mode bypass permissions only where the session does, and an agent
 on an engine that cannot hold the tools the session denies is refused, as is an agent, map item, fan-out agent or
 swarm coordinator whose `fallbackEngines` names such an engine. A swarm node's coordinator is held the same way,
@@ -515,7 +531,7 @@ surface. These closed forms are evaluated and nothing else:
 `node_failed` and `node_succeeded` read the named node's current state (a node
 that has not run is neither). `verified` holds when the named node produced
 evidence and the run's current verdict is `verified`. `visits_lt` counts how many
-times control has entered the node. `structured_eq` holds when the named node succeeded and a field of
+times the workflow sent control to the node: a node run again because the run was resumed is not counted twice. `structured_eq` holds when the named node succeeded and a field of
 its structured output ([Structured output](#structured-output)) equals a JSON scalar: `field` is a dotted path
 (`verdict`, `review.blocking`, `items.0.id`; empty, the value itself), and the comparison is strict, so `"1"` is
 not `1`. Routes are tried in order and the first match
@@ -709,7 +725,8 @@ what an unattended run needs around that loop.
   `lastError`, the agent's last reply (`lastMessage`, at most 4,000 characters)
   and the thread's spend (`costUsd`), updated as the goal moves (progress at most
   every 10 s, status changes at once). `workflow_status` and `clawo workflow show`
-  read it while the goal runs. The spend is added to the run's `costUsd`.
+  read it while the goal runs. The spend covers every session of the goal, reopened ones and repair rounds
+  included, and is added to the run's `costUsd`.
 - **Resume reattaches, it does not restart.** A resumed run hands the stored
   thread id to `thread/resume`; a goal that had not finished continues where it
   was. If the resume lands on a different thread the node fails rather than
@@ -723,9 +740,13 @@ what an unattended run needs around that loop.
   `usageLimitExceeded`, `rateLimitExceeded`, `internalServerError`,
   `responseTooManyFailedAttempts`, or a failed or dropped connection), is set back
   to `active` after a backoff that starts at `capacityRetry.backoffMs` and doubles
-  to at most 15 min. Every attempt counts before it is made, reopening a dead
+  to at most 15 min, or 30 min at a usage limit; a usage limit that says when it lifts is waited out until
+  then, as one attempt. Every attempt counts before it is made, reopening a dead
   app-server included; past `capacityRetry.max` the node fails. The count is part
   of the checkpoint, so it carries across process restarts and repair visits.
+- **An engine that is not installed fails the node.** When the engine's command cannot be spawned and the
+  goal has run no turn there, the goal moves to the next of its `fallbackEngines`, and fails at once when
+  none of them can be started either.
 - **A Claude Code goal under a rotation of accounts moves on instead of waiting.** With `claudeAccount`
   (`auto`, or an account in the accounts file's `rotation`), a turn the account refuses for its usage moves
   the session to the next available account, continuing the same conversation, and the goal resumes at once
@@ -740,7 +761,11 @@ what an unattended run needs around that loop.
   the defaults file names Claude Code only by the time it starts or resumes. A goal there starts on a new thread
   with the objective and, in front of it, what the engine before handed over: that it stopped on a usage
   limit and why, its last reply (at most about 3,000 characters), and to check the workspace before relying
-  on it. The failing checks of a red verdict in force go with it. It is the same node: `tokensUsed`,
+  on it. In front of that go the user's messages the goal has had: the steers (`steers` in the node's data)
+  and, on a run with a forum, the user's posts. The failing checks of a red verdict in force and the forum brief
+  go with it. A message that has no room whole in the 4,000 characters of an objective, the newest first, is
+  shown by its start with a note that it is cut, and steered whole: into the first turn where the engine takes
+  input during a turn, in front of the next one elsewhere. It is the same node: `tokensUsed`,
   `timeUsedSeconds` and `costUsd` run on across engines (`carried` holds what the engines left used), a
   `tokenBudget` covers them all, and the run's ledger row splits the spend by engine (`spentBefore`). The
   node's data shows the engine it is on (`fallback`, the index into the goal's own engine then its
@@ -749,13 +774,18 @@ resetsAt? }]`; `clawo workflow show` prints them. An engine left is set aside un
   reset time it gave, or an hour), so a later limit moves on to the next engine, wrapping around to the
   goal's own once it is no longer set aside; an engine that does not start or does not take the goal is set
   aside too. With every engine set aside the goal is back on the thread it had and waits out the limit as
-  above. A failover is not a resume attempt. A resumed run reattaches the thread of the engine it was on.
-  `disallowedTools` refuses a fallback engine that cannot hold it (only `claude` and `grok` can).
+  above. On an engine that is not installed it waits until another engine's limit lifts, as one attempt; on one
+  whose limit names no reset it is resumed after each backoff, and the last attempt waits for the reset
+  another engine gave. A failover is not a resume attempt. A resumed run reattaches the thread of the engine it was on.
+  `disallowedTools` refuses a fallback engine that cannot hold it (only `claude` and `grok` can). A goal
+  keeps its `sandboxMode` on the engine it moves to, and a Codex goal that names none keeps Codex's default,
+  `workspace-write`, on Claude Code, Grok and Cursor.
   Codex also marks a goal `blocked` when its turn fails on one of those capacity
   errors (a model at capacity ends the turn with `serverOverloaded`); that goal is
   resumed the same way, on the same thread. A goal `blocked` for any other reason
   ends the node. The error is read from the turn itself as well as from `error`
-  notifications, so `lastError` names the cause either way.
+  notifications, so `lastError` names the cause either way; `recovered` is set on it once the goal works on,
+  and an error Codex retries itself is not kept.
 - **Repair on the same thread.** Revisited after a red verifier — a red verdict
   other than the one in force when its current objective was set — the node clears
   the finished goal and sets a new objective on the same thread, carrying the
@@ -777,8 +807,14 @@ resetsAt? }]`; `clawo workflow show` prints them. An engine left is set aside un
   before the goal is set is put in front of the objective. On a run with a
   forum the steer also arrives as the user's post, pushed to the goal; it is
   handed over once, and a post pushed to the goal is recorded as delivered
-  only once it is in a turn. A steer the goal took and could not hand over
-  before it ended goes back to the run's queue, for the next node. On Codex
+  only once it is in a turn. On an engine whose goal loop is clawo's, or that
+  runs a process per turn, that is once the turn that carried it has ended
+  well: a steer or a post waits again when the turn fails, the process exits
+  or the goal moves to another engine. A goal
+  resumed on its thread is steered the posts it has not had, those from while
+  nothing ran included. A steer the goal took and could not hand over
+  before it ended goes back to the run's queue, for the next node, with any
+  that came after it. On Codex
   the forum brief in front of the objective is the short one (at most five
   posts a section, no listing of every title), to leave room in the
   4,000-character objective; a steer that the objective's cut leaves out is
@@ -794,7 +830,8 @@ resetsAt? }]`; `clawo workflow show` prints them. An engine left is set aside un
   user input) is answered with an error at once; the sandbox mode is the
   boundary.
 - **Ends.** `complete` succeeds. `budgetLimited` and `blocked` fail with the
-  reason. Cancel interrupts the running turn and pauses the goal, and so does a
+  reason (for a block without an error, the end of the agent's last message).
+  Cancel interrupts the running turn and pauses the goal, and so does a
   `timeoutMs` that runs out. Like `autoloop`, the node has no default timeout.
 
 ### On Claude Code
@@ -842,7 +879,8 @@ stream-json mode:
   re-reads the whole cached conversation, which would spend a budget on re-reading. `tokenBudget` counts from when the current
   objective was set, across pauses, and also in a session reopened after its process exits or by a
   resumed run: the node keeps where on the thread the objective was set and hands it back. Past it the turn is interrupted and the goal ends
-  `budgetLimited`. The loop runs with permissions bypassed, so a goal on Claude Code with
+  `budgetLimited`. The loop runs with permissions bypassed; `sandboxMode: 'workspace-write'` holds its
+  commands in Claude Code's own sandbox (no network, no writes outside the workspace). A goal on Claude Code with
   `sandboxMode: 'read-only'` fails at start, as does a read-only goal whose `fallbackEngines` (its own,
   or the defaults file's for its engine) name Claude Code; put the boundary in `launcher`, or run a
   read-only goal on another engine.
@@ -919,7 +957,7 @@ session has reported spending, so it stops a goal once the engine has reported t
 | Codex (`codex-app`) | the agent, in Codex's loop                                                                 | `turn/steer` into the running turn, else the next turn                                                      | Codex's own (`thread/goal/set`)                                                                                                                                            | `thread/resume`; the goal goes on where it was                                                                                                   |
 | agy                 | the agent: agy re-prompts it in one process until a reply carries `<!-- GOAL_COMPLETE -->` | cut the running process; the conversation goes on with the steer text, the goal still set                   | clawo's, checked against each step's usage as the run streams; a spent one cuts the process. The spend cap reads a process's spend when it ends                            | the goal is set again with a note to continue; a process that reaches its 3-hour cap is continued at once                                        |
 | Grok Build          | grok's skeptic verifiers; the verdict is grok's goal state, read after every process       | cannot reach a running process (`steered: false`); the text goes back to the run's queue when the goal ends | grok's own (`--budget`); the spend cap between processes, not between rounds                                                                                               | `/goal resume`; a reopened conversation takes its status from grok's goal state                                                                  |
-| Cursor              | the model, marking the goal complete (Cursor's `UpdateGoal` tool call)                     | wait for the running process, then open the next one ahead of the continuation                              | both when a process ends: Cursor reports usage once per process. A pause, a cancel or a new objective ends the process at once, and one ended mid-request reports no usage | a continuation on the same chat, where Cursor still holds the goal; a process that ends with the goal unfinished is continued, up to 30 in a row |
+| Cursor              | the model, marking the goal complete (Cursor's `UpdateGoal` tool call)                     | wait for the running process, then open the next one, also when that process completed the goal             | both when a process ends: Cursor reports usage once per process. A pause, a cancel or a new objective ends the process at once, and one ended mid-request reports no usage | a continuation on the same chat, where Cursor still holds the goal; a process that ends with the goal unfinished is continued, up to 30 in a row |
 | OpenCode 2          | OpenCode's judge model, after every round (at most 50)                                     | reach the round in flight through the held server, else wait in the conversation for the next round         | clawo's (OpenCode's goal has none), checked every few seconds; a spent one pauses the goal and interrupts the round. The spend cap moves as each message reports its usage | `/goal resume` while the server holds the goal; a new server holds none, so the goal is set again                                                |
 
 The `goal` template wraps this in `goal → verify → repair-gate`. The goal node
@@ -943,7 +981,8 @@ is — reviews the work against the objective and answers in a structured form. 
 agrees; otherwise it goes back to work on its thread with their reasons. `true` picks one judge on an engine other than
 the goal's (Codex, then Claude Code, then agy); a list names the engines (`"codex"`, `"claude:opus"`, `"acp:<preset>"`);
 `{ engines, maxRounds?, timeoutMs? }` also sets how many times the judges may send the goal back before the node fails
-(default 3, at most 10) and how long one judge's turn may run (default 20 minutes). A judge that errors fails the node,
+(default 3, at most 10) and how long one judge's turn may run (default 20 minutes). Cancelling the run stops the
+judges. A judge that errors fails the node,
 and a resume judges again. What the judges said and spent is on the node's data (`judging`), their spend is the node's,
 and their turns are ledger rows under the run; under a run cap they share what is left evenly, and none runs once it is
 spent. In a run started for a session that denies tools, the judges run with those tools denied: `true` picks the first
@@ -1068,7 +1107,7 @@ post can address them (`ASK @user: …`).
 | A council round ends                     | `DONE: R<n> report — vote YES\|NO` per seat; a failed seat's `FAIL` | the seat / `orchestrator` |
 | An autoloop message                      | directive, acknowledgement, iteration summary, verdict, errors      | the role / `orchestrator` |
 | An autoloop chat                         | the chat                                                            | `user`                    |
-| A session message (session forum, below) | `MSG @<to>: <summary>`                                              | the sending session       |
+| A session message (standing forum, below) | `MSG @<to>: <summary>`                                              | the sending session       |
 
 Handovers go up when a node ends — a fan-out's when the whole fan-out ends — so agents of one
 fan-out never see each other's answers. `inputs` still reads a node's output from the run directory;
@@ -1089,7 +1128,7 @@ open or close a forum envelope.
 deliveries recorded under an agent's name, are only as honest as the agents. Two things follow. The metrics of
 agents' posts and reads describe what agents wrote, not what they were made to do. And nothing the runtime decides
 or counts rests on them: what it handed to whom comes from its own record, kept with the forum's durable copy and
-never copied from the spool, and a post the runtime wrote that is removed or rewritten in the spool is read from the durable
+never copied from the spool, the forum's score comes from the run's spec, and a post the runtime wrote that is removed or rewritten in the spool is read from the durable
 copy as it was written. What an agent can still affect is how other agents' posts reach a teammate — a forged
 read can keep an agent's post from being pushed — never a post from the user or the orchestrator.
 
@@ -1101,8 +1140,14 @@ and `read <id>` — with the Node binary, CLI path, forum directory and its own 
 engine that can run a shell command uses it and no `clawo` on the `PATH` is needed. A title starts with
 one tag: `WIN`, `FAIL`, `ASK`, `FIX`, `DONE`, `INFO` (other leading capitals, such as a room code in
 `R1 FAIL: …`, are passed over; a post with none counts as `OTHER`). `@name` addresses a member; a post
-id in the text or `--re` refers to a post. The brief starts with the user's posts in full, then the
-posts that name the member and that it has not seen, the open ASKs and the FAILs so far. Each mode
+id in the text or `--re` refers to a post. The brief starts with the user's last ten posts — whole for a member
+that cannot run the command, up to 64,000 characters between them; cut at 1,500 each for one that can read the
+rest or for a goal, whose brief shares the objective's 4,000 characters (on Codex the last three, at 500) — then
+the posts that name the member and that it has not seen, with those the tool caller posted to everyone as
+`orchestrator`, the open ASKs and the FAILs so far. When
+posts are left out it says so. A node's new session (a retry, another visit) is also listed what the tool caller
+posted to it or to everyone as `orchestrator`, and a retry whatever the failed attempts of the visit were handed;
+a member that only posts is handed the orchestrator's posts, not its teammates'. Each mode
 writes its own norms into the brief: a coding agent posts a clear WIN or FAIL with what it measured; a
 council seat leaves its round report and vote to its reply and posts reviews as
 `WIN: approve @seat …` / `FAIL @seat: request changes …`; a reviewer posts each finding as
@@ -1144,11 +1189,10 @@ a node that took steers it could not hand over gives them back for the next one.
 ### Visibility and direct messages
 
 A post can be addressed to its recipients only (`visibility: "to"`): nobody else sees it in a listing,
-a read, a brief or an inbox. Plain sessions use this: each server process has one forum with no run,
-`fm-sessions-<pid>-<start>`, made by the first `session_send_to`, whose members are its plain sessions.
-A message is a post addressed to its recipient, delivered as before — an idle session gets a new turn,
-a busy Claude Code or `codex-app` session gets it mid-turn, any other waits unread for
-`session_deliver_inbox` — in the `<cross-session-message>` envelope, which says how to answer: a
+a read, a brief or an inbox. Plain sessions use this on the standing forum, `fm-agents`: one per user,
+shared by every clawo process, whose members are listed in [inbox.md](./inbox.md). A message is a post
+addressed to its recipient, delivered without a call of yours as soon as the recipient can take it, in
+the `<cross-session-message>` envelope, which says how to answer: a
 `<new-forum-post re="p…">` block in the reply goes back to the sender as a message. Sessions a run
 started belong to that run: broadcasts and `team_list` leave them out, `session_send_to` refuses them
 (post to the run's forum instead), and Claude Code sessions a mode started refuse native peer messages
@@ -1161,8 +1205,9 @@ The agents' CLI reads and writes a spool in the temp directory (`<tmp>/clawo-for
 outside its workspace every engine's sandbox lets a session write. The runtime's own posts are in
 `<run>/forum/` before the call that made them returns; agents' posts are copied there within a second while the
 forum has members. When a run ends its spool is copied in and removed; a resume or a later post puts it
-back from the store. Spools of finished or deleted runs, and session forums untouched for a week, are
-removed when a server starts. Session forums are stored under `~/.claw-orchestrator/forums/<id>/`. Deleting a run
+back from the store. The spools of finished or deleted runs, and those of forums with no run (the standing
+forum, a swarm's board) untouched for a week, are removed when a server starts. A forum with no run is stored
+under `~/.claw-orchestrator/forums/<id>/`. Deleting a run
 removes its spool, so a run that reuses the id starts on an empty forum. A post or a join waits at most a second
 for the forum's lock: a lock no live process holds is broken, and one a live process keeps holding makes the call
 fail with `The forum is busy`.
@@ -1170,12 +1215,14 @@ fail with `The forum is busy`.
 **Score.** With `score.file` (relative to the directory the posting agent works in — its node's `cwd`)
 or `score.command` (an argv run there, 30 s bound by default), each agent post carries the agent's
 current score, parsed as JSON when it is JSON; `score.pick` keeps only the named fields
-(`"ok"`, `"summary.passed"`). A post keeps at most 2,000 characters of score; `read` shows one line of
+(`"ok"`, `"summary.passed"`). The source is read from the run's record, never from the spool, and the command
+gets the environment the contract's checks get: a minimal one when an agent of the run (in an autoloop, the
+Coder) is sandboxed, plus the contract's `passEnv`. A post keeps at most 2,000 characters of score; `read` shows one line of
 at most 300, `list` and a push show 60.
 
 ### Reading it from outside
 
-- `workflow_forum` — `list`, `read`, `metrics` on any run or session forum (`fm-…`), and `post` to a
+- `workflow_forum` — `list`, `read`, `metrics` on any run or any forum with no run (`fm-…`), and `post` to a
   run (`author`: `orchestrator` by default, or `user`; `re`, `to`). A post returns its notes; a listed
   post carries its `authority`.
 - `clawo forum show <id>` and `clawo forum metrics <id>`.
@@ -1203,17 +1250,22 @@ the project's tools run without an install; when git would list a link, `/<name>
 `.git/info/exclude`, which the checkout already ignores.
 
 When the run ends — verified, refuted, failed or cancelled — what it left is committed to `clawo/<runId>`
-(hooks skipped; the message names the outcome), and the worktree is removed. The branch is for you to merge,
-inspect or delete; nothing is pushed. `isolation` on the run record names the branch, the base and the commit.
-Resuming a finished run checks the branch out again and continues there. A directory not in a git repository
-with a commit is refused at start.
+(hooks and signing skipped; the message names the outcome), and the worktree is removed. The branch is for you
+to merge, inspect or delete; nothing is pushed. `isolation` on the run record names the branch, the base and the
+commit. An agent that committed on a branch of its own, or on a detached HEAD, has `clawo/<runId>` moved forward
+to that commit. When the commit does not follow from `clawo/<runId>` (the agent reset or rebased elsewhere), that
+branch stays and `clawo/<runId>-head`, named by `isolation.headBranch`, holds the commit; if a resumed run diverges
+from that one too, it stays as well and the commit goes to `clawo/<runId>-head-2`, and so on. Resuming a finished run
+checks out the branch that holds the commit and continues there. A directory not in a git repository with a commit
+is refused at start.
 
 **`maxBudgetUsd`** (top level; `--max-budget <usd>` on `solve`, `goal` and `fanout`) caps the whole run's
 spend. Before each node the kernel compares what the run has spent with the cap and fails the run when it is
 reached (a verifier still runs, to say what state the run left); each node's sessions get what is left as their
 own cap, a council's agents too; a fan-out's agents and a map's items, which run at once, each get an even share
-of it (a fan-out's goal agent runs its child run under its share), a
-verifier's fix rounds stop once it is spent, and a goal stops, paused, once it has spent it.
+of it (a fan-out's goal agent runs its child run under its share), a subflow's child run gets what is left as its cap, a
+verifier's fix rounds stop once it is spent, and a goal stops, paused, once it has spent it. What a failed or
+timed-out attempt spent counts too, and a node is not retried once the cap is reached.
 
 ## Control
 
@@ -1225,7 +1277,7 @@ verifier's fix rounds stop once it is spent, and a goal stops, paused, once it h
 | Resume        | `workflow_resume`  | `POST /workflow/<id>/resume`      | `clawo workflow resume <id>`            |
 | Cancel        | `workflow_cancel`  | `POST /workflow/<id>/cancel`      | `clawo workflow cancel <id>`            |
 | Steer         | `workflow_steer`   | `POST /workflow/<id>/steer`       | `clawo workflow steer <id> "<text>"`    |
-| Forum         | `workflow_forum`   | —                                 | `clawo forum show` / `metrics <id>`     |
+| Forum         | `workflow_forum`   | `GET /workflow/<id>/forum`, `POST /workflow/<id>/forum/post` ([dashboard.md](./dashboard.md#http-routes-of-the-forum-pane)) | `clawo forum show` / `metrics <id>`     |
 | Answer a gate | `workflow_approve` | `POST /workflow/<id>/approve`     | `clawo workflow approve <id> [reject]`  |
 | Evidence      | —                  | `GET /workflow/<id>/evidence`     | `clawo verify <id>`                     |
 | Live events   | —                  | `GET /workflow/<id>/events` (SSE) | `--wait` on `solve` / `fanout` / `goal` |
@@ -1239,11 +1291,13 @@ the whole record. The event stream opens with a `snapshot` (the
 run's `workflow_list` entry), then sends each kernel event as a `workflow-event`. `GET /workflow/list` and
 `workflow_list` filter by `workflow` and `state`, newest first, 25 by default.
 
-Cancel and steer reach a run only while it executes in this process. Answering a
-gate does not need that: a run parked by a process that has since exited is
+A steer reaches a run only while it executes in this process. A cancel also ends a
+run no live process holds; one another live process holds is cancelled there.
+Answering a gate needs neither: a run parked by a process that has since exited is
 resumed with the answer attached. `POST /workflow/<id>/approve` takes
-`{ approved: true | false, comment? }`; a body without a boolean `approved` gets 400. On the CLI, `reject`, `false` or `no`
-as the last argument of `clawo workflow approve` rejects; anything else approves, and `--comment <text>` adds a comment.
+`{ approved: true | false, comment? }`; a body without a boolean `approved` gets 400. On the CLI, `clawo workflow approve <id>`
+approves, and `reject` (or `deny`, `no`, `false`) as its last argument rejects; a word that is neither an approval nor a
+rejection answers nothing and exits 1. `--comment <text>` adds a comment.
 
 A gate asks on the run's forum: the orchestrator posts `ASK @user: <first line of
 the prompt>`, with the whole prompt as its body (once; a gate run again while its
@@ -1273,20 +1327,22 @@ verifier node alone.
 
 ## Limits worth knowing
 
-- A node timeout stops the kernel waiting and marks the node failed. The
-  in-flight agent turn is owned by the session layer and finishes on its own
-  schedule; the kernel does not pretend to kill it. The abandoned attempt keeps
-  running, so agent nodes name their session per attempt
-  (`<runId>-<nodeId>-a<n>`, unless `sessionName` pins one), a verifier names
+- A node timeout stops the kernel waiting, marks the node failed and stops the
+  attempt's own work: an agent node's session, a goal's turn, the agents of a
+  fan-out, council, map or swarm, a subflow's child run, an autoloop, a verifier's
+  check and judges. A verifier's fixer turn in flight is not stopped, and other
+  work may take a moment to end, so an attempt can outlast its timeout. Agent nodes
+  therefore name their session per attempt (`<runId>-<nodeId>-v<visit>a<n>`; with
+  `continueConversation` `<runId>-<nodeId>`, `-a<n>` added on a retry; `sessionName`
+  when set), a verifier names
   its fixer sessions per visit and attempt (`<runId>-<nodeId>-v<visit>a<n>-fix-<round>`),
   and a fan-out its agents' and synthesis sessions
   (`<runId>-<nodeId>-v<visit>a<n>-<agent>`, `fanout_start`'s included, whose node is
   `main`) — otherwise the dying attempt's teardown would stop the retry's session.
   A fan-out's and a map's worktree agents get worktrees and branches per attempt too
   ([Worktree agents](#worktree-agents-and-picking-a-winner), [Map nodes](#map-nodes)).
-  A step never takes over a session of the same name that is already running. A
-  `goal` node is the exception: it watches its signal, so a timeout interrupts its
-  turn. A node that writes to a fixed path outside the run directory can still race
+  A step never takes over a session of the same name that is already running.
+  A node that writes to a fixed path outside the run directory can still race
   its own retry; scope such writes per attempt.
 
   Because such an attempt can still write, a run about to report `verified`

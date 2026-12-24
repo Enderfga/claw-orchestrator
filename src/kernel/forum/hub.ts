@@ -439,6 +439,8 @@ export async function onForum<T>(
     push?: ForumPushMode;
     norms?: string;
     compact?: boolean;
+    kept?: boolean;
+    retrySince?: string;
     logger?: { warn?(msg: string): void };
   } = {},
 ): Promise<T> {
@@ -451,6 +453,8 @@ export async function onForum<T>(
     ...(opts.canRead === false ? { canRead: false } : {}),
     ...(opts.norms ? { norms: opts.norms } : {}),
     ...(opts.compact ? { compact: true } : {}),
+    ...(opts.kept ? { kept: true } : {}),
+    ...(opts.retrySince ? { retrySince: opts.retrySince } : {}),
   });
   const leave = hub.join(self, deliver, {
     cwd,

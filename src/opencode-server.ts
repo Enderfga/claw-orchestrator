@@ -17,10 +17,10 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import * as readline from 'node:readline';
 import type { ChildProcess } from 'node:child_process';
 
-import { killEngineTree, spawnEngine } from './engine-spawn.js';
+import { LineReader } from './line-reader.js';
+import { killEngineGroupLater, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { sanitizeSecrets } from './sanitize.js';
 
 /** The commands OpenCode 2.4.2 ships; every other one `GET /api/command` lists is the user's or a project's. */
@@ -120,8 +120,9 @@ export class OpencodeServer {
         if (stderr.length < 4_000) stderr += text;
         this.opts.log?.(`[opencode-server] ${text.trimEnd()}`);
       });
-      const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
-      rl.once('line', (line: string) => {
+      const rl = new LineReader(proc.stdout, (line) => {
+        // The first line is the address; nothing after it matters.
+        rl.close();
         let url: unknown;
         try {
           url = (JSON.parse(line) as { url?: unknown }).url;
@@ -151,8 +152,11 @@ export class OpencodeServer {
     });
   }
 
-  /** End the server and what it started (its PTY daemon among them). Idempotent. */
-  stop(): void {
+  /**
+   * End the server and what it started (its PTY daemon among them). Idempotent. `idle`: the session goes on
+   * without a server for now, and a command its agent left running in the background is not ended with it.
+   */
+  stop(opts: { idle?: boolean } = {}): void {
     const proc = this._proc;
     this._proc = null;
     this._exited = true;
@@ -163,9 +167,17 @@ export class OpencodeServer {
       // Already closed.
     }
     // Stdin closing ends it within milliseconds; the group kill covers one that hangs.
-    const kill = setTimeout(() => killEngineTree(proc), 1_500);
-    kill.unref?.();
-    proc.once('close', () => clearTimeout(kill));
+    const end = (): void => {
+      clearTimeout(hung);
+      proc.off('exit', end);
+      killEngineTree(proc);
+      if (!opts.idle) killEngineGroupLater(proc);
+    };
+    const hung = setTimeout(end, 1_500);
+    hung.unref?.();
+    if (opts.idle) proc.once('close', () => clearTimeout(hung));
+    // The commands the agent was running are the server's children, and outlive it.
+    else proc.once('exit', end);
   }
 
   /**
@@ -362,7 +374,16 @@ export interface FollowOptions {
    * run (a command that only changed state): the follow ends with no messages.
    */
   settleMs?: number;
+  /**
+   * Asked while the session is idle after work that did not fail: true keeps
+   * following it, for work that goes on by itself later (a goal waiting on a
+   * background shell). At most `MAX_IDLE_WAIT_MS` after the last idle message.
+   */
+  waiting?: () => Promise<boolean>;
 }
+
+/** Past the 30 minutes after which OpenCode's goal plugin pauses a goal that waits on background work. */
+export const MAX_IDLE_WAIT_MS = 35 * 60_000;
 
 export interface FollowResult {
   /** Every message the work wrote, oldest first. */
@@ -397,6 +418,7 @@ export async function followSessionWork(
   const settleMs = opts.settleMs ?? 2_000;
   let interruptedAt: number | undefined;
   let timedOut = false;
+  let idleAt: { id: string; since: number } | undefined;
   let messages: OpencodeMessage[] = [];
   const deliver = (all: boolean) => {
     for (const m of messages) {
@@ -418,7 +440,12 @@ export async function followSessionWork(
     const newest = messages.at(-1);
     if (newest?.type === 'idle') {
       deliver(true);
-      return { messages, idle: true, timedOut };
+      if (idleAt?.id !== newest.id) idleAt = { id: newest.id, since: Date.now() };
+      const mayWait =
+        interruptedAt === undefined &&
+        (newest.outcome ?? 'succeeded') === 'succeeded' &&
+        Date.now() - idleAt.since < MAX_IDLE_WAIT_MS;
+      if (!mayWait || !(await opts.waiting?.().catch(() => false))) return { messages, idle: true, timedOut };
     }
     if (messages.length === 0 && Date.now() - startedAt >= settleMs && !(await sessionRunning(server, sessionId))) {
       return { messages, idle: true, timedOut: false };

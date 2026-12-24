@@ -457,6 +457,32 @@ describe('handoffSession', () => {
     await startWithHistory();
     await expect(manager.handoffSession('a', { engine: 'codex', maxChars: 100 })).rejects.toThrow(/at least/);
   });
+
+  it('starts the target under the launcher the source runs under', async () => {
+    await manager.startSession({ name: 'boxed', engine: 'claude', cwd: '/tmp', launcher: ['sandbox-run', '--'] });
+    await manager.sendMessage('boxed', 'first message');
+    await manager.handoffSession('boxed', { engine: 'codex' });
+    expect(configs.get('boxed-codex')?.launcher).toEqual(['sandbox-run', '--']);
+  });
+
+  it('holds the denied tools and the turn limit where the engine takes them, and refuses an engine that cannot', async () => {
+    await manager.startSession({
+      name: 'held',
+      cwd: FAKE_HOME,
+      engine: 'claude',
+      allowedTools: ['Read'],
+      disallowedTools: ['Bash', 'WebFetch'],
+      maxTurns: 3,
+    });
+    await manager.sendMessage('held', 'look around');
+    await manager.handoffSession('held', { engine: 'grok' });
+    expect(configs.get('held-grok')).toMatchObject({ disallowedTools: ['Bash', 'WebFetch'], maxTurns: 3 });
+    expect(configs.get('held-grok')!.allowedTools).toBeUndefined();
+    await expect(manager.handoffSession('held', { engine: 'codex' })).rejects.toThrow(
+      /the session denies tools \(Bash, WebFetch\).*codex/,
+    );
+    expect(engines.has('held-codex')).toBe(false);
+  });
 });
 
 describe('dropLastTurns', () => {

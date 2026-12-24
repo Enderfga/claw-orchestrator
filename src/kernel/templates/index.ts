@@ -129,6 +129,7 @@ export function councilWorkflow(args: CouncilArgs): WorkflowSpec {
   const forum = councilForum(args.agents, args.forum, args.logger);
   return {
     name: 'council',
+    ...(args.maxBudgetUsd ? { maxBudgetUsd: args.maxBudgetUsd } : {}),
     ...(forum ? { forum } : {}),
     cwd: args.cwd,
     contract: args.contract,

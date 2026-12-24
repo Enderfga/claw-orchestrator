@@ -67,11 +67,32 @@ describe('UltraappBuildQueue', () => {
     const q = new UltraappBuildQueue({ worker });
     await q.enqueue('a');
     await q.enqueue('b');
-    q.cancel('b');
+    expect(q.cancel('b')).toBe(true);
     expect(q.position('b')).toBe(-1);
     while (releases.length) releases.shift()!();
     await q.idle();
     expect(worker).toHaveBeenCalledTimes(1);
+  });
+
+  it('a build already waiting is not queued twice, and one in progress is refused until it is cancelled', async () => {
+    const releases: Array<() => void> = [];
+    const worker = vi.fn().mockImplementation(() => new Promise<void>((r) => releases.push(r)));
+    const q = new UltraappBuildQueue({ worker });
+    await q.enqueue('a');
+    await q.enqueue('b');
+    await q.enqueue('b');
+    await expect(q.enqueue('a')).rejects.toThrow(/already in progress/);
+    // A cancelled build may still be stopping; a new one can wait behind it.
+    expect(q.cancel('a')).toBe(false);
+    await q.enqueue('a');
+    const started: string[] = [];
+    while (worker.mock.calls.length > started.length) {
+      started.push(worker.mock.calls[started.length][0]);
+      releases.shift()!();
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await q.idle();
+    expect(started).toEqual(['a', 'b', 'a']);
   });
 
   it('emits build-failed when worker throws', async () => {
@@ -145,6 +166,27 @@ describe('durable queue', () => {
     // user has been waiting on it longest.
     expect(restored[0]).toEqual(['run-a', 'run-b']);
     expect(seen).toEqual(['run-a', 'run-b']);
+  });
+
+  it('restores a run once that was cancelled and queued again before the process died', async () => {
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        pending: ['run-b', 'run-a'],
+        current: 'run-a',
+        owner: { ownerId: 'gone', pid: 2 ** 30, renewedAt: new Date().toISOString() },
+      }),
+    );
+    const seen: string[] = [];
+    const q = new UltraappBuildQueue({
+      statePath,
+      worker: async (runId) => {
+        seen.push(runId);
+      },
+    });
+    await q.idle();
+    expect(seen).toEqual(['run-a', 'run-b']);
+    q.stop();
   });
 
   it('keeps a build whose run was suspended by a shutdown as the one in flight, and starts nothing else', async () => {
@@ -221,6 +263,34 @@ describe('durable queue', () => {
     await q.idle();
     expect(q.ownsQueue()).toBe(true);
     expect(seen).toEqual(['run-a']);
+  });
+
+  it('an enqueue takes the queue over once the owner it stepped aside for is gone', async () => {
+    const owned = (pid: number) =>
+      fs.writeFileSync(
+        statePath,
+        JSON.stringify({
+          pending: ['run-a'],
+          current: null,
+          owner: { ownerId: 'other', pid, renewedAt: new Date().toISOString() },
+        }),
+      );
+    owned(1);
+    const seen: string[] = [];
+    const q = new UltraappBuildQueue({
+      statePath,
+      worker: async (runId) => {
+        seen.push(runId);
+      },
+    });
+    await expect(q.enqueue('run-b')).rejects.toThrow(/owned by other/);
+    owned(2 ** 30);
+    await q.enqueue('run-b');
+    await q.idle();
+    expect(q.ownsQueue()).toBe(true);
+    // What the last owner left is run too, first.
+    expect(seen).toEqual(['run-a', 'run-b']);
+    q.stop();
   });
 
   it('clears the state once the queue drains', async () => {

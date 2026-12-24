@@ -24,6 +24,10 @@ import { parseUsageLimits } from '../opencode-quota.js';
 const FAKE_SERVE = `
 const http = require('node:http');
 const mode = process.env.FAKE_MODE || 'ok';
+if (process.env.FAKE_COMMAND) {
+  const { spawn } = require('node:child_process');
+  require('node:fs').writeFileSync(process.env.FAKE_COMMAND, String(spawn('/bin/sh', ['-c', 'trap "" TERM; while :; do sleep 0.2; done'], { stdio: 'ignore' }).pid));
+}
 if (mode === 'nourl') { console.log('not json'); setInterval(() => {}, 1000); process.stdin.on('end', () => process.exit(0)); process.stdin.resume(); }
 else {
   const server = http.createServer((req, res) => {
@@ -64,6 +68,37 @@ describe('OpencodeServer', () => {
   afterEach(() => {
     for (const s of servers.splice(0)) s.stop();
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'ends a command its agent was running when stopped, and leaves it when only idle',
+    async () => {
+      const alive = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const run = async (file: string, opts?: { idle?: boolean }): Promise<number> => {
+        const s = make({ FAKE_COMMAND: path.join(dir, file) });
+        await s.start();
+        s.stop(opts);
+        return Number(fs.readFileSync(path.join(dir, file), 'utf8'));
+      };
+      const stopped = await run('stopped.pid');
+      const idle = await run('idle.pid', { idle: true });
+      try {
+        expect(alive(stopped)).toBe(true);
+        for (let i = 0; i < 90 && alive(stopped); i++) await new Promise((r) => setTimeout(r, 100));
+        expect(alive(stopped)).toBe(false);
+        expect(alive(idle)).toBe(true);
+      } finally {
+        for (const pid of [stopped, idle]) if (alive(pid)) process.kill(pid, 'SIGKILL');
+      }
+    },
+    20_000,
+  );
 
   it('starts, and calls the API in its location with its password', async () => {
     const s = make();

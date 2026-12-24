@@ -696,6 +696,17 @@ describe('a goal', () => {
     next.release();
   });
 
+  it('says which steers wait and which a turn carries only where the surface it wraps does', () => {
+    const l = locks();
+    const { goal, inner } = held(l);
+    expect(goal.undelivered).toBeUndefined();
+    expect(goal.carrying).toBeUndefined();
+    const says = Object.assign(inner, { undelivered: () => ['a'], carrying: () => ['b'] });
+    const wrapped = new WorkspaceHeldGoal(says, async () => undefined);
+    expect(wrapped.undelivered?.()).toEqual(['a']);
+    expect(wrapped.carrying?.()).toEqual(['b']);
+  });
+
   it('takes one hold for activations that race, and passes the rest of the surface through', async () => {
     const l = locks();
     const { goal, takes } = held(l);

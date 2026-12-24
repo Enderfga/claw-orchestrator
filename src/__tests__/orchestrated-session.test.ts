@@ -292,6 +292,44 @@ describe('an orchestrated session', () => {
     expect(live('d').config.dangerouslySkipPermissions).toBeUndefined();
   });
 
+  it('denies its executor none of the tools it denies its planner, on any engine', async () => {
+    const denied = { engine: 'claude' as const, disallowedTools: ['Edit', 'Write'] };
+    await start({ ...denied, executor: 'codex' });
+    expect(live('o').config.disallowedTools).toEqual(['Edit', 'Write']);
+    expect(live('o-executor').config.disallowedTools).toBeUndefined();
+    await mgr.stopSession('o');
+    await start({ ...denied, executor: 'claude' });
+    const executor = live('o-executor');
+    expect(executor.config.disallowedTools).toBeUndefined();
+    // Nor by a change of them, which leaves it running.
+    Object.assign(live('o'), { sessionId: 'planner' });
+    await mgr.updateTools('o', { disallowedTools: ['WebFetch'], merge: true });
+    expect(live('o').config.disallowedTools).toEqual(['Edit', 'Write', 'WebFetch']);
+    expect(executor.stopped).toBe(false);
+  });
+
+  it('keeps its executor when it moves at a usage limit to an engine whose defaults deny tools', async () => {
+    const saved = process.env.CLAWO_CONFIG;
+    process.env.CLAWO_CONFIG = path.join(tmpDir, 'config.json');
+    fs.writeFileSync(
+      process.env.CLAWO_CONFIG,
+      JSON.stringify({ engines: { grok: { disallowedTools: ['WebFetch'] } } }),
+    );
+    try {
+      await start({ engine: 'claude', model: undefined, executor: 'codex', fallbackEngines: ['grok'] });
+      live('o').replies.push(() => {
+        throw new Error("You've hit your usage limit. Resets 5pm");
+      });
+      expect((await mgr.sendMessage('o', 'What is this repo?')).output).toBeTruthy();
+      expect(live('o').engine).toBe('grok');
+      expect(live('o').config.disallowedTools).toEqual(['WebFetch']);
+      expect(live('o').config.executor).toEqual({ engine: 'codex' });
+    } finally {
+      if (saved === undefined) delete process.env.CLAWO_CONFIG;
+      else process.env.CLAWO_CONFIG = saved;
+    }
+  });
+
   it('answers on the planner alone when it hands out no task', async () => {
     await start();
     live('o').replies.push('It is a TypeScript project.');
@@ -514,5 +552,44 @@ describe('an orchestrated session', () => {
     m.sessions.get('o-executor').lastActivity = 0;
     m._cleanupIdleSessions();
     expect(mgr.hasSession('o')).toBe(false);
+  });
+
+  it('hands out no further task once it is stopped, and starts no executor again', async () => {
+    await start();
+    let release!: () => void;
+    live('o').replies.push('<executor-task>one</executor-task><executor-task>two</executor-task>');
+    live('o-executor').replies.push(() => new Promise<string>((r) => (release = () => r('half'))));
+    const sent = mgr.sendMessage('o', 'go').then(
+      (r) => r.error,
+      (e: Error) => e.message,
+    );
+    for (let i = 0; i < 100 && !release; i++) await new Promise((r) => setTimeout(r, 5));
+    const stop = mgr.stopSession('o');
+    release();
+    await stop;
+    expect(await sent).toMatch(/Session 'o' was stopped/);
+    expect(byName.get('o-executor')).toHaveLength(1);
+    expect(live('o-executor').sends).toHaveLength(1);
+    expect(mgr.listSessions()).toEqual([]);
+  });
+
+  it('stops an executor that was still starting when the session was stopped', async () => {
+    await start();
+    await mgr.stopSession('o-executor');
+    let open!: () => void;
+    startHolds.set('o-executor', new Promise<void>((r) => (open = r)));
+    live('o').replies.push('<executor-task>long task</executor-task>');
+    const sent = mgr.sendMessage('o', 'go').then(
+      (r) => r.error,
+      (e: Error) => e.message,
+    );
+    for (let i = 0; i < 100 && !byName.get('o-executor')?.[1]; i++) await new Promise((r) => setTimeout(r, 5));
+    await mgr.stopSession('o');
+    open();
+    startHolds.delete('o-executor');
+    expect(await sent).toMatch(/Session 'o' was stopped/);
+    expect(live('o-executor').stopped).toBe(true);
+    expect(live('o-executor').sends).toEqual([]);
+    expect(mgr.listSessions()).toEqual([]);
   });
 });

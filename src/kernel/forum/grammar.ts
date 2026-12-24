@@ -66,6 +66,11 @@ export interface AgentBlockOptions {
    * the start of a line only, for blocks that act (a swarm's add, land, done).
    */
   anywhere?: boolean;
+  /**
+   * Also a block opened and not closed, running to the end of the text: for a reply still
+   * being written, where what follows an opening tag is that block's.
+   */
+  unclosed?: boolean;
 }
 
 /**
@@ -73,7 +78,7 @@ export interface AgentBlockOptions {
  * fenced code block (``` or ~~~); it starts at the start of a line (after spaces
  * or tabs), or with `anywhere` at any point outside inline code; and it is closed
  * by its own closing tag or written self-closing (`<swarm-sync/>`). An unclosed
- * block is not one.
+ * block is not one, unless `unclosed` asks for it.
  */
 export function agentBlocks(text: string, tags: readonly string[], opts: AgentBlockOptions = {}): AgentBlock[] {
   if (!text || tags.length === 0) return [];
@@ -94,7 +99,8 @@ export function agentBlocks(text: string, tags: readonly string[], opts: AgentBl
       i = lineEnd + 1;
       continue;
     }
-    if (fenceMark) {
+    // A backtick fence's opening line holds no other backtick: "```npm test``` passes." is inline code.
+    if (fenceMark && (fenceMark[1][0] === '~' || !trimmed.slice(fenceMark[1].length).includes('`'))) {
       fence = fenceMark[1];
       i = lineEnd + 1;
       continue;
@@ -124,7 +130,11 @@ export function agentBlocks(text: string, tags: readonly string[], opts: AgentBl
         continue;
       }
       const close = new RegExp(`</${escapeRe(tag)}\\s*>`, 'i').exec(text.slice(afterOpen));
-      if (!close) continue;
+      if (!close) {
+        if (!opts.unclosed) continue;
+        out.push({ tag, attrs, body: text.slice(afterOpen).trim(), start: at, end: text.length });
+        return out;
+      }
       const end = afterOpen + close.index + close[0].length;
       out.push({ tag, attrs, body: text.slice(afterOpen, afterOpen + close.index).trim(), start: at, end });
       if (end > lineEnd) {
@@ -164,6 +174,9 @@ export function blockRecipients(block: AgentBlock, opts: { lowercase?: boolean }
   ];
 }
 
+/** How much of the text before a chunk is read with it: more than any tag a chunk's edge can cut. */
+const RELAY_OVERLAP = 64;
+
 /**
  * Blocks as a reply streams in, each taken once: `take` is given the reply so
  * far — streamed text as it grows, or the turn's whole reply — and answers the
@@ -172,12 +185,19 @@ export function blockRecipients(block: AgentBlock, opts: { lowercase?: boolean }
 export class BlockRelay {
   private readonly seen = new Set<string>();
   private readonly closing: RegExp;
+  private readonly opening: RegExp;
+  /** The text last given: its length and its end. */
+  private length = 0;
+  private tail = '';
+  /** One of the tags has been opened in it. */
+  private opened = false;
 
   constructor(
     readonly tags: readonly string[],
     private readonly opts: AgentBlockOptions = {},
   ) {
     this.closing = new RegExp(`</(?:${tags.map(escapeRe).join('|')})\\s*>|/>`, 'i');
+    this.opening = new RegExp(`<(?:${tags.map(escapeRe).join('|')})`, 'i');
   }
 
   private static key(b: AgentBlock): string {
@@ -189,7 +209,18 @@ export class BlockRelay {
   }
 
   take(text: string): AgentBlock[] {
-    if (!text || !this.closing.test(text)) return [];
+    // Called for every chunk of a reply: only one that can complete a block is worth a scan of the
+    // whole text. A text that did not grow (the turn's whole reply) or is another one is read whole.
+    const grew = text.length > this.length && text.startsWith(this.tail, this.length - this.tail.length);
+    const fresh = grew ? text.slice(Math.max(0, this.length - RELAY_OVERLAP)) : text;
+    this.opened = (grew && this.opened) || this.opening.test(fresh);
+    this.length = text.length;
+    this.tail = text.slice(-RELAY_OVERLAP);
+    if (!this.opened || !this.closing.test(fresh)) return [];
+    return this.scan(text);
+  }
+
+  private scan(text: string): AgentBlock[] {
     const fresh: AgentBlock[] = [];
     for (const b of agentBlocks(text, this.tags, this.opts)) {
       const key = BlockRelay.key(b);

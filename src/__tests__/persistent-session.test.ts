@@ -1408,8 +1408,13 @@ describe('PersistentClaudeSession', () => {
       expect(payload.uuid).toEqual(expect.any(String));
       expect(payload.message.content[0].text).toBe('FORUM: a teammate posted');
       expect(internals._turnApplied.in).toBe(5);
-      // Reverse: a send starts a new turn's accounting.
+      // The turn's result will report those tokens again, whatever is sent before it comes.
       await session.send('next');
+      expect(internals._turnApplied.in).toBe(5);
+      // One that failed may never have a result: a send then starts from nothing.
+      session.on(SESSION_EVENT.ERROR, () => undefined);
+      mockProc.stdout.emit('data', Buffer.from('{"type":"error","error":"boom"}\n'));
+      await session.send('again');
       expect(internals._turnApplied.in).toBe(0);
     });
   });
@@ -1514,6 +1519,35 @@ describe('PersistentClaudeSession', () => {
       expect(session.getStats().contextPercent).toBe(40);
     });
 
+    // `modelUsage` adds up over the process: every model it ran, its subagents' included.
+    it("contextPercent is measured against the session's own model, whatever others the result names", async () => {
+      const emit = (e: Record<string, unknown>) => mockProc.stdout.emit('data', Buffer.from(JSON.stringify(e) + '\n'));
+      const haiku = { 'claude-haiku-4-5-20251001': { contextWindow: 200_000 } };
+      const opus = { 'claude-opus-5-5[1m]': { contextWindow: 1_000_000 } };
+      const result = (modelUsage: Record<string, unknown>) =>
+        emit({ type: 'result', usage: { input_tokens: 150_000, output_tokens: 1 }, modelUsage });
+      const answerControl = () => {
+        const asked = JSON.parse(mockProc.stdin.write.mock.calls.at(-1)![0] as string) as { request_id: string };
+        emit({ type: 'control_response', response: { subtype: 'success', request_id: asked.request_id } });
+      };
+      emit({ type: 'system', subtype: 'init', model: 'claude-haiku-4-5-20251001' });
+      result(haiku);
+      expect(session.getStats().contextPercent).toBe(75);
+      const switched = session.setModelLive('claude-opus-5-5');
+      answerControl();
+      await switched;
+      result({ ...haiku, ...opus });
+      expect(session.getStats().contextPercent).toBe(15);
+
+      // One turn on another model: the next prompt goes to the session's again.
+      const sent = session.send('quick one', { model: 'haiku' });
+      answerControl();
+      await sent;
+      emit({ type: 'system', subtype: 'init', model: 'claude-haiku-4-5-20251001' });
+      result({ ...haiku, ...opus });
+      expect(session.getStats().contextPercent).toBe(15);
+    });
+
     it("contextPercent is the turn's last request, not the turn's summed usage", () => {
       // A turn with tool calls makes one API request per round, and `result.usage`
       // sums them: five requests of ~170k each reported 860k, which read as 86%
@@ -1551,6 +1585,26 @@ describe('PersistentClaudeSession', () => {
       // back to its result rather than keeping the previous turn's figure.
       emit({ type: 'result', usage: { input_tokens: 2, output_tokens: 4, cache_read_input_tokens: 300_000 } });
       expect(session.getStats().contextPercent).toBe(30);
+    });
+
+    it('contextPercent is the last request of a proxied turn, whose prompt only its message_delta says', () => {
+      const emit = (e: Record<string, unknown>) => mockProc.stdout.emit('data', Buffer.from(JSON.stringify(e) + '\n'));
+      for (const [id, prompt] of [
+        ['m1', 60_000],
+        ['m2', 80_000],
+      ] as const) {
+        const none = { input_tokens: 0, output_tokens: 0 };
+        emit({ type: 'stream_event', event: { type: 'message_start', message: { id, usage: none } } });
+        emit({ type: 'assistant', message: { id, role: 'assistant', content: [], usage: none } });
+        const usage = { input_tokens: 20_000, output_tokens: 5, cache_read_input_tokens: prompt - 20_000 };
+        emit({ type: 'stream_event', event: { type: 'message_delta', usage } });
+      }
+      emit({
+        type: 'result',
+        usage: { input_tokens: 40_000, output_tokens: 10, cache_read_input_tokens: 100_000 },
+        modelUsage: { 'claude-opus-5-5': { contextWindow: 200_000 } },
+      });
+      expect(session.getStats()).toMatchObject({ contextPercent: 40, tokensIn: 40_000, cachedTokens: 100_000 });
     });
   });
 

@@ -423,6 +423,43 @@ describe('OpenCode 2 held server', () => {
       expect(srv.stopped).toBe(0);
     });
 
+    it('starts no turn that was interrupted while the server started, and runs the next one', async () => {
+      srv.startDelayMs = 30;
+      const s = await oc();
+      expect(s.interruptRun()).toBe(false);
+      const sent = s.send('first', { waitForComplete: true });
+      const failed = expect(sent).rejects.toThrow(/interrupted before it started/);
+      await vi.waitFor(() => expect(srv.started).toBe(1));
+      expect(s.interruptRun()).toBe(true);
+      await failed;
+      expect(mockSpawn).not.toHaveBeenCalled();
+      await turn(s);
+    });
+
+    it('starts no command that was interrupted while the server started', async () => {
+      srv.startDelayMs = 30;
+      const s = await oc();
+      const ran = expect(s.runCommand('pineapple')).rejects.toThrow(/interrupted before it started/);
+      await vi.waitFor(() => expect(srv.started).toBe(1));
+      expect(s.interruptRun()).toBe(true);
+      await ran;
+      expect(srv.calls.some((c) => c.path.endsWith('/command') && c.method === 'POST')).toBe(false);
+    });
+
+    it('leaves the parent alone until a fork has reported its own id', async () => {
+      const s = await oc({ resumeSessionId: 'ses_parent', forkSession: true });
+      const p = createMockProcess();
+      mockSpawn.mockReturnValueOnce(p);
+      const sent = s.send('first', { waitForComplete: true });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+      expect(await s.deliverMidTurn!('STEER')).toBe(false);
+      expect(s.interruptRun()).toBe(true);
+      expect(srv.calls.filter((c) => c.method === 'POST')).toEqual([]);
+      expect(srv.stopped).toBe(1);
+      finish(p, [], 1);
+      await expect(sent).rejects.toThrow();
+    });
+
     it('stops the whole server to interrupt a first turn whose conversation id is not known yet', async () => {
       const s = await oc();
       const p = createMockProcess();
@@ -602,6 +639,30 @@ describe('OpenCode 2 held server', () => {
       expect(out).toMatchObject({ ok: true, startedTurn: false, data: { status: 'paused' } });
     });
 
+    it('keeps following a goal that is idle while it waits for background work, and holds the server', async () => {
+      const s = await oc();
+      (s as unknown as { serverIdleMs: number }).serverIdleMs = 5;
+      let status = 'active';
+      const base = srv.handler;
+      srv.handler = (c) =>
+        c.path === '/api/rpc/opencode.goal/get' ? { output: { objective: 'build it', status } } : base(c);
+      let done = false;
+      const run = s.goalCommand('build it', { timeout: 60_000 }).then((o) => ((done = true), o));
+      await new Promise((r) => setTimeout(r, 60));
+      expect(done).toBe(false);
+      expect(srv.stopped).toBe(0);
+      // The shell reported: the plugin runs another round, and its judge says the goal is met.
+      const tokens = s.getStats().tokensIn;
+      api.messages.push(...api.onWork({ method: 'POST', path: '', body: { name: 'goal' } } as never));
+      status = 'complete';
+      expect(await run).toMatchObject({ ok: true });
+      expect(s.getStats().tokensIn).toBeGreaterThan(tokens);
+      // A round that was interrupted is not waited on.
+      status = 'active';
+      api.onWork = () => [{ id: `m${api.seq++}`, type: 'idle', outcome: 'interrupted' }];
+      expect(await s.goalCommand('resume', { timeout: 60_000 })).toMatchObject({ ok: false });
+    });
+
     it('routes a turn under the turn command through the command', async () => {
       const s = await oc();
       const sent = s.applyTurnCommand('pineapple', 'papaya');
@@ -658,7 +719,11 @@ describe('OpenCode 2 held server', () => {
       const s = await oc();
       await expect(s.askAside!('q')).rejects.toThrow(/no turn yet/);
       await turn(s);
-      expect(await s.askAside!('which word?')).toEqual({ text: 'ASIDE' });
+      const spent: Array<{ costUsd: number }> = [];
+      const before = s.getStats().costUsd;
+      expect(await s.askAside!('which word?', { onSpend: (x) => spent.push(x) })).toEqual({ text: 'ASIDE' });
+      expect(spent).toHaveLength(1);
+      expect(spent[0].costUsd).toBeCloseTo(s.getStats().costUsd - before, 4);
       expect(srv.calls.find((c) => c.path.endsWith('/generate'))?.body).toEqual({ prompt: 'which word?' });
       expect(s.getStats().costUsd).toBe(0.01);
     });

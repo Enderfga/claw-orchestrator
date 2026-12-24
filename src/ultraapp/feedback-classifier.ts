@@ -2,9 +2,10 @@
  * Done-mode feedback classifier — single Haiku call categorising user input
  * into cosmetic / spec-delta / structural so the manager can route it.
  *
- * Safe-default fallback: if the LLM call fails or returns malformed output,
- * we return spec-delta (cheaper to recover from than wrongly running the
- * patcher on a structural change).
+ * Safe-default fallback: if the LLM returns malformed output, we return
+ * spec-delta (cheaper to recover from than wrongly running the patcher on a
+ * structural change). A call that fails says nothing about the feedback, and
+ * is thrown to the caller.
  */
 
 import type { AppSpec } from './spec.js';
@@ -64,17 +65,7 @@ User feedback (in ${args.language === 'zh' ? 'Chinese' : 'English'}):
 
 Classify it.`;
 
-  let output: string;
-  try {
-    const r = await args.llmCall(`${SYSTEM}\n\n${userPrompt}`);
-    output = r.output;
-  } catch (e) {
-    return {
-      class: 'spec-delta',
-      reason: `classifier error: ${(e as Error).message} (fallback)`,
-      proposedAction: 'focused interview',
-    };
-  }
+  const { output } = await args.llmCall(`${SYSTEM}\n\n${userPrompt}`);
   const m = FENCE_RE.exec(output);
   if (!m) {
     return {

@@ -235,6 +235,15 @@ describe('PersistentGeminiSession', () => {
       expect(stats.toolErrors).toBe(1);
     });
 
+    it('estimates a turn that streamed text and timed out', async () => {
+      const session = new PersistentGeminiSession({ name: 'test', cwd: '/tmp' });
+      await session.start();
+      const sent = session.send('hello', { waitForComplete: true, timeout: 40 });
+      setTimeout(() => feedLines(mockProc, ['x'.repeat(399)]), 5);
+      await expect(sent).rejects.toThrow(/Timeout waiting for Gemini/);
+      expect(session.getStats()).toMatchObject({ tokensOut: 100, tokensEstimated: true });
+    });
+
     it('falls back to token estimation when no usage in events', async () => {
       const session = new PersistentGeminiSession({
         name: 'test',

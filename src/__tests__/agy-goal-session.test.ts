@@ -1,6 +1,6 @@
 // agy's own /goal loop behind the goal node's surface: one long process per goal, its markers read, steers cut
 // and continue the conversation, a spent budget cuts the process.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 
 import {
@@ -15,6 +15,7 @@ import {
   readAgyGoalReply,
   type AgyGoalHost,
 } from '../agy-goal-session.js';
+import { PersistentAgySession } from '../persistent-agy-session.js';
 import type { GoalSnapshot } from '../kernel/nodes/goal.js';
 
 const CONV = '9554728a-353a-4d06-8b64-6e05f0e9cc68';
@@ -42,6 +43,9 @@ class FakeHost extends EventEmitter implements AgyGoalHost {
   }
   reply(text: string): void {
     this.pending.shift()?.resolve({ text, event: { type: 'result', result: text, stop_reason: 'end_turn' } });
+  }
+  failWithReply(text: string, error: string): void {
+    this.pending.shift()?.resolve({ text, event: { type: 'result', result: error, is_error: true } });
   }
   fail(err: Error): void {
     this.pending.shift()?.reject(err);
@@ -139,6 +143,28 @@ describe('AgyGoalSession', () => {
     expect(goal.goal?.status).toBe('blocked');
   });
 
+  it('reads a run that came back failed as it reads one that threw', async () => {
+    const host = new FakeHost();
+    const goal = new AgyGoalSession(host);
+    await goal.setGoal({ objective: 'x' });
+    host.failWithReply('half', 'Timeout waiting for Antigravity response');
+    await tick();
+    expect(goal.goal?.status).toBe('active');
+    expect(host.sent).toHaveLength(2);
+    host.failWithReply('half', 'RESOURCE_EXHAUSTED: quota exceeded');
+    await tick();
+    expect(goal.goal?.status).toBe('usageLimited');
+    expect(goal.lastError?.message).toBe('RESOURCE_EXHAUSTED: quota exceeded');
+    // What the failed run was given waits for the next one.
+    await goal.setGoal({ status: 'active' });
+    await goal.steer('use port 8081');
+    await tick();
+    expect(goal.undelivered()).toEqual([]);
+    host.failWithReply('half', 'connection reset');
+    await tick();
+    expect(goal.undelivered()).toEqual(['use port 8081']);
+  });
+
   it('steers by cutting the run and continuing the conversation; two steers go together', async () => {
     const host = new FakeHost();
     // A host whose interrupt only cuts: the test ends the process.
@@ -158,6 +184,99 @@ describe('AgyGoalSession', () => {
     host.reply(`ok ${AGY_GOAL_COMPLETE_MARKER}`);
     await tick();
     expect(goal.goal?.status).toBe('complete');
+  });
+
+  it('sets the goal again with a steer whose cut came too late: the run had already completed the goal', async () => {
+    const host = new FakeHost();
+    host.interruptRun = () => true;
+    const goal = new AgyGoalSession(host);
+    const seen = statuses(goal);
+    await goal.setGoal({ objective: 'x' });
+    expect(await goal.steer('Also do A.')).toEqual({ steered: true });
+    host.reply(`done ${AGY_GOAL_COMPLETE_MARKER}`);
+    await tick();
+    expect(seen).not.toContain('complete');
+    expect(host.sent.at(-1)).toBe('/goal x\n\nAlso do A.');
+    host.reply(`A too ${AGY_GOAL_COMPLETE_MARKER}`);
+    await tick();
+    expect(goal.goal?.status).toBe('complete');
+    expect(host.sent).toHaveLength(2);
+  });
+
+  it('keeps a steer for the resumed run when the run that carried it failed', async () => {
+    const host = new FakeHost();
+    const goal = new AgyGoalSession(host);
+    await goal.setGoal({ objective: 'x' });
+    await goal.steer('Also do A.');
+    await tick();
+    expect(host.sent[1]).toBe(`Also do A.\n\n${AGY_GOAL_CONTINUE}`);
+    expect(goal.undelivered()).toEqual([]);
+    expect(goal.carrying()).toEqual(['Also do A.']);
+    host.fail(new Error('socket hang up'));
+    await tick();
+    expect(goal.undelivered()).toEqual(['Also do A.']);
+    expect(goal.carrying()).toEqual([]);
+    await goal.setGoal({ status: 'active' });
+    expect(host.sent[2]).toBe(`/goal x\n\nAlso do A.\n\n${AGY_GOAL_RESUME_NOTE}`);
+  });
+
+  it('keeps every steer of a run cut before its process started, and gives them all back when the next one fails', async () => {
+    const host = new FakeHost();
+    host.interruptRun = () => true;
+    const goal = new AgyGoalSession(host);
+    const notStarted = () => host.fail(new Error('the Antigravity turn was interrupted before it started'));
+    await goal.setGoal({ objective: 'x' });
+    await goal.steer('Also do A.');
+    notStarted();
+    await tick();
+    await goal.steer('And B.');
+    notStarted();
+    await tick();
+    expect(host.sent.slice(1)).toEqual(['/goal x\n\nAlso do A.', '/goal x\n\nAlso do A.\n\nAnd B.']);
+    expect(goal.carrying()).toEqual(['Also do A.', 'And B.']);
+    await goal.setGoal({ status: 'paused' });
+    notStarted();
+    await tick();
+    expect(goal.undelivered()).toEqual(['Also do A.', 'And B.']);
+  });
+
+  it('still holds a steer when the host closes on the run it cut', async () => {
+    const host = new FakeHost();
+    host.interruptRun = () => true;
+    const goal = new AgyGoalSession(host);
+    await goal.setGoal({ objective: 'x' });
+    await goal.steer('Also do A.');
+    host.emit('close', 1);
+    host.fail(new Error('Antigravity exited with code null'));
+    await tick();
+    expect(goal.undelivered()).toEqual(['Also do A.']);
+  });
+
+  it('sets the goal in the process that follows, when the steer came before one had started', async () => {
+    const session = new PersistentAgySession({ name: 'g', cwd: process.cwd(), resumeSessionId: CONV });
+    const sent: string[] = [];
+    let picked!: () => void;
+    Object.assign(session, {
+      _pickAliasModel: () => (sent.length ? undefined : new Promise<void>((r) => (picked = r))),
+      _runOnce: async (message: string) => {
+        sent.push(message);
+        return { text: AGY_GOAL_COMPLETE_MARKER, event: { type: 'result' } };
+      },
+    });
+    await session.start();
+    const goal = session.nativeGoalSession();
+    await goal.setGoal({ objective: 'BUILD IT' });
+    // Two in a row: the process that was to carry the first steer had not started either.
+    for (const text of ['Also do A.', 'And B.']) {
+      const waiting = picked;
+      expect(await goal.steer(text)).toEqual({ steered: true });
+      waiting();
+      await vi.waitFor(() => expect(picked).not.toBe(waiting));
+    }
+    picked();
+    await vi.waitFor(() => expect(goal.goal?.status).toBe('complete'));
+    expect(sent).toEqual(['/goal BUILD IT\n\nAlso do A.\n\nAnd B.']);
+    session.stop();
   });
 
   it('does not steer with no run in flight, or with no conversation yet', async () => {

@@ -13,7 +13,7 @@
  *     the card it goes by `SendStreamingMessage` and the reply streams as it
  *     arrives; otherwise by `SendMessage` with `returnImmediately`, and the task
  *     is polled with `GetTask` until it ends. A stream that closes before its
- *     task ends is followed the same way.
+ *     task ends, or is cut, is followed the same way.
  *   - an interrupt is `CancelTask` on the task in flight; a message mid-turn is a
  *     message naming that task.
  *   - usage is what the agent reports under the session extension; an agent that
@@ -33,7 +33,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { A2aClient, type FetchLike } from './a2a/client.js';
+import { A2aClient, isUnreachable, type FetchLike } from './a2a/client.js';
 import {
   A2aError,
   A2A_ERROR,
@@ -68,6 +68,10 @@ import type {
 const POLL_MS = [250, 500, 1_000];
 /** How long after a cancel the turn is waited for before it is ended here. */
 const CANCEL_GRACE_MS = 15_000;
+/** How long a task's agent may be out of reach before the turn is given up. */
+const UNREACHABLE_MS = 5 * 60_000;
+/** The longest wait between two polls of an agent out of reach. */
+const UNREACHABLE_POLL_MS = 10_000;
 /** The most artifact text one turn takes; an agent that sends more fails the turn. */
 const MAX_TURN_TEXT_CHARS = 32 * 1024 * 1024;
 const IMAGE_MEDIA: Record<string, string> = {
@@ -77,6 +81,47 @@ const IMAGE_MEDIA: Record<string, string> = {
   '.gif': 'image/gif',
   '.webp': 'image/webp',
 };
+
+/** `CancelTask` calls not answered yet, and stopped turns still waiting for the agent to name their task. */
+const pendingCancels = new Set<Promise<unknown>>();
+
+function trackCancel(p: Promise<unknown>): void {
+  const settled = p.then(
+    () => undefined,
+    () => undefined,
+  );
+  pendingCancels.add(settled);
+  void settled.then(() => pendingCancels.delete(settled));
+}
+
+/** Resolves once the cancels of every a2a session have reached their agents, or after `limitMs`: for a process about to exit. */
+export async function a2aCancelsSent(limitMs: number): Promise<void> {
+  if (!pendingCancels.size) return;
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<void>((resolve) => (timer = setTimeout(resolve, limitMs)));
+  const sent = (async () => {
+    // A stopped turn whose task is named only now adds its CancelTask.
+    while (pendingCancels.size) await Promise.all(pendingCancels);
+  })();
+  await Promise.race([sent, limit]);
+  clearTimeout(timer);
+}
+
+/** The turn in flight. */
+interface RunningTurn {
+  taskId?: string;
+  state?: TaskState;
+  /** Closes the turn's connection to the agent. */
+  abort: AbortController;
+  /** Ends the turn here with an error. */
+  end: (reason: Error) => void;
+  /** Ended here: what the agent still answers is read only for the task to cancel. */
+  ended?: boolean;
+  /** The turn's exchange with the agent, settled once its connection is closed. */
+  reading?: Promise<void>;
+  cancelRequested: boolean;
+  timedOut?: boolean;
+}
 
 /** What a turn learned from the agent's events. */
 interface TurnState {
@@ -111,14 +156,7 @@ export class PersistentA2aSession extends EventEmitter implements ISession {
   private firstMessage = true;
   private pendingInstructions?: string;
 
-  /** The turn in flight. */
-  private turn?: {
-    taskId?: string;
-    state?: TaskState;
-    abort: AbortController;
-    cancelRequested: boolean;
-    timedOut?: boolean;
-  };
+  private turn?: RunningTurn;
 
   public sessionId?: string;
   private _stats = {
@@ -244,12 +282,25 @@ export class PersistentA2aSession extends EventEmitter implements ISession {
   stop(): void {
     this._isReady = false;
     this._isPaused = false;
-    const turn = this.turn;
-    if (turn) {
-      turn.cancelRequested = true;
-      if (turn.taskId) this._cancelTask(turn.taskId);
-      turn.abort.abort(new Error('the session stopped'));
+    if (this.turn) this._giveUp(this.turn, new Error('the session stopped'));
+  }
+
+  /**
+   * End the turn here at once and have the agent cancel its task. While the
+   * agent has not named the task, its answer is read on for a grace period: a
+   * connection closed before that leaves the task running with nobody to stop it.
+   */
+  private _giveUp(turn: RunningTurn, reason: Error): void {
+    turn.cancelRequested = true;
+    turn.ended = true;
+    turn.end(reason);
+    if (turn.taskId) {
+      this._cancelTask(turn.taskId, turn);
+      turn.abort.abort(reason);
+      return;
     }
+    if (turn.reading) trackCancel(turn.reading);
+    setTimeout(() => turn.abort.abort(reason), CANCEL_GRACE_MS).unref?.();
   }
 
   pause(): void {
@@ -271,22 +322,24 @@ export class PersistentA2aSession extends EventEmitter implements ISession {
     const turn = this.turn;
     if (!turn || turn.cancelRequested) return false;
     turn.cancelRequested = true;
-    if (turn.taskId) this._cancelTask(turn.taskId);
+    if (turn.taskId) this._cancelTask(turn.taskId, turn);
     const timer = setTimeout(() => turn.abort.abort(new Error('interrupted')), CANCEL_GRACE_MS);
     timer.unref?.();
     turn.abort.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
     return true;
   }
 
-  private _cancelTask(taskId: string): void {
-    const turn = this.turn;
-    this.client?.call('CancelTask', { id: taskId }).then(
+  private _cancelTask(taskId: string, turn: RunningTurn): void {
+    if (!this.client) return;
+    const cancel = this.client.call('CancelTask', { id: taskId });
+    trackCancel(cancel);
+    cancel.then(
       () => undefined,
       (err) => {
         // Already over: the turn ends with the task's own state.
         if (err instanceof A2aError && err.code === A2A_ERROR.TaskNotCancelable) return;
         this.emit(SESSION_EVENT.LOG, `[a2a:${this.label}] CancelTask failed: ${(err as Error).message}`);
-        turn?.abort.abort(new Error('interrupted'));
+        turn.abort.abort(new Error('interrupted'));
       },
     );
   }
@@ -396,16 +449,14 @@ export class PersistentA2aSession extends EventEmitter implements ISession {
   }
 
   private async _turn(msg: Message, sentText: string, options: SessionSendOptions): Promise<TurnResult> {
-    const client = this.client!;
-    const abort = new AbortController();
-    const turn: NonNullable<typeof this.turn> = { abort, cancelRequested: false };
+    let end!: (reason: Error) => void;
+    const ended = new Promise<never>((_, reject) => (end = reject));
+    const turn: RunningTurn = { abort: new AbortController(), end, cancelRequested: false };
     this.turn = turn;
     this._isBusy = true;
     const timer = setTimeout(() => {
-      turn.cancelRequested = true;
       turn.timedOut = true;
-      if (turn.taskId) this._cancelTask(turn.taskId);
-      abort.abort(new Error(`Timeout waiting for a2a agent ${this.label} to finish the turn`));
+      this._giveUp(turn, new Error(`Timeout waiting for a2a agent ${this.label} to finish the turn`));
     }, options.timeout || TURN_TIMEOUT_MS);
     const state: TurnState = { artifacts: new Map(), artifactChars: 0, messageText: '', statusText: '' };
     const onText = (chunk: string) => {
@@ -419,35 +470,78 @@ export class PersistentA2aSession extends EventEmitter implements ISession {
     };
     let transportError: Error | undefined;
     try {
-      let done = false;
-      if (client.streaming) {
-        for await (const result of client.stream('SendStreamingMessage', { message: msg }, abort.signal)) {
-          if ((done = this._absorb(result, state, turn, onText, options))) break;
-        }
-      } else {
-        const first = await client.call(
-          'SendMessage',
-          { message: msg, configuration: { returnImmediately: true } },
-          { signal: abort.signal, timeoutMs: options.timeout || TURN_TIMEOUT_MS },
-        );
-        done = this._absorb(first, state, turn, onText, options);
-      }
-      // Polled until it ends: the task of an agent that does not stream, and of a stream that closed before it ended.
-      for (let poll = 0; !done && turn.taskId; poll++) {
-        await sleep(POLL_MS[Math.min(poll, POLL_MS.length - 1)], abort.signal);
-        const task = await client.call('GetTask', { id: turn.taskId }, { signal: abort.signal });
-        done = this._absorb({ task }, state, turn, onText, options);
-      }
+      turn.reading = this._exchange(msg, turn, options, (raw) => this._absorb(raw, state, turn, onText, options));
+      await Promise.race([turn.reading, ended]);
     } catch (err) {
       transportError = err as Error;
     } finally {
       clearTimeout(timer);
     }
     // A task given up on here is not left running on the agent.
-    if (state.refused && turn.taskId && !isTerminal(turn.state)) this._cancelTask(turn.taskId);
+    if ((state.refused || transportError) && turn.taskId && !isTerminal(turn.state) && !turn.cancelRequested) {
+      this._cancelTask(turn.taskId, turn);
+    }
     this.turn = undefined;
     this._isBusy = false;
     return this._endTurn(state, turn, sentText, transportError);
+  }
+
+  /**
+   * Send the message and hand `absorb` what the agent answers until it says the
+   * turn is over. The task is polled to its end when the agent does not stream,
+   * and when its stream closed or was cut before that.
+   */
+  private async _exchange(
+    msg: Message,
+    turn: RunningTurn,
+    options: SessionSendOptions,
+    absorb: (raw: unknown) => boolean,
+  ): Promise<void> {
+    const client = this.client!;
+    const signal = turn.abort.signal;
+    let done = false;
+    if (client.streaming) {
+      try {
+        for await (const result of client.stream('SendStreamingMessage', { message: msg }, signal)) {
+          if ((done = absorb(result))) break;
+        }
+      } catch (err) {
+        if (!turn.taskId || signal.aborted || !isUnreachable(err)) throw err;
+        this._logUnreachable(turn.taskId, err as Error);
+      }
+    } else {
+      done = absorb(
+        await client.call(
+          'SendMessage',
+          { message: msg, configuration: { returnImmediately: true } },
+          // The turn's own timer ends the turn; the answer is waited for past it, for the task it names.
+          { signal, timeoutMs: (options.timeout || TURN_TIMEOUT_MS) + CANCEL_GRACE_MS },
+        ),
+      );
+    }
+    let wait = 0;
+    let lostAt: number | undefined;
+    for (let poll = 0; !done && turn.taskId; poll++) {
+      await sleep(wait || POLL_MS[Math.min(poll, POLL_MS.length - 1)], signal);
+      let task: unknown;
+      try {
+        task = await client.call('GetTask', { id: turn.taskId }, { signal });
+      } catch (err) {
+        if (signal.aborted || !isUnreachable(err)) throw err;
+        if (lostAt === undefined) this._logUnreachable(turn.taskId, err as Error);
+        lostAt ??= Date.now();
+        if (Date.now() - lostAt >= UNREACHABLE_MS) throw err;
+        wait = Math.min(wait ? wait * 2 : POLL_MS[0], UNREACHABLE_POLL_MS);
+        continue;
+      }
+      wait = 0;
+      lostAt = undefined;
+      done = absorb({ task });
+    }
+  }
+
+  private _logUnreachable(taskId: string, err: Error): void {
+    this.emit(SESSION_EVENT.LOG, `[a2a:${this.label}] lost the agent on task ${taskId}, polling it: ${err.message}`);
   }
 
   /**
@@ -457,7 +551,7 @@ export class PersistentA2aSession extends EventEmitter implements ISession {
   private _absorb(
     raw: unknown,
     state: TurnState,
-    turn: NonNullable<typeof this.turn>,
+    turn: RunningTurn,
     onText: (chunk: string) => void,
     options: SessionSendOptions,
   ): boolean {
@@ -465,6 +559,12 @@ export class PersistentA2aSession extends EventEmitter implements ISession {
     const event = readStreamResponse(raw);
     if (!event)
       throw new A2aError(A2A_ERROR.InvalidAgentResponse, `a2a agent ${this.label} sent an event of no known kind`);
+    if (turn.ended) {
+      if (event.kind === 'message') return true;
+      turn.taskId ??= event.kind === 'task' ? event.task.id : event.event.taskId;
+      if (turn.taskId) this._cancelTask(turn.taskId, turn);
+      return turn.taskId !== undefined;
+    }
     if (event.kind === 'message') {
       state.messageText = partsText(event.message.parts);
       if (event.message.contextId) this.contextId = event.message.contextId;
@@ -511,16 +611,12 @@ export class PersistentA2aSession extends EventEmitter implements ISession {
     return s !== undefined && (isTerminal(s) || INTERRUPTED_STATES.has(s));
   }
 
-  private _noteTask(
-    taskId: string | undefined,
-    contextId: string | undefined,
-    turn: NonNullable<typeof this.turn>,
-  ): void {
+  private _noteTask(taskId: string | undefined, contextId: string | undefined, turn: RunningTurn): void {
     if (contextId) this.contextId = contextId;
     if (taskId && !turn.taskId) {
       turn.taskId = taskId;
       // A cancel asked for before the agent named the task.
-      if (turn.cancelRequested) this._cancelTask(taskId);
+      if (turn.cancelRequested) this._cancelTask(taskId, turn);
     }
   }
 
@@ -556,7 +652,7 @@ export class PersistentA2aSession extends EventEmitter implements ISession {
   /** The turn's result event, its usage counted, and the next send's task. */
   private _endTurn(
     state: TurnState,
-    turn: NonNullable<typeof this.turn>,
+    turn: RunningTurn,
     sentText: string,
     transportError: Error | undefined,
   ): TurnResult {

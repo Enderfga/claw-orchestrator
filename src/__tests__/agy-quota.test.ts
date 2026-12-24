@@ -10,7 +10,7 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
   killEngineTree: vi.fn(),
 }));
 
-const { agyQuotaWindows, parseAgyInfoAnswer, readAgyQuota } = await import('../agy-quota.js');
+const { agyQuotaWindows, parseAgyInfoAnswer, readAgyQuota, runAgyInfoCommand } = await import('../agy-quota.js');
 const { quotaEngines, readEngineQuota } = await import('../engine-quota.js');
 
 const USAGE = {
@@ -43,13 +43,13 @@ const answer = (name: string, data: unknown, response = '') =>
     }),
   ].join('\n') + '\n';
 
-function proc(stdout: string, code: number) {
+function proc(stdout: string | Buffer[], code: number) {
   const p = new EventEmitter() as EventEmitter & { stdout: Readable; stderr: EventEmitter; pid: number };
   p.stdout = new Readable({ read() {} });
   p.stderr = new EventEmitter();
   p.pid = 1;
   setTimeout(() => {
-    p.stdout.push(stdout);
+    for (const chunk of typeof stdout === 'string' ? [stdout] : stdout) p.stdout.push(chunk);
     p.stdout.push(null);
     p.emit('close', code);
   }, 2);
@@ -67,6 +67,13 @@ describe('agy quota', () => {
       { name: 'Gemini Models 5h', remainingPercent: 95.3, usedPercent: 4.7, resetsAt: '2026-11-28T09:02:05Z' },
       { name: 'Claude and GPT models weekly', remainingPercent: 100, usedPercent: 0 },
     ]);
+  });
+
+  it('keeps a character that arrives in two reads', async () => {
+    const out = Buffer.from(answer('skills', {}, '中文'));
+    const at = out.indexOf('中') + 1;
+    mockSpawn.mockReturnValue(proc([out.subarray(0, at), out.subarray(at)], 0));
+    expect((await runAgyInfoCommand('/skills')).answer.text).toBe('中文');
   });
 
   it('parses an info answer and a refusal', () => {

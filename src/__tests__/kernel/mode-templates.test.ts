@@ -44,6 +44,7 @@ import type {
   WorkflowSpec,
 } from '../../kernel/types.js';
 import type { AcceptanceContract } from '../../verify/contract.js';
+import { roleOf } from '../helpers/mode-roles.js';
 
 let tmp: string;
 const savedWfDir = process.env.CLAWO_WF_DIR;
@@ -108,6 +109,10 @@ const readOnlyAgent = (obj: Record<string, unknown>) =>
 const node = <T extends NodeSpec>(spec: WorkflowSpec, id: string) => spec.nodes.find((n) => n.id === id) as T;
 
 // ─── The specs ──────────────────────────────────────────────────────────────
+
+it("reads a session's role past a run id whose random part is all letters", () => {
+  expect(roleOf('wf-mabc12-eeadff-implement-v1a1')).toEqual({ role: 'implement' });
+});
 
 describe('mode templates: the specs', () => {
   it('registers the five templates by verb and by name, beside the other built-ins', () => {
@@ -190,7 +195,22 @@ describe('mode templates: the specs', () => {
     const ro = deepResearchWorkflow(input({ readOnly: true, contract: checked }));
     for (const a of agentsOf(ro)) expect(JSON.stringify(a.obj)).not.toContain('are protected');
     // A contract that lets the tests change says only what else it protects.
-    expect(contractNote({ ...checked, protectTests: false })).toContain('These may not be changed: eval/judge.mjs');
+    expect(contractNote({ ...checked, protectTests: false }, tmp)).toContain(
+      'These may not be changed: eval/judge.mjs',
+    );
+  });
+
+  it("names the files a contract's checks run by path among what may not change", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-note-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'main.py'), 'print(1)\n');
+      const c = { checks: [{ type: 'command', cmd: 'python3', args: ['main.py'] }] } as unknown as AcceptanceContract;
+      const prompt = node<AgentNode>(boostWorkflow(input({ contract: c, cwd: dir })), 'implement').prompt;
+      expect(prompt).toContain('protected, and so are main.py: a run');
+      expect(contractNote({ ...c, protectTests: false }, dir)).not.toContain('may not be changed');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('writing: boost, teamwork and best-of-n run in a worktree when asked; deep-research and review only read', () => {
@@ -478,21 +498,6 @@ interface Turn {
   session: string;
   prompt: string;
   config: Record<string, unknown>;
-}
-
-/** The role a session name stands for: a node id, a map item, a fan-out agent or a verifier's judge. */
-function roleOf(name: string): { role: string; item?: number } {
-  const judge = /-(judge-\d+)$/.exec(name);
-  if (judge && /-select-v\d+a\d+-judge-\d+$/.test(name)) return { role: `select.${judge[1]}` };
-  const item = /-([a-z]+(?:-\d+)?)-v\d+a\d+-(\d+)$/.exec(name);
-  if (item) return { role: item[1], item: Number(item[2]) };
-  const step = /-([a-z]+(?:-[a-z0-9]+)?)-v\d+a\d+$/.exec(name);
-  if (step) return { role: step[1] };
-  const kept = /-((?:improve|integrate)(?:-\d+)?)(?:-a\d+)?$/.exec(name);
-  if (kept) return { role: kept[1] };
-  const agent = /-((?:candidate-\d+)|correctness|security|performance|tests|maintainability)$/.exec(name);
-  if (agent) return { role: agent[1] };
-  return { role: name };
 }
 
 type Answer = { output: string; structuredOutput?: unknown; error?: string };

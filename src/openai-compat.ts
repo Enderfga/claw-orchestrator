@@ -24,8 +24,8 @@ import {
  * Ceiling on the WHOLE emitted block — tags, elision markers and framing included, not just the turn
  * text (charging text alone is not a cap: 8,000 one-word turns rendered 165,008 bytes). Same number
  * and oldest-dropped-first rule as REPLAY_CHAR_BUDGET in the autoloop dispatcher. MAX_BODY_SIZE is
- * not the bound that matters: gemini, agy, cursor, grok and one-shot custom engines pass the prompt
- * as one argv element and Linux caps one argument at 128 KiB — going over is a 500 with the turn lost.
+ * not the bound that matters: gemini, agy and one-shot custom engines pass the prompt as one argv
+ * element and Linux caps one argument at 128 KiB — going over is a 500 with the turn lost.
  */
 const HISTORY_CHAR_BUDGET = 24_000;
 
@@ -1082,6 +1082,45 @@ export function routeToolResults(
   return { session: keyedSession, rerouted: false };
 }
 
+/** The requests using each session now, as promises that resolve when each is done with it. */
+const sessionUsers = new Map<string, Set<Promise<void>>>();
+/** The sessions on their way out: a request for one waits until it is gone, then starts another. */
+const endingSessions = new Map<string, Promise<void>>();
+/**
+ * The sessions made for one new conversation of a caller with no session name of its own, with the
+ * directory each runs in. Kept while its tool results may still come back.
+ */
+const singleUseSessions = new Map<string, string>();
+
+/** Mark a session in use until the returned function is called. */
+function useSession(sessionName: string): () => void {
+  let done!: () => void;
+  const use = new Promise<void>((resolve) => (done = resolve));
+  const users = sessionUsers.get(sessionName) ?? new Set();
+  sessionUsers.set(sessionName, users.add(use));
+  return () => {
+    done();
+    users.delete(use);
+    if (!users.size && sessionUsers.get(sessionName) === users) sessionUsers.delete(sessionName);
+  };
+}
+
+/** Stop a session and forget its conversation, once the requests using it now are done with it. */
+function endSession(manager: SessionManagerLike, sessionName: string): Promise<void> {
+  const already = endingSessions.get(sessionName);
+  if (already) return already;
+  const ending = (async () => {
+    await Promise.all(sessionUsers.get(sessionName) ?? []);
+    seededConversations.delete(sessionName);
+    forgetSessionRouting(sessionName);
+    // It may have been stopped already.
+    await manager.stopSession(sessionName).catch(() => {});
+    endingSessions.delete(sessionName);
+  })();
+  endingSessions.set(sessionName, ending);
+  return ending;
+}
+
 /** Test seam: the map is module state, and a suite that shares it across cases tests the wrong thing. */
 export function __resetSeededConversations(): void {
   seededConversations.clear();
@@ -1089,6 +1128,9 @@ export function __resetSeededConversations(): void {
   awaitingToolResults.clear();
   sessionToolFingerprints.clear();
   sessionCreatedFrom.clear();
+  sessionUsers.clear();
+  endingSessions.clear();
+  singleUseSessions.clear();
 }
 
 /** Test seam: the eviction bound is invisible from outside, and an unbounded map leaks in silence. */
@@ -1141,7 +1183,10 @@ export async function handleChatCompletion(
 
   // Safe cast: messages validated above, other fields are optional
   const request: OpenAIChatCompletionRequest = {
-    messages: body.messages as OpenAIChatMessage[],
+    // `developer` is what newer OpenAI models call `system`.
+    messages: (body.messages as Array<Omit<OpenAIChatMessage, 'role'> & { role: string }>).map((m) =>
+      m?.role === 'developer' ? { ...m, role: 'system' } : m,
+    ) as OpenAIChatMessage[],
     model: body.model as string | undefined,
     stream: body.stream as boolean | undefined,
     temperature: body.temperature as number | undefined,
@@ -1165,7 +1210,6 @@ export async function handleChatCompletion(
   const { engine, model: resolvedModel } = resolveEngineAndModel(modelStr);
   const sessionKey = resolveSessionKey(request, headers);
   let sessionName = sessionNameFromKey(sessionKey);
-  const isStreaming = request.stream === true;
   const keyInputs = sessionKeyInputs(request);
 
   // A tool round goes to the session that issued its calls, whatever the key says; results that
@@ -1180,7 +1224,8 @@ export async function handleChatCompletion(
     );
     return;
   }
-  if (route.rerouted) {
+  // A new conversation's calls come from its own session, which the key never names: nothing changed there.
+  if (route.rerouted && singleUseSessions.get(route.session) !== sessionName) {
     const created = sessionCreatedFrom.get(route.session);
     const changed = created
       ? (['model', 'system', 'tools'] as const).filter((k) => created[k] !== keyInputs[k]).join(', ') || 'nothing'
@@ -1189,8 +1234,76 @@ export async function handleChatCompletion(
       `[openai-compat] ${new Date().toISOString()} tool results for '${route.session}' arrived under key '${sessionName}'; ` +
         `routed to the session that issued the calls. Changed since that session was created: ${changed}`,
     );
-    sessionName = route.session;
   }
+  sessionName = route.session;
+
+  // Closing the connection is the only way a client of this API has to stop a turn.
+  const gone = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) gone.abort();
+  });
+
+  const requestHeaders = headers as Record<string, string | string[] | undefined>;
+  let newConversation: boolean;
+  try {
+    newConversation = extractUserMessage(request.messages, requestHeaders).isNewConversation;
+  } catch (err) {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: (err as Error).message, type: 'invalid_request_error' } }));
+    return;
+  }
+
+  if (newConversation && !explicitKey) {
+    // Every caller with the same model, system prompt and tools shares the key's session. Its
+    // conversation ends here, but not under a turn another caller has running on it; and this
+    // one runs in a session of its own, which the next new conversation does not stop.
+    if (sessionUsers.has(sessionName)) void endSession(manager, sessionName);
+    else if (manager.listSessions().some((s) => s.name === sessionName)) await endSession(manager, sessionName);
+    const base = singleUseSessions.get(sessionName) ?? sessionName;
+    sessionName = `${base}-${randomUUID().slice(0, 8)}`;
+    boundedSet(singleUseSessions, sessionName, base, MAX_SEEDED_CONVERSATIONS);
+  }
+  let stream: ChatStream | undefined;
+  if (endingSessions.has(sessionName)) {
+    // It ends when the turn running on it does. A streamed reply opens now, so no idle timeout cuts the wait.
+    if (request.stream === true) stream = openChatStream(res, resolvedModel);
+    while (endingSessions.has(sessionName)) await endingSessions.get(sessionName);
+  }
+  if (gone.signal.aborted) return;
+
+  const release = useSession(sessionName);
+  try {
+    await completeOnSession(manager, request, requestHeaders, res, {
+      sessionName,
+      engine,
+      model: resolvedModel,
+      keyInputs,
+      signal: gone.signal,
+      stream,
+    });
+  } finally {
+    release();
+  }
+}
+
+/** Answer the request on the session it was given, which is created when it does not exist. */
+async function completeOnSession(
+  manager: SessionManagerLike,
+  request: OpenAIChatCompletionRequest,
+  headers: Record<string, string | string[] | undefined>,
+  res: http.ServerResponse,
+  target: {
+    sessionName: string;
+    engine: EngineType;
+    model: string;
+    keyInputs: ReturnType<typeof sessionKeyInputs>;
+    /** Aborted when the client goes away before its answer. */
+    signal: AbortSignal;
+    /** The streamed reply, when it was opened before the session was free. */
+    stream?: ChatStream;
+  },
+): Promise<void> {
+  const { sessionName, engine, model: resolvedModel, keyInputs, signal, stream } = target;
 
   // Resolved before extracting, because the extraction needs to know whether the engine's
   // conversation already holds the earlier tool results. In the tool-loop branch
@@ -1211,19 +1324,7 @@ export async function handleChatCompletion(
   // name being present. See seededConversations.
   const threadHoldsThisConversation = threadHoldsConversation(sessionName, request.messages);
 
-  let extracted: ExtractedMessage;
-  try {
-    extracted = extractUserMessage(
-      request.messages,
-      headers as Record<string, string | string[] | undefined>,
-      threadHasHistory,
-      threadHoldsThisConversation,
-    );
-  } catch (err) {
-    res.writeHead(400, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: { message: (err as Error).message, type: 'invalid_request_error' } }));
-    return;
-  }
+  const extracted = extractUserMessage(request.messages, headers, threadHasHistory, threadHoldsThisConversation);
 
   // If new conversation detected and session exists, stop old one first
   if (extracted.isNewConversation && sessionExists) {
@@ -1242,7 +1343,8 @@ export async function handleChatCompletion(
     // OpenAI-compat sessions are API proxies, not coding sessions.
     // Use a neutral empty dir so the CLI doesn't load CLAUDE.md,
     // git state, or project context from wherever `serve` was started.
-    const sessionCwd = compatSessionDir(sessionName);
+    const sharedDir = singleUseSessions.get(sessionName);
+    const sessionCwd = compatSessionDir(sharedDir ?? sessionName);
     const sessionConfig: Record<string, unknown> = {
       name: sessionName,
       cwd: sessionCwd,
@@ -1256,6 +1358,8 @@ export async function handleChatCompletion(
       skipPersistence: true,
       // A gateway's replies reach its end users: no limits note in the turns they answer.
       turnNote: false,
+      // Single-use sessions share a directory, and would answer one at a time under its lock.
+      ...(sharedDir ? { workspaceLock: 'off' } : {}),
     };
     // When the caller provides tool definitions, disable CLI built-in tools
     // (Bash, Read, Edit, etc.) so the model uses our text-defined tools
@@ -1280,12 +1384,17 @@ export async function handleChatCompletion(
       boundedSet(sessionToolFingerprints, sessionName, keyInputs.tools, MAX_SEEDED_CONVERSATIONS);
       boundedSet(sessionCreatedFrom, sessionName, keyInputs, MAX_SEEDED_CONVERSATIONS);
     } catch (err) {
-      res.writeHead(503, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          error: { message: `Failed to start session: ${(err as Error).message}`, type: 'server_error' },
-        }),
-      );
+      const failure = JSON.stringify({
+        error: { message: `Failed to start session: ${(err as Error).message}`, type: 'server_error' },
+      });
+      if (stream) {
+        stream.write(failure);
+        stream.write('[DONE]');
+        stream.end();
+      } else {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(failure);
+      }
       return;
     }
   }
@@ -1400,8 +1509,6 @@ export async function handleChatCompletion(
     userMessage = `${toolBlock}\n\n${userMessage}`;
   }
 
-  const completionId = `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 29)}`;
-
   // Recorded AFTER the send, and only if it landed. The two ways to be wrong are not symmetric:
   // forgetting a turn that landed replays it once more, while assuming a turn landed that did not
   // drops context silently — the failure this path exists to remove. So the record belongs on the
@@ -1410,15 +1517,31 @@ export async function handleChatCompletion(
   // Measured before the move: a first turn whose send threw, then the caller's short confirmation,
   // reached the engine as the confirmation alone. A returned `result.error` is the other side of the
   // line and DOES record — the CLI has the prompt even though the caller gets a 502.
-  const landed = isStreaming
-    ? await handleStreaming(manager, sessionName, resolvedModel, userMessage, completionId, res, hasTools)
-    : await handleNonStreaming(manager, sessionName, resolvedModel, userMessage, completionId, res, hasTools);
-  if (landed) rememberSeededConversation(sessionName, request.messages);
+  const landed =
+    request.stream === true
+      ? await handleStreaming(
+          manager,
+          sessionName,
+          resolvedModel,
+          userMessage,
+          stream ?? openChatStream(res, resolvedModel),
+          hasTools,
+          signal,
+        )
+      : await handleNonStreaming(manager, sessionName, resolvedModel, userMessage, res, hasTools, signal);
+  // A turn cut off by its client may be in the engine's conversation or not: the next request replays.
+  if (signal.aborted) seededConversations.delete(sessionName);
+  else if (landed) rememberSeededConversation(sessionName, request.messages);
 
-  // Clean up ephemeral sessions immediately after response.
-  // When X-Session-Reset is set, each request creates a fresh session that
-  // should not persist — leaving it alive leaks CLI subprocesses until TTL.
-  if (extracted.isNewConversation) {
+  // A session made for one new conversation is stopped as soon as it has answered: leaving it
+  // alive leaks CLI subprocesses until TTL.
+  if (singleUseSessions.has(sessionName)) {
+    // A tool loop continues in it, from its first tool results until a reply that calls no tool.
+    const awaitsResults = awaitingToolResults.has(sessionName);
+    if (extracted.isNewConversation && !awaitsResults) singleUseSessions.delete(sessionName);
+    if (extracted.isNewConversation || !awaitsResults) void endSession(manager, sessionName);
+  } else if (extracted.isNewConversation && sessionCreatedFrom.get(sessionName) === keyInputs) {
+    // Not one that a later reset of the same name has created since.
     seededConversations.delete(sessionName);
     manager.stopSession(sessionName).catch(() => {});
   }
@@ -1501,15 +1624,20 @@ function getToolDescription(toolName: string, toolInput?: Record<string, unknown
 
 // ─── Non-Streaming ───────────────────────────────────────────────────────────
 
+function newCompletionId(): string {
+  return `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 29)}`;
+}
+
 async function handleNonStreaming(
   manager: SessionManagerLike,
   sessionName: string,
   model: string,
   userMessage: string,
-  completionId: string,
   res: http.ServerResponse,
   hasTools: boolean,
+  signal: AbortSignal,
 ): Promise<boolean> {
+  const completionId = newCompletionId();
   // Whether the send LANDED: the engine took the prompt. Not the same as the turn succeeding —
   // `sendMessage` returning is the signal, so a `result.error` (answered 502) counts, because the
   // CLI received the prompt and its transcript holds it. Only a throw leaves it unknown, and that
@@ -1519,6 +1647,7 @@ async function handleNonStreaming(
     reportStatus('thinking', 'Processing request...');
     const result = await manager.sendMessage(sessionName, userMessage, {
       timeout: compatTurnTimeoutMs(),
+      signal,
       onEvent: (event: { type: string; tool?: { name?: string; input?: Record<string, unknown> } }) => {
         if (event.type === 'tool_use' && event.tool?.name) {
           const desc = getToolDescription(event.tool.name, event.tool.input);
@@ -1572,20 +1701,16 @@ async function handleNonStreaming(
 
 // ─── Streaming ───────────────────────────────────────────────────────────────
 
-async function handleStreaming(
-  manager: SessionManagerLike,
-  sessionName: string,
-  model: string,
-  userMessage: string,
-  completionId: string,
-  res: http.ServerResponse,
-  hasTools: boolean,
-): Promise<boolean> {
-  // Whether the send LANDED: the engine took the prompt. Not the same as the turn succeeding —
-  // `sendMessage` returning is the signal, so a `result.error` (answered 502) counts, because the
-  // CLI received the prompt and its transcript holds it. Only a throw leaves it unknown, and that
-  // is the one the caller must not record. See rememberSeededConversation's call site.
-  let landed = false;
+/** A streamed reply: its headers and role chunk are out, and a keepalive goes every 30 s until it ends. */
+interface ChatStream {
+  completionId: string;
+  /** Send one event; dropped once the client is gone. */
+  write(data: string): void;
+  end(): void;
+}
+
+function openChatStream(res: http.ServerResponse, model: string): ChatStream {
+  const completionId = newCompletionId();
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
@@ -1594,40 +1719,55 @@ async function handleStreaming(
   });
 
   let clientDisconnected = false;
-  res.on('close', () => {
-    clientDisconnected = true;
-  });
   // A write after end() does not throw: it emits ERR_STREAM_WRITE_AFTER_END
   // later, which with no listener would end the process. `end()` comes before
   // `'close'`, and a chunk can still arrive after the turn has been settled.
   const writable = (): boolean => !clientDisconnected && !res.writableEnded && !res.destroyed;
+  const send = (text: string): void => {
+    if (!writable()) return;
+    try {
+      res.write(text);
+    } catch {
+      clientDisconnected = true;
+    }
+  };
+  const heartbeatTimer = setInterval(() => send(': keepalive\n\n'), 30_000);
+  res.on('close', () => {
+    clientDisconnected = true;
+    clearInterval(heartbeatTimer);
+  });
   res.on('error', () => {
     clientDisconnected = true;
   });
 
-  const writeSSE = (data: string) => {
-    if (writable()) {
-      try {
-        res.write(`data: ${data}\n\n`);
-      } catch {
-        clientDisconnected = true;
-      }
-    }
-  };
-
+  const write = (data: string): void => send(`data: ${data}\n\n`);
   // Initial chunk with role
-  writeSSE(JSON.stringify(formatCompletionChunk(completionId, model, { role: 'assistant' }, null)));
+  write(JSON.stringify(formatCompletionChunk(completionId, model, { role: 'assistant' }, null)));
+  return {
+    completionId,
+    write,
+    end: () => {
+      clearInterval(heartbeatTimer);
+      if (!clientDisconnected) res.end();
+    },
+  };
+}
 
-  // SSE keepalive heartbeat
-  const heartbeatTimer = setInterval(() => {
-    if (writable()) {
-      try {
-        res.write(': keepalive\n\n');
-      } catch {
-        clientDisconnected = true;
-      }
-    }
-  }, 30_000);
+async function handleStreaming(
+  manager: SessionManagerLike,
+  sessionName: string,
+  model: string,
+  userMessage: string,
+  stream: ChatStream,
+  hasTools: boolean,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const { completionId, write: writeSSE } = stream;
+  // Whether the send LANDED: the engine took the prompt. Not the same as the turn succeeding —
+  // `sendMessage` returning is the signal, so a `result.error` (answered 502) counts, because the
+  // CLI received the prompt and its transcript holds it. Only a throw leaves it unknown, and that
+  // is the one the caller must not record. See rememberSeededConversation's call site.
+  let landed = false;
 
   // Without tools, text chunks stream as they arrive. With tools, the text before
   // the reply's first `<` streams as well — no `<tool_calls>` block, nor an echoed
@@ -1648,6 +1788,7 @@ async function handleStreaming(
     reportStatus('thinking', 'Processing request...');
     const result = await manager.sendMessage(sessionName, userMessage, {
       timeout: compatTurnTimeoutMs(),
+      signal,
       onChunk: (chunk: string) => {
         if (hasTools && holding) {
           bufferedText += chunk;
@@ -1676,7 +1817,6 @@ async function handleStreaming(
       // left to tell the caller this turn failed rather than replied.
       writeSSE(JSON.stringify({ error: { message: result.error, type: 'upstream_error' } }));
       writeSSE('[DONE]');
-      if (!clientDisconnected) res.end();
       return landed;
     }
 
@@ -1755,11 +1895,7 @@ async function handleStreaming(
     writeSSE(JSON.stringify({ error: { message: (err as Error).message, type: 'server_error' } }));
     writeSSE('[DONE]');
   } finally {
-    clearInterval(heartbeatTimer);
-  }
-
-  if (!clientDisconnected) {
-    res.end();
+    stream.end();
   }
   return landed;
 }

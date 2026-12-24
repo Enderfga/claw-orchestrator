@@ -128,6 +128,8 @@ export const SESSION_EVENT = {
   RESULT: 'result',
   /** A result for a turn the session did not send (see PersistentClaudeSession). */
   UNSOLICITED_RESULT: 'unsolicited_result',
+  /** The engine started a turn itself: a background task reported back, a `/loop` tick. */
+  ENGINE_TURN_STARTED: 'engine_turn_started',
   /**
    * The background work the session's turns launched has all reported back
    * (`ISession.pendingBackground` fell to 0), or ended with the engine process.
@@ -168,16 +170,3 @@ export const OPENAI_COMPAT_TURN_TIMEOUT_MS = 1_800_000;
 export const OPENAI_COMPAT_SESSION_PREFIX = 'openai-';
 /** Session name prefix for ACP sessions. Also the prefix of the ACP session id itself. */
 export const ACP_SESSION_PREFIX = 'acp-';
-/**
- * Default for the legacy new-conversation heuristic gate.
- *
- * When env var `OPENAI_COMPAT_NEW_CONVO_HEURISTIC=1` is set, the old
- * "system + single user ⇒ new conversation" rule is restored for webchat
- * frontends (ChatGPT-Next-Web, Open WebUI, etc) that re-send the full
- * transcript every turn. Default off: assumes upstream clients forward
- * only the latest turn (OpenClaw main agent loop, cron jobs, subagents).
- *
- * The constant exists as a documentation anchor; openai-compat.ts reads
- * the env var directly so the value can be flipped without restart.
- */
-export const OPENAI_COMPAT_NEW_CONVO_HEURISTIC_DEFAULT = false;

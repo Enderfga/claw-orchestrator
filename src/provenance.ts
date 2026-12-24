@@ -6,10 +6,10 @@
  * Every run-ledger row and every workflow outcome row carries `clawoVersion`
  * (this package's version) and the `engineVersion` the turn ran on.
  *
- * An engine's version is what its CLI's `--version` prints, read once per
- * executable per process and cached. The read is started when a session is
- * created, so a row written when its turn ends finds it ready; a row never
- * waits for it. An executable whose `--version` fails, or prints nothing that
+ * An engine's version is what its CLI's `--version` prints, cached until the
+ * executable changes: a server runs on through upgrades of the CLIs it starts.
+ * The read is started when a session is created, so a row written when its turn
+ * ends finds it ready. An executable whose `--version` fails, or prints nothing that
  * reads as a version, leaves the field absent rather than guessed.
  */
 
@@ -67,28 +67,58 @@ export function parseCliVersion(output: string): string | undefined {
   return m ? m[1] : undefined;
 }
 
-type VersionEntry = { promise: Promise<string | undefined>; value?: string; done: boolean };
+/** One `--version` read: of the file `command` was then. */
+export interface EngineVersionRead {
+  readonly command: string;
+  /** The executable's real path, size and modification time; empty when it was not found. */
+  readonly file: string;
+  readonly promise: Promise<string | undefined>;
+  /** What it printed, once `done`; undefined when that was no version. */
+  value?: string;
+  done: boolean;
+}
 
-const versions = new Map<string, VersionEntry>();
+/** The last read of each command. */
+const versions = new Map<string, EngineVersionRead>();
 /** The version last read for each engine, for a row that knows its engine but not its executable. */
 const byEngine = new Map<EngineType, string>();
 
-function readVersion(command: string, engine?: EngineType): VersionEntry {
-  let entry = versions.get(command);
-  if (entry) return entry;
-  const created: VersionEntry = { done: false, promise: Promise.resolve(undefined) };
-  created.promise = execEngine(command, ['--version'], { timeout: VERSION_READ_TIMEOUT_MS }).then(
-    (r) => parseCliVersion(`${r.stdout}\n${r.stderr}`),
-    () => undefined,
-  );
-  created.promise.then((v) => {
-    created.value = v;
-    created.done = true;
+/** What tells one installed version of `command` from the next without running it. */
+function executableFile(command: string): string {
+  const dirs = /[\\/]/.test(command) ? [''] : (process.env.PATH ?? '').split(path.delimiter);
+  for (const dir of dirs) {
+    try {
+      const file = fs.realpathSync(path.join(dir, command));
+      const st = fs.statSync(file);
+      if (st.isFile()) return `${file} ${st.size} ${st.mtimeMs}`;
+    } catch {
+      // Not in this directory.
+    }
+  }
+  return '';
+}
+
+/** The read of `command` as it is installed now: the last one while the executable is the same file. */
+function readVersion(command: string, engine?: EngineType, retry = false): EngineVersionRead {
+  const file = executableFile(command);
+  const last = versions.get(command);
+  if (last && last.file === file && !(retry && last.done && last.value === undefined)) return last;
+  const read: EngineVersionRead = {
+    command,
+    file,
+    done: false,
+    promise: execEngine(command, ['--version'], { timeout: VERSION_READ_TIMEOUT_MS }).then(
+      (r) => parseCliVersion(`${r.stdout}\n${r.stderr}`),
+      () => undefined,
+    ),
+  };
+  read.promise.then((v) => {
+    read.value = v;
+    read.done = true;
     if (v && engine) byEngine.set(engine, v);
   });
-  entry = created;
-  versions.set(command, entry);
-  return entry;
+  versions.set(command, read);
+  return read;
 }
 
 /**
@@ -113,23 +143,26 @@ export function versionCommandOf(session: ISession, engine: EngineType, config: 
   return session.engineBinary;
 }
 
-/** Start reading `command`'s version, once per process; later calls return the same read. */
+/**
+ * Read `command`'s version for a session starting now: read again when the executable is another
+ * file than at the last read, or that read failed. The session keeps the read, so a process that
+ * runs on through an upgrade is still named by the version it was launched with.
+ */
+export function readEngineVersion(command: string | undefined, engine?: EngineType): EngineVersionRead | undefined {
+  return command ? readVersion(command, engine, true) : undefined;
+}
+
+/** `readEngineVersion`, for its answer alone. */
 export function noteEngineVersion(command: string | undefined, engine?: EngineType): Promise<string | undefined> {
-  if (!command) return Promise.resolve(undefined);
-  return readVersion(command, engine).promise;
+  return readEngineVersion(command, engine)?.promise ?? Promise.resolve(undefined);
 }
 
-/** `command`'s version when its read has finished, else undefined. Never starts a read. */
-export function knownEngineVersion(command: string | undefined): string | undefined {
-  if (!command) return undefined;
-  return versions.get(command)?.value;
-}
-
-/** The read of `command`'s version while it is still running, else undefined. */
-export function pendingEngineVersion(command: string | undefined): Promise<string | undefined> | undefined {
-  if (!command) return undefined;
-  const entry = versions.get(command);
-  return entry && !entry.done ? entry.promise : undefined;
+/**
+ * The read for a turn that starts a process of its own: `read`, or a new one when the executable
+ * has changed since. A read that failed is not tried again for every turn.
+ */
+export function engineVersionNow(read: EngineVersionRead, engine?: EngineType): EngineVersionRead {
+  return read.file === executableFile(read.command) ? read : readVersion(read.command, engine);
 }
 
 /** The version read last for `engine` in this process, whichever executable it came from. */

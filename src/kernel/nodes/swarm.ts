@@ -32,6 +32,7 @@ import type { NodeSpec, SwarmNode } from '../types.js';
 import type { PermissionMode } from '../../types.js';
 import { fallbackEnginesToolsProblem } from '../../failover.js';
 import { deniedToolsProblem, heldPermissions } from '../limits.js';
+import { failedSendCostUsd } from '../agent-step.js';
 
 /** How often the node reads the swarm's state while it runs. */
 export const SWARM_POLL_MS = 2_000;
@@ -88,8 +89,16 @@ export async function executeSwarmNode(node: NodeSpec, ctx: NodeContext): Promis
       // Not started yet, or gone already: a later stop, or the end of the start, tries again.
     }
   };
-  ctx.setHandle({ abort: () => void stop() });
+  // An abort ends the wait between two reads: a timed-out attempt's spend is waited for only briefly.
+  let wake: (() => void) | undefined;
+  ctx.setHandle({
+    abort: () => {
+      void stop();
+      wake?.();
+    },
+  });
 
+  const startedAt = Date.now();
   try {
     await manager.startSession({
       name,
@@ -135,12 +144,18 @@ export async function executeSwarmNode(node: NodeSpec, ctx: NodeContext): Promis
         (r) => ({ error: r.error }),
         (err: Error) => ({ error: err.message }),
       );
-    // Each worker's spend as last seen, for a worker the swarm's own record has not counted yet.
+    // Each worker's spend as last seen, for a worker the swarm's own record has not counted yet, and the
+    // coordinator's: a stop of the node ends its session before the node reads it.
     const seen = new Map<string, number>();
+    let own = 0;
+    const noteOwn = () => {
+      own = Math.max(own, spendOf(manager, name) ?? 0);
+    };
     for (;;) {
       const status = manager.swarmStatus(name);
       readStatus(data, status);
       noteWorkerSpend(manager, data, seen);
+      noteOwn();
       const state = status?.state as SwarmRunState | undefined;
       if (state && SWARM_ENDED.has(state)) {
         // A coordinator that ended the swarm in its first turn is still finishing that turn.
@@ -149,16 +164,19 @@ export async function executeSwarmNode(node: NodeSpec, ctx: NodeContext): Promis
       }
       if (ctx.signal.aborted) break;
       ctx.publish({ ...data });
-      await sleep(SWARM_POLL_MS);
+      await Promise.race([sleep(SWARM_POLL_MS), new Promise<void>((r) => (wake = r))]);
     }
     const firstError = (await first).error;
-    const own = coordinatorSpend(manager, name);
+    noteOwn();
     if (ctx.signal.aborted) {
       await stop();
-      data.costUsd = await swarmSpend(manager, data, own, seen);
+      const workers = await workersSpend(manager, data, seen);
+      // The turn the stop cut short is on the coordinator's ledger rows alone, by now.
+      const recorded = failedSendCostUsd(manager, { session: name, startedAt, costBefore: 0 });
+      data.costUsd = total(Math.max(own, recorded), workers);
       return { ok: false, error: 'cancelled', data, costUsd: data.costUsd };
     }
-    data.costUsd = await swarmSpend(manager, data, own, seen);
+    data.costUsd = total(own, await workersSpend(manager, data, seen));
     const state = data.state;
     const ok = state === 'done';
     return {
@@ -206,10 +224,8 @@ function spendOf(manager: Manager, session: string): number | undefined {
   }
 }
 
-/** The coordinator's own spend, read while it runs. */
-function coordinatorSpend(manager: Manager, name: string): number {
-  return spendOf(manager, name) ?? 0;
-}
+/** What the swarm spent: the coordinator's own, and its workers'. */
+const total = (own: number, workers: number): number => Math.round((own + workers) * 10000) / 10000;
 
 /** Each worker's session spend as it is now, kept at the highest seen. */
 function noteWorkerSpend(manager: Manager, data: SwarmNodeData, seen: Map<string, number>): void {
@@ -226,17 +242,12 @@ const WORKERS_STOP_WAIT_MS = 30_000;
 const STATE_SETTLE_MS = 250;
 
 /**
- * What the swarm spent: the coordinator's own, and its workers'. A worker's
+ * What the swarm's workers spent. A worker's
  * spend moves to the swarm's record (`retiredUsd`) when its session stops,
  * which a swarm that ended is still doing; the node waits for that, bounded,
  * and takes the larger of the record and what it saw each worker spend.
  */
-async function swarmSpend(
-  manager: Manager,
-  data: SwarmNodeData,
-  own: number,
-  seen: Map<string, number>,
-): Promise<number> {
+async function workersSpend(manager: Manager, data: SwarmNodeData, seen: Map<string, number>): Promise<number> {
   const deadline = Date.now() + WORKERS_STOP_WAIT_MS;
   const workers = ((data.members ?? []) as Array<{ name?: string; session?: string }>).filter(
     (m) => m.session && m.name !== 'coordinator',
@@ -248,5 +259,5 @@ async function swarmSpend(
   await sleep(STATE_SETTLE_MS);
   const retired = data.swarmId ? (loadSwarm(data.swarmId)?.retiredUsd ?? 0) : 0;
   const observed = [...seen.values()].reduce((a, b) => a + b, 0);
-  return Math.round((own + Math.max(retired, observed)) * 10000) / 10000;
+  return Math.max(retired, observed);
 }

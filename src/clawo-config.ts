@@ -269,13 +269,25 @@ export function parseConfigValue(field: string, raw: string): unknown {
   return raw;
 }
 
+/** The file as it is, to write a change into: one that cannot be read is refused, or the write would drop what it holds. */
 function readRaw(): ClawoConfig {
+  const file = configPath();
+  let text: string;
   try {
-    const raw = JSON.parse(fs.readFileSync(configPath(), 'utf8')) as unknown;
-    return isObject(raw) ? (raw as ClawoConfig) : {};
-  } catch {
-    return {};
+    text = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw err;
   }
+  if (!text.trim()) return {};
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`${file} is not valid JSON (${(err as Error).message}); fix it first`);
+  }
+  if (!isObject(raw)) throw new Error(`${file} does not hold a JSON object; fix it first`);
+  return raw as ClawoConfig;
 }
 
 /** Written readable by its owner only: a session default such as `mcpServers` can hold credentials. */

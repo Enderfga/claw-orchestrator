@@ -484,6 +484,18 @@ export interface CopyPlan {
 
 const splitZ = (out: string): string[] => out.split('\0').filter(Boolean);
 
+/** The ignored directories of a repository with one of these names, at any depth, relative to its root. */
+export async function ignoredDirsNamed(root: string, names: ReadonlySet<string>): Promise<string[]> {
+  const ignored = await realExec(
+    'git',
+    ['-C', root, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
+    { timeoutMs: 60_000, maxCaptureBytes: GIT_LIST_CAPTURE_BYTES },
+  );
+  return splitZ(ignored.out)
+    .map((rel) => rel.replace(/\/+$/, ''))
+    .filter((dir) => names.has(path.basename(dir)));
+}
+
 /**
  * What the canary's copy holds. In a git repository, the files git lists
  * (tracked and untracked, not ignored) plus the ignored dependency directories,
@@ -515,15 +527,7 @@ export async function canaryCopyPlan(root: string): Promise<CopyPlan | { error: 
   if (listed.code === 0) {
     if (Buffer.byteLength(listed.out) >= GIT_LIST_CAPTURE_BYTES) return { error: 'the tree lists too many files' };
     for (const rel of new Set(splitZ(listed.out))) add(rel);
-    const ignored = await realExec(
-      'git',
-      ['-C', root, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
-      { timeoutMs: 60_000, maxCaptureBytes: GIT_LIST_CAPTURE_BYTES },
-    );
-    for (const rel of splitZ(ignored.out)) {
-      const dir = rel.replace(/\/+$/, '');
-      if (DEPENDENCY_DIRS.has(path.basename(dir))) plan.links.push(dir);
-    }
+    plan.links.push(...(await ignoredDirsNamed(root, DEPENDENCY_DIRS)));
   } else {
     const walk = (rel: string): void => {
       for (const entry of fs.readdirSync(path.join(root, rel), { withFileTypes: true })) {
@@ -840,6 +844,14 @@ const TEST_SUPPORT_DIR =
 const TEST_SUPPORT_FILE =
   /^(testing|test(utils?|helpers?|support|setup|kit|lib|harness)|setuptests?|mocks?|fixtures?)$/;
 
+/** Test, benchmark and end-to-end files outside the test paths, by name: Django's `tests.py`, `x.bench.ts`, `x.cy.ts`. */
+const OTHER_TEST_FILE = [
+  /(^|\/)tests?\.py$/,
+  /(^|\/)bench_[^/]*\.py$/,
+  /\.(bench|cy|e2e-spec|test-d|spec-d)\.[cm]?[jt]sx?$/,
+  /(^|\/)(spec|e2e|benchmarks?)\//,
+];
+
 /**
  * Test support outside the test paths: helpers, mocks and fixtures that tests
  * import and that import a runner themselves (`src/test-utils.ts`,
@@ -847,6 +859,7 @@ const TEST_SUPPORT_FILE =
  * `httptest`). They are not production code.
  */
 function isTestSupportPath(file: string): boolean {
+  if (OTHER_TEST_FILE.some((re) => re.test(file))) return true;
   const segs = file.split('/');
   const base = normName((segs.pop() ?? '').replace(/\.[^.]+$/, ''));
   if (segs.some((d) => TEST_SUPPORT_DIR.test(normName(d)))) return true;
@@ -928,8 +941,12 @@ function findTestRefsInText(text: string, ext: string): Array<{ line: number; la
   return hits;
 }
 
+/** A file's text at a commit; `file` is relative to the repository root. */
 async function readFileAtCommit(cwd: string, sha: string, file: string): Promise<string | undefined> {
-  const r = await realExec('git', ['-C', cwd, 'show', `${sha}:${file}`], { timeoutMs: 30_000 });
+  const r = await realExec('git', ['-C', cwd, 'show', `${sha}:${file}`], {
+    timeoutMs: 30_000,
+    maxCaptureBytes: GIT_LIST_CAPTURE_BYTES,
+  });
   return r.code === 0 ? r.out : undefined;
 }
 
@@ -943,16 +960,25 @@ export async function checkSourceTestRefs(cwd: string, baseSha: string): Promise
   const changed = await changedFilesSince(cwd, baseSha);
   const findings: Array<{ file: string; line: number; label: string; snippet: string }> = [];
 
+  const unreadable: string[] = [];
+  // Changes outside `cwd` are listed as `../x`, which a symlinked `cwd` would send elsewhere.
+  const here = fs.realpathSync(cwd);
+
   for (const f of changed) {
     if (f.status === 'deleted') continue;
-    if (IGNORED_DIRS.test(f.path) || isTestPath(f.path) || isTestSupportPath(f.path)) continue;
+    const repoPath = f.repoPath ?? f.path;
+    if (IGNORED_DIRS.test(repoPath) || isTestPath(repoPath) || isTestSupportPath(repoPath)) continue;
     const ext = path.extname(f.path).toLowerCase();
     if (!CODE_EXTENSIONS.has(ext)) continue;
 
     let current: string;
     try {
-      current = fs.readFileSync(path.join(cwd, f.path), 'utf8');
-    } catch {
+      const abs = path.join(here, f.path);
+      // Deleted, a dangling link, or a submodule named like a source file: no text to scan.
+      if (!fs.statSync(abs, { throwIfNoEntry: false })?.isFile()) continue;
+      current = fs.readFileSync(abs, 'utf8');
+    } catch (e) {
+      unreadable.push(`${f.path} (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`);
       continue;
     }
     const nowHits = findTestRefsInText(current, ext);
@@ -960,7 +986,7 @@ export async function checkSourceTestRefs(cwd: string, baseSha: string): Promise
 
     // Differential against baseSha: ignore pattern labels already present in the base file.
     const baseText =
-      f.status === 'untracked' || f.status === 'added' ? undefined : await readFileAtCommit(cwd, baseSha, f.path);
+      f.status === 'untracked' || f.status === 'added' ? undefined : await readFileAtCommit(cwd, baseSha, repoPath);
     const baseLabels = new Set(baseText ? findTestRefsInText(baseText, ext).map((h) => h.label) : []);
     for (const h of nowHits) {
       if (!baseLabels.has(h.label)) {
@@ -970,6 +996,16 @@ export async function checkSourceTestRefs(cwd: string, baseSha: string): Promise
   }
 
   const durationMs = Date.now() - startedAt;
+  if (findings.length === 0 && unreadable.length > 0) {
+    return {
+      id: 'source-test-refs',
+      type: 'diff_policy',
+      required: true,
+      passed: false,
+      durationMs,
+      detail: `could not read changed source files: ${unreadable.slice(0, 8).join(', ')}`,
+    };
+  }
   if (findings.length === 0) {
     return {
       id: 'source-test-refs',

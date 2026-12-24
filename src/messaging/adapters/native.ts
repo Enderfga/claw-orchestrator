@@ -38,11 +38,17 @@ import {
 } from '../tty.js';
 
 const RPC_TIMEOUT_MS = 8_000;
+const AGENTAPI_TIMEOUT_MS = 30_000;
 
 // ─── A JSON-RPC client over a WebSocket on a unix socket ───────────────────
 
+/** A request the app-server was given and never answered: it may have done it. */
+class Unanswered extends Error {}
+
 interface RpcClient {
   request(method: string, params: unknown): Promise<unknown>;
+  /** Start the time limit over. */
+  renew(): void;
   notify(method: string, params?: unknown): void;
   close(): void;
 }
@@ -52,19 +58,21 @@ function openRpc(socketPath: string, timeoutMs = RPC_TIMEOUT_MS): Promise<RpcCli
   return new Promise((resolve, reject) => {
     const sock = net.createConnection(socketPath);
     const key = crypto.randomBytes(16).toString('base64');
-    const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+    const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; written: boolean }>();
     let buf = Buffer.alloc(0);
     let open = false;
     let nextId = 0;
+    let dead: Error | undefined;
     const fail = (err: Error): void => {
-      for (const p of pending.values()) p.reject(err);
+      dead ??= err;
+      for (const p of pending.values()) p.reject(p.written ? new Unanswered(err.message) : err);
       pending.clear();
       if (!open) reject(err);
       sock.destroy();
     };
     const timer = setTimeout(() => fail(new Error('the app-server did not answer in time')), timeoutMs);
     timer.unref();
-    const frame = (text: string): void => {
+    const frame = (text: string, written?: () => void): void => {
       const data = Buffer.from(text);
       const mask = crypto.randomBytes(4);
       let header: Buffer;
@@ -82,15 +90,20 @@ function openRpc(socketPath: string, timeoutMs = RPC_TIMEOUT_MS): Promise<RpcCli
       }
       const masked = Buffer.alloc(data.length);
       for (let i = 0; i < data.length; i++) masked[i] = data[i] ^ mask[i % 4];
-      sock.write(Buffer.concat([header, mask, masked]));
+      sock.write(Buffer.concat([header, mask, masked]), (err) => {
+        if (!err) written?.();
+      });
     };
     const client: RpcClient = {
       request: (method, params) =>
         new Promise((res, rej) => {
+          if (dead) return rej(dead);
           const id = ++nextId;
-          pending.set(id, { resolve: res, reject: rej });
-          frame(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+          const p = { resolve: res, reject: rej, written: false };
+          pending.set(id, p);
+          frame(JSON.stringify({ jsonrpc: '2.0', id, method, params }), () => (p.written = true));
         }),
+      renew: () => void timer.refresh(),
       notify: (method, params) => frame(JSON.stringify({ jsonrpc: '2.0', method, ...(params ? { params } : {}) })),
       close: () => {
         clearTimeout(timer);
@@ -215,16 +228,27 @@ interface CodexThreadState {
  * Hand `text` to the Codex TUI on `threads` through its daemon: steered into the turn it is in, or,
  * when it is in none and `wake` allows, as a turn of its own. Only a thread of the TUI's own (no
  * parent, not a sub-agent's, one that takes input) is taken. `pending`: in no turn and no wake.
+ * `sent` too when the daemon was given the message and did not say it took it: handed over again, the
+ * agent could have it twice.
  */
 export async function deliverToCodexThread(
   socketPath: string,
   threads: readonly string[],
   text: string,
   wake: boolean,
+  timeoutMs = RPC_TIMEOUT_MS,
 ): Promise<'sent' | 'pending' | 'failed'> {
   let rpc: RpcClient | undefined;
+  const hand = async (rpc: RpcClient, method: string, params: unknown): Promise<'sent'> => {
+    // What came before may have used most of the time.
+    rpc.renew();
+    await rpc.request(method, params).catch((err: unknown) => {
+      if (!(err instanceof Unanswered)) throw err;
+    });
+    return 'sent';
+  };
   try {
-    rpc = await openRpc(socketPath);
+    rpc = await openRpc(socketPath, timeoutMs);
     await rpc.request('initialize', {
       clientInfo: { name: 'clawo', version: '1' },
       capabilities: { experimentalApi: true },
@@ -242,13 +266,9 @@ export async function deliverToCodexThread(
       if (typeof thread.source === 'object' && thread.source && 'subAgent' in thread.source) continue;
       const input = [{ type: 'text', text, text_elements: [] }];
       const running = thread.turns?.find((t) => t.status === 'inProgress');
-      if (running) {
-        await rpc.request('turn/steer', { threadId, expectedTurnId: running.id, input });
-        return 'sent';
-      }
+      if (running) return await hand(rpc, 'turn/steer', { threadId, expectedTurnId: running.id, input });
       if (!wake) return 'pending';
-      await rpc.request('turn/start', { threadId, input });
-      return 'sent';
+      return await hand(rpc, 'turn/start', { threadId, input });
     }
     return 'failed';
   } catch {
@@ -331,13 +351,21 @@ export function agyChannelOf(forumId: string, pane: string, agentPid: number): A
   return { pid, address: v.address, token: v.token, exe: v.exe, conversation: v.conversation };
 }
 
-/** Hand `text` to the agy conversation through its own `agy agentapi send-message`. */
-export async function deliverToAgy(channel: AgyChannel, text: string): Promise<'sent' | 'failed'> {
+/**
+ * Hand `text` to the agy conversation through its own `agy agentapi send-message`. One stopped at the
+ * time limit counts as sent: the conversation may have the message, and would get it twice.
+ */
+export async function deliverToAgy(
+  channel: AgyChannel,
+  text: string,
+  timeoutMs = AGENTAPI_TIMEOUT_MS,
+): Promise<'sent' | 'failed'> {
   // ANTIGRAVITY_AGENTAPI_EXE is agy itself; agentapi is its subcommand, as agy's own tools call it.
   const r = await exec(channel.exe, ['agentapi', 'send-message', channel.conversation, text], {
-    timeoutMs: 30_000,
+    timeoutMs,
     env: { ...process.env, ANTIGRAVITY_LS_ADDRESS: channel.address, ANTIGRAVITY_CSRF_TOKEN: channel.token },
   });
+  if (r.timedOut) return 'sent';
   if (r.code !== 0) return 'failed';
   try {
     const out = JSON.parse(r.out) as { response?: { sendMessage?: unknown }; error?: unknown };

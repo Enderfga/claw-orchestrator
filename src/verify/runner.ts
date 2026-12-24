@@ -19,7 +19,7 @@ import path from 'node:path';
 import type { Logger } from '../logger.js';
 import { compileSafeRegex, type SafeRegex } from '../validation.js';
 import { exec as realExec, lastLines, type ExecResult } from '../kernel/exec.js';
-import { changedFilesSince, isUnder, resolveIn } from './baseline.js';
+import { changedFilesSince, isUnder, resolveIn, type ChangedFile } from './baseline.js';
 import {
   checkProtectedTests,
   contractScripts,
@@ -481,6 +481,14 @@ async function runScreenshotCheck(
   };
 }
 
+/**
+ * Whether an entry covers the file when read from the repository root, for a run in a subdirectory. One that
+ * opens with `.` or `..` says it is relative to the run's directory.
+ */
+function isUnderFromRoot(f: ChangedFile, entry: string): boolean {
+  return f.repoPath !== undefined && !/^(?:\.{0,2}$|\.{1,2}[\\/])/.test(entry) && isUnder(f.repoPath, entry);
+}
+
 async function runDiffPolicyCheck(
   spec: Extract<CheckSpec, { type: 'diff_policy' }>,
   ctx: VerifyContext,
@@ -493,12 +501,19 @@ async function runDiffPolicyCheck(
     problems.push(`${changed.length} files changed, limit ${spec.maxFiles}`);
   }
   for (const prefix of spec.forbidPaths ?? []) {
-    const hits = changed.filter((f) => isUnder(f.path, prefix)).map((f) => f.path);
+    const hits = changed
+      .filter((f) => isUnder(f.path, prefix) || isUnderFromRoot(f, prefix))
+      .map((f) => (isUnder(f.path, prefix) ? f.path : `${f.repoPath} (from the repository root)`));
     if (hits.length > 0) problems.push(`forbidden path ${prefix} touched: ${hits.slice(0, 5).join(', ')}`);
   }
   if (spec.requirePaths && spec.requirePaths.length > 0) {
     const any = changed.some((f) => spec.requirePaths!.some((p) => isUnder(f.path, p)));
-    if (!any) problems.push(`no change under any of: ${spec.requirePaths.join(', ')}`);
+    // Not taken as met: `pkg` in a run in `pkg/` may as well mean `pkg/pkg`.
+    const fromRoot = spec.requirePaths.filter((p) => changed.some((f) => isUnderFromRoot(f, p)));
+    const hint = fromRoot.length
+      ? ` (${fromRoot.join(', ')} matches only from the repository root; paths are relative to the run's directory)`
+      : '';
+    if (!any) problems.push(`no change under any of: ${spec.requirePaths.join(', ')}${hint}`);
   }
 
   return {

@@ -219,7 +219,8 @@ resumed after the user switched logins. Accounts are listed in
 - **The file is trusted like your Claude Code settings.** It names commands the server runs and
   endpoints it sends credentials to, so the server reads it only when it belongs to the server's user
   and neither group nor others can write it (`chmod 600`); otherwise sessions that need it fail to
-  start, naming the file.
+  start, naming the file. While a file the server has read before cannot be read (an edit half saved), it goes on
+  with the accounts it last read and logs a warning.
 - **Credentials** come from the server's own environment, `tokenEnv` (default
   `CLAWO_CLAUDE_TOKEN_<NAME>`), or from the stdout of `tokenCommand`, an argv run without a shell. A
   session is never started on another login when an account's credential is missing; the start fails
@@ -237,7 +238,9 @@ resumed after the user switched logins. Accounts are listed in
 - **Rotation.** A session on an account in `rotation` moves to the next available one, in rotation
   order, when the account refuses a turn (`usage_limit_reached`), and the turn is sent again on the
   same conversation, at most once per account. It also moves before a turn once any of the account's
-  usage windows has reached `switchAt`, as reported by the CLI after every turn. A refused account is
+  usage windows has reached `switchAt`, as reported by the CLI after every turn, but not while background work its
+  turns launched is running, which would end with the process; when a refused turn moves such a session, the
+  result's `backgroundLost` says how much work ended. A refused account is
   skipped until its window resets, and the server shares this across its sessions. An account outside
   `rotation` never moves. A Claude Code goal (`clawo goal --claude-account auto`, `claudeAccount` on a goal
   node) moves the same way when the account refuses one of its turns, and goes on at once instead of waiting
@@ -515,12 +518,14 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.6.1*
   the text of every part, in order; the refused tool names are exposed as
   `SendResult.permissionDenials`. Without a conversation id, or with less than 30
   seconds of the timeout left, the turn ends as agy ended it: empty, it fails as
-  above; with a reply, that is the reply.
+  above; with a reply, that is the reply. When a continuation fails, the text of the
+  parts before it comes back as `output` beside the failure in `error`.
 - `appendSystemPrompt`: agy has no system-prompt flag, so it is placed at the top
   of the first message of each new conversation — after the command, when that
   message is one (`/goal <instructions> --- <objective>`), since agy reads a command
-  only at the very start of the prompt. The read-only note goes the same way. An
-  info command takes neither.
+  only at the very start of the prompt. A first message that is a bare command (`/my-skill`)
+  cannot carry it, so the next message that can does. The read-only note goes the same way.
+  An info command takes neither.
 - **Reasoning effort**: session `effort` and per-turn `session_send` overrides map
   to `--effort`. agy accepts `low`, `medium` and `high`, and `xhigh` on
   `gemini-4-hydrogen` and `gemini-4-neon`; anything above a model's top tier (`xhigh`, `max`,
@@ -622,7 +627,8 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.6.1*
   do so before the send times out. Such a turn therefore returns at the deadline, about
   30 minutes in with the default send timeout, however soon its agent finished; pass a
   shorter `timeout` to a send that may leave a server running. A run that reaches the deadline while the agent
-  is still working fails as a timeout, partial reply or not. agy 1.4.11+ reports
+  is still working fails as a timeout, with the reply so far, if any, as `output` beside
+  the `error`. agy 1.4.11+ reports
   that as `finished_reason: print_timeout` on the result, which decides; for a
   result without the field, agy's stderr line and the elapsed time do. Any other
   `finished_reason` (`interrupted`, `error`) also marks the turn failed. Without
@@ -711,7 +717,9 @@ The session's `commandStyle` is `text`: a message `/name args` is a command.
   minutes after its coordinator handed the work to its workers); a tool refused to
   one of them ends the whole turn, and clawo continues it (see **Refused tools**). `/teamwork` gets
   `[skip-interview]`, since print mode cannot answer its interview — through `session_command`, a
-  `turnCommand`, a send's `command`, and a plain message written as `/teamwork …`. `/grill-me` is
+  `turnCommand`, a send's `command`, and a plain message written as `/teamwork …` — unless the message
+  starts with `[interview]` or a bracket naming `skip-interview`; any other bracket (`[P0] fix it`) is part of
+  the task. `/grill-me` is
   listed as needing a person: print mode skips its questions and the agent answers
   them itself. `/schedule` timers fire within the turn, which waits for them up to
   the send timeout; a recurring schedule therefore ends the turn at its timeout, and
@@ -767,7 +775,8 @@ the text the node sees. The goal belongs to the conversation: a process cut shor
 leaves it set, and the next message on the conversation is driven by it again. So:
 
 - a **steer** cuts the running process and continues the conversation with the steer
-  text (steers that arrive meanwhile go together); the goal stays set;
+  text (steers that arrive meanwhile go together); the goal stays set (a steer that
+  comes before the process has started is sent with the objective instead);
 - a **budget** is checked against each step's usage as the run streams, and a spent
   one cuts the process (`budgetLimited`);
 - a **pause**, the node's cancel and an interrupt cut the process (`paused`);
@@ -867,7 +876,9 @@ name of the former Cursor desktop app, and this CLI is its terminal product.
   all (no `total_cost_usd`, no `costUsdTicks` in `grok usage <id>`): its turns are priced from the tokens
   each model in `modelUsage` used, as the cursor engine prices them (a third-party model at its API list
   price, `auto` as Composer 2.5), so the ledger and `maxBudgetUsd` still see the spend.
-- **Real conversation continuity**: the `sessionId` from turn 1 is replayed as `--resume <id>`.
+- **Real conversation continuity**: the `sessionId` from turn 1 is replayed as `--resume <id>`. A new
+  conversation is opened under an id clawo names (`--session-id`), so a first turn that times out or is
+  stopped is resumed too, up to its last completed tool call.
   `--continue` is not used — it means "the most recent session for this cwd", which collides
   between concurrent sessions.
 - Real token counts from the `end` event's `usage` (`input_tokens`, `output_tokens`,
@@ -882,8 +893,8 @@ name of the former Cursor desktop app, and this CLI is its terminal product.
   unlike `systemPrompt` → `--system-prompt-override`, which replaces), `maxTurns` → `--max-turns`,
   `jsonSchema` → `--json-schema` (inline, and it implies the JSON output format already asked for),
   `agent` → `--agent`, `agents` → `--agents`, `dangerouslySkipPermissions` → `--always-approve` (not in plan mode, the session's or a plan send's: grok keeps it armed under plan mode, where shell commands still run unasked),
-  `forkSession` → `--fork-session` (on a resumed turn), `customSessionId` → `--session-id` (on a
-  first turn, or a forked one), `trustProject` → `--trust`, `debug` → `--debug`, `debugFile` →
+  `forkSession` → `--fork-session` (with `resumeSessionId`, on the first turn: later turns resume the
+  fork), `customSessionId` → `--session-id` (on a first turn, or the forking one), `trustProject` → `--trust`, `debug` → `--debug`, `debugFile` →
   `--debug-file`.
 - **Tool control.** `allowedTools` and `disallowedTools` are permission rules, as on Claude Code:
   - `allowedTools` → one `--allow <rule>` per entry. An allow rule only auto-approves.
@@ -1089,7 +1100,8 @@ await manager.startSession({
 ### Cursor (`engine: 'cursor'`)
 
 Wraps the [Cursor Agent](https://cursor.com/cli) CLI in print mode. Each `send()` spawns
-`cursor-agent -p … --trust --output-format stream-json --stream-partial-output --model <id>`.
+`cursor-agent -p … --trust --output-format stream-json --stream-partial-output --model <id>`, with the
+message on stdin.
 Tested with `cursor-agent` **2026.12.15**.
 
 - **Cursor is now Grok Build** (2026-11-30): the desktop app was renamed, and the CLI is still
@@ -1144,7 +1156,9 @@ Tested with `cursor-agent` **2026.12.15**.
   complete message Cursor sends after them is not counted twice (unified: it carries a timestamp like a
   delta, and is told by repeating the deltas word for word).
 - Permissions:
-  - default (`bypassPermissions`): `--force`.
+  - `--force`, which runs every command unasked and unsandboxed, under every `permissionMode` but `auto` and
+    `plan`: `acceptEdits` (clawo's default), `manual`, `default` and `dontAsk` hold nothing here, any more than
+    `bypassPermissions` does. A `sandboxMode` (below) is what holds a Cursor session.
   - `permissionMode: 'auto'`: `--auto-review` instead — Cursor's server-side classifier runs safe
     tool calls and declines the rest; headless, a declined call is skipped, not waited on.
   - `sandboxMode: 'workspace-write'`: Cursor's OS sandbox (`--sandbox enabled`) and never `--force`,
@@ -1255,8 +1269,8 @@ Wraps the [OpenCode](https://github.com/anomalyco/opencode) CLI with `run --form
 - NDJSON event stream with envelope `{ type, timestamp, sessionID, ... }`
 - Event types: `text`, `reasoning`, `tool_use`, `step_start`, `step_finish`, `error`
 - `text` and `tool_use` are **cumulative snapshots** keyed by `part.id` / `part.callID`; the wrapper diffs them to produce streaming deltas for `onText` callbacks and counts each tool invocation once
-- Real token counts from `step_finish.part.tokens.{input,output,cache.{read,write}}`. **`input` is the uncached remainder only** — opencode's own `total` is `input + output + cache.read + cache.write` — so the cached part is billed on top of it, not carved out of it, and `contextPercent` is measured against the whole input side. On a resumed turn the uncached remainder is usually a small fraction of the cached part
-- Cost is what opencode reports on each `step_finish` (`part.cost`), so a free model costs $0; the registry estimate applies only when no cost is reported. `opencode run --format json` does not name the model it ran: a session that names none records `opencode-default`, except on OpenCode 2's held server (see below)
+- Real token counts from `step_finish.part.tokens.{input,output,reasoning,cache.{read,write}}`; reasoning tokens are reported beside `output` and count as output. **`input` is the uncached remainder only** — opencode's own `total` is `input + output + reasoning + cache.read + cache.write` — so the cached part is billed on top of it, not carved out of it, and `contextPercent` is measured against the whole input side. On a resumed turn the uncached remainder is usually a small fraction of the cached part
+- Cost is what opencode reports on each `step_finish` (`part.cost`), so a free model costs $0; the registry prices only the usage that came with no cost, on top of what was reported. `opencode run --format json` does not name the model it ran: a session that names none records `opencode-default`, except on OpenCode 2's held server (see below)
 - A failed turn reports the message of opencode's `error` event when there is one
 - Reasoning effort maps to `--variant`, opencode's provider-specific effort knob. opencode does not validate the value: a level the provider does not offer runs the turn at its default rather than failing
 - Every turn runs with `--thinking`, without which opencode sends no `reasoning` events; reasoning goes to the log channel, never into the result
@@ -1321,7 +1335,7 @@ Through the held server (OpenCode 2 only, except where noted):
 | Feature                                                                                                                                        | How                                                                                                                                                                                                                                                          | Through clawo                                                      |
 | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ |
 | Steering the turn in flight                                                                                                                    | `POST /api/session/<id>/prompt` with delivery `steer`; the agent reads it before its next model call, in the same turn                                                                                                                                       | `deliverMidTurn`: inbox messages, `workflow_steer`, goal steers    |
-| Interrupt                                                                                                                                      | `POST /api/session/<id>/interrupt`, which also stops the turn's background shells and subagents; `run` ends with `Session interrupted`, read as `stop_reason: 'interrupted'`. A first turn whose conversation id is not known yet is stopped with its server | `session_interrupt`                                                |
+| Interrupt                                                                                                                                      | `POST /api/session/<id>/interrupt`, which also stops the turn's background shells and subagents; `run` ends with `Session interrupted`, read as `stop_reason: 'interrupted'`. A first turn or a fork with no id of its own yet is stopped with its server    | `session_interrupt`                                                |
 | OpenCode's commands: `init`, `review [commit\|branch\|pr]`, `goal`, `automation`, and the user's and project's own (`.opencode/commands/*.md`) | `POST /api/session/<id>/command`, followed until the session is idle; text, tools, tokens and cost come from the messages it wrote, and it counts as a turn. A command OpenCode refuses (unknown name, bad arguments) is no turn                             | `session_command` (`commandStyle: 'rpc'`), `turnCommand`           |
 | `/compact`                                                                                                                                     | `POST /api/session/<id>/compact`, waited for; `preTokens` is the last prompt, `postTokens` the summary; its tokens and cost are the session's. OpenCode writes the summary with its own prompt, so a `summary` is not sent                                   | `session_compact`, `autoCompactPercent`, `session_command compact` |
 | `/btw` side question                                                                                                                           | `POST /api/session/<id>/generate`: an answer from the conversation's context, which stays as it was; no tools run                                                                                                                                            | `session_aside`                                                    |
@@ -1334,7 +1348,7 @@ Through the held server (OpenCode 2 only, except where noted):
 
 While it follows a command, a compaction or a goal, the session does what `run` does for its own turns: a permission request is rejected (answered `once` under `dangerouslySkipPermissions`, never on a read-only session), and a question form is cancelled with `run`'s message, since nobody is there to answer it; requests from subagents are answered too. Before the work, the conversation is moved to the session's agent (the read-only agent on a read-only session) and model. A session with no conversation yet creates one (`POST /api/session`, titled, archived when ephemeral), and a fork not yet made is forked (`POST /api/session/<id>/fork`).
 
-The native goal against clawo's turn loop (`TurnGoalSession`, the default): OpenCode's judge, not a `GOAL COMPLETE` line in the reply, decides the goal is complete; a steer reaches the round in flight, or waits in the conversation for the next round; OpenCode's goal has no token budget, so clawo checks `tokenBudget` every few seconds and, when it is spent, pauses the goal and interrupts the round (`budgetLimited`); a loop that ends with the plugin still `active` (a timeout, a server that stopped) reads `paused`, which the node resumes with `/goal resume`, or sets again when the server no longer holds the goal. Automations (`/automation create`) fire from a running OpenCode server; the session's server stops with the session, so a scheduled automation needs OpenCode's own background service.
+The native goal against clawo's turn loop (`TurnGoalSession`, the default): OpenCode's judge, not a `GOAL COMPLETE` line in the reply, decides the goal is complete; a steer reaches the round in flight, or waits in the conversation for the next round; OpenCode's goal has no token budget, so clawo checks `tokenBudget` every few seconds and, when it is spent, pauses the goal and interrupts the round (`budgetLimited`); a loop that ends with the plugin still `active` (a timeout, a server that stopped) reads `paused`, which the node resumes with `/goal resume`, or sets again when the server no longer holds the goal. A goal that is idle while it waits for a background command or subagent is still being worked on: clawo follows it, and keeps the server, until it goes on or OpenCode pauses it (30 minutes). OpenCode pauses a goal its judge finds blocked or making no progress; clawo reports the judge's reason, resumes the goal once, and ends it `blocked` when it stops for such a reason again. Automations (`/automation create`) fire from a running OpenCode server; the session's server stops with the session, so a scheduled automation needs OpenCode's own background service.
 
 OpenCode 1 has no server API clawo drives: a command runs as `run --command <name>` with its arguments on stdin (and `turnCommand` the same way); an unknown one fails before any model call and is no turn. Listing commands, rewinds, steering and the native goal are not supported there; compaction and side questions are clawo's (a summary turn and a new OpenCode session, `trigger: 'fallback'`; a throwaway read-only session for `session_aside`).
 
@@ -1345,16 +1359,16 @@ Drives any agent that serves the [Agent Client Protocol](https://agentclientprot
 - `acpAgent` names the agent: a bundled preset id (`agy-acp`, `cursor`, `grok`, `kimi-code`, `minimax-code`, `qwen-code`, `qoder`, `codebuddy`, `traecli`, `dsh`; `clawo engines` lists them), or, from a local caller only, an inline `{ name, command, commandEnv?, args?, env?, contextWindow?, pricing?, extension? }`. Over HTTP, which includes the `clawo` CLI, only a preset id is accepted, as for `customEngine`.
 - `extension` names an agent's own protocol extensions the client reads (registered in code; `grok`, `cursor`, `qoder`, `codebuddy` and `traecli` today). An extension can also declare the modes the agent runs natively (`AcpExtension.nativeModes`: `grok`'s `/deep-research` and `/workflow`) and count the runs it launches as background work until they report back (`AcpExtension.background`) — in a turn the agent starts, or by a file the run writes, found from the finished tool call that launched it and read until it says the run is over (`background.fromTool`; `qoder`: a `Workflow` run's `output.json`) — take a finished run's whole report from the notice the agent opens the reporting turn with (`background.notice`), and, when a run reports back, add what the agent's own record of the session counts beyond what its stream reported (`background.spent`; `grok`: `grok usage <session id>`). An extension can report every turn's end and usage by a notification, including a turn the agent started itself — a background run reporting back, a scheduled prompt — which is delivered as an engine turn, with the text that arrived while no prompt was in flight (`grok`). It can read the agent's plan from the agent's own methods, read as requests or notifications and answered "method not found", so the agent goes on as with a client that does not implement them (`cursor`: `cursor/update_todos`, `cursor/create_plan`). And it can start the agent process with an environment of the session's own, removed once the process exits or the server does (`cursor`: a config directory, below). The `grok` preset is Grok Build's long-lived route; see [Grok headless features through clawo](#grok-headless-features-through-clawo).
 - One agent process per session; each send is one `session/prompt` on one ACP session, so the conversation carries over between sends. `initialize` advertises no `fs` or `terminal` capability: the agent reads, writes and runs commands with its own tools.
-- A turn succeeds when the agent ends it with `stopReason: "end_turn"`; any other stop reason (`refusal`, `max_tokens`, `cancelled`, …) fails it. A turn that runs past its timeout is cancelled with `session/cancel`. An agent that exits mid-turn fails the turn and the session.
+- A turn succeeds when the agent ends it with `stopReason: "end_turn"`; any other stop reason (`refusal`, `max_tokens`, `cancelled`, …) fails it. A turn that runs past its timeout is cancelled with `session/cancel`; until the agent ends that prompt, for up to 5 seconds, the next send waits, so nothing it still says goes into the next reply, its permission requests are answered `cancelled`, and what it spent is counted. An agent that exits mid-turn fails the turn and the session.
 - `session_interrupt`, and a spend cap a turn passes while it runs, send `session/cancel` for the prompt in flight: the agent ends the turn with stop reason `cancelled`, and the send fails with `stopped the turn: cancelled`. The agent process and its session are kept, and the next send goes on in the same conversation. A turn interrupted while clawo is still setting its model, effort or mode sends no prompt and is not a turn; a permission request the agent sends after the cancel is answered `cancelled`. A turn the agent started itself cannot be interrupted. A prompt the agent ends `cancelled` at once, with no text, thought or tool call and no cancel from clawo, is an agent still settling from the last cancel, and is sent again after 0.5 s, 1.5 s and 3 s (measured: CodeBuddy Code 2.190.0 ends every prompt within about half a second of a cancel that way).
 - `session/request_permission` is answered at once from `permissionMode` and the tool call's kind (ACP `ToolKind`), as Claude Code's modes allow: `bypassPermissions` and `auto` pick an allow option for every call; `acceptEdits` for reads and file edits (kinds `read`, `search`, `think`, `edit`, `delete`, `move`; an edit whose `locations` name a file outside the session's directory and `addDir` is rejected, one that names none is taken by its kind), and a reject option for a command, a fetch or anything else (`execute`, `fetch`, `switch_mode`, `other`, or no kind); `dontAsk` for reads only; any other mode rejects every call. Under the default `acceptEdits` an agent that asks before running a command is refused, so give the session `bypassPermissions` or `auto` for work that runs commands. Nothing waits on a person.
-- Resume: the agent's session id is the resume id (`stats.acpSessionId`). A resumed session reattaches it with `session/resume`, or `session/load` when that is all the agent offers; an agent with neither fails the start rather than opening a new conversation.
-- Usage and cost are whatever the agent reports (`PromptResponse.usage`, `usage_update`, or its extension's turn reports). With `pricing` set and no reported cost, the cost is estimated from the reported tokens. Kimi Code 2.9.1, Qwen Code 0.29.7, Qoder CLI 1.1.108, CodeBuddy Code 2.190.0 and dsh 0.2.1-rc.2 report neither, so their sessions show 0 tokens and $0 (Kimi Code, Qwen Code and CodeBuddy report the context they use; Qoder and CodeBuddy bill in credits of their own). MiniMax Code 0.8.5 and TRAE CLI 0.221.0 report each turn's tokens and no cost (their presets set `usage: 'turn'`). OpenCode reports tokens; grok, through its extension, tokens and cost.
+- Resume: the agent's session id is the resume id (`stats.acpSessionId`). A resumed session reattaches it with `session/resume`, or `session/load` when that is all the agent offers; an agent with neither fails the start rather than opening a new conversation. A start that fails, or in which the agent leaves a request unanswered for 5 minutes, ends the agent process.
+- Usage and cost are whatever the agent reports (`PromptResponse.usage`, `usage_update`, or its extension's turn reports). Totals an agent keeps for its own session are counted from where a resumed session stood, and go on top of what was spent before a compaction. A session resumed by an id clawo did not save has no starting figure unless the agent reports its cost at the resume, so its first turn counts the whole conversation. With `pricing` set and no reported cost, the cost is estimated from the reported tokens. Kimi Code 2.9.1, Qwen Code 0.29.7, Qoder CLI 1.1.108, CodeBuddy Code 2.190.0 and dsh 0.2.1-rc.2 report neither, so their sessions show 0 tokens and $0 (Kimi Code, Qwen Code and CodeBuddy report the context they use; Qoder and CodeBuddy bill in credits of their own). MiniMax Code 0.8.5 and TRAE CLI 0.221.0 report each turn's tokens and no cost (their presets set `usage: 'turn'`). OpenCode reports tokens; grok, through its extension, tokens and cost.
 - **Images** (`session_send` `images`) go in front of the message as ACP `image` content blocks, to an agent that declares `promptCapabilities.image` at `initialize`; one that does not refuses the message before anything is sent. agy 1.5.30's `agy acp` declares them (measured: the model named the colour of a PNG sent this way), so the `agy-acp` preset is how a session on agy takes images; `agy -p` has no image input and the `agy` engine refuses them.
 - `sandboxMode: 'read-only'` is refused at start. The agent's tools run inside the agent process and this client sees only the permission requests the agent chooses to send, so nothing here can stop a write. `permissionMode: 'plan'` rejects every permission request the agent does send.
 - What the agent advertises is what the session can do; nothing here is per agent. Measured shapes: agy and Cursor return session `modes` and a `mode` config option, OpenCode only the option, grok neither; all four a `model` config option, and agy, Cursor and grok the unstable `models` list too; a thought-level option on agy (`thought_level`) and grok (`reasoning_effort`), none on Cursor or OpenCode.
   - **Commands** (`commandStyle: 'text'`): the agent's `available_commands_update` list is `session_command list` — name, description, the input hint as `args`, each one starting a turn — waited for up to 5 s once when it has not arrived (grok lists before `session/new` answers; that list is kept). `session_command run <name> [args]` sends the prompt `/name args` as a turn; a name the list lacks is refused, and an agent that lists nothing takes no commands. `turnCommand` and a send's own `command` work the same way, looked up by their name when given with arguments (`/workflow nightly-audit`), and are refused at the first send when the list lacks them. The instructions of a new session (`systemPrompt`, `appendSystemPrompt`) go into the arguments of a first message that runs a listed command, so the command stays first.
-  - **Modes**: `acpMode` sets the session's mode at start, by the id or name the agent lists (`session/set_mode`, or the `mode` config option on an agent without `modes`); a mode it does not list fails the start. A `plan` send switches to the agent's plan mode (id or name `plan`) for that turn and back after it, whatever its outcome; on an agent with no plan mode clawo puts the plan-only instruction in front of the message instead. clawo's own `mode` command (no turn) lists the modes with the current one marked, or switches: `session_command run mode accept-edits`; it is listed only when the agent offers modes and has no `mode` command of its own. The current mode is `stats.acpMode`, as the agent last reported it (`current_mode_update`, `config_option_update`), including a switch the agent makes itself.
+  - **Modes**: `acpMode` sets the session's mode at start, by the id or name the agent lists (`session/set_mode`, or the `mode` config option on an agent without `modes`); a mode it does not list fails the start. One from the defaults file is not given to a session held to reading by its caller or by a move or handoff, since an accepting mode asks for no permission clawo could refuse. A `plan` send switches to the agent's plan mode (id or name `plan`) for that turn and back after it, whatever its outcome; on an agent with no plan mode clawo puts the plan-only instruction in front of the message instead. clawo's own `mode` command (no turn) lists the modes with the current one marked, or switches: `session_command run mode accept-edits`; it is listed only when the agent offers modes and has no `mode` command of its own. The current mode is `stats.acpMode`, as the agent last reported it (`current_mode_update`, `config_option_update`), including a switch the agent makes itself.
   - **Model and effort**: the session's `model` and `effort` are set at start through the agent's `model` and thought-level config options, or `session/set_model` for an id only the `models` list has (agy's `gemini-3.8-flash-low`, which sets the thought level too). A model matches an option value exactly, else by value or name ignoring case, else by the value without its parameters or provider (`claude-opus-5-5` is Cursor's `claude-opus-5-5[context=300k,effort=medium,fast=false]`, `big-pickle` is OpenCode's `opencode/big-pickle`). The names are the agent's own: no registry alias is applied, so `opus` reaches an agent as `opus`. A model or effort the agent does not offer is refused, naming what it offers; `effort: 'auto'` sets nothing. `session_switch_model` and an effort switch change them in place (`live: true`); `model` and `effort` on `session_send` run one turn on them and put the previous values back after it (`perSendModel`). A switch made while such a turn runs is kept. `getCost().model`, and so the session's `reportedModel`, is the model the agent reports now.
   - **Plans**: the agent's `plan` update (and the unstable `plan_update` of items) is the latest plan, entries with `content`, `status` and `priority`: on the `result` event of the turn that reported it (`plan`) and in `stats.acpPlan`. A plan an extension reads as a document (Cursor's `cursor/create_plan`) is added to the reply of the turn that wrote it.
 - The credentials are the agent's own configuration, set in its environment, and `compact` is left to the agent:
@@ -1461,7 +1475,9 @@ Contribution steps and the smoke script: [CONTRIBUTING.md](../../CONTRIBUTING.md
 engine: `launcher: ['/opt/task/sandbox.sh', 'task', '0 1']` spawns
 `/opt/task/sandbox.sh task '0 1' codex app-server …`. This is how a caller puts
 the agent inside its own sandbox (bubblewrap, a container entry point, `taskset`)
-without a custom engine. The launcher is the caller's own command, at the same
+without a custom engine. The agents started for the session (delegates, executors,
+swarm workers, the agents of its modes and runs) run under the same launcher, on
+any engine, so it must take any engine's command line. The launcher is the caller's own command, at the same
 trust level as a contract's command check, which the HTTP API also accepts: set
 it through the SessionManager API, the `session_start` tool, `/session/start` or a
 workflow spec (the `goal` node's `launcher`, which `workflow_start` and
@@ -1485,7 +1501,7 @@ engine that has it, or as clawo's own version on the workflow kernel. What each 
 | Codex (`codex`, `codex-app`) | `teamwork`      | The turn at effort `ultra`, told to split the task among sub-agents of Codex's own (`spawn_agent`, `wait_agent`), wait for every one and integrate their work; `n` caps how many run at once. Sub-agents run in the session's sandbox, so a read-only session's cannot write | yes, 0.177.1 |
 | Codex (`codex`, `codex-app`) | `boost`         | The turn at effort `ultra`: Codex does the task, then a sub-agent reviews and improves the work, `rounds` times (1 by default)                                                                                                                 | yes, 0.177.1 |
 | Codex (`codex`, `codex-app`) | `review`        | An RPC: the app-server's `review/start`, a reviewer agent of Codex's own over the change, the task as its instructions; 30 minutes by default. Not on an ephemeral session (`noSessionPersistence`)                                            | yes, 0.172.0 |
-| `codex-app`                  | `goal`          | The thread's own goal (`thread/goal/set`); not on an ephemeral thread                                                                                                                                                                          | no           |
+| `codex-app`                  | `goal`          | The thread's own goal (`thread/goal/set`); not on an ephemeral thread                                                                                                                                                                          | yes, 0.177.1 |
 | Antigravity                  | `boost`         | `/boost` as the turn's command; 60 minutes by default. A `/boost` review ran 12 minutes in a read-only session                                                                                                                                 | yes, 1.5.19  |
 | Antigravity                  | `teamwork`      | `/teamwork [skip-interview]`; 240 minutes by default. The team keeps state in agy's app data, outside clawo's sandbox                                                                                                                          | yes, 1.5.19  |
 | Antigravity                  | `swarm`         | `/swarm`; 120 minutes by default. Print mode returns once every worker has finished                                                                                                                                                            | yes, 1.5.25  |
@@ -1633,7 +1649,7 @@ Optional members a wrapper implements where its engine can:
 
 ## Team Tools Across Engines
 
-Team tools (`team_list`, `team_send`) operate on the standing forum for **every** engine: its members are the plain sessions of every clawo process, whatever engine each one runs, the interactive Claude Code, Codex and Antigravity agents in tmux panes, and remote agents. `team_list` lists the other active sessions with their engine and status, then everyone else on the forum; `team_send` sends a message the way `session_send_to` does.
+Team tools (`team_list`, `team_send`) operate on the standing forum for **every** engine: its members are the plain sessions of every clawo process, whatever engine each one runs, the interactive Claude Code, Codex, Antigravity and Grok agents in tmux panes, and remote agents. `team_list` lists the other active sessions with their engine and status, then everyone else on the forum; `team_send` sends a message the way `session_send_to` does.
 
 Delivery is per engine (see [inbox.md](./inbox.md)), and never makes an agent do anything but receive the message:
 
@@ -1643,7 +1659,8 @@ Delivery is per engine (see [inbox.md](./inbox.md)), and never makes an agent do
 | agy, `codex` (exec)                         | the engine's hook, with `clawo hooks install`: before agy's next model call, after Codex's next tool call | the same                                      |
 | any other                                   | with its next turn, which starts as soon as this one ends                                                 | the same                                      |
 | Claude Code in a terminal                   | its own message socket                                                                                    | the same                                      |
-| agy, Codex in a terminal                    | the engine's hook                                                                                         | typed into an empty box nobody is typing in   |
+| agy, Codex in a terminal                    | the engine's own interface where clawo can use it, else its hook                                          | the same interface, else typed into an empty box nobody is typing in |
+| Grok in a terminal                          | the engine's hook, after its next tool call or as its turn ends                                           | typed into an empty box nobody is typing in   |
 
 `engine_capabilities` reports the in-turn route as `messagesMidTurn` (`steer`, `hook`, `next-turn`). A teammate answers with a `<new-forum-post re="…">` block in its reply (an agent in a terminal: `clawo msg reply`), which comes back to the sender and wakes it if it asked and went idle.
 
@@ -1723,7 +1740,7 @@ Integrate **any** coding agent CLI without writing engine-specific code. You pro
 Two protocol modes:
 
 - **Persistent** (`persistent: true`) — long-running subprocess with stream-json I/O over stdin/stdout (like Claude Code). It keeps the conversation; `args.resume` passes `resumeSessionId` when a session is restarted
-- **One-shot** (`persistent: false`, default) — new process spawned per `send()`, with the message on the command line right after `args.print`. Nothing carries over between sends. On Windows, a CLI that runs through `cmd.exe` (an npm `.cmd` shim) cannot take a message containing a newline or an unbalanced double quote this way; use persistent mode
+- **One-shot** (`persistent: false`, default) — new process spawned per `send()`, with the message on the command line right after `args.print`. A send carries nothing over from the one before unless the config maps `args.resume` and the CLI reports its session id; the next send then resumes that conversation. On Windows, a CLI that runs through `cmd.exe` (an npm `.cmd` shim) cannot take a message containing a newline or an unbalanced double quote this way; use persistent mode
 
 `appendSystemPrompt` goes through `args.appendSystemPrompt` when the config maps it. Without that flag it is put at the top of the first message of a conversation: in one-shot mode every message, or only the first when the config maps `args.resume` and the CLI reports its session id, so later sends resume that conversation; in persistent mode the first one unless the session resumed through `args.resume`.
 
@@ -1763,6 +1780,24 @@ model, is priced at `pricing`, and at the `claude-sonnet-5-6` rate (its
 entry for `claude-sonnet-5-6` does not replace `pricing` for a session with no model:
 it prices that model, not the CLI's own default.
 
+Usage is read from the CLI's `usage` objects. `cache_read_input_tokens` and
+`cache_creation_input_tokens` are billed on top of `input_tokens`, as the Anthropic
+API means them, when the CLI names cache writes or reports more cached reads than
+input; when its `total_tokens` is input plus output, or neither holds, the input is
+taken to contain them.
+
+A one-shot turn fails when the CLI's last answer ended in an error (a `message_end`
+with `stopReason` `error` or `aborted`, a `result` with `is_error`), whatever the exit
+code. An `error` event alone is the turn's failure only when the turn gave no answer or
+the CLI exited non-zero.
+
+A persistent engine's `result` lines name no message, so after a send that timed out,
+or that an `error` event ended, the next one waits for the late result before it writes
+its message; if that does not come within the send's timeout, the send fails with "the
+previous turn is still running" and nothing was sent. A turn may also end on its `error`
+with no result: when neither a result nor more work of the turn follows within 30
+seconds, the wait is over. A writing turn keeps its workspace for as long.
+
 ### args field
 
 | Key                      | Example                        | Description                                |
@@ -1778,7 +1813,7 @@ it prices that model, not the CLI's own default.
 | `systemPrompt`           | `"--system-prompt"`            | System prompt override flag                |
 | `appendSystemPrompt`     | `"--append-system-prompt"`     | Append system prompt flag                  |
 | `maxTurns`               | `"--max-turns"`                | Max agent turns flag                       |
-| `resume`                 | `"--resume"`                   | Session resume flag (persistent only)      |
+| `resume`                 | `"--resume"`                   | Session resume flag; one-shot: passed with the session id the CLI reported |
 | `verbose`                | `"--verbose"`                  | Verbose output flag (persistent only)      |
 | `replayUserMessages`     | `"--replay-user-messages"`     | Replay user messages (persistent only)     |
 | `includePartialMessages` | `"--include-partial-messages"` | Include partial messages (persistent only) |

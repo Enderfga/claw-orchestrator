@@ -610,6 +610,26 @@ describe("a native mode that runs in the background, beside the session's own ba
   });
 });
 
+describe('a mode on a session whose engine made itself a worktree', () => {
+  it('runs natively only: a child, a run and a contract would work in the checkout it stays off', async () => {
+    await start('w', 'agy', { worktree: true });
+    expect((await mgr.sendMessage('w', 'x', { mode: 'boost' })).mode!.route.kind).toBe('native');
+    const refused = /worktree cannot be combined/;
+    await expect(mgr.sendMessage('w', 'x', { mode: 'workflow@claude' })).rejects.toThrow(refused);
+    await expect(mgr.sendMessage('w', 'x', { mode: 'review' })).rejects.toThrow(refused);
+    await expect(mgr.sendMessage('w', 'x', { mode: 'goal' })).rejects.toThrow(refused);
+    await expect(
+      mgr.sendMessage('w', 'x', { mode: { verb: 'boost', contract: { checks: [{ type: 'command', cmd: 'true' }] } } }),
+    ).rejects.toThrow(refused);
+    // Claude Code's workflow runs in a child when the session has no ultracode.
+    await start('c', 'claude', { worktree: true }, { nativeModes: CLAUDE_NATIVE_MODES });
+    await expect(mgr.sendMessage('c', 'x', { mode: 'workflow' })).rejects.toThrow(refused);
+    expect([...made.keys()]).toEqual(['w', 'c']);
+    const [caps] = await mgr.engineCapabilities({ name: 'w' });
+    expect(Object.values(caps.modes).every((m) => m.route === 'native')).toBe(true);
+  });
+});
+
 describe("the checks of a native route's contract", () => {
   const SECRET = 'CLAWO_PROBE_SECRET_TOKEN';
   const probe = {
@@ -714,5 +734,45 @@ describe('a mode of a session working for a workflow an agent wrote', () => {
     } finally {
       kernel.get = real;
     }
+  });
+});
+
+describe("a workflow's agent that runs as a mode", () => {
+  const nodes = (mode: string) =>
+    ['a', 'b', 'c'].map((id) => ({ id, kind: 'agent', engine: 'codex', prompt: 'speed it up', mode }));
+  const run = async (mode: string, maxBudgetUsd: number) => {
+    const started = await mgr.workflowStart({ name: 'modes', cwd: ROOT, maxBudgetUsd, nodes: nodes(mode) } as never);
+    return (await mgr.kernel.wait(started.runId))!;
+  };
+  const spent = () => [...made.values()].reduce((sum, s) => sum + s.cost, 0);
+
+  it("counts what the mode's child on another engine spent in the run, under its cap", async () => {
+    const done = await run('boost@agy', 0.8);
+    expect(spent()).toBeCloseTo(1, 6);
+    expect(done.costUsd).toBeCloseTo(1, 6);
+    expect(done.error).toMatch(/the run's budget is spent: .* before node 'c'/);
+  });
+
+  it("counts what the mode's child spent when the node times out, and is not retried past the cap", async () => {
+    specs.set('engine:agy', { ...AGY, hold: true });
+    const started = await mgr.workflowStart({
+      name: 'modes',
+      cwd: ROOT,
+      maxBudgetUsd: 0.4,
+      nodes: [{ ...nodes('boost@agy')[0], timeoutMs: 300, retry: { max: 2, backoffMs: 5 } }],
+    } as never);
+    const done = (await mgr.kernel.wait(started.runId))!;
+    expect(done.nodes.a.error).toMatch(/timed out/);
+    expect(spent()).toBeCloseTo(0.5, 6);
+    expect(done.costUsd).toBeCloseTo(0.5, 6);
+    expect(done.nodes.a.attempts).toBe(1);
+  });
+
+  it("counts what the mode's own run spent, under its cap", async () => {
+    specs.set('engine:codex', { turnCost: 0.5 });
+    const done = await run('deep-research@clawo', 0.8);
+    expect(spent()).toBeGreaterThan(0);
+    expect(done.costUsd).toBeCloseTo(spent(), 4);
+    expect(done.nodes.c.state).toBe('pending');
   });
 });

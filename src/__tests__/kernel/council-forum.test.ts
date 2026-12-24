@@ -248,6 +248,17 @@ describe('round reports and the history block', () => {
     await run.finish();
   });
 
+  it('addresses a round report to nobody, whoever its text names', async () => {
+    const run = await heldCouncil(councilWorkflow({ task: TASK, cwd: repo, agents: seats }));
+    const plan = seats.map((s) => ({ ...s, permissionMode: 'plan' }));
+    const hooks = councilForumHooks(run.ctx, { nodeId: 'council', seats: plan });
+    const content = `@alice see WHOLE-REPORT-START ${'detail '.repeat(3_000)}\n[CONSENSUS: NO]`;
+    await hooks.onRoundEnd!(1, [{ agent: 'bob', response: response('bob', 1, content, false) }]);
+    expect(forumPosts(run.runId, { via: 'round' })[0].to).toEqual([]);
+    expect(hooks.agentPreface!('alice', 2)).not.toContain('WHOLE-REPORT-START');
+    await run.finish();
+  });
+
   it('takes the report text from the post, and the vote only from the reply', async () => {
     const run = await heldCouncil(councilWorkflow({ task: TASK, cwd: repo, agents: seats }));
     const hooks = councilForumHooks(run.ctx, { nodeId: 'council', seats });
@@ -274,6 +285,18 @@ describe('round reports and the history block', () => {
     const after = renderCouncilHistory(hooks.history!(2, [alice])!);
     expect(after).toContain('**alice** (NO — continue)');
     expect(after).not.toContain('YES — agree to finish');
+    await run.finish();
+  });
+
+  it('cuts in a read-only seat’s brief the message its round’s prompt carries whole, and not in the next round', async () => {
+    const readers = seats.map((s) => ({ ...s, sandboxMode: 'read-only' as const }));
+    const run = await heldCouncil(councilWorkflow({ task: TASK, cwd: repo, agents: readers }));
+    const hooks = councilForumHooks(run.ctx, { nodeId: 'council', seats: readers });
+    councilInjectPost(run.ctx.record, `${'must hold. '.repeat(200)}END-MARKER`);
+    expect((await hooks.takeInjections!(1, 'alice')).join()).toContain('END-MARKER');
+    expect(hooks.agentPreface!('alice', 1)).not.toContain('END-MARKER');
+    expect(await hooks.takeInjections!(2, 'alice')).toEqual([]);
+    expect(hooks.agentPreface!('alice', 2)).toContain('END-MARKER');
     await run.finish();
   });
 
@@ -323,7 +346,7 @@ function fakeManager(
       return { name: cfg.name as string, created: '', cwd: (cfg.cwd as string) ?? '', paused: false, stats: {} };
     },
     sendMessage: async (name: string, message: string, o?: { onChunk?: (c: string) => void }) => {
-      const m = /-([A-Za-z0-9]+)-r(\d+)$/.exec(name)!;
+      const m = /-([A-Za-z0-9_]+)-r(\d+)$/.exec(name)!;
       const s: Sent = { name, seat: m[1], round: Number(m[2]), message };
       sent.push(s);
       live.add(name);

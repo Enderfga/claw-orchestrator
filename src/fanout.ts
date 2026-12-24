@@ -30,8 +30,9 @@ import { sanitizeCwd } from './validation.js';
 import { DEFAULT_WORKSPACE_WAIT_MS } from './workspace-lock.js';
 import { fenceForumText } from './kernel/forum/render.js';
 import { memberSendOptions, memberTurnTimeoutMs } from './member-run.js';
-import { deniedToolsProblem, heldPermissions, type PermissionLimits } from './kernel/limits.js';
+import { deniedToolsProblem, heldPermissions, toolLimitsProblem, type PermissionLimits } from './kernel/limits.js';
 import { fallbackEnginesToolsProblem } from './failover.js';
+import { failedSendCostUsd, sessionCostUsd } from './kernel/agent-step.js';
 import * as path from 'node:path';
 
 /** Minimal SessionManager surface used by Fanout (avoids a circular import). */
@@ -227,6 +228,11 @@ export const DEFAULT_AGENT_TIMEOUT_MS = 1_800_000;
 export function isTurnTimeout(message: string): boolean {
   return /\btime(?:d)?\s?out\b|\btimeout\b/i.test(message);
 }
+
+/** A turn cut at its limit of agent steps (`--max-turns`), in clawo's or an engine's wording. */
+export function isTurnLimit(message: string): boolean {
+  return /\bmax(?:imum)?[-_ ](?:number of )?turns\b/i.test(message);
+}
 const DEFAULT_MAX_TURNS = 30;
 
 function agentMessage(spec: FanoutAgentSpec, task: string): string {
@@ -279,11 +285,12 @@ export class Fanout {
       // Each agent isolates its own failure (never throws); collect all. No more
       // agents run at once than there are session slots, so the rest wait for one.
       const agents = this.config.agents;
+      const synthesisEngine = this.config.synthesize && agents.length >= 2 ? this._synthesisEngine() : undefined;
       const slots = this.manager.freeSessionSlots?.() ?? agents.length;
       this.session.results = await mapBounded(agents, slots, (a) => this._runAgent(a));
-      if (!this._stopped() && this.config.synthesize) {
+      if (!this._stopped() && synthesisEngine) {
         const ok = this.session.results.filter((r) => r.ok);
-        if (ok.length >= 2) this.session.synthesis = await this._synthesize(ok);
+        if (ok.length >= 2) this.session.synthesis = await this._synthesize(ok, synthesisEngine);
       }
       if (!this._aborted) {
         this.session.status = 'done';
@@ -322,6 +329,7 @@ export class Fanout {
     // What the agent has written so far, kept for a turn that does not finish.
     let streamed = '';
     let leave: (() => void) | undefined;
+    let sent: { startedAt: number; costBefore: number | undefined } | undefined;
     let cwd = this.config.projectDir;
     try {
       cwd = spec.cwd ? sanitizeCwd(path.resolve(this.config.projectDir, spec.cwd))! : this.config.projectDir;
@@ -371,6 +379,7 @@ export class Fanout {
       const preface = this.config.agentPreface?.(spec.name);
       const message = agentMessage(spec, this.config.task);
       const before = this._stats(sessionName);
+      sent = { startedAt: Date.now(), costBefore: sessionCostUsd(this.manager, sessionName) };
       const result = await this.manager.sendMessage(sessionName, this._withPreface(message, preface), {
         timeout: timeoutMs,
         parentRunId: this.session.id,
@@ -416,6 +425,7 @@ export class Fanout {
         output: streamed,
         ...this._failure((err as Error).message, timeoutMs),
         durationMs: Date.now() - start,
+        ...(sent ? { costUsd: this._chargeFailed(sessionName, sent) } : {}),
       };
     } finally {
       leave?.();
@@ -461,6 +471,11 @@ export class Fanout {
     return costUsd;
   }
 
+  /** The same for a send that threw, before its session is stopped. */
+  private _chargeFailed(session: string, sent: { startedAt: number; costBefore: number | undefined }): number {
+    return this._charge(failedSendCostUsd(this.manager, { session, parentRunId: this.session.id, ...sent }));
+  }
+
   private _stats(name: string): { turns: number; turnsSucceeded: number } | undefined {
     if (!this.manager.getStatus) return undefined;
     try {
@@ -471,7 +486,25 @@ export class Fanout {
     }
   }
 
-  private async _synthesize(results: FanoutAgentResult[]): Promise<string | undefined> {
+  /**
+   * The engine the synthesis pass runs on, held to the tools the session denies. Throws, before any
+   * agent is paid for, when the one named cannot be; unnamed, an agent's engine that can stands in.
+   */
+  private _synthesisEngine(): EngineType {
+    const limits = this.config.permissionLimits;
+    const engine = this.config.synthesisEngine || defaultEngine();
+    const refused = toolLimitsProblem(engine, limits);
+    if (!refused) return engine;
+    // A model was named for the engine it was meant to run on.
+    const named = this.config.synthesisEngine || this.config.synthesisModel;
+    const other = named
+      ? undefined
+      : this.config.agents.map((a) => a.engine).find((e) => e && !toolLimitsProblem(e, limits));
+    if (!other) throw new Error(`synthesis: ${refused}`);
+    return other;
+  }
+
+  private async _synthesize(results: FanoutAgentResult[], engine: EngineType): Promise<string | undefined> {
     const sessionName = this._sessionName('synthesis');
     // The agents' answers are its material, and the forum posts written as
     // blocks in them were posted already: fenced, a synthesis that quotes one
@@ -486,11 +519,12 @@ export class Fanout {
       `You are synthesizing ${results.length} independent responses to the same task. Produce one ` +
       `consolidated best answer: reconcile agreements, note meaningful disagreements, and keep the ` +
       `strongest ideas from each.\n\nTask:\n${this.config.task}\n\nResponses:\n\n${combined}`;
-    const engine = this.config.synthesisEngine || defaultEngine();
+    const denied = this.config.permissionLimits?.disallowedTools;
     const name = this.config.synthesisName;
     const onText = name ? this.config.onAgentText : undefined;
     let leave: (() => void) | undefined;
     let streamed = '';
+    let sent: { startedAt: number; costBefore: number | undefined } | undefined;
     try {
       // Read-only on every engine: it shares the project directory, and its
       // work is text. An ACP agent cannot be held to a sandbox; `plan` refuses
@@ -504,6 +538,7 @@ export class Fanout {
         ...(this.config.synthesisA2aAgent === undefined ? {} : { a2aAgent: this.config.synthesisA2aAgent }),
         permissionMode: 'plan',
         ...(engine === 'acp' || engine === 'a2a' ? {} : { sandboxMode: 'read-only' as const }),
+        ...(denied?.length ? { disallowedTools: denied } : {}),
         // Stopped after its send too: background work its turn launches reports before it is.
         awaitBackground: true,
         maxTurns: this.config.maxTurnsPerAgent ?? DEFAULT_MAX_TURNS,
@@ -514,6 +549,7 @@ export class Fanout {
       if (this._stopped()) throw new Error('aborted before its turn');
       leave = name ? this.config.onAgentSession?.(name, sessionName) : undefined;
       const preface = name ? this.config.agentPreface?.(name) : undefined;
+      sent = { startedAt: Date.now(), costBefore: sessionCostUsd(this.manager, sessionName) };
       const result = await this.manager.sendMessage(sessionName, this._withPreface(task, preface), {
         timeout: this.config.agentTimeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS,
         parentRunId: this.session.id,
@@ -541,6 +577,7 @@ export class Fanout {
       }
       return result.output;
     } catch (err) {
+      if (sent) this._chargeFailed(sessionName, sent);
       const msg = (err as Error).message;
       this.session.synthesisError = msg;
       this.logger?.error?.(`Fanout synthesis failed: ${msg}`);

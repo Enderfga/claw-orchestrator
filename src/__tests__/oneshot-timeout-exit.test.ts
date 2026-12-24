@@ -13,7 +13,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { EngineProcessSet } from '../engine-spawn.js';
+import { EngineProcessSet, STOPPED_ENGINE_GRACE_MS } from '../engine-spawn.js';
 import { PersistentCodexSession } from '../persistent-codex-session.js';
 import { PersistentCursorSession } from '../persistent-cursor-session.js';
 import { PersistentCustomSession } from '../persistent-custom-session.js';
@@ -77,7 +77,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(dir, { recursive: true, force: true });
+  // A fake engine just killed may still be writing there.
+  rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 describe.runIf(posix)('one-shot turn timeout waits for the engine process to exit', () => {
@@ -307,4 +308,66 @@ describe.runIf(posix)('EngineProcessSet', () => {
     expect(child.exitCode).toBeNull();
     expect(child.signalCode).toBeNull();
   });
+});
+
+describe.runIf(posix)('stop() of a session whose command ignores SIGTERM', () => {
+  it.each([
+    ['codex', () => new PersistentCodexSession({ name: 'stop-command', cwd: dir }, bin)],
+    ['cursor', () => new PersistentCursorSession({ name: 'stop-command', cwd: dir }, bin)],
+    [
+      'custom',
+      () =>
+        new PersistentCustomSession({
+          name: 'stop-command',
+          cwd: dir,
+          customEngine: { name: 'fake', bin, persistent: false, args: {} },
+        } as never),
+    ],
+  ] as const)(
+    'ends the command after the grace period, though the %s engine has closed',
+    async (_engine, make) => {
+      // The engine dies on SIGTERM; the command it runs holds none of its pipes and stays in its group.
+      writeFileSync(
+        bin,
+        `#!${process.execPath}\n` +
+          `import { spawn } from 'node:child_process';\n` +
+          `import { appendFileSync } from 'node:fs';\n` +
+          `if (process.argv.includes('--version')) { console.log('1.0.0'); process.exit(0); }\n` +
+          `const c = spawn('/bin/sh', ['-c', 'trap "" TERM; echo "command $$" >> ' + ${JSON.stringify(events)} + '; while :; do sleep 0.2; done'], { stdio: 'ignore' });\n` +
+          `setInterval(() => {}, 1000);\n`,
+      );
+      chmodSync(bin, 0o755);
+      const session = make();
+      await session.start();
+      const turn = session.send('go', { waitForComplete: true, timeout: 60_000 }).catch(() => undefined);
+      const command = (): number =>
+        Number(
+          log()
+            .find((l) => l.startsWith('command '))
+            ?.split(' ')[1] ?? 0,
+        );
+      for (let i = 0; i < 200 && !command(); i++) await sleep(50);
+      const pid = command();
+      expect(pid).toBeGreaterThan(0);
+      const alive = (): boolean => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      try {
+        session.stop();
+        await turn;
+        await sleep(500);
+        expect(alive()).toBe(true);
+        for (let i = 0; i < 60 && alive(); i++) await sleep(STOPPED_ENGINE_GRACE_MS / 50);
+        expect(alive()).toBe(false);
+      } finally {
+        if (alive()) process.kill(pid, 'SIGKILL');
+      }
+    },
+    40_000,
+  );
 });

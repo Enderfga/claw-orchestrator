@@ -44,6 +44,12 @@ export function codexCostParts(
   };
 }
 
+/** The same, in one figure. */
+export function codexCostUsd(model: string | undefined, d: CodexTokenTotals): number {
+  const cost = codexCostParts(model, d);
+  return cost.input + cost.cached + cost.output;
+}
+
 /** The usage `now` holds beyond `before`, each count at least zero. */
 export function codexTotalsSince(now: CodexTokenTotals, before: CodexTokenTotals | undefined): CodexTokenTotals {
   return {
@@ -93,37 +99,89 @@ export function findCodexRollout(threadId: string, root = codexSessionsRoot()): 
   return undefined;
 }
 
-/**
- * Part of a file and its size: the last `tail` bytes, the first `head`, the
- * bytes after offset `from`, or, with none of them, all of it.
- */
-export function readFileSlice(
+/** The last `tail` bytes of a file, or its first `head`, as text; none when it cannot be read. */
+function readFileSlice(
   file: string,
-  opts: { tail?: number; head?: number; from?: number },
-): { text: string; size: number } {
+  opts: { tail: number; end?: number } | { head: number },
+): {
+  text: string;
+  /** Whether the text starts where the file does. */
+  whole: boolean;
+} {
   let fd: number | undefined;
   try {
     fd = openSync(file, 'r');
     const size = fstatSync(fd).size;
-    const start = opts.from !== undefined ? Math.min(opts.from, size) : Math.max(0, size - (opts.tail ?? size));
-    const len = opts.head !== undefined ? Math.min(opts.head, size) : size - start;
-    const buf = Buffer.alloc(len);
-    if (len > 0) readSync(fd, buf, 0, len, start);
-    return { text: buf.toString('utf8'), size };
+    const end = 'head' in opts ? Math.min(opts.head, size) : Math.min(opts.end ?? size, size);
+    const start = 'head' in opts ? 0 : Math.max(0, end - opts.tail);
+    const buf = Buffer.alloc(end - start);
+    if (buf.length > 0) readSync(fd, buf, 0, buf.length, start);
+    return { text: buf.toString('utf8'), whole: start === 0 };
   } catch {
-    return { text: '', size: opts.from ?? 0 };
+    return { text: '', whole: true };
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
 }
 
-/** The last `total_token_usage` in `text`. */
-export function lastTotals(text: string): CodexTokenTotals | undefined {
-  const all = text.match(/"total_token_usage":\s*\{[^}]*\}/g);
+/** A long thread's rollout reaches gigabytes, more than one string can hold: it is read this much at a time. */
+const CHUNK_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Hands `onLines` the whole lines of the open file `fd` between two offsets, a
+ * chunk at a time. Returns the offset after the last whole line.
+ */
+function eachLines(fd: number, from: number, to: number, onLines: (text: string) => void): number {
+  let offset = from;
+  let want = CHUNK_BYTES;
+  while (offset < to) {
+    const buf = Buffer.alloc(Math.min(want, to - offset));
+    const got = readSync(fd, buf, 0, buf.length, offset);
+    if (got === 0) break;
+    const end = buf.subarray(0, got).lastIndexOf(0x0a);
+    if (end >= 0) {
+      onLines(buf.toString('utf8', 0, end + 1));
+      offset += end + 1;
+      want = CHUNK_BYTES;
+    } else if (offset + got >= to) {
+      break;
+    } else {
+      // One line is longer than the chunk.
+      want *= 2;
+    }
+  }
+  return offset;
+}
+
+const TAIL_BYTES = 256 * 1024;
+/** How far back `searchTail` looks at most. */
+const MAX_TAIL_BYTES = 256 * 1024 * 1024;
+
+/** What `find` finds in the file's end (or in what precedes byte `end`), looked for in ever longer tails. */
+function searchTail<T>(
+  file: string,
+  find: (text: string, whole: boolean) => T | undefined,
+  end?: number,
+): T | undefined {
+  for (let tail = TAIL_BYTES; ; tail *= 16) {
+    const { text, whole } = readFileSlice(file, { tail: Math.min(tail, MAX_TAIL_BYTES), end });
+    const found = find(text, whole);
+    if (found !== undefined || whole || tail >= MAX_TAIL_BYTES) return found;
+  }
+}
+
+/** The last `total_token_usage` in `text`, or its last request's usage (`last_token_usage`). */
+export function lastTotals(
+  text: string,
+  key: 'total_token_usage' | 'last_token_usage' = 'total_token_usage',
+): CodexTokenTotals | undefined {
+  const all = text.match(
+    key === 'total_token_usage' ? /"total_token_usage":\s*\{[^}]*\}/g : /"last_token_usage":\s*\{[^}]*\}/g,
+  );
   const last = all?.[all.length - 1];
   if (!last) return undefined;
   try {
-    const t = (JSON.parse(`{${last}}`) as { total_token_usage?: Record<string, number> }).total_token_usage ?? {};
+    const t = (JSON.parse(`{${last}}`) as Partial<Record<typeof key, Record<string, number>>>)[key] ?? {};
     return {
       input: t.input_tokens ?? 0,
       cached: t.cached_input_tokens ?? 0,
@@ -135,9 +193,49 @@ export function lastTotals(text: string): CodexTokenTotals | undefined {
   }
 }
 
-/** The thread's total as its rollout last recorded it. */
-export function rolloutTotals(file: string): CodexTokenTotals | undefined {
-  return lastTotals(readFileSlice(file, { tail: 256 * 1024 }).text);
+/** The thread's total as its rollout last recorded it, in the bytes before `end` when given. */
+export function rolloutTotals(file: string, end?: number): CodexTokenTotals | undefined {
+  return searchTail(file, (text) => lastTotals(text), end);
+}
+
+const TURN_STARTED = /"type":\s*"event_msg",\s*"payload":\s*\{\s*"type":\s*"task_started"/;
+
+/** When a rollout line was written, in ms; NaN for a line cut off at its start. */
+function lineTime(line: string): number {
+  return Date.parse(/^\{"timestamp":\s*"([^"]+)"/.exec(line)?.[1] ?? '');
+}
+
+/** The thread's total as its rollout last recorded it before `ms`; undefined for a thread that had none then. */
+export function rolloutTotalsBefore(file: string, ms: number): CodexTokenTotals | undefined {
+  return searchTail(file, (text) => {
+    const line = text
+      .split('\n')
+      .reverse()
+      .find((l) => l.includes('"total_token_usage"') && lineTime(l) < ms);
+    return line === undefined ? undefined : lastTotals(line);
+  });
+}
+
+/**
+ * The thread's total as the turn begun at or after `sinceMs` started: what its
+ * rollout held before that turn's `task_started`, or, when it holds no earlier
+ * total, the turn's first total less the request it counted. With no such turn
+ * in the rollout yet, its last total.
+ */
+export function turnBaseTotals(file: string, sinceMs: number): CodexTokenTotals | undefined {
+  return searchTail(file, (text, whole) => {
+    const lines = text.split('\n');
+    let started = lines.length - 1;
+    while (started >= 0 && !(TURN_STARTED.test(lines[started]) && lineTime(lines[started]) >= sinceMs)) started--;
+    // The turn may be longer than the tail read so far.
+    if (started < 0) return whole ? lastTotals(text) : undefined;
+    const before = lastTotals(lines.slice(0, started).join('\n'));
+    if (before || !whole) return before;
+    const first = lines.slice(started).find((l) => l.includes('"total_token_usage"'));
+    const total = first && lastTotals(first);
+    const request = first && lastTotals(first, 'last_token_usage');
+    return total && request ? codexTotalsSince(total, request) : undefined;
+  });
 }
 
 /** The model of the last `turn_context` in `text`. */
@@ -153,6 +251,11 @@ export function lastTurnModel(text: string): string | undefined {
     }
   }
   return model;
+}
+
+/** The model a thread last ran on, as its rollout recorded it. */
+export function rolloutModel(file: string): string | undefined {
+  return searchTail(file, lastTurnModel);
 }
 
 /** The sub-agent threads `text` names (`SubAgentActivity.agent_thread_id`), in order, once each. */
@@ -171,10 +274,12 @@ export interface SubAgentUsage {
   model?: string;
 }
 
-/** What a rollout's lines held: its last total, the model of its last `turn_context`, the sub-agents it names. */
+/** What a rollout's lines held: its last total, model (`turn_context`) and window, the sub-agents it names. */
 export interface CodexRolloutLines {
   totals?: CodexTokenTotals;
   model?: string;
+  /** The context window codex last gave for the thread. */
+  contextWindow?: number;
   /** In order, once each. */
   subAgents: string[];
 }
@@ -183,7 +288,13 @@ export interface CodexRolloutLines {
 function rolloutLines(text: string): CodexRolloutLines {
   const totals = lastTotals(text);
   const model = lastTurnModel(text);
-  return { ...(totals ? { totals } : {}), ...(model ? { model } : {}), subAgents: subAgentThreadIds(text) };
+  const window = text.match(/"model_context_window":\s*\d+/g)?.at(-1);
+  return {
+    ...(totals ? { totals } : {}),
+    ...(model ? { model } : {}),
+    ...(window ? { contextWindow: Number(window.split(':')[1]) } : {}),
+    subAgents: subAgentThreadIds(text),
+  };
 }
 
 /**
@@ -210,27 +321,6 @@ function walkSubAgents(
 }
 
 /**
- * The spend of the sub-agents of `threadIds`' threads and of their own
- * sub-agents, each thread once. A sub-agent whose rollout is not found yet is
- * left out, to be read on a later call.
- */
-export function subAgentUsage(threadIds: readonly string[], root = codexSessionsRoot()): SubAgentUsage[] {
-  return walkSubAgents(threadIds, (id) => {
-    const file = findCodexRollout(id, root);
-    return file ? rolloutLines(readFileSlice(file, {}).text) : undefined;
-  });
-}
-
-/**
- * Rollouts read as codex writes them, for readings taken again and again while
- * a turn runs (`liveSpend`, every 15 s, on the server's event loop): each file
- * from where the last reading of it stopped, up to its last complete line, what
- * its lines held so far kept; and each thread's rollout found once. A reading
- * then costs what codex wrote since the last one, where reading the turn's whole
- * growth of the main rollout and every sub-agent's rollout again, each found
- * afresh, cost more with every poll of a long turn.
- */
-/**
  * How many turns of these sub-agent threads a root turn that ended at `endedAtMs` stopped. A
  * `codex exec` process ends with its root turn and ends the sub-agents still running then: their
  * turn is written `turn_aborted` (reason `interrupted`) as the process ends (measured on 0.177.1, a
@@ -246,21 +336,41 @@ export function subAgentTurnsStopped(
   for (const id of threadIds) {
     const file = findCodexRollout(id, root);
     if (!file) continue;
-    const text = readFileSlice(file, {}).text;
-    const events = (type: string): string[] => text.split(`"type":"event_msg","payload":{"type":"${type}"`).slice(1);
-    const started = events('task_started').length;
-    const completed = events('task_complete').length;
-    const aborted = events('turn_aborted');
-    // Aborted as the turn ended: its abort is stamped (in seconds) within a few seconds of the end.
-    const atEnd = aborted.filter((rest) => {
-      const at = /"completed_at":(\d+)/.exec(rest.slice(0, 400))?.[1];
-      return at !== undefined && Number(at) * 1000 >= endedAtMs - 5_000;
-    }).length;
-    stopped += Math.max(0, started - completed - aborted.length) + atEnd;
+    let open = 0;
+    let atEnd = 0;
+    const count = (text: string): void => {
+      const events = (type: string): string[] => text.split(`"type":"event_msg","payload":{"type":"${type}"`).slice(1);
+      const aborted = events('turn_aborted');
+      open += events('task_started').length - events('task_complete').length - aborted.length;
+      // Aborted as the turn ended: its abort is stamped (in seconds) within a few seconds of the end.
+      atEnd += aborted.filter((rest) => {
+        const at = /"completed_at":(\d+)/.exec(rest.slice(0, 400))?.[1];
+        return at !== undefined && Number(at) * 1000 >= endedAtMs - 5_000;
+      }).length;
+    };
+    let fd: number | undefined;
+    try {
+      fd = openSync(file, 'r');
+      eachLines(fd, 0, fstatSync(fd).size, count);
+    } catch {
+      continue;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+    stopped += Math.max(0, open) + atEnd;
   }
   return stopped;
 }
 
+/**
+ * Rollouts read as codex writes them, for readings taken again and again while
+ * a turn runs (`liveSpend`, every 15 s, on the server's event loop): each file
+ * from where the last reading of it stopped, up to its last complete line, what
+ * its lines held so far kept; and each thread's rollout found once. A reading
+ * then costs what codex wrote since the last one, where reading the turn's whole
+ * growth of the main rollout and every sub-agent's rollout again, each found
+ * afresh, cost more with every poll of a long turn.
+ */
 export class CodexRolloutTail {
   private readonly files = new Map<string, { from: number; offset: number; lines: CodexRolloutLines }>();
   private readonly paths = new Map<string, string>();
@@ -284,19 +394,13 @@ export class CodexRolloutTail {
         seen.offset = 0;
         seen.lines = { subAgents: [] };
       }
-      if (size > seen.offset) {
-        const buf = Buffer.alloc(size - seen.offset);
-        const got = readSync(fd, buf, 0, buf.length, seen.offset);
-        // Up to the last complete line: a torn one is read whole next time.
-        const end = buf.subarray(0, got).lastIndexOf(0x0a);
-        if (end >= 0) {
-          const added = rolloutLines(buf.subarray(0, end + 1).toString('utf8'));
-          if (added.totals) seen.lines.totals = added.totals;
-          if (added.model) seen.lines.model = added.model;
-          for (const id of added.subAgents) if (!seen.lines.subAgents.includes(id)) seen.lines.subAgents.push(id);
-          seen.offset += end + 1;
-        }
-      }
+      const { lines } = seen;
+      // Up to the last complete line: a torn one is read whole next time.
+      seen.offset = eachLines(fd, seen.offset, size, (text) => {
+        const { subAgents, ...added } = rolloutLines(text);
+        Object.assign(lines, added);
+        for (const id of subAgents) if (!lines.subAgents.includes(id)) lines.subAgents.push(id);
+      });
       return { ...seen.lines, subAgents: [...seen.lines.subAgents] };
     } catch {
       return undefined;
@@ -315,7 +419,11 @@ export class CodexRolloutTail {
     return file;
   }
 
-  /** `subAgentUsage`, each rollout read from where the last reading of it stopped. */
+  /**
+   * The spend of the sub-agents of `threadIds`' threads and of their own
+   * sub-agents, each thread once. A sub-agent whose rollout is not found yet is
+   * left out, to be read on a later call.
+   */
   subAgentUsage(threadIds: readonly string[], root = codexSessionsRoot()): SubAgentUsage[] {
     return walkSubAgents(threadIds, (id) => {
       const file = this.rollout(id, root);
@@ -401,11 +509,11 @@ export function reviewRolloutUsage(
         if (!head.replace(/\s/g, '').includes(parent) || !/"subagent":\s*"review"/.test(head)) continue;
         const started = /"timestamp":\s*"([^"]+)"/.exec(head)?.[1];
         if (started && Date.parse(started) < sinceMs - 5_000) continue;
-        const text = readFileSlice(file, {}).text;
         const threadId = /([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$/.exec(
           name,
         )?.[1];
-        return { threadId, totals: lastTotals(text), model: lastTurnModel(text) };
+        const lines = new CodexRolloutTail().read(file);
+        return { threadId, totals: lines?.totals, model: lines?.model };
       }
     }
   } catch {

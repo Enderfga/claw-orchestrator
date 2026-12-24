@@ -21,8 +21,8 @@ clawo session-stop myproject
 
 `clawo serve` listens on `127.0.0.1:18796` (`-p/--port`, `-H/--host`; `OPENCLAW_SERVER_HOST`
 also sets the bind address) and prints the dashboard URL, `http://127.0.0.1:18796/dashboard`.
-Apart from `clawo engines`, `clawo config` and `clawo acp`, which run locally, the other `clawo` commands are
-HTTP clients of that server: they read its address from `CLAWO_API_URL` (default
+`clawo acp`, `engines`, `config`, `msg`, `peer`, `forum`, `hooks` and `tty` work on this machine without it. The other
+`clawo` commands are HTTP clients of that server: they read its address from `CLAWO_API_URL` (default
 `http://127.0.0.1:18796`) and its token as described under
 [Embedded Server Authentication](#embedded-server-authentication), and a request that fails or
 cannot reach the server exits with status 1. `session-start` takes every session option as a flag
@@ -66,6 +66,7 @@ const result = await manager.sendMessage('backend-fix', 'Fix the failing tests')
 console.log(result.output);
 
 await manager.stopSession('backend-fix');
+await manager.shutdown(); // stops what still runs and the manager's timers, so the process can exit
 ```
 
 ## Requirements

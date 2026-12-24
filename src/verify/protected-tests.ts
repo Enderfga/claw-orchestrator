@@ -77,6 +77,9 @@ const CHECK_CONFIG = [
   /(^|\/)\.golangci\.ya?ml$/,
   /(^|\/)\.stylelintrc(\.[a-z]+)?$/,
 ];
+/** Configuration of the type checker: it takes effect on the JavaScript and TypeScript under its directory. */
+const TS_CONFIG = CHECK_CONFIG[0];
+const TS_SOURCE = /\.([cm]?[jt]sx?|vue|svelte|astro)$/;
 const MANIFEST = /(^|\/)package\.json$/;
 /** Installed dependencies ship their own tests and configs; they are not this repository's. */
 const DEPENDENCY_DIR = /(^|\/)(node_modules|vendor|site-packages|\.venv)\//;
@@ -110,6 +113,8 @@ export interface TestSnapshot {
    * repository-relative. The check compares the same set.
    */
   extra?: string[];
+  /** Directories that held JavaScript or TypeScript (`.`: the root). Absent on records from before they were kept. */
+  sourceDirs?: string[];
   /** The snapshot could not be taken in a repository: the check fails rather than pass unchecked. */
   error?: string;
 }
@@ -226,7 +231,10 @@ function manifestChanged(before: string | null, after: string | null, roots: str
   return [...reachable].some((n) => a.scripts[n] !== b.scripts[n]);
 }
 
-async function listProtected(cwd: string, extra: readonly string[] = []): Promise<{ root: string; files: string[] }> {
+async function listProtected(
+  cwd: string,
+  extra: readonly string[] = [],
+): Promise<{ root: string; files: string[]; sourceDirs: string[] }> {
   const top = await exec('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { timeoutMs: GIT_TIMEOUT_MS });
   if (top.code !== 0) throw new NotARepository(`${cwd} is not inside a git repository`);
   const root = top.out.trim();
@@ -239,7 +247,13 @@ async function listProtected(cwd: string, extra: readonly string[] = []): Promis
   if (listed.code !== 0 || Buffer.byteLength(listed.out) >= GIT_CAPTURE_BYTES) {
     throw new Error('git could not list the files in the repository');
   }
-  return { root, files: [...new Set(listed.out.split('\0').filter((f) => f && isProtected(f, extra)))] };
+  const all = listed.out.split('\0').filter(Boolean);
+  const sources = all.filter((f) => TS_SOURCE.test(f) && !DEPENDENCY_DIR.test(f));
+  return {
+    root,
+    files: [...new Set(all.filter((f) => isProtected(f, extra)))],
+    sourceDirs: [...new Set(sources.map((f) => path.posix.dirname(f)))],
+  };
 }
 
 class NotARepository extends Error {}
@@ -261,13 +275,14 @@ export async function snapshotTests(
     if (top.code !== 0) return undefined;
     root = top.out.trim();
     const extra = toRepoPaths(cwd, root, extraFromCwd);
-    const { files } = await listProtected(cwd, extra);
+    const { files, sourceDirs } = await listProtected(cwd, extra);
     for (const p of extra) if (!files.some((f) => f === p || f.startsWith(`${p}/`))) files.push(p);
     const states = await mapBounded(files, READ_CONCURRENCY, (f) => stateOf(root, f));
     return {
       root,
       files: Object.fromEntries(files.map((f, i) => [f, states[i]])),
       ...(extra.length ? { extra } : {}),
+      sourceDirs,
     };
   } catch (e) {
     if (e instanceof NotARepository) return undefined;
@@ -290,11 +305,56 @@ function toRepoPaths(cwd: string, root: string, paths: readonly string[]): strin
   return [...out];
 }
 
+/** Programs that read the files they are given and never run them. */
+const ANALYSERS = new Set([
+  ...['eslint', 'oxlint', 'prettier', 'biome', 'stylelint', 'tsc'],
+  ...['ruff', 'black', 'isort', 'flake8', 'pylint', 'mypy', 'pyright'],
+  ...['gofmt', 'rustfmt', 'rubocop', 'shellcheck'],
+]);
+/** Their flags whose value is a file that decides what they report. */
+const SETTINGS_FLAG =
+  /^(-[cpf]|--(config|config-file|config-path|settings-path|project|rcfile|ignore-path|ignore-file|plugin|parser|format|formatter|custom-formatter|custom-syntax|rulesdir))$/;
+
+/**
+ * Where in `argv` a linter, formatter or type checker is named, itself or
+ * behind a package runner (`npx eslint`, `uv run ruff`, `python -m mypy`);
+ * -1 when the command runs anything else.
+ */
+function analyserAt(argv: readonly string[]): number {
+  const nextWord = (from: number): number => {
+    let i = from;
+    while (argv[i]?.startsWith('-')) i++;
+    return i;
+  };
+  const name = (i: number): string => path.basename(argv[i] ?? '').replace(/(?!^)@.*$|\.(cmd|exe)$/, '');
+  let i = 0;
+  const runner = name(0);
+  if (['npx', 'bunx', 'uvx'].includes(runner)) i = nextWord(1);
+  else if (['pnpm', 'npm', 'yarn', 'bun'].includes(runner)) {
+    i = nextWord(1);
+    if (['exec', 'dlx', 'x'].includes(argv[i])) i = nextWord(i + 1);
+  } else if (['uv', 'poetry', 'pipenv'].includes(runner) && argv[1] === 'run') i = nextWord(2);
+  if (/^python[\d.]*$/.test(name(i)) && argv[i + 1] === '-m') i += 2;
+  return ANALYSERS.has(name(i)) ? i : -1;
+}
+
+/** The arguments of a check that may name a file it runs or is judged by: not what a linter only reads. */
+function runTokens(argv: readonly string[]): string[] {
+  const at = analyserAt(argv);
+  if (at < 0) return [...argv];
+  const prettier = path.basename(argv[at]).startsWith('prettier');
+  // Prettier's `-c` is `--check`.
+  const settings = (flag: string): boolean => SETTINGS_FLAG.test(flag) && !(prettier && flag === '-c');
+  return argv.filter((_, i) => i <= at || settings(argv[i - 1]));
+}
+
 /**
  * The paths a run's contracts protect besides tests and check configuration:
  * each contract's `protectPaths`, and every repository file a command check
  * runs by path — `bash scripts/check.sh`, `node eval/judge.mjs`, `./run.sh` —
- * so a judge script cannot be rewritten to `exit 0`. Relative to `cwd`; only
+ * so a judge script cannot be rewritten to `exit 0`, with the files it is given.
+ * What a linter, formatter or type checker is given is the work, not the judge,
+ * and stays open. Relative to `cwd`; only
  * files that exist count, so arguments that merely look like paths do not.
  */
 export function protectedPathsFor(contracts: Array<AcceptanceContract | undefined>, cwd: string): string[] {
@@ -305,7 +365,7 @@ export function protectedPathsFor(contracts: Array<AcceptanceContract | undefine
     for (const c of contract.checks) {
       if (c.spec.type !== 'command' && c.spec.type !== 'metric') continue;
       const dir = c.spec.cwd ? path.resolve(cwd, c.spec.cwd) : cwd;
-      for (const token of [c.spec.cmd, ...(c.spec.args ?? [])]) {
+      for (const token of runTokens([c.spec.cmd, ...(c.spec.args ?? [])])) {
         if (!token || token.startsWith('-') || !/[\\/.]/.test(token)) continue;
         const file = path.resolve(dir, token);
         try {
@@ -325,6 +385,13 @@ function governsRecordedTests(config: string, atStart: TestSnapshot): boolean {
   return Object.entries(atStart.files).some(
     ([f, state]) => state !== null && isTestPath(f) && !isTestConfig(f) && (dir === '.' || f.startsWith(`${dir}/`)),
   );
+}
+
+/** Whether a type-check configuration added during the run sits only over code the run added. */
+function governsNewCodeOnly(config: string, atStart: TestSnapshot): boolean {
+  if (!TS_CONFIG.test(config) || !atStart.sourceDirs) return false;
+  const dir = path.posix.dirname(config);
+  return !atStart.sourceDirs.some((d) => dir === '.' || d === dir || d.startsWith(`${dir}/`));
 }
 
 /**
@@ -386,9 +453,12 @@ export async function checkProtectedTests(
     if (!testsToo) return underExtra(file);
     if (file in atStart.files) return true;
     // Added during the run: check configuration anywhere (a new `.eslintrc` in a
-    // subdirectory loosens the rules there), and test configuration over a test
-    // the run started with.
-    return isCheckConfig(file) || (isTestConfig(file) && governsRecordedTests(file, atStart));
+    // subdirectory loosens the rules there) but for the tsconfig of new code, and
+    // test configuration over a test the run started with.
+    return (
+      (isCheckConfig(file) && !governsNewCodeOnly(file, atStart)) ||
+      (isTestConfig(file) && governsRecordedTests(file, atStart))
+    );
   });
   const states = await mapBounded(candidates, READ_CONCURRENCY, (f) => stateOf(now.root, f));
   const touched: string[] = [];
@@ -396,7 +466,10 @@ export async function checkProtectedTests(
     const expected = file in atStart.files ? atStart.files[file] : null;
     const current = states[i];
     const changed = isManifest(file) ? manifestChanged(expected, current, scriptRoots) : current !== expected;
-    if (changed) touched.push(isManifest(file) ? `${file} (a script the checks run, or test settings)` : file);
+    if (!changed) return;
+    const named = !isTestPath(file) && !isCheckConfig(file) && testsToo;
+    if (isManifest(file)) touched.push(`${file} (a script the checks run, or test settings)`);
+    else touched.push(named ? `${file} (a check runs it, or protectPaths names it)` : file);
   });
   if (touched.length === 0) {
     return result(

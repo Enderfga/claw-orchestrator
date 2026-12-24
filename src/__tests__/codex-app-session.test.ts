@@ -25,6 +25,7 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
 }));
 
 const { PersistentCodexAppServerSession } = await import('../persistent-codex-app-session.js');
+const { classifyUsageLimit } = await import('../usage-limit.js');
 
 interface WrittenMsg {
   id?: number;
@@ -118,6 +119,27 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
     expect(session.isReady).toBe(false);
     // A dying process's stdin raises its own 'error'; that must be heard too.
     expect(() => proc.stdin.emit('error', new Error('write EPIPE'))).not.toThrow();
+  });
+
+  // JSON carries U+2028 and U+2029 raw; node:readline ends a line at each.
+  it('keeps a message holding U+2028 whole', async () => {
+    const proc = createMockProc(
+      defaultResponder((m) => (m.method === 'turn/start' ? { turn: { id: 'u' } } : undefined)),
+    );
+    const session = await startSession(proc);
+    const note = (method: string, params: unknown) =>
+      proc.stdout.push(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+    const p = session.send('go', { waitForComplete: true });
+    await new Promise((r) => setTimeout(r, 5));
+    note('turn/started', { threadId: 't1', turn: { id: 'u' } });
+    for (const [text, phase] of [
+      ['I will read it first.', 'commentary'],
+      ['final:\u2028answer', 'final_answer'],
+    ]) {
+      note('item/completed', { threadId: 't1', turnId: 'u', item: { type: 'agentMessage', id: phase, text, phase } });
+    }
+    note('turn/completed', { threadId: 't1', turn: { id: 'u', status: 'completed' } });
+    expect(((await p) as { text: string }).text).toBe('final:\u2028answer');
   });
 
   it('thread/start handshake captures the thread id', async () => {
@@ -234,6 +256,33 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
     expect(res).toEqual({ interrupted: true });
     const sent = proc.written.find((m) => m.method === 'turn/interrupt');
     expect(sent?.params).toEqual({ threadId: 't1', turnId: 'turn1' });
+  });
+
+  it('interrupt() before the server has named the turn cancels it once it has, and nothing later', async () => {
+    let startId: number | undefined;
+    const proc = createMockProc((msg) => {
+      if (msg.method === 'turn/start') {
+        startId = msg.id;
+        return undefined;
+      }
+      return defaultResponder()(msg);
+    });
+    const session = await startSession(proc);
+    const push = (m: Record<string, unknown>) => proc.stdout.push(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
+    const interrupts = () => proc.written.filter((m) => m.method === 'turn/interrupt').map((m) => m.params?.turnId);
+
+    const sent = session.send('long job', { waitForComplete: true });
+    await vi.waitFor(() => expect(startId).toBeDefined());
+    expect(await session.interrupt()).toEqual({ interrupted: true });
+    expect(interrupts()).toEqual([]);
+    push({ id: startId, result: { turn: { id: 'turnA' } } });
+    await vi.waitFor(() => expect(interrupts()).toEqual(['turnA']));
+    push({ method: 'turn/completed', params: { threadId: 't1', turn: { id: 'turnA', status: 'interrupted' } } });
+    await sent;
+
+    push({ method: 'turn/started', params: { threadId: 't1', turn: { id: 'turnB' } } });
+    await vi.waitFor(() => expect(session.activeTurnId).toBe('turnB'));
+    expect(interrupts()).toEqual(['turnA']);
   });
 
   it('interrupt() is a no-op when no turn is active', async () => {
@@ -590,6 +639,123 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
       else process.env.CODEX_HOME = savedHome;
       fs.rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  it('bills an earlier sub-agent, or a thread whose rollout was compressed, from what it adds now', async () => {
+    const home = fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'clawo-codex-home-'));
+    const dir = path.join(home, 'sessions', '2026', '11', '29');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'rollout-2026-11-29T10-00-00-t-prev.jsonl.zst'), 'compressed');
+    fs.writeFileSync(
+      path.join(dir, 'rollout-2026-11-29T10-00-00-t-sub.jsonl'),
+      `{"timestamp":"2026-11-29T10:00:00.000Z","payload":{"info":{"total_token_usage":{"input_tokens":5000000}}}}\n`,
+    );
+    vi.stubEnv('CODEX_HOME', home);
+    try {
+      const proc = createMockProc((msg) => (msg.method === 'thread/resume' ? { thread: { id: 't-prev' } } : {}));
+      mockSpawn.mockReturnValue(proc);
+      const session = new PersistentCodexAppServerSession({
+        name: 't',
+        cwd: '/tmp',
+        engine: 'codex-app',
+        resumeSessionId: 't-prev',
+      });
+      await session.start();
+      const report = (threadId: string, total: number, last: number) =>
+        proc.stdout.push(
+          `${JSON.stringify({
+            method: 'thread/tokenUsage/updated',
+            params: {
+              threadId,
+              turnId: 'n',
+              tokenUsage: { total: { inputTokens: total }, last: { inputTokens: last } },
+            },
+          })}\n`,
+        );
+      report('t-prev', 9_003_000, 3_000);
+      report('t-prev', 9_005_000, 2_000);
+      report('t-sub', 5_010_000, 10_000);
+      // Born in this session: all of its spend is the session's.
+      report('t-new', 700, 200);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(session.getStats().tokensIn).toBe(5_000 + 10_000 + 700);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('gives up on a start the server never answers, and does not swap a slow resume for a new thread', async () => {
+    vi.useFakeTimers();
+    try {
+      for (const [stuck, resumeSessionId] of [
+        ['initialize', undefined],
+        ['thread/start', undefined],
+        ['thread/resume', 't-long'],
+      ] as const) {
+        const proc = createMockProc((msg) => (msg.method === stuck ? undefined : {}));
+        mockSpawn.mockReturnValue(proc);
+        const session = new PersistentCodexAppServerSession({
+          name: 't',
+          cwd: '/tmp',
+          engine: 'codex-app',
+          ...(resumeSessionId ? { resumeSessionId } : {}),
+        });
+        const failed = expect(session.start()).rejects.toThrow(`did not answer ${stuck}`);
+        await vi.advanceTimersByTimeAsync(300_000);
+        await failed;
+        expect(proc.kill).toHaveBeenCalledWith('SIGTERM');
+        if (resumeSessionId) expect(proc.written.some((m) => m.method === 'thread/start')).toBe(false);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('holds a send to its timeout before the server answers turn/start, and interrupts a turn begun too late', async () => {
+    const proc = createMockProc(defaultResponder((m) => (m.method === 'turn/start' ? undefined : {})));
+    proc.stdin.write = ((write) => (line: string, cb?: (e?: Error) => void) => {
+      const msg = JSON.parse(line) as WrittenMsg;
+      if (msg.method !== 'turn/start') return write(line, cb);
+      proc.written.push(msg);
+      return true;
+    })(proc.stdin.write.bind(proc.stdin));
+    const session = await startSession(proc);
+    await expect(session.send('go', { waitForComplete: true, timeout: 30 })).rejects.toThrow(/Timeout/);
+    const id = proc.written.find((m) => m.method === 'turn/start')!.id;
+    proc.stdout.push(`${JSON.stringify({ id, result: { turn: { id: 'late' } } })}\n`);
+    await vi.waitFor(() =>
+      expect(proc.written.find((m) => m.method === 'turn/interrupt')?.params).toEqual({
+        threadId: 't1',
+        turnId: 'late',
+      }),
+    );
+  });
+
+  it('says what the app-server printed when it exits, before a request or a turn is answered', async () => {
+    const starting = createMockProc(() => undefined);
+    mockSpawn.mockReturnValue(starting);
+    const started = new PersistentCodexAppServerSession({ name: 't', cwd: '/tmp', engine: 'codex-app' }).start();
+    starting.emit('exit', 1);
+    // Read from the pipe after the exit is reported.
+    starting.stderr.emit('data', Buffer.from('Error loading config.toml: invalid type\n'));
+    starting.emit('close', 1);
+    await expect(started).rejects.toThrow(
+      /exited \(code=1\) before responding.*Error loading config\.toml: invalid type/,
+    );
+
+    const proc = createMockProc(
+      defaultResponder((m) => (m.method === 'turn/start' ? { turn: { id: 'u' } } : undefined)),
+    );
+    const session = await startSession(proc);
+    const sent = session.send('go', { waitForComplete: true });
+    await new Promise((r) => setTimeout(r, 5));
+    proc.stderr.emit('data', Buffer.from('thread panicked: rate limit table\n'));
+    // No `close`: something it left behind holds the pipe.
+    proc.emit('exit', 101);
+    const err = (await sent.catch((e: Error) => e)) as Error;
+    expect(err.message).toMatch(/exited \(code=101\) mid-turn.*thread panicked/);
+    expect(classifyUsageLimit('codex-app', { text: err.message })).toBeUndefined();
   });
 
   it('falls back to thread/start when thread/resume fails (stale id)', async () => {

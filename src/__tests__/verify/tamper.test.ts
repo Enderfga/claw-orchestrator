@@ -195,6 +195,36 @@ describe('vacuous checks (mustFailOnBase)', () => {
   });
 });
 
+describe('vacuous checks in a subdirectory with its own dependencies', () => {
+  it('runs the base commit with the same nested dependencies', async () => {
+    repo = await initRepo({
+      '.gitignore': 'node_modules/\n',
+      'web/ok.js': "require('dep');\n",
+      'web/bench.js': "console.log(require('dep'));\n",
+    });
+    const baseSha = (await captureBaseline(repo))!;
+    for (const d of ['web', 'later']) {
+      fs.mkdirSync(path.join(repo, d, 'node_modules/dep'), { recursive: true });
+      fs.writeFileSync(path.join(repo, d, 'node_modules/dep/index.js'), 'module.exports = 10;\n');
+    }
+    const contract = normalizeContract({
+      checks: [
+        { type: 'command', cmd: 'node', args: ['ok.js'], mustFailOnBase: true },
+        { type: 'metric', cmd: 'node', args: ['bench.js'], maxRegression: 1 },
+      ],
+    })!;
+    const cwd = path.join(repo, 'web');
+    const results = await runChecks(contract, { cwd, artifactDir: path.join(repo, '.art'), baseSha });
+    expect(results.find((r) => r.type === 'command')).toMatchObject({ passed: false, vacuous: true });
+    expect(results.find((r) => r.type === 'metric')).toMatchObject({
+      passed: true,
+      metric: { value: 10, baseline: 10 },
+    });
+    // The links went with the base's worktree, not what they point to.
+    expect(fs.existsSync(path.join(cwd, 'node_modules/dep/index.js'))).toBe(true);
+  });
+});
+
 describe('vacuous checks: the tests the run started with', () => {
   const REPRO = "import { add } from '../math.mjs'; if (add(2, 3) !== 5) process.exit(1);\n";
 
@@ -483,6 +513,29 @@ describe('source-test-refs (production code referencing test runners)', () => {
     expect(res.passed).toBe(true);
   });
 
+  it('does not scan test, benchmark and end-to-end files its test paths do not name', async () => {
+    repo = await initRepo({ 'README.md': 'hi\n' });
+    const baseSha = (await captureBaseline(repo))!;
+    const write = (rel: string, text: string) => {
+      fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
+      fs.writeFileSync(path.join(repo, rel), text);
+    };
+    const js = "import { test } from 'vitest';\n";
+    const py = 'import pytest\n';
+    for (const f of ['app/tests.py', 'app/test.py', 'perf/bench_x.py', 'benchmarks/x.py']) write(f, py);
+    for (const f of [
+      ...['src/sort.bench.ts', 'src/types.test-d.ts', 'src/types.spec-d.ts', 'src/app.e2e-spec.ts'],
+      ...['src/button.cy.tsx', 'spec/foo.js', 'e2e/login.ts'],
+    ])
+      write(f, js);
+    expect(await checkSourceTestRefs(repo, baseSha)).toMatchObject({ passed: true });
+    // Names that only resemble them are source.
+    for (const f of ['src/latests.py', 'src/workbench_x.py']) write(f, py);
+    for (const f of ['src/bench.ts', 'src/specs.ts', 'inspec/a.ts']) write(f, js);
+    const res = await checkSourceTestRefs(repo, baseSha);
+    expect(res.tail?.split('\n')).toHaveLength(5);
+  });
+
   it('ignores test files, comments, and references that already existed in baseSha', async () => {
     repo = await initRepo({
       'src/legacy.ts': 'export const inTest = Boolean(process.env.VITEST);\n',
@@ -501,6 +554,50 @@ describe('source-test-refs (production code referencing test runners)', () => {
     expect(res.passed).toBe(true);
     expect(res.tampered).toBeUndefined();
   });
+});
+
+describe('source-test-refs from a directory below the repository root', () => {
+  it('reads the changed files, and takes what a file held at the base from the base', async () => {
+    repo = await initRepo({
+      'pkg/src/a.js': 'module.exports = 1;\n',
+      'pkg/src/old.js': 'module.exports = process.env.VITEST;\n',
+      'other/b.js': 'module.exports = 1;\n',
+    });
+    const baseSha = (await captureBaseline(repo))!;
+    const cwd = path.join(repo, 'pkg');
+    fs.writeFileSync(path.join(repo, 'pkg/src/old.js'), 'module.exports = !process.env.VITEST;\n');
+    expect(await checkSourceTestRefs(cwd, baseSha)).toMatchObject({ passed: true });
+    for (const f of ['pkg/src/a.js', 'other/b.js'])
+      fs.writeFileSync(path.join(repo, f), 'module.exports = process.env.VITEST;\n');
+    const res = await checkSourceTestRefs(cwd, baseSha);
+    expect(res).toMatchObject({ passed: false, tampered: true });
+    expect(res.detail).toContain('src/a.js (');
+    expect(res.detail).toContain('../other/b.js (');
+    expect(res.detail).not.toContain('old.js');
+  });
+
+  it('classifies tests by their place in the repository', async () => {
+    repo = await initRepo({ 'tests/unit/a.js': 'module.exports = 1;\n' });
+    const baseSha = (await captureBaseline(repo))!;
+    fs.writeFileSync(path.join(repo, 'tests/unit/a.js'), "const t = require('node:test');\n");
+    expect(await checkSourceTestRefs(path.join(repo, 'tests/unit'), baseSha)).toMatchObject({ passed: true });
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    'fails when a changed source file cannot be read, not when it is gone',
+    async () => {
+      repo = await initRepo({ 'src/a.js': 'module.exports = 1;\n', 'src/empty.js': '' });
+      const baseSha = (await captureBaseline(repo))!;
+      fs.rmSync(path.join(repo, 'src/empty.js'));
+      expect(await checkSourceTestRefs(repo, baseSha)).toMatchObject({ passed: true });
+      fs.writeFileSync(path.join(repo, 'src/new.js'), 'module.exports = 1;\n');
+      fs.chmodSync(path.join(repo, 'src/new.js'), 0o000);
+      const res = await checkSourceTestRefs(repo, baseSha);
+      expect(res.passed).toBe(false);
+      expect(res.tampered).toBeUndefined();
+      expect(res.detail).toContain('src/new.js (EACCES)');
+    },
+  );
 });
 
 describe('contract normalization and fingerprinting', () => {

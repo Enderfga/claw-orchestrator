@@ -4,9 +4,9 @@
  * it; what waits across a manager's restart; and only what the runtime wrote counts as a message.
  */
 
-import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import * as fs from 'node:fs';
+import fsDefault, * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type {
@@ -24,6 +24,8 @@ process.env.CLAWO_WF_DIR = path.join(ROOT, 'wf');
 process.env.CLAWO_FORUM_SPOOL_ROOT = path.join(ROOT, 'spool');
 const { SessionManager } = await import('../session-manager.js');
 const { forumSnapshot, forumSpoolDir } = await import('../kernel/forum.js');
+const { Messaging } = await import('../messaging/index.js');
+const { messagesFor } = await import('../kernel/forum/ledger.js');
 const { readMembers } = await import('../kernel/forum/members.js');
 type SessionManager = InstanceType<typeof SessionManager>;
 
@@ -390,6 +392,44 @@ describe('a message nobody could take in time', () => {
   });
 });
 
+describe('a message to a session nobody runs', () => {
+  const notices = (name: string) =>
+    messagesFor(forumIdOf(mgr), name)
+      .map((x) => x.post)
+      .filter((p) => p.data?.kind === 'notice');
+
+  it('expires too, and its sender is told', async () => {
+    await start('a');
+    await start('b');
+    await mgr.stopSession('b', { keepPersisted: true });
+    await mgr.sessionSendTo('a', 'b', 'anyone there?');
+    await settle(80);
+    expect(notices('a')).toEqual([]);
+    const m = new Messaging({ forumId: forumIdOf(mgr), expireMs: 40 });
+    m.startTtyDelivery();
+    m.close();
+    expect(notices('a').map((p) => p.body)).toEqual([expect.stringMatching(/to b could not be handed over/)]);
+    // Once.
+    const again = new Messaging({ forumId: forumIdOf(mgr), expireMs: 40 });
+    again.startTtyDelivery();
+    again.close();
+    expect(notices('a')).toHaveLength(1);
+  });
+
+  it('is reported at once when the session is stopped for good, to a sender still there', async () => {
+    await start('a');
+    await start('b');
+    await start('c');
+    engine('b').busy = true;
+    await mgr.sessionSendTo('a', 'b', 'when you can');
+    await mgr.sessionSendTo('c', 'b', 'me too');
+    await mgr.stopSession('c');
+    await mgr.stopSession('b');
+    expect(notices('a').map((p) => p.body)).toEqual([expect.stringMatching(/to b was not handed over: .*stopped/)]);
+    expect(notices('c')).toEqual([]);
+  });
+});
+
 describe('answers', () => {
   const answer = (title: string, re?: string, body = 'details') =>
     `sure. <new-forum-post title="${title}"${re ? ` re="${re}"` : ''}>${body}</new-forum-post>`;
@@ -407,6 +447,39 @@ describe('answers', () => {
     expect(engine('lead').midTurn[0]).toContain('details');
     const reply = forumSnapshot(forumIdOf(mgr)).posts.find((p) => p.data?.kind === 'reply');
     expect(reply).toMatchObject({ from: 'worker', direct: ['lead'], visibility: 'to', data: { kind: 'reply' } });
+  });
+
+  it('carry everything the block says, once, however long its first line', async () => {
+    await start('lead');
+    await start('worker');
+    const text = `The token cache is keyed by host only, ${'so two tenants on one host share it, '.repeat(10)}END`;
+    engine('worker').reply = (msg) => `<new-forum-post re="${/id="(p\d+)"/.exec(msg)?.[1]}">${text}</new-forum-post>`;
+
+    await mgr.sessionSendTo('lead', 'worker', 'why does it fail?');
+    expect(await until(() => engine('lead').turns.length === 1)).toBe(true);
+    const reply = forumSnapshot(forumIdOf(mgr)).posts.find((p) => p.data?.kind === 'reply');
+    expect(reply?.body).toBe(text);
+  });
+
+  it('go out once the forum is free, and never fail the turn that wrote them', async () => {
+    await start('lead');
+    await start('worker');
+    engine('worker').busy = true;
+    await mgr.sessionSendTo('lead', 'worker', 'status?');
+    const id = forumSnapshot(forumIdOf(mgr)).posts[0].id;
+    engine('worker').busy = false;
+    const lock = path.join(forumSpoolDir(forumIdOf(mgr)), 'posts.lock');
+    engine('worker').reply = () => {
+      fs.writeFileSync(lock, String(process.pid));
+      return answer('DONE: fixed', id);
+    };
+    const r = await mgr.sendMessage('worker', 'carry on');
+    expect(r.error).toBeUndefined();
+    const replies = () => forumSnapshot(forumIdOf(mgr)).posts.filter((p) => p.data?.kind === 'reply');
+    expect(replies()).toEqual([]);
+    fs.rmSync(lock, { force: true });
+    expect(await until(() => replies().length === 1)).toBe(true);
+    expect(replies()[0].direct).toEqual(['lead']);
   });
 
   it('wake an idle sender: a question asked and gone idle gets its answer as a turn', async () => {
@@ -484,6 +557,31 @@ describe('answers', () => {
 });
 
 describe('who is on the forum', () => {
+  it('is read in one pass, however many members there are', async () => {
+    const { updateMembers } = await import('../kernel/forum/members.js');
+    await start('a');
+    await start('b');
+    engine('b').busy = true;
+    await mgr.sessionSendTo('a', 'b', 'one');
+    await mgr.sessionSendTo('a', 'b', 'two');
+    const at = new Date().toISOString();
+    updateMembers(forumIdOf(mgr), (members) => {
+      for (let i = 0; i < 100; i++) {
+        const name = `a2a-${i}`;
+        members[name] = { name, kind: 'remote', joinedAt: at, lastSeen: at, remote: { door: 'x', contextId: `${i}` } };
+      }
+    });
+    const stat = vi.spyOn(fsDefault, 'statSync');
+    try {
+      const who = mgr.messaging.who();
+      expect(who).toHaveLength(102);
+      expect(who.filter((m) => m.pending).map((m) => [m.name, m.pending])).toEqual([['b', 2]]);
+      expect(stat.mock.calls.length).toBeLessThan(50);
+    } finally {
+      stat.mockRestore();
+    }
+  });
+
   it('sessions a run started are left out of a broadcast and the team, and refused as sender or target', async () => {
     await start('a');
     await start('b');

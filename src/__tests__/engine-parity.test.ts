@@ -330,6 +330,14 @@ describe('structured output', () => {
     expect(check({ answer: 1 })).toEqual({ ok: true });
     expect(check({ answer: 1.5 })).toMatchObject({ ok: false });
   });
+
+  it('checks against the schema given, not an earlier one with the same $id', () => {
+    const schema = (field: string) => loadJsonSchema(JSON.stringify({ $id: 'reply', required: [field] }), tmpDir);
+    schema('a');
+    const { check } = schema('b');
+    expect(check({ b: 1 })).toEqual({ ok: true });
+    expect(check({ a: 1 })).toMatchObject({ ok: false });
+  });
 });
 
 // ─── Plan per send ─────────────────────────────────────────────────────────
@@ -602,6 +610,42 @@ describe('provenance', () => {
     expect(row.engineVersion).toBe('9.8.7');
     expect(row.clawoVersion).toMatch(/^\d+\.\d+\.\d+/);
     expect((await mgr.engineCapabilities({ name: 'v' }))[0].version).toBe('9.8.7');
+  });
+
+  it('names the version each turn ran on when the CLI is upgraded under the server', async () => {
+    resetEngineVersions();
+    const bin = path.join(tmpDir, 'upgraded-cli');
+    const install = (body: string) => {
+      fs.rmSync(bin, { force: true });
+      fs.writeFileSync(bin, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    };
+    const open = (name: string, pid?: number) =>
+      start((c) => {
+        const s = new ScriptedSession(c);
+        s.engineBinary = bin;
+        if (pid !== undefined) Object.defineProperty(s, 'pid', { value: pid });
+        return s;
+      }, name);
+    const versionOf = async (name: string) => {
+      await mgr.sendMessage(name, 'hi');
+      return readRunLedger({ session: name }).at(-1)?.engineVersion;
+    };
+    // A read that failed is not kept: the next session tries again.
+    install('exit 3');
+    await open('failed');
+    expect(await versionOf('failed')).toBeUndefined();
+    install('echo 2.1.353');
+    await open('per-turn');
+    // A pid no process can have.
+    await open('long-lived', 2_147_483_647);
+    expect(await versionOf('per-turn')).toBe('2.1.353');
+    expect(await versionOf('long-lived')).toBe('2.1.353');
+    install('echo upgraded 2.1.354');
+    expect(await versionOf('per-turn')).toBe('2.1.354');
+    expect(await versionOf('long-lived')).toBe('2.1.353');
+    expect((await mgr.engineCapabilities({ name: 'long-lived' }))[0].version).toBe('2.1.353');
+    await open('after');
+    expect(await versionOf('after')).toBe('2.1.354');
   });
 
   it('leaves the version out when the CLI prints none', async () => {

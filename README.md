@@ -147,11 +147,12 @@ import { SessionManager } from '@enderfga/claw-orchestrator';
 const manager = new SessionManager();
 await manager.startSession({ name: 'fix-tests', engine: 'claude', cwd: '/project' });
 const result = await manager.sendMessage('fix-tests', 'Fix the failing tests');
+await manager.shutdown(); // stops the sessions and the manager's timers, so the process can exit
 ```
 
 From an MCP host, ask for `workflow_start` with template `solve`, a task, and a contract such as
 `{"checks":[{"type":"command","cmd":"npm","args":["test"]}]}`. In an ACP editor, the model selector is grouped by
-engine, so one dropdown switches between Claude, Codex, Antigravity and Grok models mid-session.
+engine, so one dropdown switches between Claude, Codex, Antigravity, Grok and Cursor models mid-session.
 
 ## Engine compatibility
 

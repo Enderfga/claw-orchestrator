@@ -4,12 +4,14 @@
  * or `opencode acp` would be.
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PersistentAcpSession } from '../persistent-acp-session.js';
+import { SessionManager } from '../session-manager.js';
+import { usageLimitKind } from '../usage-limit.js';
 import '../qoder-acp-extension.js';
 import { validatePreset, resolveAcpAgent, resolveCustomEngine, _resetEnginePresetCache } from '../engine-presets.js';
 import { __rejectCustomEngineOverHttpForTest as rejectOverHttp } from '../embedded-server.js';
@@ -200,8 +202,147 @@ describe('acp engine', () => {
     expect(again.getStats().toolCalls).toBe(1);
   });
 
+  it('keeps counting what it spent when it opens a new agent session', async () => {
+    const s = await open();
+    for (let i = 0; i < 3; i++) await turn(s, 'hello');
+    await s.newConversation();
+    await turn(s, 'again');
+    expect(s.getStats()).toMatchObject({ tokensIn: 400, tokensOut: 40, cachedTokens: 160, costUsd: 0.04 });
+  });
+
+  it('counts only its own spend when it resumes an agent session, by the cost the agent reports at the resume', async () => {
+    const env = { FIXTURE_PRIOR_TURNS: '5', FIXTURE_LOAD_COST: '0.05' };
+    const s = await open({ resumeSessionId: 'fx-old' }, env);
+    await turn(s, 'one');
+    expect(s.getStats().costUsd).toBeCloseTo(0.01, 6);
+    // An agent that counts from the resume reports less than it had: that is this session's.
+    const afresh = await open({ resumeSessionId: 'fx-old' }, { FIXTURE_LOAD_COST: '0.05' });
+    await turn(afresh, 'one');
+    expect(afresh.getStats().costUsd).toBeCloseTo(0.01, 6);
+  });
+
+  it('counts one turn, not the conversation, after a resume by name and after a restart in place', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-acp-'));
+    const manager = new SessionManager();
+    try {
+      const acpAgent = agent({ FIXTURE_TURNS_FILE: path.join(cwd, 'turns') });
+      const start = () => manager.startSession({ name: 'acp-spend', engine: 'acp', cwd, acpAgent });
+      await start();
+      for (let i = 0; i < 5; i++) await manager.sendMessage('acp-spend', 'hello');
+      await manager.stopSession('acp-spend', { keepPersisted: true });
+      await start();
+      const sent = await manager.sendMessage('acp-spend', 'hello');
+      expect(sent.usage).toMatchObject({ tokensIn: 100, tokensOut: 10 });
+      expect(sent.usage!.costUsd).toBeCloseTo(0.01, 6);
+      await manager.updateTools('acp-spend', { allowedTools: ['Read'] });
+      await manager.sendMessage('acp-spend', 'hello');
+      expect(manager.getCost('acp-spend').totalUsd).toBeCloseTo(0.02, 6);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it('counts only its own spend when another session, neither in the registry, takes the conversation up', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-acp-'));
+    const manager = new SessionManager();
+    try {
+      const acpAgent = agent({ FIXTURE_TURNS_FILE: path.join(cwd, 'turns') });
+      const base = { engine: 'acp' as const, cwd, acpAgent, skipPersistence: true };
+      await manager.startSession({ ...base, name: 'goal-v1' });
+      for (let i = 0; i < 3; i++) await manager.sendMessage('goal-v1', 'hello');
+      const resumeSessionId = manager.getStatus('goal-v1').stats.acpSessionId;
+      expect(resumeSessionId).toBeTruthy();
+      await manager.stopSession('goal-v1');
+      await manager.startSession({ ...base, name: 'goal-v2', resumeSessionId });
+      await manager.sendMessage('goal-v2', 'hello');
+      expect(manager.getCost('goal-v2').totalUsd).toBeCloseTo(0.01, 6);
+      expect(manager.getStatus('goal-v2').stats.tokensIn).toBe(100);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it('ends the agent when a start fails, and says why', async () => {
+    const pidFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-acp-')), 'pid');
+    await expect(open({}, { FIXTURE_REFUSE_NEW: '1', FIXTURE_PID_FILE: pidFile })).rejects.toThrow(
+      /Authentication required.*run `fixture login`/,
+    );
+    const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3_000 });
+  });
+
+  it('gives up a start whose agent never answers', async () => {
+    const pidFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-acp-')), 'pid');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const starting = expect(open({}, { FIXTURE_REFUSE_NEW: 'hang', FIXTURE_PID_FILE: pidFile })).rejects.toThrow(
+        /did not answer session\/new within 300000 ms/,
+      );
+      while (!fs.existsSync(`${pidFile}.asked`)) await new Promise((r) => setImmediate(r));
+      await vi.advanceTimersByTimeAsync(301_000);
+      await starting;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("puts a failed prompt's own error in the message, where a usage limit is read", async () => {
+    const s = await open();
+    const failed = await turn(s, 'THROW:429 usage limit reached for this account, resets at 5pm').catch((e) => e);
+    expect(failed.message).toBe('Internal error (429 usage limit reached for this account, resets at 5pm)');
+    expect(usageLimitKind(failed.message)).toBe('usage');
+    // The SDK hands on a message that is JSON as the parsed value.
+    const body = JSON.stringify({ error: { code: 429, message: 'You have hit your usage limit' } });
+    await expect(turn(s, `THROW:${body}`)).rejects.toThrow('Internal error (You have hit your usage limit)');
+  });
+
+  it('keeps what a timed-out prompt still says out of the next turn, refuses its permissions, and counts it', async () => {
+    const s = await open();
+    await turn(s, 'hello');
+    await expect(turn(s, 'HOLD WIND_DOWN ASK_AFTER_CANCEL', 200)).rejects.toThrow(/Timeout waiting/);
+    const chunks: string[] = [];
+    const r = (await s.send('TWO', {
+      waitForComplete: true,
+      callbacks: { onText: (c) => chunks.push(c) },
+    })) as TurnResult;
+    expect(r.text).toBe(`echo:TWO turn=3 session=${s.agentSessionId}`);
+    expect(chunks.join('')).toBe(r.text);
+    const answers = s.getHistory().filter((h) => h.type === 'permission');
+    expect(answers.map((h) => (h.event as { answer: string }).answer)).toEqual(['cancelled']);
+    expect(s.getStats().tokensIn).toBe(300);
+  });
+
   it('refuses to resume on an agent that cannot load a session, instead of starting a new one', async () => {
     await expect(open({ resumeSessionId: 'fx-old' }, { FIXTURE_LOAD: '0' })).rejects.toThrow(/cannot resume a session/);
+  });
+
+  it('stops an agent whose start fails or is never answered, and names what it waited for', async () => {
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const s = new PersistentAcpSession({
+      name: 'acp-test',
+      cwd: os.tmpdir(),
+      acpAgent: { name: 'silent', command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'] },
+    } as SessionConfig);
+    live.push(s);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const failed = expect(s.start()).rejects.toThrow(/silent did not answer initialize within 300000 ms/);
+      const pid = s.pid!;
+      expect(alive(pid)).toBe(true);
+      await vi.advanceTimersByTimeAsync(300_000);
+      await failed;
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(alive(pid)).toBe(false), { timeout: 5_000 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('fails the turn when the agent process dies, and times a hung turn out', async () => {
@@ -210,6 +351,18 @@ describe('acp engine', () => {
     expect(crashing.isReady).toBe(false);
     const slow = await open();
     await expect(turn(slow, 'SLOW', 300)).rejects.toThrow(/Timeout/);
+  });
+
+  it('ends the error of an agent that exits with its code and what it printed last', async () => {
+    const s = new PersistentAcpSession({
+      name: 'acp-test',
+      cwd: os.tmpdir(),
+      acpAgent: { name: 'broken', command: 'sh', args: ['-c', 'echo "bad option --acp" >&2; exit 2'] },
+    } as SessionConfig);
+    live.push(s);
+    await expect(s.start()).rejects.toThrow(/broken exited \(code 2\); its stderr ended: bad option --acp$/);
+    const crashing = await open({}, { FIXTURE_STDERR: 'FATAL heap' });
+    await expect(turn(crashing, 'CRASH')).rejects.toThrow(/exited \(code 3\); its stderr ended: FATAL heap$/);
   });
 
   it('interrupts the prompt in flight with session/cancel: it ends cancelled, and the session carries on', async () => {

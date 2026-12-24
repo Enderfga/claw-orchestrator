@@ -2,11 +2,10 @@
  * Spec-delta — focused mini-interview when the user's done-mode feedback
  * implies an AppSpec change rather than a cosmetic patch.
  *
- * Reuses the existing interview engine wholesale: we only inject a bootstrap
- * system message naming the slots in scope and flip the run's mode back to
- * 'interview'. The user then answers as in v0.1, and on [INTERVIEW: COMPLETE]
- * the existing build flow takes over (council rerun is wired in v0.5+ — for
- * v0.5 the user clicks Start Build manually for the focused rerun).
+ * Reuses the existing interview engine wholesale: we only flip the run's mode
+ * back to 'interview' and inject a bootstrap system message naming the slots in
+ * scope. The user then answers as in any interview, and [INTERVIEW: COMPLETE]
+ * starts the rebuild.
  */
 
 import type { AppSpec } from './spec.js';
@@ -23,8 +22,7 @@ asks ONLY about the slots that need to change to honour the feedback. Do not
 re-confirm slots that are unaffected.
 
 When the focused interview is done, call check_completeness and emit
-[INTERVIEW: COMPLETE] as usual. The user can then click Start Build to
-trigger a delta-aware council rerun.
+[INTERVIEW: COMPLETE] as usual. That starts the rebuild.
 
 ## Existing AppSpec
 
@@ -43,6 +41,7 @@ export async function startSpecDeltaInterview(
   feedback: string,
   currentSpec: AppSpec,
 ): Promise<void> {
-  await manager.injectSystemMessage(runId, composeDeltaBootstrap(currentSpec, feedback));
+  // First: the interviewer may answer the bootstrap with [INTERVIEW: COMPLETE] at once.
   await manager.setModeForDelta(runId);
+  await manager.injectSystemMessage(runId, composeDeltaBootstrap(currentSpec, feedback));
 }

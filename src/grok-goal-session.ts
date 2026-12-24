@@ -201,7 +201,11 @@ export class GrokGoalSession extends EventEmitter implements GoalSession {
       }
       this._pauseAfterTurn = false;
       this._setStatus('active');
-      if (!this._turnActive) this._startTurn('/goal resume');
+      if (!this._turnActive) {
+        // Refused before its first turn, there is no conversation that holds the goal.
+        const budget = p.tokenBudget ?? this._goal.tokenBudget;
+        this._startTurn(this.codexThreadId ? '/goal resume' : grokGoalCommand(this._goal.objective, budget));
+      }
     }
     return this._snapshot();
   }

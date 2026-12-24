@@ -20,6 +20,12 @@
  * a spent one interrupts the round and pauses the goal. The plugin keeps no
  * loop running across a server restart: a reopened goal reads `paused` until
  * the node resumes it.
+ *
+ * The plugin has no `blocked` status: a goal its judge calls blocked, or that
+ * makes no progress, ends `paused` with the judge's reason (2.6.6). The reason
+ * is reported as the error; one that is not the plugin's own (`TRANSIENT_PAUSE_RE`)
+ * is worth one resume, and the goal is `blocked` when the next loop ends on such
+ * a reason too.
  */
 
 import { EventEmitter } from 'node:events';
@@ -72,6 +78,11 @@ export const OPENCODE_GOAL_FOLLOW_MS = 3 * 60 * 60_000;
 /** How often the plugin's state is read while the loop runs. */
 const POLL_MS = 3_000;
 const QUICK_MS = 60_000;
+/** Pauses the plugin makes itself, that a resume can get past; every other reason is its judge's. */
+const TRANSIENT_PAUSE_RE =
+  /^(?:The server restarted|The session failed|Reached the limit of|Nothing ran for|The goal reviewer|The goal stopped after an error)/i;
+/** The answer to a pause or an interrupt of clawo's own. */
+const OWN_PAUSE_RE = /^(?:Paused|Stopped) by the user/i;
 
 /** The plugin's status as the node's. One it does not name is `paused`: nothing is driving it. */
 export function goalStatusOf(status: string | undefined): GoalStatus {
@@ -104,6 +115,8 @@ export class OpencodeGoalSession extends EventEmitter implements GoalSession {
   private _timeUsed: number;
   private _closed = false;
   private _rounds?: number;
+  /** Loops in a row that ended paused for a reason of the judge's. */
+  private _judgedStops = 0;
 
   private readonly _onText = (...args: unknown[]) => this.emit(SESSION_EVENT.TEXT, ...args);
   private readonly _onClose = (...args: unknown[]) => {
@@ -170,6 +183,7 @@ export class OpencodeGoalSession extends EventEmitter implements GoalSession {
       };
       this._budgetFrom = p.budgetFrom ?? this._tokensUsed();
       this._budgetSpent = false;
+      this._judgedStops = 0;
       this._follow(p.objective);
     } else if (p.status === 'paused') {
       if (this._goal) {
@@ -198,6 +212,8 @@ export class OpencodeGoalSession extends EventEmitter implements GoalSession {
       if (!this._turnActive) {
         // The plugin's own goal resumes; one it no longer holds (a new server keeps none) is set again.
         const state = await this.host.goalState().catch(() => null);
+        // `/goal resume` is refused on a goal the plugin has as active, which one left waiting too long still is.
+        if (state?.status === 'active') await this._quick('pause').catch(() => undefined);
         this._follow(state && goalStatusOf(state.status) !== 'complete' ? 'resume' : this._goal.objective);
       }
     }
@@ -224,7 +240,12 @@ export class OpencodeGoalSession extends EventEmitter implements GoalSession {
     this._epoch += 1;
     this._goal = null;
     this._stopPoll();
-    await this._quick('clear');
+    try {
+      await this._quick('clear');
+    } catch (err) {
+      // Refused also when the conversation has no goal: then there was nothing to clear.
+      if (await this.host.goalState()) throw err;
+    }
   }
 
   async steer(text: string): Promise<{ steered: boolean }> {
@@ -309,6 +330,17 @@ export class OpencodeGoalSession extends EventEmitter implements GoalSession {
     } else if (progressed) this.emit('goal:updated', this._snapshot());
   }
 
+  /** Why a loop ended paused, reported as the error; true when it leaves the goal `blocked`. */
+  private _stopped(reason: string): boolean {
+    if (OWN_PAUSE_RE.test(reason)) return false;
+    const transient = TRANSIENT_PAUSE_RE.test(reason);
+    this._judgedStops = transient ? 0 : this._judgedStops + 1;
+    this._fail(reason, transient ? classifyTurnError(reason) : null);
+    if (this._judgedStops < 2) return false;
+    this._setStatus('blocked');
+    return true;
+  }
+
   /** `/goal <args>` followed to the loop's end, with the plugin's state read as it goes. */
   private _follow(args: string): void {
     if (this._closed) return;
@@ -353,6 +385,7 @@ export class OpencodeGoalSession extends EventEmitter implements GoalSession {
     }
     const state = await this.host.goalState().catch(() => null);
     if (epoch !== this._epoch || !this._goal) return;
+    if (state && goalStatusOf(state.status) === 'paused' && state.reason && this._stopped(state.reason)) return;
     if (state) this._absorb(state);
     // The loop ended and the plugin holds no goal: it was cleared behind the node's back.
     else this._setStatus('paused');

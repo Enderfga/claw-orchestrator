@@ -316,6 +316,9 @@ export class A2aClient {
     }
     for await (const event of readSse(res.body as unknown as AsyncIterable<Uint8Array>, MAX_RPC_MESSAGE_BYTES)) {
       if (!event.data.trim()) continue;
+      if (event.unfinished && !isJson(event.data)) {
+        throw new A2aUnreachable(`A2A agent ${this.agent}: the stream of ${method} ended in the middle of an event`);
+      }
       yield readRpcResponse(event.data, id, method, res.status, this.agent);
     }
   }
@@ -332,6 +335,16 @@ export class A2aClient {
     refuseRedirect(res, `A2A agent ${this.agent}: ${method} at ${this.iface.url}`);
     return res;
   }
+}
+
+/** The connection to an agent, or a proxy in front of it, failed: the same request may be answered later. */
+class A2aUnreachable extends Error {}
+
+/** Whether a call failed on the way (`fetch` throws a TypeError then), not by an answer of the agent's. */
+export function isUnreachable(err: unknown): boolean {
+  return (
+    err instanceof A2aUnreachable || err instanceof TypeError || (err instanceof Error && err.name === 'TimeoutError')
+  );
 }
 
 async function fetchCard(fetchImpl: FetchLike, url: string, agent: string): Promise<AgentCard> {
@@ -384,7 +397,7 @@ async function readBody(res: Response, max: number, what: string): Promise<strin
     try {
       next = await reader.read();
     } catch (err) {
-      throw new Error(`${what} could not be read: ${(err as Error).message}`);
+      throw new A2aUnreachable(`${what} could not be read: ${(err as Error).message}`);
     }
     const { done, value } = next;
     if (done) break;
@@ -416,13 +429,22 @@ export function bareOrigin(value: string): string | undefined {
   return u.pathname === '/' && !u.search && !u.hash && !u.username && !u.password ? origin : undefined;
 }
 
+function isJson(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** The `result` of a JSON-RPC response text, or the error it carries thrown. */
 function readRpcResponse(raw: string, id: number, method: string, status: number, agent: string): unknown {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    throw new Error(
+    throw new (status >= 500 ? A2aUnreachable : Error)(
       `A2A agent ${agent}: ${method} answered HTTP ${status} with ${raw.trim() ? 'a body that is not JSON-RPC' : 'no body'}${status === 401 || status === 403 ? ' (its credential was refused)' : ''}`,
     );
   }
@@ -432,6 +454,12 @@ function readRpcResponse(raw: string, id: number, method: string, status: number
     result?: unknown;
     error?: { code?: unknown; message?: unknown; data?: unknown };
   };
+  // A gateway in front of the agent answers a 5xx in JSON of its own, often with an `error` in it too.
+  if (status >= 500 && (!r || typeof r !== 'object' || (r.jsonrpc === undefined && !('result' in r)))) {
+    throw new A2aUnreachable(
+      `A2A agent ${agent}: ${method} answered HTTP ${status} without a JSON-RPC result: ${raw.trim().slice(0, 200)}`,
+    );
+  }
   if (r && typeof r === 'object' && r.error && typeof r.error === 'object') {
     const code = typeof r.error.code === 'number' ? r.error.code : A2A_ERROR.Internal;
     throw new A2aError(

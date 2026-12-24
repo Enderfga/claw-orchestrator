@@ -98,6 +98,8 @@ interface Sent {
 function fakeManager(
   opts: {
     fail?: (seat: string, round: number, nth: number) => boolean;
+    /** The turn's error, beside the reply it had written. */
+    error?: (seat: string, round: number) => string | undefined;
     during?: (s: Sent) => void;
     vote?: (seat: string, round: number) => boolean;
     tag?: (nth: number) => string;
@@ -125,6 +127,7 @@ function fakeManager(
       const vote = opts.vote?.(seat, round) ?? false;
       return {
         output: `${seat} ${opts.tag?.(nth) ?? ''}round ${round} report. ${'Work done and checked. '.repeat(8)}\n[CONSENSUS: ${vote ? 'YES' : 'NO'}]`,
+        error: opts.error?.(seat, round),
         events: [],
       };
     },
@@ -186,6 +189,25 @@ describe('the history block', { timeout: 30_000 }, () => {
     expect(reports.every((p) => (p.data as { visit?: number }).visit === 1)).toBe(true);
   });
 
+  it('keeps what a seat wrote before its turn failed, says it failed, and does not count its vote', async () => {
+    const fake = fakeManager({
+      vote: () => true,
+      error: (seat, round) => (seat === 'alice' && round === 1 ? 'Timeout waiting for the engine' : undefined),
+    });
+    const kernel = new RunKernel({ nodeTimeoutMs: 60_000, manager: fake.manager as never });
+    kernel.setExecutor('council', executeCouncilNode);
+    const started = await kernel.start(councilWorkflow({ task: TASK, cwd: repo, agents: seats, maxRounds: 2 }));
+    await kernel.wait(started.runId);
+
+    // Both voted YES in round 1; alice's turn had failed, so there is a second.
+    expect(fake.sent.filter((s) => s.round === 2)).toHaveLength(2);
+    expect(fake.sent.find((s) => s.round === 2)!.message).toContain('alice round 1 report');
+    const reports = forumPosts(started.runId, { via: 'round' });
+    expect(reports.map((p) => (p.data as { vote?: boolean }).vote)).toEqual([false, true, true, true]);
+    const failed = forumPosts(started.runId).filter((p) => p.title.startsWith('FAIL:'));
+    expect(failed.map((p) => p.title)).toEqual(['FAIL: R1 @alice errored: Timeout waiting for the engine']);
+  });
+
   it('does not take a copy of a seat’s round report written into the spool under a new id', async () => {
     const run = await heldCouncil(councilWorkflow({ task: TASK, cwd: repo, agents: seats }));
     const hooks = councilForumHooks(run.ctx, { nodeId: 'council', seats });
@@ -245,6 +267,57 @@ describe('the user’s posts a seat is handed', { timeout: 30_000 }, () => {
     expect(forAlice.join('\n')).toContain('keep the public API stable');
     expect(forBob.join('\n')).toContain('keep the public API stable');
     expect(nextBob).toEqual([]);
+  });
+
+  it('are handed again next round to a seat whose turn failed, steers too, and to that seat only', async () => {
+    for (const forum of [undefined, false as const]) {
+      const ref: { kernel?: RunKernel } = {};
+      const runId = `council-failed-seat-${forum === false ? 'off' : 'on'}`;
+      const fake = fakeManager({
+        fail: (seat, round) => seat === 'bob' && (round === 2 || round === 3),
+        during: (s) => {
+          if (s.round !== 1 || s.seat !== 'alice') return;
+          councilInjectPost(loadRun(runId)!, `${'long '.repeat(500)}INJECT-END`);
+          ref.kernel!.steer(runId, 'STEER-TEXT');
+        },
+      });
+      const kernel = (ref.kernel = new RunKernel({ nodeTimeoutMs: 60_000, manager: fake.manager as never }));
+      kernel.setExecutor('council', executeCouncilNode);
+      const spec = councilWorkflow({
+        task: TASK,
+        cwd: repo,
+        agents: seats,
+        maxRounds: 5,
+        ...(forum === false ? { forum } : {}),
+      });
+      await kernel.start(spec, { runId });
+      await kernel.wait(runId);
+      const had = (seat: string, text: string) =>
+        fake.sent
+          .filter((s) => s.seat === seat && (s.message.split('## User Injection')[1] ?? '').includes(text))
+          .map((s) => s.round);
+      for (const text of ['INJECT-END', 'STEER-TEXT']) {
+        expect(had('alice', text), `${runId} ${text}`).toEqual([2]);
+        expect(had('bob', text), `${runId} ${text}`).toEqual([2, 3, 4]);
+      }
+    }
+  });
+
+  it('that are steers with no post are handed again too, on a council off the forum', async () => {
+    const run = await heldCouncil(councilWorkflow({ task: TASK, cwd: repo, agents: seats }));
+    const given = [[{ text: 'no post' }], []];
+    const ctx = { ...run.ctx, takeSteerEntries: () => given.shift() ?? [] } as NodeContext;
+    const hooks = councilForumHooks(ctx, { nodeId: 'council', seats: [{ name: '_alice' }, { name: '_bob' }] });
+    expect(hooks.takeInjections!(1, '_alice')).toEqual(['no post']);
+    expect(hooks.takeInjections!(1, '_bob')).toEqual(['no post']);
+    await hooks.onRoundEnd!(1, [
+      { agent: '_alice', response: response('_alice', 1, 'done', false) },
+      { agent: '_bob', error: 'usage limit' },
+    ]);
+    expect(hooks.takeInjections!(2, '_alice')).toEqual([]);
+    expect(hooks.takeInjections!(2, '_bob')).toEqual(['no post']);
+    expect(forumPosts(run.runId)).toEqual([]);
+    await run.finish();
   });
 
   it('are kept with the node, so a resumed council does not hand a finished round’s posts again', async () => {

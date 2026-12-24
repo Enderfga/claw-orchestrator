@@ -76,9 +76,10 @@ it: `nohup clawo serve >/dev/null 2>&1 &`. They work from any shell, so no MCP t
 | Any engine going on on another one at a usage limit (grok spent → codex), conversation kept                                        | `--fallback-engines codex,agy` on `session-start`; `--fallback codex` on `clawo goal` ([sessions.md](references/sessions.md#going-on-on-another-engine-at-a-usage-limit))                                                                                                                                                                                         | `session_start` (`fallbackEngines`)    |
 | clawo inside an editor or another agent host                                                                                       | `clawo-mcp` (MCP server), `clawo acp` (ACP agent)                                                                                                                                                                                                                                                                                                                 | —                                      |
 
-Any engine is picked the same way everywhere: `--claude`, `--codex`, `--agy`, `--grok`, `--cursor`, `--opencode`, `--acp <preset>`
-or `-e <engine>[:model]`; with none, the default from `clawo config` (Claude Code out of the box). A model is the
-engine's own id (`claude-fable-5-2`, `gpt-6.3-astra`, `gemini-4-neon-high`) and goes to the engine as given.
+Any engine is picked the same way everywhere: `--claude`, `--codex`, `--agy`, `--grok`, `--cursor`, `--opencode`, `--acp <preset>`;
+with none, the default from `clawo config` (Claude Code out of the box). The model goes in `-m <model>`; `solve`,
+`mode` and `fanout` also take both at once as `-e <engine>:<model>`. A model is the engine's own id
+(`claude-fable-5-2`, `gpt-6.3-astra`, `gemini-4-neon-high`) and goes to the engine as given.
 
 ### Several engines on one task
 
@@ -163,7 +164,7 @@ session_stop({ name: 'myproject' });
 
 | Parameter         | Description                                                                                                                                                                                                                                                                                                                               |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `engine`          | `claude` (default), `codex`, `codex-app`, `agy`, `grok`, `cursor`, `opencode`, `acp`, `custom`                                                                                                                                                                                                                                            |
+| `engine`          | `claude` (default), `codex`, `codex-app`, `agy`, `grok`, `cursor`, `opencode`, `acp`, `a2a`, `custom`                                                                                                                                                                                                                                     |
 | `model`           | Model name or alias (`fable`, `opus` → claude-opus-5-6, `sonnet`, `haiku`, `gpt-5.5`, `agy-pro`)                                                                                                                                                                                                                                          |
 | `permissionMode`  | `acceptEdits`, `auto`, `plan`, `bypassPermissions`, `manual`, `dontAsk` (`default` = legacy alias for `manual`)                                                                                                                                                                                                                           |
 | `effort`          | `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `auto` (each engine clamps to its own ceiling)                                                                                                                                                                                                                                          |
@@ -246,7 +247,7 @@ msg_send({ to: 'cx-review', text: 'Please check the diff' }); // as the agent ru
 clawo msg who                       # run by an agent: who is on the forum
 clawo msg send reviewer "Please check src/auth"
 clawo msg reply p00012 "Done"
-clawo hooks install                 # agy and Codex take messages mid-turn, through their own hooks
+clawo hooks install                 # agy, Codex and an interactive Grok take messages mid-turn, through their own hooks
 clawo peer invite henry --publish reviewer   # another person's agents reach `reviewer`; theirs are henry.<name>
 ```
 
@@ -262,13 +263,13 @@ team_send({ name: 'myproject', teammate: 'teammate', message: 'Review this' });
 ## Ultraplan & Ultrareview
 
 - **Ultraplan**: Opus deep planning session (default timeout 30 min), produces detailed implementation plan
-- **Ultrareview**: 1-20 read-only reviewer agents (default 5) running in parallel, each from one angle (security, logic, perf, types, etc.), merged by a synthesis pass. Reviewers can be spread across engines; `custom` and `acp` are refused because they cannot be held read-only
+- **Ultrareview**: 1-20 read-only reviewer agents (default 5) running in parallel, each from one angle (security, logic, perf, types, etc.), merged by a synthesis pass. Reviewers can be spread across engines; `custom`, `acp` and `a2a` are refused because they cannot be held read-only
 
 Both are async — start then poll status.
 
 ## Autoloop (autonomous workspace iteration)
 
-Autoloop uses three persistent roles. You chat with the Planner to define `plan.md` and `goal.json`; after explicit approval it starts a Coder/Reviewer iteration loop. Each role may use a different engine (any engine except `acp`).
+Autoloop uses three persistent roles. You chat with the Planner to define `plan.md` and `goal.json`; after explicit approval it starts a Coder/Reviewer iteration loop. Each role may use a different engine (any engine except `acp` and `a2a`).
 
 ```javascript
 autoloop_start({

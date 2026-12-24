@@ -185,10 +185,6 @@ export class UltraappStore {
     return path.join(this.runDir(runId), 'examples');
   }
 
-  worktreesDir(runId: string): string {
-    return path.join(this.runDir(runId), 'worktrees');
-  }
-
   versionsDir(runId: string): string {
     return path.join(this.runDir(runId), 'versions');
   }

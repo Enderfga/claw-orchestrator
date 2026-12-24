@@ -20,7 +20,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { addWorkerWorktree, commitWorktree, removeWorktree, repoState } from '../swarm-git.js';
+import { addWorkerWorktree, putAwayWorktree, repoState } from '../swarm-git.js';
 import { exec } from './exec.js';
 import { contractPassed, type AcceptanceContract, type CheckResult } from '../verify/contract.js';
 import type { AgentBinding } from '../types.js';
@@ -110,21 +110,47 @@ export async function prepareAgentWorktree(
   return { agent, repo: repo.repo, worktree: place.worktree, branch: place.branch, cwd: made.cwd, baseSha: repo.head };
 }
 
-/** Commit what the agent left to its branch and remove the worktree; the branch stays. */
+/**
+ * The worktree a reattached goal goes on in. clawo 8.15.1 resumed a goal without it, and the engine's start made
+ * the path a plain directory the goal then worked in: those files are put over the branch's.
+ */
+export async function restoreAgentWorktree(
+  projectDir: string,
+  runId: string,
+  nodeId: string,
+  agent: string,
+  scope?: string,
+): Promise<AgentWorktree> {
+  const { worktree } = agentWorktreePlace(runId, nodeId, agent, scope);
+  // Beside it until the files are in the worktree, so a process that dies meanwhile loses none of them.
+  const aside = `${worktree}.left`;
+  if (fs.existsSync(worktree) && !fs.existsSync(path.join(worktree, '.git')) && !fs.existsSync(aside)) {
+    fs.renameSync(worktree, aside);
+  }
+  const w = await prepareAgentWorktree(projectDir, runId, nodeId, agent, scope);
+  if (fs.existsSync(aside)) {
+    const isLink = (p: string) => !!fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink();
+    // A directory in place of one the worktree links (node_modules) stays out: the project has it.
+    fs.cpSync(aside, worktree, {
+      recursive: true,
+      verbatimSymlinks: true,
+      filter: (from, to) => !(isLink(to) && fs.lstatSync(from).isDirectory()),
+    });
+    fs.rmSync(aside, { recursive: true, force: true });
+  }
+  return w;
+}
+
+/** Commit what the agent left to its branch and remove the worktree, kept when not all of it could be; the branch stays. */
 export async function finishAgentWorktree(
   w: AgentWorktree,
   message: string,
 ): Promise<{ commit?: string; error?: string }> {
-  let commit: string | undefined;
-  let error: string | undefined;
-  try {
-    commit = await commitWorktree(w.worktree, message);
-  } catch (err) {
-    error = `could not commit ${w.agent}'s work to ${w.branch}: ${(err as Error).message}`;
-  }
-  // A worktree whose work could not be committed is kept, so the work is not lost with it.
-  if (!error) await removeWorktree(w.repo, w.worktree).catch(() => undefined);
-  return { ...(commit ? { commit } : {}), ...(error ? { error } : {}) };
+  const { commit, kept } = await putAwayWorktree(w.repo, w.worktree, message);
+  return {
+    ...(commit ? { commit } : {}),
+    ...(kept ? { error: `${w.agent}'s worktree ${w.worktree} is kept, its work not all on ${w.branch}: ${kept}` } : {}),
+  };
 }
 
 // ─── Merging the branches, committing a turn ────────────────────────────────
@@ -364,6 +390,9 @@ export async function selectCandidate(args: SelectArgs): Promise<Selection> {
     };
   }
 
+  // What was compared when a cancel came is not a comparison: no winner, and an unfinished check counts against nobody.
+  const cancelled = (): Selection => ({ reason: 'cancelled', decidedBy: 'none', candidates: list(), costUsd });
+
   // 1. The contract.
   const checks = args.contract?.checks.length ? args.contract : undefined;
   const results = new Map<string, CheckResult[]>();
@@ -374,15 +403,18 @@ export async function selectCandidate(args: SelectArgs): Promise<Selection> {
       const report = reports.get(c.agent)!;
       try {
         const r = await args.evaluate(c);
+        if (args.signal?.aborted) break;
         results.set(c.agent, r);
         report.passed = contractPassed(r);
         const failed = r.filter((x) => x.required && !x.passed).map((x) => x.id);
         if (failed.length) report.failed = failed;
       } catch (err) {
+        if (args.signal?.aborted) break;
         report.passed = false;
         report.error = (err as Error).message;
       }
     }
+    if (args.signal?.aborted) return cancelled();
     pool = pool.filter((c) => reports.get(c.agent)!.passed === true);
     if (pool.length === 0) {
       return {
@@ -426,8 +458,9 @@ export async function selectCandidate(args: SelectArgs): Promise<Selection> {
   }
 
   // 3. Judges, among those still tied.
+  if (args.signal?.aborted) return cancelled();
   let judges: Selection['judges'];
-  if (args.judges?.length && pool.length > 1 && !args.signal?.aborted) {
+  if (args.judges?.length && pool.length > 1) {
     const names = pool.map((c) => c.agent);
     const diffs = await Promise.all(pool.map((c) => args.diff(c).catch(() => '')));
     const prompt = judgePrompt(args.task, pool, diffs);
@@ -448,8 +481,9 @@ export async function selectCandidate(args: SelectArgs): Promise<Selection> {
         return args.judge(target, i, prompt, schema);
       }),
     );
+    for (const a of answers) costUsd += a.costUsd;
+    if (args.signal?.aborted) return cancelled();
     judges = answers.map((a) => {
-      costUsd += a.costUsd;
       const v = a.value as { winner?: unknown; reason?: unknown } | undefined;
       const vote = typeof v?.winner === 'string' && names.includes(v.winner) ? v.winner : undefined;
       if (vote) reports.get(vote)!.votes = (reports.get(vote)!.votes ?? 0) + 1;

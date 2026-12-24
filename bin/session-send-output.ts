@@ -24,6 +24,10 @@ export const processOutput = (): Output => ({
   sharedTerminal: Boolean(process.stdout.isTTY && process.stderr.isTTY),
 });
 
+/** Nothing answers at the server's address. The OpenClaw plugin hosts the server too, on its first tool call. */
+export const noServerMessage = (url: string): string =>
+  `Cannot connect to ${url}: start the server with \`clawo serve\`, or set CLAWO_API_URL if it runs elsewhere`;
+
 type Result = Record<string, unknown>;
 
 /** What an orchestrated session's executor did, as the stderr line both forms end with. */
@@ -65,6 +69,7 @@ export function printSendResult(result: Result, opts: { json?: boolean; streamed
   for (const m of (result.failovers as Array<{ from: string; to: string; reason: string }> | undefined) ?? []) {
     io.err(`[usage limit on ${m.from}: answered by ${m.to} — ${m.reason}]\n`);
   }
+  if (typeof result.backgroundLost === 'string') io.err(`[${result.backgroundLost}]\n`);
   // The images and videos the engine generated, as files on this machine.
   for (const [field, kind] of [
     ['images', 'image'],
@@ -98,7 +103,7 @@ export async function streamSessionSend(
       body: JSON.stringify({ ...body, stream: true }),
     });
   } catch {
-    io.err(`Failed: Cannot connect to ${new URL(url).origin} — is the plugin running?\n`);
+    io.err(`Failed: ${noServerMessage(new URL(url).origin)}\n`);
     return 1;
   }
   if (!(resp.headers.get('content-type') ?? '').startsWith('text/event-stream') || !resp.body) {

@@ -67,8 +67,8 @@ const CARD_TTL_MS = 60_000;
 const POLL_MS = 20_000;
 /** How long an answer is waited for, at most, on the peer's side. */
 export const SEND_TIMEOUT_MS = 30 * 60_000;
-/** Failures in a row to reach a peer about an open task before it is given up. */
-const MAX_FOLLOW_FAILURES = 5;
+/** The first wait after a failure to reach a peer about an open task, doubled on each one in a row up to the poll time. */
+const FOLLOW_RETRY_MS = 1_000;
 /** How long a peer has to accept a message (its first event). */
 const ACCEPT_TIMEOUT_MS = 60_000;
 /** The most of an answer kept: the rest is cut. */
@@ -159,6 +159,11 @@ interface PeersFile {
 
 export function hashToken(token: string): string {
   return `sha256:${crypto.createHash('sha256').update(token).digest('hex')}`;
+}
+
+/** What tells one outbound link of a peer from the next: its URL and token. */
+function linkKey(url: string, token: string): string {
+  return hashToken(`${url}\n${token}`);
 }
 
 function sameHash(a: string, b: string): boolean {
@@ -322,8 +327,8 @@ export class PeerStore {
 
   /**
    * A new inbound link for `name`. A known peer's token is replaced (the old one stops working),
-   * and what this invite does not say is kept: what it may reach, wake, rate, size and expiry.
-   * Its token, once.
+   * and what this invite does not say is kept: what it may reach, wake, rate, size and expiry (one
+   * already past is not: the new link's has to be given). Its token, once.
    */
   invite(name: string, opts: InviteOptions = {}): { token: string; link: InboundLink } {
     if (!isPeerName(name)) throw new Error(`a peer's name is ${PEER_NAME.source}, not ${JSON.stringify(name)}`);
@@ -335,6 +340,11 @@ export class PeerStore {
     const link = this.update((peers) => {
       const rec = peers[name] ?? { name, id: crypto.randomBytes(6).toString('hex') };
       const prev = rec.inbound;
+      if (opts.expiresInMs === undefined && prev?.expiresAt && Date.parse(prev.expiresAt) <= now) {
+        throw new Error(
+          `the link for ${name} expired on ${prev.expiresAt}; say how long the new one works: --expires <duration> (30d, 12h), or --expires never`,
+        );
+      }
       rec.inbound = {
         tokenHash: hashToken(token),
         publish: opts.publish ?? prev?.publish ?? [],
@@ -610,6 +620,8 @@ interface StatusSeen {
 /** One event or task from the peer, read field by field: nothing it sends can throw here. */
 interface Seen {
   taskId?: string;
+  /** The context of a task, when the event carries the task. */
+  contextId?: string;
   status?: StatusSeen;
   /** The questions a task's history holds (the peer's own messages in it): none is missed for a later status. */
   asked?: Question[];
@@ -655,6 +667,7 @@ export function readEvent(raw: unknown): Seen {
       .flatMap((m) => questionsOf(m));
     return {
       taskId: str(task.id),
+      contextId: str(task.contextId),
       status: statusOf(task.status),
       ...(asked.length ? { asked } : {}),
       ...(text ? { artifact: { text, append: false } } : {}),
@@ -773,8 +786,9 @@ export interface PeerLinksOptions {
  * followed to their end.
  */
 export class PeerLinks {
-  private readonly clients = new Map<string, { client: A2aClient; at: number }>();
-  private readonly cards = new Map<string, { members: string[]; at: number; error?: string }>();
+  /** By peer; `link`: the URL and token it was made with (`linkKey`), and it serves only while they are the same. */
+  private readonly clients = new Map<string, { client: A2aClient; link: string; at: number }>();
+  private readonly cards = new Map<string, { members: string[]; link?: string; at: number; error?: string }>();
   private readonly following = new Map<string, Promise<void>>();
   private readonly streams = new Set<Stream>();
   private readonly tasks: OpenTasks;
@@ -830,26 +844,30 @@ export class PeerLinks {
     const link = this.store.get(peer)?.outbound;
     if (!link) throw new Error(`no outbound link to ${peer}`);
     checkTransport(link.url);
-    const known = this.clients.get(peer);
-    if (known && !fresh && Date.now() - known.at < CARD_TTL_MS) return known.client;
     const token = this.store.outboundToken(peer);
     if (!token) throw new Error(`the token for ${peer} cannot be read`);
+    const key = linkKey(link.url, token);
+    const known = this.clients.get(peer);
+    if (known?.link === key && !fresh && Date.now() - known.at < CARD_TTL_MS) return known.client;
     const client = await connectPeer(peer, link.url, token, this.opts.fetch);
-    this.clients.set(peer, { client, at: Date.now() });
+    this.clients.set(peer, { client, link: key, at: Date.now() });
     return client;
   }
 
   /** The members `peer` publishes to this clawo, from its extended card (cached for a minute; the last known kept when it cannot be read). */
   async members(peer: string): Promise<{ members: string[]; error?: string }> {
+    const url = this.store.get(peer)?.outbound?.url;
+    const token = this.store.outboundToken(peer);
+    const link = url && token ? linkKey(url, token) : undefined;
     const cached = this.cards.get(peer);
-    if (cached && Date.now() - cached.at < CARD_TTL_MS) return cached;
+    if (cached && cached.link === link && Date.now() - cached.at < CARD_TTL_MS) return cached;
     try {
       const client = await this.client(peer, true);
-      const v = { members: publishedMembers(client), at: Date.now() };
+      const v = { members: publishedMembers(client), link, at: Date.now() };
       this.cards.set(peer, v);
       return v;
     } catch (err) {
-      const v = { members: cached?.members ?? [], at: Date.now(), error: peerFailure(peer, '', err) };
+      const v = { members: cached?.members ?? [], link, at: Date.now(), error: peerFailure(peer, '', err) };
       this.cards.set(peer, v);
       return v;
     }
@@ -947,7 +965,8 @@ export class PeerLinks {
       peer,
       member,
       name,
-      contextId,
+      // A message the peer already had, sent again, is a task of the context it was first sent in.
+      contextId: seen.contextId ?? contextId,
       sender: post.from,
       origin: post.id,
       last: post.id,
@@ -1031,7 +1050,7 @@ export class PeerLinks {
   /**
    * Follow a task to its end, by its stream while there is one, else by asking for it and
    * subscribing to it again: a question asked back, its answer, or its failure, each posted
-   * here once. Given up at its deadline, or after failures in a row to reach the peer.
+   * here once. A peer that cannot be reached is tried again until the task's deadline: its answer waits there.
    */
   private async run(task: OpenTask, first?: { stream?: Stream; first: unknown }): Promise<void> {
     const a: Answer = { state: '', statusText: '', reply: '', cut: false };
@@ -1054,7 +1073,7 @@ export class PeerLinks {
             return this.end(task, lost ? `${task.name} did not answer` : peerFailure(task.peer, task.member, err));
           }
           this.warn(`[peers] ${task.name}: task ${task.taskId}: ${(err as Error).message}`);
-          if (++failures >= MAX_FOLLOW_FAILURES) break;
+          failures++;
         }
       }
       if (stream) {
@@ -1076,7 +1095,12 @@ export class PeerLinks {
         }
       }
       if (this.closed) return;
-      const wait = Math.min(subscribe ? 1_000 : this.pollMs, Math.max(0, task.deadline - Date.now()));
+      const next = failures
+        ? Math.min(FOLLOW_RETRY_MS * 2 ** (failures - 1), this.pollMs)
+        : subscribe
+          ? 1_000
+          : this.pollMs;
+      const wait = Math.min(next, Math.max(0, task.deadline - Date.now()));
       await new Promise((r) => setTimeout(r, wait).unref());
     }
     if (!this.closed) this.end(task, `${task.name} did not answer`);

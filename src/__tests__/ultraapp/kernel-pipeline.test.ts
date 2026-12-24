@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { UltraappManager, ultraappKernelRunId } from '../../ultraapp/manager.js';
 import { UltraappStore } from '../../ultraapp/store.js';
+import { completeSpec } from './complete-spec.js';
 import { RunKernel } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
 import { acquireLease, commit, loadRun, releaseLease } from '../../kernel/store.js';
@@ -69,6 +70,7 @@ async function buildOnce(): Promise<{ id: string; synthCalls: () => number }> {
     buildContract: PASSING_BUILD,
   });
   const id = await mgr.createRun();
+  await completeSpec(store, id);
   await mgr.startBuild(id);
   for (let i = 0; i < 200; i++) {
     const s = await store.readState(id);
@@ -98,6 +100,7 @@ describe('a build when the process stops', () => {
       buildContract: PASSING_BUILD,
     });
     const id = await mgr.createRun();
+    await completeSpec(store, id);
     await mgr.startBuild(id);
     await inCouncil;
 
@@ -183,12 +186,13 @@ describe('the ultraapp build pipeline is a kernel run', () => {
       buildContract: PASSING_BUILD,
     });
     const id = await mgr.createRun();
+    await completeSpec(store, id);
     await mgr.startBuild(id);
     for (let i = 0; i < 50 && !kernel.get(ultraappKernelRunId(id)); i++) {
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
 
-    mgr.cancelBuild(id);
+    await mgr.cancelBuild(id);
     release();
     await kernel.wait(ultraappKernelRunId(id));
     expect(loadRun(ultraappKernelRunId(id))?.state).toBe('cancelled');

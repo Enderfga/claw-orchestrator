@@ -150,6 +150,65 @@ describe('codex_resume', () => {
     expect(mockSpawn).not.toHaveBeenCalled();
   });
 
+  // `turn.completed` counts the whole thread; the rollout says what it held before this run.
+  it('records in the ledger what the resumed turn spent, and a run that failed', async () => {
+    const thread = '01a1fc82-7777-77b0-b944-3f5411a6e062';
+    const dir = join(codexHome, 'sessions', '2026', '11', '20');
+    mkdirSync(dir, { recursive: true });
+    const total = (at: string, input: number, cached: number, output: number) =>
+      JSON.stringify({
+        timestamp: at,
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output },
+          },
+        },
+      });
+    const rollout = join(dir, `rollout-2026-11-20T10-00-00-${thread}.jsonl`);
+    const before = [
+      JSON.stringify({ timestamp: '2026-11-20T10:00:00Z', type: 'turn_context', payload: { model: 'gpt-5.5' } }),
+      total('2026-11-20T10:00:05Z', 1000, 400, 50),
+    ];
+    const m = new SessionManager({}, nullLogger);
+    const p = m.codexResume({ last: true, message: 'go on', cwd: '/tmp' });
+    setTimeout(() => {
+      writeFileSync(rollout, [...before, total(new Date().toISOString(), 1600, 700, 80)].join('\n') + '\n');
+      finish(
+        proc,
+        [
+          { type: 'thread.started', thread_id: thread },
+          { type: 'turn.completed', usage: { input_tokens: 1600, cached_input_tokens: 700, output_tokens: 80 } },
+        ],
+        'done',
+      );
+    }, 10);
+    expect((await p).usage?.input_tokens).toBe(1600);
+    const rows = () => readRunLedger({ session: 'codex_resume' });
+    expect(rows().at(-1)).toMatchObject({
+      engine: 'codex',
+      model: 'gpt-5.5',
+      tokensIn: 600,
+      cachedTokens: 300,
+      tokensOut: 30,
+      ok: true,
+    });
+
+    proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+    const count = rows().length;
+    const failed = m.codexResume({ sessionId: thread, message: 'x' });
+    setTimeout(() => {
+      writeFileSync(rollout, [...before, total(new Date().toISOString(), 1100, 400, 50)].join('\n') + '\n');
+      proc.stderr.push('stream error\n');
+      finish(proc, [], undefined, 1);
+    }, 10);
+    await expect(failed).rejects.toThrow(/stream error/);
+    expect(rows()).toHaveLength(count + 1);
+    expect(rows().find((r) => !r.ok)).toMatchObject({ tokensIn: 100, tokensOut: 0, error: expect.any(String) });
+  });
+
   it('rejects with stderr when codex exits non-zero', async () => {
     const m = new SessionManager({}, nullLogger);
     const p = m.codexResume({ sessionId: 'missing', message: 'x' });
@@ -158,6 +217,70 @@ describe('codex_resume', () => {
       finish(proc, [], undefined, 1);
     }, 10);
     await expect(p).rejects.toThrow(/no rollout found/);
+  });
+
+  it('rejects with the reason codex reported on stdout, and counts as tool calls what the codex engine does', async () => {
+    const m = new SessionManager({}, nullLogger);
+    const limit = "You've hit your usage limit. Try again at 3:00 PM.";
+    const p = m.codexResume({ sessionId: 'thr-limit', message: 'x' });
+    setTimeout(() => {
+      proc.stderr.push('Reading prompt from stdin...\n');
+      finish(
+        proc,
+        [
+          { type: 'item.completed', item: { type: 'command_execution', exit_code: 0 } },
+          { type: 'item.completed', item: { type: 'error', message: 'a warning' } },
+          { type: 'item.completed', item: { type: 'hook_prompt' } },
+          { type: 'error', message: 'Reconnecting... 1/5' },
+          { type: 'turn.failed', error: { message: limit } },
+        ],
+        undefined,
+        1,
+      );
+    }, 10);
+    await expect(p).rejects.toThrow(`codex exited with code 1: ${limit}`);
+    expect(readRunLedger({ session: 'codex_resume' }).find((r) => r.error?.includes(limit))).toMatchObject({
+      ok: false,
+      toolCalls: 1,
+    });
+
+    // An `error` event the turn got over is not why it failed; one it did not is.
+    for (const [events, reason] of [
+      [[{ type: 'error', message: 'stream broke' }], /stream broke/],
+      [
+        [
+          { type: 'error', message: 'stream broke' },
+          { type: 'turn.completed', usage: {} },
+        ],
+        /from stderr/,
+      ],
+    ] as const) {
+      proc = createMockProcess();
+      mockSpawn.mockReturnValue(proc);
+      const q = m.codexResume({ sessionId: 'thr-limit', message: 'x' });
+      setTimeout(() => {
+        proc.stderr.push('from stderr\n');
+        finish(proc, [...events], undefined, 1);
+      }, 10);
+      await expect(q).rejects.toThrow(reason);
+    }
+  });
+
+  it('keeps a character whose bytes arrive in two chunks', async () => {
+    const m = new SessionManager({}, nullLogger);
+    const p = m.codexResume({ sessionId: 'thr-utf8', message: 'x' });
+    setTimeout(async () => {
+      const line = Buffer.from(
+        JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '中文' } }) + '\n',
+      );
+      const cut = line.indexOf(Buffer.from('中')) + 1;
+      proc.stdout.push(line.subarray(0, cut));
+      await new Promise((r) => setTimeout(r, 5));
+      proc.stdout.push(line.subarray(cut));
+      await new Promise((r) => setTimeout(r, 5));
+      finish(proc, [], undefined);
+    }, 10);
+    expect((await p).text).toBe('中文');
   });
 });
 

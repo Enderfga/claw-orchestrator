@@ -8,7 +8,7 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { exec, execOk, lastLines, MAX_CAPTURE_BYTES } from '../../kernel/exec.js';
+import { exec, lastLines, MAX_CAPTURE_BYTES } from '../../kernel/exec.js';
 
 describe('kernel exec', () => {
   it('returns the exit code as data rather than throwing', async () => {
@@ -46,6 +46,33 @@ describe('kernel exec', () => {
     expect(Date.now() - started).toBeLessThan(5000);
   });
 
+  // A process in a session of its own is outside the group the timeout kills, and holds the output open.
+  const DETACHED =
+    "const c = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 12000)'], " +
+    "{ detached: true, stdio: 'inherit' }); c.unref(); console.log('pid ' + c.pid);";
+  const reap = (out: string): void => {
+    try {
+      process.kill(Number(/pid (\d+)/.exec(out)?.[1]), 'SIGKILL');
+    } catch {
+      // Gone already.
+    }
+  };
+
+  it('ends at the timeout though a process in another session holds the output open', async () => {
+    const r = await exec(process.execPath, ['-e', `${DETACHED} setInterval(() => {}, 1000);`], { timeoutMs: 1000 });
+    reap(r.out);
+    expect(r.timedOut).toBe(true);
+    expect(r.durationMs).toBeLessThan(7000);
+  }, 20_000);
+
+  it('ends with the exit code of a command that left such a process behind', async () => {
+    const r = await exec(process.execPath, ['-e', `${DETACHED} process.exitCode = 3;`], { timeoutMs: 9000 });
+    reap(r.out);
+    expect(r).toMatchObject({ code: 3, timedOut: false });
+    expect(r.out).toMatch(/^pid \d+\n$/);
+    expect(r.durationMs).toBeLessThan(7000);
+  }, 20_000);
+
   it('keeps only the tail when a command floods stdout', async () => {
     const r = await exec(
       'sh',
@@ -66,11 +93,6 @@ describe('kernel exec', () => {
   it('feeds stdin when input is supplied', async () => {
     const r = await exec('cat', [], { input: 'hello-stdin' });
     expect(r.out).toBe('hello-stdin');
-  });
-
-  it('execOk collapses to a boolean', async () => {
-    expect(await execOk('true')).toBe(true);
-    expect(await execOk('false')).toBe(false);
   });
 
   it('lastLines keeps the end of the output', () => {

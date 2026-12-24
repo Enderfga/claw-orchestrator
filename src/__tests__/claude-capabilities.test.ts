@@ -762,6 +762,27 @@ describe('PersistentClaudeSession engine capabilities', () => {
       });
       expect(await readEngineQuota('claude', {})).toBeUndefined();
     });
+
+    it("reads each source on its own scale: get_usage's percentages, the event's fractions", async () => {
+      const session = await started();
+      proc.replies.get_usage = () => ({
+        response: {
+          rate_limits_available: true,
+          rate_limits: {
+            five_hour: { utilization: 1 },
+            seven_day: { utilization: 0.5 },
+            model_scoped: [{ display_name: 'Opus', utilization: 1 }],
+          },
+        },
+      });
+      const used = async () => (await readEngineQuota('claude', { session }))?.windows.map((w) => w.usedPercent);
+      expect(await used()).toEqual([1, 0.5, 1]);
+      proc.emitLine({
+        type: 'rate_limit_event',
+        rate_limit_info: { status: 'allowed', unifiedWindows: { a: { utilization: 1 }, b: { utilization: 1.02 } } },
+      });
+      expect(await used()).toEqual([100, 102]);
+    });
   });
 
   describe("a plan-mode turn's plan", () => {

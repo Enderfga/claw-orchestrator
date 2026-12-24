@@ -56,6 +56,103 @@ export function scanCovers(declared: Set<string>, helpFlags: Set<string>): boole
   return listed.filter((f) => declared.has(f)).length / listed.length >= 0.5;
 }
 
+/**
+ * Why a --help reading says nothing: no flags at all, or no subcommands for an
+ * engine whose subcommands were reviewed. Both read like "nothing new". The exit
+ * code is not consulted, since some CLIs exit non-zero on help.
+ */
+export function helpScanProblem(
+  flags: Set<string>,
+  commands: Set<string>,
+  reviewedCommands: string[],
+): string | undefined {
+  if (![...flags].some((f) => f !== '--help' && f !== '--version')) return 'it lists no flags';
+  if (reviewedCommands.length && !commands.size) return 'it lists no subcommands, and some were reviewed';
+  return undefined;
+}
+
+// ─── Published prices ───────────────────────────────────────────────────────
+
+export interface PublishedPrice {
+  id: string;
+  input: number;
+  cached: number;
+  output: number;
+  /** Marked retired or deprecated on the vendor's page — still priced, no longer offered. */
+  retired?: boolean;
+}
+
+export interface MarkdownTable {
+  header: string[];
+  rows: string[][];
+}
+
+/** Every markdown table between `heading` and the next heading. */
+export function tablesUnder(md: string, heading: string): MarkdownTable[] {
+  const lines = md.split('\n').map((l) => l.trim());
+  const start = lines.indexOf(heading);
+  const tables: MarkdownTable[] = [];
+  if (start < 0) return tables;
+  let table: MarkdownTable | undefined;
+  for (const line of lines.slice(start + 1)) {
+    if (/^#{1,6} /.test(line)) break;
+    if (!line.startsWith('|')) {
+      table = undefined;
+      continue;
+    }
+    const cells = line
+      .split('|')
+      .slice(1, -1)
+      .map((c) => c.trim());
+    if (!table) tables.push((table = { header: cells, rows: [] }));
+    else if (!cells.every((c) => /^:?-+:?$/.test(c))) table.rows.push(cells);
+  }
+  return tables;
+}
+
+/** First dollar amount in a cell; null for a `-` placeholder. */
+export function money(cell: string): number | null {
+  const m = cell.match(/\$([0-9]+(?:\.[0-9]+)?)/);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * The Standard tier of OpenAI's pricing page, short-context columns. OpenAI publishes
+ * identically shaped tables per tier (Standard, Batch, Flex, Fast); reading the
+ * wrong one is how o4-mini ended up in this repo at half price. Standard is itself
+ * more than one table, with different columns in a different order, so each is read
+ * by its own header. The long-context columns are a separate tier the registry does
+ * not model, as `src/models.ts` states at its GPT-5.5 entry.
+ */
+export function openaiStandardPrices(md: string): { prices: PublishedPrice[]; note?: string } {
+  const tables = tablesUnder(md, '### Standard pricing data');
+  if (!tables.length) return { prices: [], note: 'openai Standard pricing: no table found — format changed?' };
+  const prices: PublishedPrice[] = [];
+  const unread: string[] = [];
+  for (const { header, rows } of tables) {
+    const col = (re: RegExp) => header.findIndex((h) => re.test(h));
+    const iInput = col(/^(short context )?input$/i);
+    const iCached = col(/^(short context )?cached input$/i);
+    const iOutput = col(/^(short context )?output$/i);
+    if (iInput < 1 || iCached < 1 || iOutput < 1) {
+      unread.push(header.join(' | '));
+      continue;
+    }
+    for (const cells of rows) {
+      const id = cells[0].replace(/\s*\(.*$/, '').trim();
+      const input = money(cells[iInput] ?? '');
+      const cached = money(cells[iCached] ?? '');
+      const output = money(cells[iOutput] ?? '');
+      if (!id || input === null || cached === null || output === null) continue;
+      prices.push({ id, input, cached, output });
+    }
+  }
+  if (unread.length) {
+    return { prices, note: `openai Standard pricing columns not found — header is: ${unread.join('; ')}` };
+  }
+  return prices.length ? { prices } : { prices, note: 'openai Standard pricing tables parsed empty — format changed?' };
+}
+
 // ─── Slash commands and RPC methods ─────────────────────────────────────────
 
 /** A command an engine lists, and the other names it answers to. */

@@ -4,9 +4,7 @@
  * queries the modes ask of a forum.
  */
 
-import path from 'node:path';
 import { loadRun } from '../store.js';
-import { liveHubs } from './registry.js';
 import { forumTeam } from './roster.js';
 import {
   authoredLedger,
@@ -14,7 +12,6 @@ import {
   forumRuntimeEvents,
   isStandaloneForumId,
   postHash,
-  spoolReady,
   tryReadSpoolConfig,
   viewOf,
   type ForumView,
@@ -328,14 +325,4 @@ export function forumPosts(id: string, query: ForumPostsQuery = {}): ForumPost[]
 /** All posts and events, for a caller outside the team (the orchestrator, a tool). */
 export function forumSnapshot(runId: string): { posts: ForumPost[]; events: ForumEvent[] } {
   return viewOf(runId);
-}
-
-/** A live hub's member, when there is one in this process. */
-export function liveMember(id: string, name: string) {
-  return liveHubs.get(id)?.memberInfo(name);
-}
-
-/** The events file of a forum's spool, put back from the store if it is gone. */
-export function spoolEvents(id: string): string {
-  return path.join(spoolReady(id), 'events.jsonl');
 }

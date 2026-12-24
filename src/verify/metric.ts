@@ -15,6 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { RE2JS } from 're2js';
 import { exec, lastLines } from '../kernel/exec.js';
+import { ignoredDirsNamed } from './tamper.js';
 import { canonicalJson, type CheckResult, type MetricCheck } from './contract.js';
 
 export interface BaselineStore {
@@ -48,6 +49,8 @@ export function memoryBaselineStore(): BaselineStore {
   return { get: (k) => m.get(k), set: (k, v) => void m.set(k, v) };
 }
 
+/** Installed dependencies, linked into the base worktree; a vendored directory may differ at the base, so it is not. */
+const LINKED_DIRS = new Set(['node_modules', '.venv', 'venv']);
 const DEFAULT_TIMEOUT_MS = 10 * 60_000;
 const LAST_NUMBER = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
 
@@ -159,7 +162,7 @@ export interface BaseWorktreeHandle {
 /**
  * Run `fn` against a temporary detached git worktree of `baseSha`, with the
  * candidate repository's untracked dependency directories (`node_modules`,
- * `.venv`) linked in so both trees run with the same tools. Always removes the
+ * `.venv`, `venv`; ignored ones at any depth) linked in so both trees run with the same tools. Always removes the
  * worktree on exit.
  */
 export async function withBaseWorktree<T>(
@@ -178,11 +181,13 @@ export async function withBaseWorktree<T>(
   });
   if (added.code !== 0) return { ok: false, error: `could not check out the base commit: ${lastLines(added.err, 3)}` };
   try {
-    // The candidate's dependency directories, so the base runs with the same tools.
-    for (const name of ['node_modules', '.venv']) {
-      const source = path.join(repo, name);
-      if (fs.existsSync(source) && !fs.existsSync(path.join(tree, name))) {
-        fs.symlinkSync(fs.realpathSync(source), path.join(tree, name));
+    // The candidate's dependency directories, so the base runs with the same tools. The root's are
+    // linked ignored or not: a `node_modules/` pattern does not match one that is itself a link.
+    for (const rel of new Set(['node_modules', '.venv', ...(await ignoredDirsNamed(repo, LINKED_DIRS))])) {
+      const source = path.join(repo, rel);
+      const target = path.join(tree, rel);
+      if (fs.existsSync(source) && fs.existsSync(path.dirname(target)) && !fs.existsSync(target)) {
+        fs.symlinkSync(fs.realpathSync(source), target);
       }
     }
     // The same directories, in the base's tree: the run's, and a check's own
