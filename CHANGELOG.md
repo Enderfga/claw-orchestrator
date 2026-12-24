@@ -7,6 +7,210 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.16.0] - 2026-12-24
+
+### Changed
+
+- The CLI refuses words left over after a command's arguments: `clawo solve fix the login bug` ran on `fix`, and now
+  starts nothing and exits 1. Put a task or message of several words in quotes.
+- A number flag takes only a number, 0 or more: `--max-budget '$5'`, an empty value and a negative one are refused
+  before anything starts, where the cap was dropped; 0 is still no cap. `clawo serve -p` takes only a port, and
+  `--ultraapp-runtime` only `host` or `docker`.
+- `clawo session-start` runs the session in the directory you call it from and prints it; a relative `-d` is read from
+  there too, also by the agents, skills and rules commands. Both meant the server's directory; pass `-d <dir>` for
+  another, while a session resumed by name keeps its own.
+- A session start with an unknown engine name is refused; it ran Claude Code under that name. For `-e agy:<model>`,
+  write `-e agy -m <model>`; `solve`, `mode` and `fanout` still take both in one.
+- `clawo workflow approve <id> <word>` rejects on `reject`, `rejected`, `deny`, `denied`, `no`, `n` or `false`, approves
+  on `approve`, `approved`, `yes`, `y`, `true` or no word, and refuses any other, where most words approved. A remark
+  goes in `--comment`.
+- `clawo msg send --re` takes one message id, or several with commas, so the recipient and the text can follow it. For
+  more, repeat the flag: `--re p00012 --re p00013`.
+- Ctrl-C or `SIGTERM` on `clawo delegate` outside a session stops the session it started. Give it `--name <session>` to
+  let the task go on.
+- `clawo agents-create`, `skills-create` and `rules-create` refuse a name that exists; they overwrote its file, so edit
+  or remove that first. Agent files now have the `name` Claude Code requires; add one to files made by earlier versions.
+- `clawo config set` and `unset` refuse a config file that is not a valid JSON object, where `set` dropped the settings
+  it held. Fix the file first.
+- `workflow_approve` (`approved`), `project_purge` (`all`) and `session_rewind` (`files`) take only `true` or `false`.
+  Send a JSON boolean, not a string; `approved` has to be given.
+- `workflow_start` refuses a template name it does not know and lists the valid ones; it started the code-writing
+  `solve`. For a review, use `mode-review`.
+- Starting a run under the id of one that exists leaves that run alone; the start was refused only after the live run
+  had been cancelled. Pick another id, or resume the run.
+- `maxBudgetUsd` on a run counts more of what it spends: failed, timed-out and retried attempts, agents that ran as a
+  mode, every repair round of a goal, subflows, and the `council` template, which ignored the cap. Raise a cap that a
+  run now reaches.
+- A subflow node without `timeoutMs` has no time limit, where it was cut at 30 minutes. Set `timeoutMs` to keep one.
+- A workflow with more than one fan-out writes each one's answers to `outputs/<node>/` in the run's directory, not to
+  `outputs/`, where a later one replaced them. Take each path from the result's `outputFile`.
+- In a run whose directory is below the repository root, a contract's `requirePaths` and `forbidPaths` are relative to
+  that directory, `.` included, and `maxFiles` counts new files in the whole repository. Rewrite `requirePaths` written
+  from the root, which fail with a hint; `forbidPaths` written from it still hold.
+- Every agent started for a session with a `launcher` runs under it: delegates, executors, swarm workers, and the agents
+  of its modes and runs, whose contract checks then get the minimal environment. Use a launcher that takes any engine's
+  command line, and list the variables the checks need in `passEnv`.
+- On a session started with `worktree`, a mode runs only by the engine's native route, and a mode with a `contract` is
+  refused, since other agents and the checks work in the session's directory. Use a session without `worktree` for
+  those.
+- A Claude Code goal with `sandboxMode: 'workspace-write'` runs in that sandbox, and a Codex goal that names no sandbox
+  stays in one when it moves to Claude Code, Grok or Cursor. Leave the mode out on Claude Code, or set
+  `danger-full-access` on Codex, to run without one.
+- `session_handoff` keeps the tools a session denies and its turn limit, and refuses an engine that takes no tool list
+  (any but Claude Code and Grok); a Claude Code session with `tools` or `restricted` is refused `fallbackEngines` other
+  than Claude Code. Choose an engine that takes the limit, or lift it first.
+- `session_update_tools`, and a model switch that has to restart the engine, are refused while a message waits, an
+  orchestrated send runs or background work has not reported back. Try again once the session is idle.
+- A swarm refuses a worker whose session name another session has, and one that names no engine when `swarm.engines`
+  leaves out the coordinator's. Give the worker another name, or an engine of the list.
+- `council_accept` removes only that council's worktrees, `council/<agent>` branches and review files, and `plan.md`. It
+  also deleted your own worktrees under `.worktrees/` and all of `reviews/`; remove those yourself if you want them
+  gone.
+- Failures that read as results are errors: a council round in which every agent failed ends it with status `error`,
+  `autoloop_chat` fails when the Planner's turn did, and an ACP prompt cut short ends with the reason. Handle the error
+  where you read an empty or partial answer.
+- UltraApp refuses to build an unfinished spec, a run already being built, or an app whose name another run has
+  deployed, queued or building. Finish the spec, cancel the build first, or rename the app.
+- Closing the connection to the OpenAI-compatible endpoint stops the turn. Keep the connection open until the answer, or
+  use a session or a workflow for work that should outlive the caller.
+- `clawo peer invite` for a peer whose link has expired asks for a new expiry; it gave out a token that had already
+  expired. Add `--expires <duration>` or `--expires never`.
+- OpenClaw is an optional peer dependency: `npm install -g @enderfga/claw-orchestrator` no longer installs it, nor needs
+  the Node version it asks for. If you use the plugin and relied on that copy, install `openclaw` itself.
+
+### Fixed
+
+- **Spend and caps**
+  - A spend cap counts everything a send has spent while its turn is sent again (a structured-output retry, another
+    account or engine), and what a delegate, executor or worker spent in a turn that was stopped.
+  - A turn that times out, is interrupted or is stopped at a cap is recorded with what it used, or an estimate from its
+    text, on Claude Code, Grok, Cursor, OpenCode and one-shot custom engines. It was often recorded as free.
+  - Side questions answered by Codex, Grok and OpenCode 2, and `codex_resume` runs, have rows of their own in the run
+    ledger.
+  - Ledger rows name the engine version a turn ran on after a CLI is upgraded under a running server, and
+    `sessions_overview` keeps a session's turns and cost after a model switch, a tool update or a failover.
+- **Goals**
+  - A steer is no longer lost when the turn it was for finishes the goal, fails, meets a usage limit or ends with its
+    engine: it goes into the next turn, or back to the run's queue. A goal that moves to another engine opens there with
+    what the user has said so far.
+  - A goal at a usage limit waits until the reset the engine names, and without one keeps trying past a five-hour
+    window; it gave up after about four hours. A goal on an engine that is not installed fails at once, or goes on on
+    its next fallback.
+  - A goal on Cursor or OpenCode goes on in its conversation after failed checks or a restart, where its second round
+    could not start.
+  - A Claude Code goal whose agent waits for a background command goes on when the command ends, and is met in that
+    turn. It was taken for paused, resumed later and later, and a goal met meanwhile was set again from the start.
+  - The turn in flight counts against the run's cap, and what it had spent is kept when the server is killed. A long
+    turn was counted only at its end, and one cut short by a kill never.
+  - A blocked goal says why it is blocked, not an old connection error, and a goal met on the stretch that crosses its
+    token budget ends complete.
+- **Workflows**
+  - Cancelling a run, or shutting the server down, takes effect at once during a retry's wait and while judges work, and
+    a cancelled run merges no candidate.
+  - A resumed run keeps its repair rounds, goes on with the subflow and the goal worktrees it was waiting for, keeps the
+    directory and permission limits it started with, and stays failed when its last node had failed.
+  - A retry is given the steers, gate comments and forum posts its failed attempts had, and a retried fan-out runs its
+    goals again; it handed back their old results.
+  - `clawo/<runId>` holds an isolated run's work when commits are signed and when the agent used a branch of its own.
+    Work that diverged is on `clawo/<runId>-head`.
+  - A subflow that times out stops its child run, and a fan-out that fails names the agents that failed and why.
+    `review`, `deep-research` and `boost` start all their agents on ACP engines.
+- **Sessions**
+  - A session whose engine process exits between turns starts again on its conversation with the next message, where
+    every later send failed. The error of an engine that exits includes what it printed last.
+  - A session that is stopped stays stopped while it starts, restarts, or changes account or engine, and its commands
+    end with it: one that ignores the stop signal is killed five seconds later.
+  - A turn that is stopped fails with the reason, and `clawo session-send` exits 1, also when the engine answers the stop
+    with a result, as Grok does.
+  - Idle time counts from the end of the last turn, and a session whose goal is at work is not unloaded. A goal could
+    lose its engine in the middle of a turn.
+  - A session that comes back to an engine after a failover has the model and settings it had there. One whose engines
+    are all at their limit keeps its conversation for the next start by name.
+  - A session on an ACP, custom or A2A engine started from a preset id or URL resumes by name alone, a Claude Code alias
+    such as `opus` stays an alias, and a session used in one clawo process resumes from another already running.
+  - A message that starts with an absolute path keeps the session's `jsonSchema`, `turnCommand` and `mode`; it was taken
+    for a slash command. An interrupt that comes before the turn has started, or during the compaction before it, stops
+    the message.
+  - More forms of an HTTP 429 count as a rate limit, and an error that merely contains the number does not.
+  - After a crash, clawo ends the engine processes left behind by their start time, so an agent CLI of yours that got
+    the same process id is left alone.
+  - Text in Chinese, accented letters or emoji stays whole in long engine output, HTTP requests and the built-in proxy,
+    and a U+2028 or U+2029 no longer splits an engine's message.
+- **Engines**
+  - Claude Code: the quota before a first turn shows a window 1% used as 1%, not 100%. `contextPercent` follows the
+    session's current model, turns Claude Code starts itself are counted once, an alias such as `opus` on a single send
+    goes to it as named, and no account change ahead of a limit ends background work.
+  - Codex: resuming a thread whose session file is compressed or very large no longer bills its history to the first
+    turn, and each turn is priced at the model it ran on. On `codex-app`, a start, an interrupt or a steer that gets no
+    answer ends after a limit, and `session_aside` works right after a rewind.
+  - Antigravity: a turn that fails or times out returns what it had written, and images made before a refused tool,
+    beside the error. `/teamwork [P0] …` skips the interview, and `appendSystemPrompt` reaches the agent when the first
+    message is a bare command.
+  - Grok: a session whose first turn was cut short goes on in its conversation, and `forkSession` forks once, not on
+    every turn. Side questions on the unified CLI have a cost, and `GROK_BIN` is used to read what background runs
+    spent.
+  - Cursor: a message goes in on stdin, so a very long one, or one that starts with a dash, runs as a turn. A broken
+    link in `~/.cursor` no longer makes a session write its model into your default.
+  - OpenCode: reasoning tokens count as output, and the cost no longer drops after a turn that reported none. A native
+    goal is followed through background commands, and ends blocked with its reviewer's reason after one resume.
+  - ACP agents: an agent's error shows its own text, so a usage limit moves the session on. Compaction and resume keep
+    the spend straight, a timed-out turn's text stays out of the next reply, and a start with no answer ends after 5
+    minutes.
+  - A2A agents: a turn follows its task past a dropped connection or a gateway's 5xx for up to five minutes, and
+    stopping the session or the server cancels the task.
+  - Custom engines: a turn is counted once, with cache writes, and one the CLI reports as failed fails with its reason.
+    After a timeout or an error the next message waits for the late reply; each later reply answered the message before
+    it.
+- **Councils, swarms and autoloops**
+  - A council interrupted by a restart carries on from each agent's worktree and branch, where the resume deleted their
+    commits. It reads votes such as `**Consensus:** YES`, and counts an agent whose turn failed as a NO while keeping
+    its report.
+  - A fan-out's synthesis pass is denied the tools its session denies, as its agents are.
+  - A swarm hands a failed turn's posts to the member again after 30 seconds, and an unattended one whose worker or
+    coordinator keeps failing can end.
+  - Landing a worker with an unresolved merge conflict is refused, work git could not commit keeps its worktree, and the
+    end lists every branch with commits nobody landed.
+  - An autoloop goes on after a failed turn: the Planner is told of a Coder's, and a failed review runs again after 1
+    minute, then 5. One that pauses itself pushes you the reason and how to resume.
+- **Messages and peers**
+  - A reply that starts with inline code in triple backticks no longer hides the blocks after it, and an answer block
+    arrives whole however long its first line is.
+  - An agent in a terminal gets only its own messages, and each once, also when the engine is slow to confirm. A message
+    to a stopped session expires with a notice to its sender, and a remote agent not heard from for six hours leaves the
+    member list.
+  - A peer or A2A client reaches the member of exactly the name it gives, and a replaced token or address is used from
+    the next message. A question to a peer's agent outlasts a network outage, up to the exchange's 35-minute limit.
+  - Sending and reading messages no longer slows down as the history grows.
+- **Verification**
+  - `diff_policy`, the test-reference check and the evidence patch take in files with non-ASCII names and changes past
+    the first 512 KB. A patch over 8 MB names the files it leaves out.
+  - A linter's input files, the `tsconfig.json` of a new package, and benchmark, type-test and Django test files may
+    change without the run being refuted. Agents are told which files a check runs.
+  - A verdict stands when another worktree inside the project is edited, and base-commit checks find nested
+    `node_modules`.
+  - A check ends at its timeout though a server it started holds its output open, and a `jsonSchema` is no longer
+    checked against an earlier one with the same `$id`.
+- **UltraApp**
+  - Cancelling a build stops it at once, its agents included, and deleting a run cancels its build first. A replaced
+    input, output or step replaces the old one in the spec; the app was built with both.
+  - Stop, start and delete act only on the app's own process, an app no longer comes up on another's port, and a missing
+    `docker` fails the operation, not the server.
+  - An interview goes on after the idle limit, a failed build or turn gives its reason in the chat, and feedback the
+    classifier could not read changes nothing. A small patch works from the app's code and needs no Docker in host mode.
+- **CLI, server and dashboard**
+  - `--wait` goes on through a minute without the server, prints the error a goal is held up by, and names the command
+    that continues a run a restart left suspended. `clawo swarm` returns when the server is gone for 30 seconds or
+    `--timeout` passes.
+  - When no server answers, the CLI says to run `clawo serve` or set `CLAWO_API_URL`, and `clawo serve` on another port
+    prints the address to export. `clawo solve` and `clawo fanout` take `--cursor`, and `clawo solve` takes `--a2a`.
+  - The OpenAI-compatible endpoint answers parallel new conversations, which stopped one another, and reads `developer`
+    messages as the system prompt. Streamed turns through the built-in proxy report their tokens.
+  - The dashboard shows when it is signed out or a request failed, follows a council's rounds and status, and no longer
+    mixes two runs opened quickly.
+- **Install and docs**
+  - `install.sh` shows npm's error when the install fails, and no longer reports a restarted gateway or a loaded plugin
+    as a failure. The references describe engine picks, hooks, contracts and timeouts as the code has them.
+
 ## [8.15.1] - 2026-12-22
 
 ### Added
