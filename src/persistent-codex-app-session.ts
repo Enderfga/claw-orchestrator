@@ -40,7 +40,7 @@
 
 import { ChildProcess } from 'node:child_process';
 import { LineReader } from './line-reader.js';
-import { afterLastOutput, killEngineGroupLater, killEngineTree, spawnEngine } from './engine-spawn.js';
+import { afterLastOutput, EXIT_REPORT_MS, killEngineGroupLater, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -1278,10 +1278,11 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
         }, timeoutMs);
       }
       this.proc!.stdin!.write(msg, (err) => {
+        // The server is gone or going: its exit, reported just after, says why. This stands if none comes.
         if (err) {
-          this.pendingRequests.delete(id);
-          if (timer) clearTimeout(timer);
-          reject(err);
+          setTimeout(() => {
+            if (this.pendingRequests.delete(id)) done(reject)(err);
+          }, EXIT_REPORT_MS).unref?.();
         }
       });
     });

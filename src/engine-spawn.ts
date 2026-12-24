@@ -176,6 +176,8 @@ export function killEngineGroupLater(child: ChildProcess): void {
 
 /** How long an exited engine's output may take to be read to its end. */
 const OUTPUT_DRAIN_MS = 500;
+/** How long an error on an engine's pipes waits for the exit that explains it to be reported. */
+export const EXIT_REPORT_MS = 2_000;
 
 /**
  * Run `then` once what an engine that has exited printed last is read: the reason it gives may still be in the

@@ -365,6 +365,14 @@ describe('acp engine', () => {
     await expect(turn(crashing, 'CRASH')).rejects.toThrow(/exited \(code 3\); its stderr ended: FATAL heap$/);
   });
 
+  it('gives the exit of an agent for a write that failed because it had exited', async () => {
+    const s = await open({}, { FIXTURE_STDERR: 'FATAL heap' });
+    await expect(turn(s, 'CRASH')).rejects.toThrow(/exited/);
+    const reason = (err: Error) => (s as unknown as { _exitReason(e: Error): Promise<Error> })._exitReason(err);
+    expect((await reason(new Error('write EPIPE'))).message).toMatch(/exited \(code 3\)/);
+    expect((await reason(new Error('bad params'))).message).toBe('bad params');
+  });
+
   it('interrupts the prompt in flight with session/cancel: it ends cancelled, and the session carries on', async () => {
     const s = await open({ permissionMode: 'bypassPermissions' });
     expect(s.interruptRun()).toBe(false);

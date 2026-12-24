@@ -732,6 +732,20 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
     );
   });
 
+  it('says why the app-server exited when the exit is what failed a write', async () => {
+    const proc = createMockProc(() => undefined);
+    proc.stdin.write = (_line: string, cb?: (e?: Error) => void) => {
+      cb?.(new Error('write EPIPE'));
+      return false;
+    };
+    mockSpawn.mockReturnValue(proc);
+    const started = new PersistentCodexAppServerSession({ name: 't', cwd: '/tmp', engine: 'codex-app' }).start();
+    proc.stderr.emit('data', Buffer.from('error: bad config\n'));
+    proc.emit('exit', 1);
+    proc.emit('close', 1);
+    await expect(started).rejects.toThrow(/exited \(code=1\).*bad config/);
+  });
+
   it('says what the app-server printed when it exits, before a request or a turn is answered', async () => {
     const starting = createMockProc(() => undefined);
     mockSpawn.mockReturnValue(starting);

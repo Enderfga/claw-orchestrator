@@ -48,6 +48,7 @@ import * as acp from '@agentclientprotocol/sdk';
 import { AcpAgentState, type AcpPlanEntry, type AcpSetting, type AcpTurnSettings } from './acp-capabilities.js';
 import {
   afterLastOutput,
+  EXIT_REPORT_MS,
   killEngineGroupLater,
   killEngineTree,
   signalEngineGroup,
@@ -107,8 +108,8 @@ const ABANDONED_WAIT_MS = 5_000;
 const MAX_ERROR_DATA_CHARS = 500;
 /** How long a mode, model or effort change may take the agent. */
 const SETTING_TIMEOUT_MS = 30_000;
-/** How long after its connection closed an agent's exit may take to be reported. */
-const EXIT_REPORT_MS = 2_000;
+/** An error that says the agent's end of the pipes is gone, not why. */
+const LOST_CONNECTION_RE = /connection closed|EPIPE|ECONNRESET|stream was destroyed|write after end/i;
 /** How long `listCommands` waits for the agent's first command list. */
 const COMMANDS_WAIT_MS = 5_000;
 /**
@@ -690,12 +691,12 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
   }
 
   /**
-   * What to report for `err`: when it says the connection closed, the agent's exit, with its code and what
-   * it printed last. stdout ends before the exit is reported, so that is waited for. `err` itself when it
+   * What to report for `err`: when it says the connection closed, or a message could not be written to it, the
+   * agent's exit, with its code and what it printed last. Both come before the exit is reported, so that is waited for. `err` itself when it
    * says something else, when clawo stopped the agent, or when the agent closed stdout and lives on.
    */
   private async _exitReason(err: unknown): Promise<unknown> {
-    if (!this.proc || !this.exited || !(err instanceof Error && /connection closed/i.test(err.message))) return err;
+    if (!this.proc || !this.exited || !(err instanceof Error && LOST_CONNECTION_RE.test(err.message))) return err;
     let timer: NodeJS.Timeout | undefined;
     const lives = new Promise<unknown>((resolve) => {
       timer = setTimeout(() => resolve(err), EXIT_REPORT_MS);

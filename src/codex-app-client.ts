@@ -18,7 +18,7 @@ import { EventEmitter } from 'node:events';
 import { codexCostUsd, type CodexTokenTotals } from './codex-rollout.js';
 import type { AsideSpend } from './types.js';
 import { LineReader } from './line-reader.js';
-import { killEngineGroupLater, killEngineTree, spawnEngine } from './engine-spawn.js';
+import { EXIT_REPORT_MS, killEngineGroupLater, killEngineTree, spawnEngine } from './engine-spawn.js';
 import { sanitizeSecrets } from './sanitize.js';
 
 /**
@@ -176,10 +176,12 @@ export class CodexAppClient extends EventEmitter implements CodexRpc {
       }
       this.pending.set(id, entry);
       this.proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n', (err) => {
+        // The server is gone or going: its exit, reported just after, says why. This stands if none comes.
         if (err) {
-          if (entry.timer) clearTimeout(entry.timer);
-          this.pending.delete(id);
-          reject(err);
+          setTimeout(() => {
+            if (entry.timer) clearTimeout(entry.timer);
+            if (this.pending.delete(id)) reject(err);
+          }, EXIT_REPORT_MS).unref?.();
         }
       });
     });
