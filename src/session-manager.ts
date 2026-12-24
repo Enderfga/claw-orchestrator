@@ -347,29 +347,6 @@ function clipLog(args: unknown[]): unknown[] {
   );
 }
 
-/**
- * An executor held to the tools its session denies: `problem` names the engines of the spec that take no tool
- * list, and would run its tasks with those tools; `spec` is the spec without them, none when its own engine is one.
- */
-function heldExecutor(spec: ExecutorSpec, denied: string[] | undefined): { spec?: ExecutorSpec; problem?: string } {
-  const holds = (target: string): boolean => TOOL_LIST_ENGINES.has(target.trim().split(':')[0]);
-  const bad = denied?.length
-    ? [spec.engine, ...(spec.engines ?? []), ...(spec.fallbackEngines ?? [])].filter((t) => !holds(t))
-    : [];
-  if (!bad.length) return { spec };
-  const problem =
-    `executor: ${[...new Set(bad)].join(', ')} cannot be held to the tools the session denies ` +
-    `(${denied!.join(', ')}; engines ${[...TOOL_LIST_ENGINES].join(', ')})`;
-  if (!holds(spec.engine)) return { problem };
-  const kept = { ...spec };
-  for (const k of ['engines', 'fallbackEngines'] as const) {
-    const list = spec[k]?.filter(holds);
-    if (list?.length) kept[k] = list;
-    else delete kept[k];
-  }
-  return { problem, spec: kept };
-}
-
 /** The first `key:` of a Markdown file's frontmatter, unquoted when it is a JSON string (as clawo writes it). */
 function frontmatterValue(content: string, key: string): string {
   const value = new RegExp(`^---\\n(?:[\\s\\S]*?\\n)?${key}:\\s*(.+)`).exec(content)?.[1].trim() ?? '';
@@ -2385,16 +2362,7 @@ export class SessionManager {
     if (fullConfig.executor === undefined) delete fullConfig.executor;
     else {
       if (fullConfig.executorOf) throw new Error('an executor session cannot have an executor of its own');
-      const executor = heldExecutor(normalizeExecutorSpec(fullConfig.executor), fullConfig.disallowedTools);
-      if (executor.problem) {
-        // One the caller gave is refused; of one from the registry or the defaults file, what can hold them is kept.
-        if (config.executor !== undefined) throw new CapabilityUnsupportedError(executor.problem);
-        this.logger.warn(`[SessionManager] ${name}: ${executor.problem}; left out`);
-      }
-      if (executor.spec) fullConfig.executor = executor.spec;
-      else delete fullConfig.executor;
-    }
-    if (fullConfig.executor) {
+      fullConfig.executor = normalizeExecutorSpec(fullConfig.executor);
       // The planner's turns hand out work in text blocks: a reply held to a schema cannot.
       if (fullConfig.jsonSchema !== undefined) {
         throw new Error('executor and jsonSchema cannot be combined: the planner hands out work in its reply text');
@@ -3690,7 +3658,9 @@ export class SessionManager {
    * again, after a stop or an idle timeout — when it is not running. `entry`:
    * the engine a task runs on (`<executor-task engine>`, or `executor.engines`
    * in turn); one other than the executor's own runs on an executor beside it
-   * (`executorPlacement`), which works as the executor does. Its name.
+   * (`executorPlacement`), which works as the executor does. Its name. The tools
+   * the session denies are the planner's, as its sandbox is: the executor does
+   * what the planner may not.
    */
   private async _executorSession(name: string, managed: ManagedSession, entry?: string): Promise<string> {
     const spec = managed.config.executor as ExecutorSpec;
@@ -3717,7 +3687,6 @@ export class SessionManager {
       engine: on.engine,
       cwd: managed.cwd,
       ...(managed.config.addDir?.length ? { addDir: managed.config.addDir } : {}),
-      ...(managed.config.disallowedTools?.length ? { disallowedTools: managed.config.disallowedTools } : {}),
       ...(managed.config.mcpServers ? { mcpServers: managed.config.mcpServers } : {}),
       ...(on.model ? { model: on.model } : {}),
       ...(effort ? { effort } : {}),
@@ -8446,8 +8415,6 @@ export class SessionManager {
       );
     }
     this._refuseRestart(name, managed, 'updating tools');
-    const executors = [...this.sessions].filter(([, m]) => m.config.executorOf === name);
-    for (const [child, m] of executors) this._refuseRestart(child, m, `updating the tools of '${name}'`);
 
     // An agy session with no harvested conversation yet has no history to
     // preserve — restart it fresh instead of rejecting the update.
@@ -8481,13 +8448,6 @@ export class SessionManager {
       );
       // The same change on the engines a usage limit moved the session from, for when it comes back.
       for (const config of managed.failover?.configs.values() ?? []) Object.assign(config, change(config));
-      // An executor takes the session's denied tools as it starts: the next task starts it again, on its conversation.
-      const denied = (config: SessionConfig): string => JSON.stringify(config.disallowedTools ?? []);
-      if (denied(managed.config) !== denied(oldConfig)) {
-        for (const [child, m] of executors) {
-          if (this.sessions.get(child) === m) await this.stopSession(child, { keepPersisted: true });
-        }
-      }
       return info;
     } catch (err) {
       this.logger.error(`updateTools failed for '${name}':`, err);

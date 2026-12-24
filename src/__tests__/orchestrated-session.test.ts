@@ -292,63 +292,38 @@ describe('an orchestrated session', () => {
     expect(live('d').config.dangerouslySkipPermissions).toBeUndefined();
   });
 
-  it('holds its executor to the tools the session denies', async () => {
-    await start({ engine: 'claude', executor: 'grok', disallowedTools: ['WebFetch'] });
-    expect(live('o-executor').config.disallowedTools).toEqual(['WebFetch']);
+  it('denies its executor none of the tools it denies its planner, on any engine', async () => {
+    const denied = { engine: 'claude' as const, disallowedTools: ['Edit', 'Write'] };
+    await start({ ...denied, executor: 'codex' });
+    expect(live('o').config.disallowedTools).toEqual(['Edit', 'Write']);
+    expect(live('o-executor').config.disallowedTools).toBeUndefined();
+    await mgr.stopSession('o');
+    await start({ ...denied, executor: 'claude' });
+    const executor = live('o-executor');
+    expect(executor.config.disallowedTools).toBeUndefined();
+    // Nor by a change of them, which leaves it running.
+    Object.assign(live('o'), { sessionId: 'planner' });
+    await mgr.updateTools('o', { disallowedTools: ['WebFetch'], merge: true });
+    expect(live('o').config.disallowedTools).toEqual(['Edit', 'Write', 'WebFetch']);
+    expect(executor.stopped).toBe(false);
   });
 
-  it('starts its executor again under the tools denied since, with the next task', async () => {
-    await start({ engine: 'claude', executor: 'claude' });
-    const first = live('o-executor');
-    const update = (tools: { allowedTools?: string[]; disallowedTools?: string[] }) => {
-      // The conversation its engine goes on with.
-      Object.assign(live('o'), { sessionId: 'planner' });
-      return mgr.updateTools('o', { ...tools, merge: true });
-    };
-    await update({ allowedTools: ['Read'] });
-    expect(first.stopped).toBe(false);
-    await update({ disallowedTools: ['WebFetch'] });
-    live('o').replies.push('<executor-task>\nadd it\n</executor-task>', 'Done.');
-    expect((await mgr.sendMessage('o', 'add a flag')).output).toBe('Done.');
-    expect(live('o-executor')).not.toBe(first);
-    expect(live('o-executor').config.disallowedTools).toEqual(['WebFetch']);
-    expect(live('o-executor').sends).toHaveLength(1);
-  });
-
-  it('refuses an executor engine that cannot be held to the tools the session denies', async () => {
-    const denied = { engine: 'claude' as const, disallowedTools: ['WebFetch'] };
-    await expect(start({ ...denied, executor: 'codex' })).rejects.toThrow(
-      /executor: codex cannot be held to the tools the session denies \(WebFetch/,
-    );
-    await expect(start({ ...denied, executor: { engine: 'claude', engines: ['agy:x'] } })).rejects.toThrow(/agy:x/);
-    await expect(start({ ...denied, executor: { engine: 'grok', fallbackEngines: ['codex'] } })).rejects.toThrow(
-      /executor: codex/,
-    );
-    expect(byName.size).toBe(0);
-  });
-
-  it('keeps of an executor in the defaults file what can be held to the tools the session denies', async () => {
+  it('keeps its executor when it moves at a usage limit to an engine whose defaults deny tools', async () => {
     const saved = process.env.CLAWO_CONFIG;
     process.env.CLAWO_CONFIG = path.join(tmpDir, 'config.json');
-    const withDefault = async (executor: unknown) => {
-      fs.writeFileSync(process.env.CLAWO_CONFIG!, JSON.stringify({ defaults: { executor } }));
-      await mgr.startSession({
-        name: 'f',
-        cwd: tmpDir,
-        engine: 'claude',
-        disallowedTools: ['Bash'],
-        noSessionPersistence: true,
-      });
-      const spec = live('f').config.executor;
-      await mgr.stopSession('f');
-      return spec;
-    };
+    fs.writeFileSync(
+      process.env.CLAWO_CONFIG,
+      JSON.stringify({ engines: { grok: { disallowedTools: ['WebFetch'] } } }),
+    );
     try {
-      expect(await withDefault({ engine: 'claude', engines: ['codex', 'grok'] })).toEqual({
-        engine: 'claude',
-        engines: ['grok'],
+      await start({ engine: 'claude', model: undefined, executor: 'codex', fallbackEngines: ['grok'] });
+      live('o').replies.push(() => {
+        throw new Error("You've hit your usage limit. Resets 5pm");
       });
-      expect(await withDefault('codex')).toBeUndefined();
+      expect((await mgr.sendMessage('o', 'What is this repo?')).output).toBeTruthy();
+      expect(live('o').engine).toBe('grok');
+      expect(live('o').config.disallowedTools).toEqual(['WebFetch']);
+      expect(live('o').config.executor).toEqual({ engine: 'codex' });
     } finally {
       if (saved === undefined) delete process.env.CLAWO_CONFIG;
       else process.env.CLAWO_CONFIG = saved;
