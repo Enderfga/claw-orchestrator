@@ -101,7 +101,10 @@ const RATE_RE = new RegExp(
     // 429 as a status: a stack frame, a token count, a test count or a request id can hold the number too.
     '(?<![\\s\\S])\\W{0,12}429\\b',
     '(?:status|http(?:\\/[\\d.]+)?|code|error|response|responded with)[^\\w\\n]{0,12}429\\b',
-    'failed(?: with)?:? ?429\\b',
+    // "Request rejected (429)", "failed: [429] busy", not the total in a runner's "3 failed (429)".
+    '(?<!\\d )(?:rejected|failed)(?: with)?:? ?[(\\[]?429\\b',
+    // In front of the response's JSON body.
+    '(?<=\\s)429[ :-]{1,3}\\{"',
     // Opening a later line: the status alone, or with its body or reason. A quoted source line has its number there.
     '^[^\\w\\n]{0,12}429(?:[ :.]*$|[ :-]{0,3}\\{|[ :-]{1,3}(?:client|error|rate|request|quota|resource|usage|your?)\\b)',
     // "got 429 from", "returned a 429", not "got 429 rows".

@@ -273,6 +273,10 @@ describe('a 429 in a failure text', () => {
       'the endpoint returned 429',
       'got 429 from upstream',
       'received a 429 response',
+      'API Error: Request rejected (429)',
+      'Request failed (429): Provider overloaded',
+      'Model request failed: [429] busy',
+      'POST https://api.example.com: 429 {"error":{}}',
     ]) {
       expect(usageLimitKind(text), text).toBe('rate');
     }
@@ -282,6 +286,7 @@ describe('a 429 in a failure text', () => {
       'request id 429',
       'Error: unexpected token\n  428 | const a = {\n> 429 | }',
       'Tests: 3 failed | 429 passed',
+      'Tests  429 failed (429)',
       '1 failing\n  429 passing (3s)',
       'the query returned 429 rows',
     ]) {
