@@ -24,6 +24,7 @@ import {
   withoutSwarmBlocks,
   workerCharter,
   type SwarmState,
+  ownEngineAllowed,
 } from '../swarm.js';
 
 describe('the swarm spec', () => {
@@ -208,5 +209,15 @@ describe('the state file', () => {
     expect(openSwarmOf('lead')?.id).toBe('sw-c');
     expect(swarmsOf('lead').map((s) => s.id)).toEqual(['sw-c', 'sw-b', 'sw-a']);
     expect(openSwarmOf('nobody')).toBeUndefined();
+  });
+});
+
+describe('ownEngineAllowed', () => {
+  it('compares models by id, and presets and agents by the name they have', () => {
+    expect(ownEngineAllowed({ engine: 'claude', model: 'opus' }, ['claude:claude-opus-5-6'])).toBe(true);
+    // `grok` and `opus` are model aliases too.
+    expect(ownEngineAllowed({ engine: 'acp', acpAgent: 'grok' }, ['acp:grok'])).toBe(true);
+    expect(ownEngineAllowed({ engine: 'custom', customEngine: 'opus' }, ['custom:opus'])).toBe(true);
+    expect(ownEngineAllowed({ engine: 'acp', acpAgent: 'grok' }, ['acp:kimi'])).toBe(false);
   });
 });

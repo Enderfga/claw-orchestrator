@@ -146,9 +146,11 @@ export function memberEngineLabel(m: SwarmMember): string {
 
 /**
  * Whether `swarm.engines` lets a worker run as the coordinator itself does. Models are compared by
- * their ids: the coordinator's is resolved, and the list may name an alias.
+ * their ids: the coordinator's is resolved, and the list may name an alias. A preset or agent is
+ * compared as it is named: the `grok` preset is no model alias.
  */
 export function ownEngineAllowed(own: FallbackTarget, engines: string[] | undefined): boolean {
+  if (own.acpAgent ?? own.customEngine ?? own.a2aAgent) return engineAllowed(own, engines);
   const byId = engines?.map((e) => {
     const at = e.indexOf(':');
     return at < 0 ? e : `${e.slice(0, at)}:${resolveAlias(e.slice(at + 1).trim())}`;
