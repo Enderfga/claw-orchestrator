@@ -512,6 +512,8 @@ describe('SessionManager', () => {
         // A caller on another machine: its directory is not made here.
         expect((await mgr.startSession({ name: 'd3', defaultCwd: gone })).cwd).toBe(process.cwd());
         expect(fs.existsSync(gone)).toBe(false);
+        // Where launchd or a container started the caller: no session works there, and none was asked to.
+        expect((await mgr.startSession({ name: 'd5', defaultCwd: '/' })).cwd).toBe(process.cwd());
         // A session resumed by name keeps the directory it was started in.
         const registry = mgr['persistedSessions'] as unknown as Map<string, Record<string, unknown>>;
         registry.set('d4', { ...registry.get('d1'), name: 'd4', cwd: '/tmp' });

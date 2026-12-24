@@ -1972,9 +1972,17 @@ export async function interruptRunning(session: unknown, engine: string): Promis
   throw new Error(`An ${engine} session can't be interrupted`);
 }
 
-/** `dir`, checked as a working directory, when it is a directory on this machine: its caller may be on another. */
-function existingDir(dir: string | undefined): string | undefined {
-  return dir && isDirectory(dir) ? sanitizeCwd(dir) : undefined;
+/**
+ * `dir` when a session may work there: its caller may be on another machine, or may have been started in `/`
+ * (launchd, a container) without asking for it.
+ */
+function usableDir(dir: string | undefined): string | undefined {
+  if (!dir || !isDirectory(dir)) return undefined;
+  try {
+    return sanitizeCwd(dir);
+  } catch {
+    return undefined;
+  }
 }
 
 export class SessionManager {
@@ -2286,7 +2294,7 @@ export class SessionManager {
       ...defaults,
       ...(parentDirs?.length ? { instructionDirs: parentDirs } : {}),
       name,
-      cwd: config.cwd || persisted?.cwd || existingDir(defaultCwd) || process.cwd(),
+      cwd: config.cwd || persisted?.cwd || usableDir(defaultCwd) || process.cwd(),
       permissionMode: config.permissionMode || defaults.permissionMode || this.pluginConfig.defaultPermissionMode,
       effort: config.effort || configured.effort || this.pluginConfig.defaultEffort,
       sandboxMode: config.sandboxMode ?? persisted?.sandboxMode ?? defaults.sandboxMode,
