@@ -37,7 +37,7 @@
 
 import { EventEmitter } from 'node:events';
 import { SESSION_EVENT } from './constants.js';
-import { classifyTurnError, goalStatusAfterTurnError } from './turn-goal-session.js';
+import { classifyTurnError, goalStatusAfterTurnError, isNotStarted } from './turn-goal-session.js';
 import type { GoalSession, GoalSnapshot, GoalStatus } from './kernel/nodes/goal.js';
 import type { ClaudeGoalOpen } from './claude-goal-session.js';
 
@@ -104,9 +104,6 @@ export function readAgyGoalReply(text: string): { ending?: 'complete' | 'cancell
 function queuedText(q: { text?: string; steers?: string[] }): string {
   return q.steers ? `${q.steers.join('\n\n')}\n\n${AGY_GOAL_CONTINUE}` : (q.text ?? AGY_GOAL_CONTINUE);
 }
-
-/** The host's error for a turn interrupted before its process existed (`BaseOneShotSession`). */
-const NOT_STARTED_RE = /interrupted before it started$/;
 
 /** Why the adapter itself cut the running process. */
 type Cut = 'pause' | 'budget' | 'steer' | 'clear' | 'interrupt';
@@ -410,7 +407,7 @@ export class AgyGoalSession extends EventEmitter implements GoalSession {
     if (err === undefined && event?.is_error) err = new Error(String(event.result || 'the goal run failed'));
     const capped = err !== undefined && /^Timeout waiting for Antigravity/.test(String((err as Error)?.message ?? err));
     // agy never got the prompt of a run cut before its process existed.
-    const unread = err instanceof Error && NOT_STARTED_RE.test(err.message);
+    const unread = isNotStarted(err);
     const inPrompt = this._carried.length;
     if (err !== undefined && (!cut || unread) && !capped && !reply.ending) this._unsent.unshift(...this._carried);
     this._carried = [];

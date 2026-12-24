@@ -132,6 +132,11 @@ export function goalStatusAfterTurnError(code: string | null): 'usageLimited' | 
   return code === 'unauthorized' || code === 'conversationNotFound' ? 'blocked' : 'paused';
 }
 
+/** Whether a send failed because the turn was interrupted before its process existed (`BaseOneShotSession`): nothing read its prompt. */
+export function isNotStarted(err: unknown): boolean {
+  return err instanceof Error && /interrupted before it started$/.test(err.message);
+}
+
 /** The ending the agent declared on the last line of its reply, if any. */
 export function parseGoalDeclaration(
   text: string,

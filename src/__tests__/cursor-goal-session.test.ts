@@ -187,6 +187,32 @@ describe('CursorGoalSession', () => {
     expect(host.procs[1].text).toBe(CURSOR_GOAL_CONTINUE);
   });
 
+  it('keeps what a process interrupted before it started was to read, the objective included', async () => {
+    const host = new FakeHost();
+    host.stats.cursorChatId = 'chat-1';
+    const goal = new CursorGoalSession(host);
+    const cutBeforeStart = async () => {
+      await goal.interrupt();
+      await goal.setGoal({ status: 'paused' });
+      host.end(0, { error: 'the Cursor turn was interrupted before it started' });
+      await flush();
+      expect(goal.goal?.status).toBe('paused');
+    };
+    await goal.setGoal({ objective: 'x' });
+    await cutBeforeStart();
+    await goal.setGoal({ status: 'active' });
+    expect(host.procs.at(-1)!.text).toBe('/goal x');
+    await goal.steer('use the other file');
+    host.end(1);
+    await flush();
+    const next = `use the other file\n\n${CURSOR_GOAL_CONTINUE}`;
+    expect(host.procs.at(-1)!.text).toBe(next);
+    await cutBeforeStart();
+    expect(goal.undelivered()).toEqual(['use the other file']);
+    await goal.setGoal({ status: 'active' });
+    expect(host.procs.at(-1)!.text).toBe(next);
+  });
+
   it('picks up a reopened chat paused, and resumes it with a continuation', async () => {
     const host = new FakeHost();
     host.stats.cursorChatId = 'chat-9';

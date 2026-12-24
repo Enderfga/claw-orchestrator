@@ -38,6 +38,7 @@ import {
   TURN_GOAL_TURN_TIMEOUT_MS,
   classifyTurnError,
   goalStatusAfterTurnError,
+  isNotStarted,
 } from './turn-goal-session.js';
 import type { SessionSendOptions } from './types.js';
 
@@ -100,6 +101,8 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
   private _pending: string[] = [];
   /** The steers the running process opened with, back in `_pending` when it fails. */
   private _carried: string[] = [];
+  /** The objective has reached no process yet: the next one sets it, whatever chat it is in. */
+  private _toSet = false;
   private _undeclared = 0;
   /** Why the running process was ended by us, when it was. */
   private _ending: 'complete' | 'pause' | 'interrupt' | null = null;
@@ -204,6 +207,7 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
       };
       this._budgetFrom = p.budgetFrom ?? this._tokensUsed();
       this._undeclared = 0;
+      this._toSet = true;
       const text = `/goal ${p.objective}`;
       if (this._running) {
         this._next = text;
@@ -231,7 +235,8 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
       this._setStatus('active');
       this._undeclared = 0;
       // Refused before its first process, there is no chat that holds the goal.
-      if (!this._running) this._launch(this.codexThreadId === undefined ? this._setAgain() : this._continuation());
+      if (this.codexThreadId === undefined) this._toSet = true;
+      if (!this._running) this._launch(this._goOn());
     }
     return this._snapshot();
   }
@@ -327,13 +332,16 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
     this.emit('codex:error', this._lastError);
   }
 
-  private _continuation(): string {
+  /** What the next process opens with: the continuation, or the goal where it is still to be set. */
+  private _goOn(): string {
+    if (this._toSet) return this._setAgain();
     this._carried = this._pending.splice(0);
     return [...this._carried, CURSOR_GOAL_CONTINUE].join('\n\n');
   }
 
   /** The goal set again, with the steers that wait. */
   private _setAgain(): string {
+    this._toSet = true;
     this._carried = this._pending.splice(0);
     return [`/goal ${(this._goal as GoalSnapshot).objective}`, ...this._carried].join('\n\n');
   }
@@ -384,9 +392,11 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
     const completeSeen = this._completeSeen;
     this._ending = null;
     this._endProcess();
-    // One ended by clawo, or after it marked the goal done, had read what it opened with.
-    if (err !== undefined && ending === null && !completeSeen) this._takeBack();
+    // One ended by clawo, or after it marked the goal done, had read what it opened with, unless it never started.
+    const unread = isNotStarted(err);
+    if (unread || (err !== undefined && ending === null && !completeSeen)) this._takeBack();
     else this._carried = [];
+    if (!unread && epoch === this._epoch) this._toSet = false;
     if (epoch !== this._epoch || !this._goal) {
       // A process of an earlier goal: a new objective set meanwhile starts now.
       const next = this._next;
@@ -441,6 +451,6 @@ export class CursorGoalSession extends EventEmitter implements GoalSession {
       }
     }
     this.emit('goal:updated', this._snapshot());
-    this._launch(this._continuation());
+    this._launch(this._goOn());
   }
 }
