@@ -174,6 +174,8 @@ const BACKGROUND_REPORT_GRACE_MS = 15_000;
  * with no turn started.
  */
 const BACKGROUND_UNREPORTED_GRACE_MS = 60_000;
+/** How long after its last background task ended the CLI may still start the turn that takes it in. */
+const WAKE_GRACE_MS = 10_000;
 
 /**
  * The CLI's word on stderr that its own spend cap (`--max-budget-usd`, which
@@ -404,6 +406,9 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
    * what of that part is the conversation's own, there only until the token counters take it in.
    */
   private _liveKept = { usd: 0, unreported: 0, own: 0 };
+  /** How many background tasks the CLI last listed as live, and when the last of them ended (`wakesItself`). */
+  private _liveTasks = 0;
+  private _tasksEndedAt = 0;
   /** The session's spend when this process, or its conversation (`/clear`), began: the CLI's cap counts from there. */
   private _costAtStart = 0;
   /** `_lastReportedCost` comes from a figure rounded to cents: the next total may be a little below it. */
@@ -603,6 +608,20 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     return Math.max(0, this._liveUsd() - this._liveKept.usd);
   }
 
+  /** The part of `liveSpend` that `stats.costUsd` lacks: the conversation's own requests are in it as they stream. */
+  unrecordedSpend(): number {
+    if (this.liveSpend() === undefined) return 0;
+    return Math.max(0, this._liveUsd() - Math.max(this._liveKept.usd, this._streamedUsd()));
+  }
+
+  /**
+   * Whether the CLI will start a turn of its own when work it runs in the background ends: a task it lists as live,
+   * a shell command included (`pendingBackground` counts only work a send waits for), or one that ended a moment ago.
+   */
+  get wakesItself(): boolean {
+    return this._liveTasks > 0 || Date.now() - this._tasksEndedAt < WAKE_GRACE_MS;
+  }
+
   private _liveUsd(ownOnly = false): number {
     let usd = 0;
     for (const request of this._liveRequests.values()) {
@@ -622,8 +641,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
 
   /** A turn the CLI started itself runs from here. */
   private _openEngineTurn(): void {
-    if (!this._engineTurnOpen) this._engineTurnStarts++;
+    if (this._engineTurnOpen) return;
+    this._engineTurnStarts++;
     this._engineTurnOpen = true;
+    this.emit(SESSION_EVENT.ENGINE_TURN_STARTED);
   }
 
   /** Background work this session's turns launched that has not reported back (see `_background`). */
@@ -2266,6 +2287,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     }
     const listed = Array.isArray(e.tasks) ? (e.tasks as Array<Record<string, unknown> | null>) : [];
     const live = new Set(listed.map((t) => t?.task_id).filter((id): id is string => typeof id === 'string'));
+    if (this._liveTasks > 0 && live.size === 0) this._tasksEndedAt = Date.now();
+    this._liveTasks = live.size;
     for (const task of this._background.values()) {
       if (!task.taskId) continue;
       if (live.has(task.taskId)) task.seenLive = true;
@@ -2349,6 +2372,8 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     if (this._unreportedGrace) clearTimeout(this._unreportedGrace);
     this._unreportedGrace = undefined;
     this._startedTasks.clear();
+    this._liveTasks = 0;
+    this._tasksEndedAt = 0;
     const before = this._background.size;
     this._background.clear();
     this._backgroundSettled(before);

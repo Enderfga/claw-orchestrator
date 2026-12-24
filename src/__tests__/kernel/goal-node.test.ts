@@ -741,6 +741,26 @@ describe('goal node after a crash', () => {
     expect(done!.state).toBe('completed');
   });
 
+  it('counts what the turn a killed process left had spent', async () => {
+    const m = finishesAnyGoal('thread-K');
+    const kernel = kernelWith(m);
+    const first = await kernel.start(oneGoal());
+    await kernel.wait(first.runId);
+    // The checkpoint of a process killed in a turn: $1 recorded, $0.75 in flight, nothing reported to the run.
+    await crashedInGoal(first.runId, (r) =>
+      Object.assign(r.nodes.goal.data as object, {
+        status: 'active',
+        costUsd: 1,
+        inFlightUsd: 0.75,
+        reportedCostUsd: 0,
+      }),
+    );
+    const m2 = Object.assign(finishesAnyGoal('thread-K'), { getStatus: () => ({ stats: { costUsd: 0.25 } }) as never });
+    const kernel2 = kernelWith(m2);
+    await kernel2.resume(first.runId);
+    expect((await kernel2.wait(first.runId))!.costUsd).toBeCloseTo(2);
+  });
+
   it('takes a finished goal up again, on its thread, when the forum has a post for it that it has not seen', async () => {
     const m = fakeManager(() => {
       const s = new FakeGoalSession('thread-F');
@@ -1684,6 +1704,15 @@ describe("a goal under the run's spend cap", () => {
     expect(done!.nodes.goal.error).toMatch(/the run's budget is spent: this goal cost \$2\.50 of the \$2\.00 left/);
     const session = [...m.sessions.values()][0];
     expect(session.sets.at(-1)).toEqual({ status: 'paused' });
+  });
+
+  it('counts the turn in flight, whose cost comes only when it ends', async () => {
+    const m = fakeManager(() => new FakeGoalSession('thread-$'));
+    const running = { ...m, getStatus: () => ({ stats: { costUsd: 0.5 } }), inFlightSpendUsd: () => 1.75 };
+    const kernel = kernelWith(running as never);
+    const run = await kernel.start({ ...oneGoal(), maxBudgetUsd: 2 });
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.goal.error).toMatch(/this goal cost \$2\.25 of the \$2\.00 left/);
   });
 
   it('holds a fan-out goal agent to what is left of the cap, or to the fan-out’s own per-agent cap when lower', async () => {

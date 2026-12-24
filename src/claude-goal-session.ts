@@ -27,6 +27,9 @@
  * So the status here is partly the adapter's own bookkeeping. `active` while a
  * goal turn runs. `complete` only when a turn that started with the goal set
  * ended without an error and the goal is gone: the Stop hook let it end. A
+ * goal still set while a background task the agent started runs stays `active`: the
+ * Stop hook does not judge a turn that ends with one running, and the CLI starts
+ * the next turn itself when the task ends. That turn is the goal's as well. A
  * goal still set with nothing driving it, a failed turn, and a reopened thread
  * whose goal is gone are all `paused`, which the node resumes within its bound;
  * resuming re-arms the goal (`/goal <objective>` again) when the CLI dropped
@@ -58,6 +61,8 @@ export interface ClaudeGoalHost {
   interruptTurn(): boolean;
   /** What the last turn reported about the account's usage: the text of a limit does not always say when it lifts. */
   readonly accountUsage?: { limited?: boolean; resetsAt?: number };
+  /** The CLI will start a turn of its own when a background task ends. */
+  readonly wakesItself?: boolean;
   getStats(): { tokensIn: number; tokensOut: number; cachedTokens: number; cacheCreationTokens?: number };
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
@@ -146,12 +151,25 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
   };
   /** `_settle` reading why the last turn ended; nothing else may probe meanwhile. */
   private _settling: Promise<void> | null = null;
+  /** The running turn is one the CLI started: it ends with a result that answers no send, unlike a probe's. */
+  private _cliTurn = false;
+  private readonly _onCliTurn = () => {
+    if (this._turnActive || this._goal?.status !== 'active') return;
+    this._cliTurn = true;
+    this._beginTurn(this._armed);
+  };
+  private readonly _onCliResult = (...args: unknown[]) => {
+    if (this._cliTurn) this._ended(args[0]);
+  };
   private readonly _onResult = (...args: unknown[]) => {
-    const settling = this._settle(args[0] as Record<string, unknown> | undefined).finally(() => {
+    if (!this._cliTurn) this._ended(args[0]);
+  };
+  private _ended(event: unknown): void {
+    const settling = this._settle(event as Record<string, unknown> | undefined).finally(() => {
       if (this._settling === settling) this._settling = null;
     });
     this._settling = settling;
-  };
+  }
   private readonly _onSystem = (...args: unknown[]) => {
     const e = args[0] as { subtype?: unknown; content?: unknown } | undefined;
     if (!this._turnActive || e?.subtype !== 'informational' || typeof e.content !== 'string') return;
@@ -170,6 +188,8 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
     host.on(SESSION_EVENT.CLOSE, this._onClose);
     host.on(SESSION_EVENT.RESULT, this._onResult);
     host.on(SESSION_EVENT.SYSTEM, this._onSystem);
+    host.on(SESSION_EVENT.ENGINE_TURN_STARTED, this._onCliTurn);
+    host.on(SESSION_EVENT.UNSOLICITED_RESULT, this._onCliResult);
   }
 
   /** Stop listening to the host. The session itself is the manager's to stop. */
@@ -178,6 +198,8 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
     this.host.off(SESSION_EVENT.CLOSE, this._onClose);
     this.host.off(SESSION_EVENT.RESULT, this._onResult);
     this.host.off(SESSION_EVENT.SYSTEM, this._onSystem);
+    this.host.off(SESSION_EVENT.ENGINE_TURN_STARTED, this._onCliTurn);
+    this.host.off(SESSION_EVENT.UNSOLICITED_RESULT, this._onCliResult);
   }
 
   /** The Claude session id. Named for the interface, which Codex defined. */
@@ -265,6 +287,7 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
     }
     const status = this._goal?.status;
     if (status === 'complete' || status === 'budgetLimited' || status === 'blocked') return this._snapshot();
+    if (status === 'active' && this.host.wakesItself) return this._snapshot();
     const probe = await this._probe();
     if (probe?.active) {
       // Set, and nothing is working on it: a node that sees `paused` resumes it.
@@ -344,12 +367,17 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
     this.emit('goal:updated', this._snapshot());
   }
 
-  private async _startTurn(text: string, armed: boolean): Promise<void> {
+  private _beginTurn(armed: boolean): void {
     this._turnActive = true;
     this._interrupting = false;
     this._armed = armed;
     this._hookOverride = null;
     this._turnStartedAt = Date.now();
+  }
+
+  private async _startTurn(text: string, armed: boolean): Promise<void> {
+    this._cliTurn = false;
+    this._beginTurn(armed);
     try {
       await this.host.send(text, { waitForComplete: false });
     } catch (err) {
@@ -362,6 +390,7 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
     if (this._turnStartedAt !== null) this._timeUsed += (Date.now() - this._turnStartedAt) / 1000;
     this._turnStartedAt = null;
     this._turnActive = false;
+    this._cliTurn = false;
   }
 
   private _interrupt(): boolean {
@@ -427,7 +456,8 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
     }
     const armed = this._armed;
     const probe = await this._probe();
-    if (this._goal?.status !== 'active') return;
+    // The CLI started the next turn while the probe was out: that one decides.
+    if (this._goal?.status !== 'active' || this._turnActive) return;
     // Met: the goal was set when the turn started, the turn ended cleanly, and the CLI cleared it.
     // A budget the last stretch went past does not undo that.
     if (armed && probe && !probe.active) return this._setStatus('complete');
@@ -436,6 +466,6 @@ export class ClaudeGoalSession extends EventEmitter implements GoalSession {
     if (probe?.active && this._hookOverride) {
       this._fail(this._hookOverride, null);
       this._setStatus('blocked');
-    } else this._setStatus('paused');
+    } else if (!probe?.active || !this.host.wakesItself) this._setStatus('paused');
   }
 }

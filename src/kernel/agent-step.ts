@@ -32,6 +32,8 @@ export interface SessionManagerLike {
   deliverMidTurn?(name: string, text: string): Promise<boolean>;
   /** Optional so lightweight fakes stay valid; success falls back to throw/no-throw without it. */
   getStatus?(name: string): SessionInfo & { stats: SessionStats };
+  /** What the session's turn in flight has spent beyond its `stats.costUsd`, where its engine can say; else 0. */
+  inFlightSpendUsd?(name: string): number;
   /** The live `codex-app` session behind `name`, for the `goal` node. */
   codexGoalSession?(name: string): GoalSession | undefined;
   /**

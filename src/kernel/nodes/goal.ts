@@ -156,6 +156,11 @@ export interface GoalNodeData {
   lastMessage?: string;
   /** What every session of this goal has spent, on each thread and engine it ran on. */
   costUsd?: number;
+  /**
+   * What the turn in flight had spent when this was saved, where the engine can say, beyond `costUsd`. A process
+   * killed in the turn never counts it, so the attempt that takes the goal up again does.
+   */
+  inFlightUsd?: number;
   /** Times a usage limit moved the goal's Claude session to the next account. */
   accountSwitches?: number;
   /** The engine and model the goal ran on, for the run's ledger row. */
@@ -626,7 +631,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     timeUsedSeconds: prior?.timeUsedSeconds ?? 0,
     resumes: prior?.resumes ?? 0,
     ...(prior?.lastMessage ? { lastMessage: prior.lastMessage } : {}),
-    costUsd: prior?.costUsd ?? 0,
+    costUsd: (prior?.costUsd ?? 0) + (prior?.inFlightUsd ?? 0),
     reportedCostUsd: prior?.reportedCostUsd ?? 0,
     ...(prior?.lastError ? { lastError: prior.lastError } : {}),
     ...(prior?.repairOf ? { repairOf: prior.repairOf } : {}),
@@ -690,6 +695,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       const status = manager.getStatus?.(sessionName);
       const cost = status?.stats.costUsd;
       if (typeof cost === 'number') data.costUsd = Math.max(data.costUsd ?? 0, costBase + cost);
+      data.inFlightUsd = manager.inFlightSpendUsd?.(sessionName) || undefined;
       // The model that ran, once the engine has said: an alias the session was given (`agy-pro`, Cursor's `auto`)
       // names the model it resolved to only in what the engine reports.
       const model = status?.reportedModel ?? status?.model;
@@ -710,6 +716,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       ? {
           ...beforeMove,
           costUsd: data.costUsd,
+          inFlightUsd: data.inFlightUsd,
           reportedCostUsd: data.reportedCostUsd,
           ...(data.judging ? { judging: data.judging } : {}),
         }
@@ -990,6 +997,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
     if (sessionName) await manager.stopSession(sessionName).catch(() => undefined);
     // Its figures were read above; a stopped session has nothing more to say.
     sessionName = '';
+    data.inFlightUsd = undefined;
   };
   const open = async (threadId: string | undefined): Promise<string | undefined> => {
     await release();
@@ -1534,6 +1542,8 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
 
       settleAccepted();
       await steerInto(live);
+      // Kept current through a long turn: what it has spent so far is all a killed process leaves of it.
+      publish();
 
       const polled = Date.now() - lastPoll >= POLL_EVERY_MS;
       if (polled) {
@@ -1545,11 +1555,12 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       // check between nodes alone would let one goal spend without bound.
       if (ctx.budgetUsd !== undefined) {
         readCost();
-        let spentHere = (data.costUsd ?? 0) + judgeCost() - reported;
+        // The turn in flight counts: a goal's turn can run for hours before its cost is reported.
+        let spentHere = (data.costUsd ?? 0) + (data.inFlightUsd ?? 0) + judgeCost() - reported;
         if (spentHere >= ctx.budgetUsd) {
           await cutTurn(live);
           readCost();
-          spentHere = (data.costUsd ?? 0) + judgeCost() - reported;
+          spentHere = Math.max(spentHere, (data.costUsd ?? 0) + judgeCost() - reported);
           return fail(
             `the run's budget is spent: this goal cost $${spentHere.toFixed(2)} of the $${ctx.budgetUsd.toFixed(2)} left (maxBudgetUsd)`,
           );

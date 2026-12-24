@@ -226,14 +226,14 @@ describe('grok ACP route', () => {
   });
 
   it('stops counting a run that never reports back once its command’s timeout is up', async () => {
-    // The grok extension, with every launch timing out after 150 ms instead of the command's own.
+    // The grok extension, with the first launch timing out after 150 ms instead of the command's own.
     const base = grokAcpExtension.background!;
     registerAcpExtension('grok-short', {
       ...grokAcpExtension,
       background: {
         ...base,
         launched: (prompt: string, reply: string) =>
-          base.launched(prompt, reply).map((l) => ({ ...l, timeoutMs: 150 })),
+          base.launched(prompt, reply).map((l) => (prompt.includes('nightly') ? { ...l, timeoutMs: 150 } : l)),
       },
     });
     const s = await open('grok-short');

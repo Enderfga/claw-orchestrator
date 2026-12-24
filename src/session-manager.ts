@@ -7224,6 +7224,22 @@ export class SessionManager {
     return Array.from(this.persistedSessions.values());
   }
 
+  /**
+   * What a session's turn in flight has spent so far beyond its recorded cost; 0 with no turn running, or where the
+   * engine cannot say. Claude Code's and codex-app's recorded cost moves as the turn does, so theirs is the rest.
+   */
+  inFlightSpendUsd(name: string): number {
+    const managed = this.sessions.get(name);
+    if (!managed || managed.config.engine === 'codex-app') return 0;
+    try {
+      const { session } = managed;
+      const live = session instanceof PersistentClaudeSession ? session.unrecordedSpend() : session.liveSpend?.();
+      return live !== undefined && Number.isFinite(live) ? Math.max(0, live) : 0;
+    } catch {
+      return 0;
+    }
+  }
+
   getStatus(name: string): SessionInfo & { stats: ReturnType<ISession['getStats']>; engineTurns?: EngineTurn[] } {
     const managed = this._getSession(name);
     const workspace = managed.workspace ? this._workspaceLocks.status(managed.workspace, name) : undefined;

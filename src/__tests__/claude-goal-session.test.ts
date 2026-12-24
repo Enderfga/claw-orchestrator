@@ -24,6 +24,7 @@ class FakeClaudeHost extends EventEmitter {
   sent: Array<{ text: string; wait: boolean }> = [];
   interrupts = 0;
   accountUsage?: { limited?: boolean; resetsAt?: number };
+  wakesItself = false;
   /** What a bare `/goal` answers right now. */
   probe = 'No goal set. Usage: `/goal <condition>`';
   /** When set, a bare `/goal` answers only once this resolves. */
@@ -124,6 +125,43 @@ describe('ClaudeGoalSession', () => {
     await s.setGoal({ status: 'active' });
     expect(s.turnActive).toBe(true);
     expect(host.sent.at(-1)).toEqual({ text: CLAUDE_GOAL_CONTINUE, wait: false });
+  });
+
+  // Claude Code 2.1.354: a turn that ends with a background command running is not judged by the Stop hook; the CLI
+  // starts the next turn when the command ends, and that one may meet the goal.
+  it('stays active while a background task runs, and is met in the turn the CLI starts itself', async () => {
+    const host = new FakeClaudeHost();
+    const s = new ClaudeGoalSession(host);
+    await s.setGoal({ objective: 'build it' });
+    host.probe = 'Goal active: build it (not yet evaluated)';
+    host.wakesItself = true;
+    host.end({ subtype: 'success', result: 'waiting for the build' });
+    await tick();
+    expect((await s.getGoal())!.status).toBe('active');
+    expect(s.turnActive).toBe(false);
+
+    host.wakesItself = false;
+    host.emit('engine_turn_started');
+    expect(s.turnActive).toBe(true);
+    host.probe = 'No goal set. Usage: `/goal <condition>`';
+    const result = { type: 'result', subtype: 'success', result: 'built' };
+    host.emit('result', result);
+    host.emit('unsolicited_result', result);
+    await tick();
+    expect(s.goal!.status).toBe('complete');
+    expect(host.sent.filter((m) => m.text.startsWith('/goal build'))).toHaveLength(1);
+  });
+
+  it('is paused once the background task it waited for has ended and no turn came', async () => {
+    const host = new FakeClaudeHost();
+    const s = new ClaudeGoalSession(host);
+    await s.setGoal({ objective: 'build it' });
+    host.probe = 'Goal active: build it (not yet evaluated)';
+    host.wakesItself = true;
+    host.end({ subtype: 'success', result: 'waiting' });
+    await tick();
+    host.wakesItself = false;
+    expect((await s.getGoal())!.status).toBe('paused');
   });
 
   it('turns a usage-limit failure into usageLimited with a transient error code', async () => {
