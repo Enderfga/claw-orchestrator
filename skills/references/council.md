@@ -256,7 +256,7 @@ Rewrites `plan.md` with rejection feedback and commits it, and sets council stat
 | `maxTurnsPerAgent` | 50                 | Max tool turns per agent per round |
 | `maxBudgetUsd`     | —                  | API spend limit per agent          |
 
-These are the `council_start` defaults. The `council` workflow template (`workflow_start`) runs up to 8 rounds.
+These are the `council_start` defaults. The `council` workflow template (`workflow_start`) has the same 15-round default.
 
 ### defaultPermissionMode
 

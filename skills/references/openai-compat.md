@@ -52,10 +52,9 @@ The `model` field picks the engine as well as the model, through the registry in
 4. **Anything else** — including vendor-prefixed names such as `anthropic/claude-sonnet-4-6` — runs on `claude`,
    with the name passed through.
 
-Two legacy engines are still reachable this way: the registry's `gemini-*-preview` ids (aliases `gemini-pro`
-and `gemini-flash`) and any unregistered name containing `gemini` run on `gemini`, and `composer-*`, `cursor*`
-and `auto` run on `cursor`. Nothing else selects an engine, so `opencode`, `codex-app`, `acp` and custom
-engines are not reachable through the bridge.
+`composer-*`, `cursor*` and `auto` run on `cursor`. The registry's `gemini-*-preview` ids (aliases `gemini-pro`
+and `gemini-flash`) and any unregistered name containing `gemini` run on the legacy `gemini` engine. Nothing else
+selects an engine, so `opencode`, `codex-app`, `acp`, `a2a` and custom engines are not reachable through the bridge.
 
 ## Session keying
 

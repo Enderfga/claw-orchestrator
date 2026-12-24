@@ -1647,7 +1647,7 @@ Optional members a wrapper implements where its engine can:
 
 ## Team Tools Across Engines
 
-Team tools (`team_list`, `team_send`) operate on the standing forum for **every** engine: its members are the plain sessions of every clawo process, whatever engine each one runs, the interactive Claude Code, Codex and Antigravity agents in tmux panes, and remote agents. `team_list` lists the other active sessions with their engine and status, then everyone else on the forum; `team_send` sends a message the way `session_send_to` does.
+Team tools (`team_list`, `team_send`) operate on the standing forum for **every** engine: its members are the plain sessions of every clawo process, whatever engine each one runs, the interactive Claude Code, Codex, Antigravity and Grok agents in tmux panes, and remote agents. `team_list` lists the other active sessions with their engine and status, then everyone else on the forum; `team_send` sends a message the way `session_send_to` does.
 
 Delivery is per engine (see [inbox.md](./inbox.md)), and never makes an agent do anything but receive the message:
 
@@ -1657,7 +1657,8 @@ Delivery is per engine (see [inbox.md](./inbox.md)), and never makes an agent do
 | agy, `codex` (exec)                         | the engine's hook, with `clawo hooks install`: before agy's next model call, after Codex's next tool call | the same                                      |
 | any other                                   | with its next turn, which starts as soon as this one ends                                                 | the same                                      |
 | Claude Code in a terminal                   | its own message socket                                                                                    | the same                                      |
-| agy, Codex in a terminal                    | the engine's hook                                                                                         | typed into an empty box nobody is typing in   |
+| agy, Codex in a terminal                    | the engine's own interface where clawo can use it, else its hook                                          | the same interface, else typed into an empty box nobody is typing in |
+| Grok in a terminal                          | the engine's hook, after its next tool call or as its turn ends                                           | typed into an empty box nobody is typing in   |
 
 `engine_capabilities` reports the in-turn route as `messagesMidTurn` (`steer`, `hook`, `next-turn`). A teammate answers with a `<new-forum-post re="…">` block in its reply (an agent in a terminal: `clawo msg reply`), which comes back to the sender and wakes it if it asked and went idle.
 

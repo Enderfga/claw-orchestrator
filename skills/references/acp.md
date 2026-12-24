@@ -20,7 +20,7 @@ npx -y -p @enderfga/claw-orchestrator clawo-acp
 ```
 
 Requires Node ≥ 22 and at least one engine CLI (`claude`, `codex`, `agy`,
-`grok`) installed and logged in.
+`grok`, `cursor-agent`) installed and logged in.
 
 Both read the protocol from stdin and write it to stdout. **Stdout carries nothing
 but protocol frames** — all logging goes to stderr. The agent exits when the client
@@ -150,8 +150,8 @@ carries on.
 
 `session/new` also returns a `category: "model"` config option whose values are
 **grouped by engine**, built from the shared registry in `src/models.ts`. One
-dropdown holds four engine groups at once: Claude Code, Codex, Antigravity and
-Grok Build. Changing it restarts the underlying session; the ACP session id is
+dropdown holds five engine groups at once: Claude Code, Codex, Antigravity,
+Grok Build and Cursor. Changing it restarts the underlying session; the ACP session id is
 unaffected. A model on the same engine continues the conversation; a model on
 another engine starts a new one, since one engine cannot read another's.
 
@@ -164,7 +164,7 @@ Other engines are absent for different reasons:
   in the registry to enumerate, and no model name routes to it (a `provider/model`
   string resolves to the Claude Code engine), so the ACP agent does not start
   opencode sessions.
-- **`acp`** — an ACP agent picks its own model.
+- **`acp`**, **`a2a`** — the agent picks its own model.
 
 ## Generated images
 
@@ -272,7 +272,8 @@ clawo session-start kimi -e acp --acp-agent kimi-code -d ./project
 clawo session-send kimi "Fix the failing test in tests/test_io.py"
 ```
 
-- `acpAgent` names the agent: a bundled preset id (`kimi-code`, `qwen-code`, `qoder`, `codebuddy`, `traecli`, `minimax-code`, `dsh`), or, from a
+- `acpAgent` names the agent: a bundled preset id (`kimi-code`, `qwen-code`, `qoder`, `codebuddy`, `traecli`, `minimax-code`, `dsh`,
+  `grok`, `cursor`, `agy-acp`), or, from a
   local caller only, an inline config (`name`, `command`, and optionally
   `commandEnv`, `args`, `env`, `contextWindow`, `pricing`).
 - One agent process per session; each send is one `session/prompt` on one ACP

@@ -1276,7 +1276,7 @@ timed-out attempt spent counts too, and a node is not retried once the cap is re
 | Resume        | `workflow_resume`  | `POST /workflow/<id>/resume`      | `clawo workflow resume <id>`            |
 | Cancel        | `workflow_cancel`  | `POST /workflow/<id>/cancel`      | `clawo workflow cancel <id>`            |
 | Steer         | `workflow_steer`   | `POST /workflow/<id>/steer`       | `clawo workflow steer <id> "<text>"`    |
-| Forum         | `workflow_forum`   | —                                 | `clawo forum show` / `metrics <id>`     |
+| Forum         | `workflow_forum`   | `GET /workflow/<id>/forum`, `POST /workflow/<id>/forum/post` ([dashboard.md](./dashboard.md#http-routes-of-the-forum-pane)) | `clawo forum show` / `metrics <id>`     |
 | Answer a gate | `workflow_approve` | `POST /workflow/<id>/approve`     | `clawo workflow approve <id> [reject]`  |
 | Evidence      | —                  | `GET /workflow/<id>/evidence`     | `clawo verify <id>`                     |
 | Live events   | —                  | `GET /workflow/<id>/events` (SSE) | `--wait` on `solve` / `fanout` / `goal` |

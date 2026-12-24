@@ -841,8 +841,8 @@ Antigravity's own `/swarm` is a different thing: it runs inside one agy conversa
 ### Messages from other agents
 
 A plain session is on the standing forum from its start to its stop (`messaging: false` keeps it off), so any
-other agent — a session of this or another clawo process, an interactive Claude Code, Codex or Antigravity agent
-in a terminal, a remote agent — can send it a message, and it answers with a `<new-forum-post re="…">` block in
+other agent — a session of this or another clawo process, an interactive Claude Code, Codex, Antigravity or Grok
+agent in a terminal, a remote agent — can send it a message, and it answers with a `<new-forum-post re="…">` block in
 its reply. Every turn of the session carries the messages waiting for it; between turns they reach it mid-turn
 where its engine takes them, or as a turn of its own when it is idle (the wake rules allow). On a session whose
 messages go through a `turnCommand` they go after the user's task, inside the command's turn, so the command stays

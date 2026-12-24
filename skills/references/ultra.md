@@ -161,7 +161,7 @@ if (status?.status === 'completed') {
 | `maxDurationMinutes` | 10                        | 5-25  | Per-agent timeout                                                                                    |
 | `model`              | session default           | —     | Model for all reviewers                                                                              |
 | `focus`              | bugs + security + quality | —     | Review focus description                                                                             |
-| `engines`            | `['claude']`              | —     | Engines assigned to reviewers round-robin. Not `custom` or `acp`: neither can be held read-only here |
+| `engines`            | `['claude']`              | —     | Engines assigned to reviewers round-robin. Not `custom`, `acp` or `a2a`: none can be held read-only here |
 | `forum`              | on (`{}`)                 | —     | The reviewers' forum; `false` turns it off, an object is a forum config                              |
 
 Reviewers run once each (up to 20 turns) and never see each other's findings; there is no cross-review round.

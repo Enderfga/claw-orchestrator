@@ -297,7 +297,10 @@ addSessionFlags(
       .description(
         'Start a persistent coding session on any engine: -e <engine> or --claude / --codex / --codex-app / --agy / --grok / --cursor / --opencode / --acp <preset> / --a2a <preset|url> / --custom <preset>. Without one, the configured default engine (`clawo config`; Claude Code out of the box)',
       )
-      .option('-e, --engine <engine>', 'Engine: claude, codex, codex-app, agy, grok, opencode, acp, a2a, or custom'),
+      .option(
+        '-e, --engine <engine>',
+        'Engine: claude, codex, codex-app, agy, grok, cursor, opencode, acp, a2a, or custom',
+      ),
   ),
 ).action(async (name, opts) => {
   let asked: Record<string, unknown>;
@@ -2551,7 +2554,7 @@ program
 const msg = program
   .command('msg')
   .description(
-    'Messages between agents on the standing forum: run by an agent — a clawo session, or Claude Code, Codex or Antigravity in a tmux pane',
+    'Messages between agents on the standing forum: run by an agent — a clawo session, or Claude Code, Codex, Antigravity or Grok in a tmux pane',
   );
 
 /**
@@ -2572,7 +2575,7 @@ async function msgCaller(scriptAs?: string) {
   }
   if (!caller) {
     fail(
-      'clawo msg is run by an agent: a clawo session, or Claude Code, Codex or Antigravity in a tmux pane. A script sends with `clawo msg send --as <its name> <to> <text>`; an orchestrator uses session_send_to or team_send.',
+      'clawo msg is run by an agent: a clawo session, or Claude Code, Codex, Antigravity or Grok in a tmux pane. A script sends with `clawo msg send --as <its name> <to> <text>`; an orchestrator uses session_send_to or team_send.',
     );
     process.exit(1);
   }
@@ -3094,7 +3097,7 @@ program
 
 program
   .command('hooks')
-  .description("Install clawo's engine hooks for agy and Codex, so agents get messages without anything typed")
+  .description("Install clawo's engine hooks for agy, Codex and Grok, so agents get messages without anything typed")
   .argument('<action>', 'install | uninstall | status')
   .action(async (action: string) => {
     const hooks = await import('../src/messaging/hooks.js');

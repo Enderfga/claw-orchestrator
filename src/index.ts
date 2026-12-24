@@ -767,7 +767,7 @@ const plugin = {
         // The identity note is said once, on msg_send; the other two point to it.
         description:
           tool.name === 'msg_send'
-            ? `${tool.description} Acts as the agent that runs this MCP server: an interactive Claude Code, Codex or Antigravity agent in a tmux pane, or the clawo session whose engine started it. From an orchestrator, use session_send_to.`
+            ? `${tool.description} Acts as the agent that runs this MCP server: an interactive Claude Code, Codex, Antigravity or Grok agent in a tmux pane, or the clawo session whose engine started it. From an orchestrator, use session_send_to.`
             : `${tool.description} Acts as the same agent as msg_send.`,
         parameters: tool.inputSchema as never,
         execute: async (_id, args) => {
@@ -2313,7 +2313,7 @@ const plugin = {
     registerTool({
       name: 'session_send_to',
       description:
-        'Send a message from a session to another member of the standing forum: a session of this or another clawo process, an interactive Claude Code, Codex or Antigravity agent in a terminal, or a remote agent. It is handed over as soon as the recipient can take it: mid-turn where its engine takes it (Claude Code, codex-app, OpenCode 2, agy and Codex with clawo hooks), as a turn of its own when it is idle, or with its next turn. The recipient answers with a <new-forum-post> block in its reply (or clawo msg reply), and the answer comes back the same way, waking an idle sender. Use "*" to send to every other session of this server. Sessions that a council, autoloop or workflow run started are refused: reach them with workflow_forum post on their run.',
+        'Send a message from a session to another member of the standing forum: a session of this or another clawo process, an interactive Claude Code, Codex, Antigravity or Grok agent in a terminal, or a remote agent. It is handed over as soon as the recipient can take it: mid-turn where its engine takes it (Claude Code, codex-app, OpenCode 2, agy and Codex with clawo hooks), as a turn of its own when it is idle, or with its next turn. The recipient answers with a <new-forum-post> block in its reply (or clawo msg reply), and the answer comes back the same way, waking an idle sender. Use "*" to send to every other session of this server. Sessions that a council, autoloop or workflow run started are refused: reach them with workflow_forum post on their run.',
       parameters: {
         type: 'object',
         properties: {

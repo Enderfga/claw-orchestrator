@@ -434,7 +434,8 @@ verify_run({ cwd: "/repo", contract: { checks: [{ type: "command", cmd: "npm", a
 Use it for a plain `session_send` that edited a repo, or for anything from an
 older version. The contract is yours; nothing is read from agent output.
 
-`verify_run` is a tool (plugin and MCP); it has no HTTP route or CLI command. It
+`verify_run` is a tool; from HTTP it is `POST /tool/verify_run`, from a shell
+`clawo tool verify_run '<json>'`. It
 runs the checks once — no fix-on-red, no protected-tests check — and returns the
 bundle. Pass `baseSha` so `diff_policy` sees tracked changes, and `label` to name
 the stored evidence: the bundle is written to

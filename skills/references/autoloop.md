@@ -28,11 +28,11 @@ This page is the operator reference.
 | **Coder**    | claude / sonnet | workspace                                      | code changes, eval execution                     |
 | **Reviewer** | claude / sonnet | `<workspace>/tasks/<run_id>/reviewer_sandbox/` | distrust audit; advance / hold / rollback        |
 
-Each role can use any built-in engine except `acp`, or a `custom` engine config
+Each role can use any built-in engine except `acp` and `a2a`, or a `custom` engine config
 supplied by a local caller (custom engines name an executable, so the HTTP API
-does not accept them — see [tools.md](./tools.md)). `acp` is refused for every
-role: a role is configured by engine name alone and has no field for the ACP
-agent to start. If a non-Claude role omits `model`, that CLI uses its own default
+does not accept them — see [tools.md](./tools.md)). `acp` and `a2a` are refused
+for every role: a role is configured by engine name alone and has no field for
+the agent to use. If a non-Claude role omits `model`, that CLI uses its own default
 model rather than receiving the Claude `opus` / `sonnet` defaults. Claude receives
 each role's instructions as its system prompt; every other engine receives them
 in-band, at the top of each message to that role.
@@ -328,8 +328,8 @@ curl http://127.0.0.1:18796/autoloop/my-run/state -H "Authorization: Bearer $TOK
 curl -N http://127.0.0.1:18796/autoloop/my-run/events -H "Authorization: Bearer $TOKEN"
 ```
 
-Resetting or rebinding an agent and stopping a run have no HTTP route; call the tools
-(plugin or MCP):
+Resetting or rebinding an agent and stopping a run have no route of their own; call the tools (plugin, MCP,
+`POST /tool/<name>` or `clawo tool <name> '<json>'`):
 
 ```jsonc
 // Reset the Coder if it drifts (lazy by default; eager_restart starts a fresh session now)
@@ -486,21 +486,22 @@ pushes are recorded in `push_log.jsonl` only.
 ## Auto-compact
 
 Each agent's context is monitored after every turn. When `getStats().contextPercent`
-crosses the per-agent threshold the dispatcher invokes `/compact` with a
-role-tuned hint (`compactSummaryFor`). Defaults: Planner 80 %, Coder 70 %,
+crosses the per-agent threshold the dispatcher compacts the session, as
+[`session_compact`](./sessions.md#context-management) does, with a role-tuned hint
+(`compactSummaryFor`). Defaults: Planner 80 %, Coder 70 %,
 Reviewer 70 %. The dispatcher's `compactThresholds` option overrides them; it
 is library-level only and not exposed through `autoloop_start` or the HTTP
 API. A 30 s debounce
 prevents re-fire while post-compact stats settle. Events: `compact` is
 emitted on the dispatcher EventEmitter AND appended to `decisions.jsonl`.
 
-One-shot engines (`codex`, `agy`, `grok`, `opencode`) cannot compact — their
-CLIs expose no such command. The threshold is still meaningful there because
-`contextPercent` tracks real occupancy, but crossing it cannot free space:
-the session emits a single warning on its log channel the first time compaction
-is requested, then the thread keeps growing until the CLI refuses the request.
-Treat that warning as the signal to start a fresh session. `codex-app` does
-compact, through the app-server's own thread compaction.
+Claude Code, both Codex engines, agy, Grok, OpenCode 2 and a persistent custom
+engine compact the conversation themselves. On Cursor and OpenCode 1 clawo does:
+a turn writes a summary, and the role goes on in a new conversation that starts
+with it. A one-shot custom engine keeps no conversation, so there is nothing to
+compact. The hint reaches Claude Code, a persistent custom engine and clawo's
+summary turn; the other engines compact with their own prompt. A compaction that
+fails is logged, and the role goes on in the conversation as it was.
 
 ## Phase-error circuit
 

@@ -1,6 +1,6 @@
 # CLI Reference
 
-The CLI is an HTTP client that talks to the Claw Orchestrator embedded server. Under OpenClaw, the plugin starts the server on its first tool call (unless `CLAWO_NO_EMBEDDED_SERVER=1`). In standalone mode, run `clawo serve` first. `clawo acp` and `clawo engines` run locally and do not need the server.
+The CLI is an HTTP client that talks to the Claw Orchestrator embedded server. Under OpenClaw, the plugin starts the server on its first tool call (unless `CLAWO_NO_EMBEDDED_SERVER=1`). In standalone mode, run `clawo serve` first. `clawo acp`, `engines`, `config`, `msg`, `peer`, `forum`, `hooks` and `tty` do not go through it: they need no server and do not read `CLAWO_API_URL`. They act on this machine's files, `clawo msg` run by a session's engine through that session's own endpoint.
 
 ## Connecting to the server
 
@@ -85,7 +85,8 @@ clawo session-start [name] [--claude | --codex | --codex-app | --agy | --grok | 
 ```
 
 `name` defaults to `session-<timestamp>`. The session runs in `-d <dir>`, or in the
-directory the command is run in; one resumed by name without `-d` keeps its own. Starting a name that is already live
+directory the command is run in (the server's own when no session may work there, `/` for example); one resumed by
+name without `-d` keeps its own. Starting a name that is already live
 returns that session unchanged, and the command says that the options given were not applied; a name in the resume registry resumes its conversation (see [sessions.md](./sessions.md#session-persistence)).
 
 **One set of flags for every engine.** The engine is picked with a shorthand or `-e`; with neither, the
@@ -94,7 +95,8 @@ configured default engine runs (Claude Code out of the box — see [`clawo confi
 `sandboxMode` → `--sandbox-mode`), and each engine's wrapper maps it to that engine's own flag;
 [tools.md](./tools.md#session_start) says what each does and on which engines, and
 `clawo session-start --help` lists them all. The flags are built from the tool's schema, so the CLI and the
-MCP tool take the same options. Two different engine picks are an error.
+MCP tool take the same options. Two different engine picks are an error, and so is an engine clawo does not know; `-e`
+takes the engine alone here, and the model goes in `-m`.
 
 | Form           | Example                                                                           |
 | -------------- | --------------------------------------------------------------------------------- |
@@ -245,11 +247,11 @@ clawo session-interrupt <name>
 ```
 
 Stops the turn the session is running, by its engine's own means: the Claude CLI's interrupt control
-request, Codex app-server's `turn/interrupt`, `CancelTask` on an A2A agent's task, or, on a one-shot
+request, Codex app-server's `turn/interrupt`, `session/cancel` on an ACP agent, `CancelTask` on an A2A agent's task, or, on a one-shot
 engine (`codex`, `agy`, `grok`, `cursor`, `opencode`), the turn's process. The session stays, and its
 next send continues the same conversation. A turn nobody waits on counts too — a goal's, or an inbox
-delivery. Prints `No turn was running.` when there was none; ACP and custom-engine sessions cannot be
-interrupted this way. Over HTTP:
+delivery. Prints `No turn was running.` when there was none, or only one an
+ACP agent started itself; custom-engine sessions cannot be interrupted this way. Over HTTP:
 `POST /session/interrupt {"name": "<session>"}` returns `{ ok, interrupted }`.
 
 ### session-compact
@@ -374,7 +376,7 @@ clawo session-team-send <name> <teammate> <message>
 ## `clawo msg`
 
 Messages between agents on the standing forum, run by an agent: a clawo session's engine (its
-member variables name it), or an interactive Claude Code, Codex or Antigravity agent in a tmux pane
+member variables name it), or an interactive Claude Code, Codex, Antigravity or Grok agent in a tmux pane
 (known by its pane; it joins the first time). What waits for a terminal agent is shown at the top of
 each of its `clawo msg` commands.
 
@@ -444,15 +446,15 @@ A server with `OPENCLAW_SERVER_TOKEN=disabled` serves this machine only, so no p
 ## `clawo hooks`
 
 ```bash
-clawo hooks install     # the shim, and its entries for agy and Codex (Codex's marked trusted)
+clawo hooks install     # the shim, and its entries for agy, Codex (marked trusted) and Grok
 clawo hooks status      # what is installed, and how long the shim takes with nothing to do
 clawo hooks uninstall   # clawo's entries and the shim; other entries are kept
 ```
 
 `install` writes `~/.claw-orchestrator/bin/clawo-hook` and registers it in `~/.gemini/config/hooks.json`
-(`PreInvocation`, `Stop`) and `~/.codex/hooks.json` (`UserPromptSubmit`, `PostToolUse`, `Stop`), keeping
-every other entry; a copy of each file goes to `~/.claw-orchestrator/backups/`. An agy or Codex already
-running takes the hooks when it starts again. `clawo hook <agy|codex> <event>` is what the shim runs.
+(`PreInvocation`, `Stop`), `~/.codex/hooks.json` and `~/.grok/hooks/clawo.json` (`UserPromptSubmit`, `PostToolUse`,
+`Stop`), keeping every other entry; a copy of each file goes to `~/.claw-orchestrator/backups/`. An agy, Codex or
+Grok already running takes the hooks when it starts again. `clawo hook <agy|codex|grok> <event>` is what the shim runs.
 
 ## `clawo tty`
 
@@ -505,7 +507,7 @@ Run a task as a swarm: a coordinator on one engine adds workers on any engines, 
 board, until the coordinator ends it ([sessions.md](./sessions.md#swarm)).
 
 ```bash
-clawo swarm "<task>" [--claude|--codex|--agy|--grok|--cursor|--opencode|--acp <preset>|-e <engine>] [-m <model>]
+clawo swarm "<task>" [--claude|--codex|--agy|--grok|--cursor|--opencode|--acp <preset>|--a2a <preset|url>|--custom <preset>] [-m <model>]
             [--effort <level>] [--permission-mode <mode>] [--sandbox <mode>] [--name <name>] [--engines <list>] [--max-workers <n>] [--max-turns <n>] [--turn-timeout <minutes>]
             [--budget <usd>] [--timeout <minutes>] [--cwd <dir>] [--json]
 clawo swarm status <name>          # state, members, turns
@@ -611,7 +613,7 @@ clawo goal "<objective>" | --objective-file <file>
 | `--max-repairs`    | `1`                    | Times a red verdict sends the goal back to the same thread                                                                                                                                    |
 | `--forum`          | off                    | The goal on the run's forum: posts for it reach its turn; it posts findings and `ASK @name` ([workflow.md](./workflow.md#the-run-forum))                                                      |
 | `--cwd`            | current directory      | Project directory                                                                                                                                                                             |
-| `-w, --wait`       | off                    | Follow the run; exit `0` only if it completes                                                                                                                                                 |
+| `-w, --wait`       | off                    | Follow the run, with the error a goal is held up by (a usage limit, say); exit `0` only if it completes                                                                                                                                                 |
 | `--json`           | off                    | Print `{ runId, state }`, or with `--wait` the final run record                                                                                                                               |
 
 `clawo workflow show <runId>` prints the goal's status, tokens, time, resume
