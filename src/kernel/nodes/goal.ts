@@ -72,7 +72,7 @@ import {
   type FailoverRecord,
   type FallbackTarget,
 } from '../../failover.js';
-import { isSpawnFailure } from '../../engine-spawn.js';
+import { isSpawnFailure, STOPPED_ENGINE_GRACE_MS, STOPPED_ENGINE_KILL_WAIT_MS } from '../../engine-spawn.js';
 import { classifyUsageLimit, isUsageLimitCode } from '../../usage-limit.js';
 import { fenceAgentText } from '../forum/grammar.js';
 import { judgeTarget, runJudge, stopJudges, targetLabel } from '../judges.js';
@@ -359,6 +359,9 @@ const TICK_MS = 1_000;
 const PUBLISH_EVERY_MS = 10_000;
 /** The cached goal is refreshed from the server this often, in case a notification was missed. */
 const POLL_EVERY_MS = 60_000;
+const CUT_TURN_POLL_MS = 50;
+/** The longest a turn cut short is waited for: an engine's process is given this long to end. */
+const CUT_TURN_WAIT_MS = STOPPED_ENGINE_GRACE_MS + STOPPED_ENGINE_KILL_WAIT_MS + 1_000;
 
 export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise<NodeResult> {
   // Held to what the session the run is for may do (`RunRecord.permissionLimits`): a goal for a
@@ -910,6 +913,21 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       timer.unref?.();
       wake = done;
     });
+  /**
+   * Ends the turn at work and pauses the goal, before its spend is read: a one-shot engine counts a turn cut
+   * short only as its process ends.
+   */
+  const cutTurn = async (live: GoalSession) => {
+    const { interrupted } = await live.interrupt().catch(() => ({ interrupted: false }));
+    // An adapter that cannot cut its turn: the session can. An abort has asked it already.
+    const asked =
+      interrupted ||
+      ctx.signal.aborted ||
+      !!(await manager.interruptSession?.(sessionName).catch(() => undefined))?.interrupted;
+    await live.setGoal({ status: 'paused' }).catch(() => undefined);
+    const until = Date.now() + CUT_TURN_WAIT_MS;
+    while (asked && live.turnActive && !closed && Date.now() < until) await nap(CUT_TURN_POLL_MS);
+  };
   const onGoal = (...args: unknown[]) => {
     lastNews = Date.now();
     absorb(args[0] as GoalSnapshot | null);
@@ -1328,6 +1346,14 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       return undefined;
     };
 
+    /** The goal on a thread new to it, on the engine it is on now. */
+    const beginMoved = () =>
+      beginGoal({
+        moved: true,
+        intro: briefFor(true),
+        repair: red !== undefined ? goalRepairBrief(ctx, claude) : undefined,
+      });
+
     /**
      * The goal stopped on a usage limit, or its engine is not installed: go on on the next engine of its ring
      * that is not set aside — a goal there, with the objective and what this one
@@ -1362,13 +1388,6 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       const from = fallbackLabel(ring[at]);
       const left = { engine: engineName as string, ...(data.model ? { model: data.model } : {}) };
       const leaving = data.model ? `${engineName} (${data.model})` : engineName;
-      /** The goal on a thread new to it, on the engine it is on now. */
-      const beginMoved = () =>
-        beginGoal({
-          moved: true,
-          intro: briefFor(true),
-          repair: red !== undefined ? goalRepairBrief(ctx, claude) : undefined,
-        });
       let released = false;
       for (let step = 1; step < ring.length; step++) {
         const next = (back.index + step) % ring.length;
@@ -1461,10 +1480,22 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       return false;
     };
 
+    /**
+     * A Codex goal `blocked` on an error that passes, not worked on past: `open` forgets `capacityError`, and
+     * the session may close during a wait for a limit's reset.
+     */
+    const waitsBlocked = (): boolean => {
+      const code = currentError()?.code;
+      return (
+        codex &&
+        data.status === 'blocked' &&
+        (TRANSIENT_ERRORS.has(code ?? '') || (ring.length > 1 && isUsageLimitCode(code)))
+      );
+    };
+
     for (;;) {
       if (ctx.signal.aborted) {
-        await session?.interrupt().catch(() => undefined);
-        await session?.setGoal({ status: 'paused' }).catch(() => undefined);
+        if (session) await cutTurn(session);
         return fail('cancelled');
       }
 
@@ -1482,12 +1513,18 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         }
         if (Date.now() >= (retryAt ?? 0)) {
           retryAt = null;
-          const reopening = await open(data.threadId);
+          const thread = data.threadId || undefined;
+          const reopening = await open(thread);
           if (reopening) return fail(reopening);
-          const goal = await session!.getGoal();
-          absorb(goal);
-          if (goal && (goal.status === 'paused' || goal.status === 'usageLimited')) {
-            absorb(await resumeGoal(session!));
+          if (!thread) {
+            // Closed before its first turn gave it a conversation: the goal is set again on a new one.
+            absorb(await beginMoved());
+          } else {
+            const goal = await session!.getGoal();
+            absorb(goal);
+            if (goal && (goal.status === 'paused' || goal.status === 'usageLimited' || waitsBlocked())) {
+              absorb(await resumeGoal(session!));
+            }
           }
         }
         await nap(Math.min(TICK_MS, Math.max(0, (retryAt ?? 0) - Date.now())));
@@ -1508,10 +1545,11 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       // check between nodes alone would let one goal spend without bound.
       if (ctx.budgetUsd !== undefined) {
         readCost();
-        const spentHere = (data.costUsd ?? 0) + judgeCost() - reported;
+        let spentHere = (data.costUsd ?? 0) + judgeCost() - reported;
         if (spentHere >= ctx.budgetUsd) {
-          await live.interrupt().catch(() => undefined);
-          await live.setGoal({ status: 'paused' }).catch(() => undefined);
+          await cutTurn(live);
+          readCost();
+          spentHere = (data.costUsd ?? 0) + judgeCost() - reported;
           return fail(
             `the run's budget is spent: this goal cost $${spentHere.toFixed(2)} of the $${ctx.budgetUsd.toFixed(2)} left (maxBudgetUsd)`,
           );

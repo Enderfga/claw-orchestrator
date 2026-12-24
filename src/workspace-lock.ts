@@ -827,6 +827,9 @@ export class WorkspaceHeldGoal implements GoalSession {
   private turnEnd?: ReturnType<typeof setInterval>;
   private readonly onGoal = (...args: unknown[]): void => this.reconcile(args[0] as GoalSnapshot | null);
   private readonly onClose = (): void => this.drop();
+  /** Only where the inner surface has them: the goal node reads from that whether a steer taken is in a turn. */
+  readonly undelivered?: () => readonly string[];
+  readonly carrying?: () => readonly string[];
 
   constructor(
     readonly inner: GoalSession,
@@ -835,6 +838,8 @@ export class WorkspaceHeldGoal implements GoalSession {
     /** Runs a call of the inner surface as work of the session, so the processes it spawns inherit its lineage. */
     private readonly scope: <T>(fn: () => Promise<T>) => Promise<T> = (fn) => fn(),
   ) {
+    if (inner.undelivered) this.undelivered = () => inner.undelivered!();
+    if (inner.carrying) this.carrying = () => inner.carrying!();
     inner.on('goal:updated', this.onGoal);
     inner.on(SESSION_EVENT.CLOSE, this.onClose);
   }

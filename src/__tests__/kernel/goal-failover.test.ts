@@ -17,6 +17,7 @@ import { goalWorkflow } from '../../kernel/templates/index.js';
 import { loadRun, readEvents } from '../../kernel/store.js';
 import { forumPost, forumRuntimePost, forumSnapshot, forumSpoolDir } from '../../kernel/forum.js';
 import { TurnGoalSession } from '../../turn-goal-session.js';
+import { WorkspaceHeldGoal } from '../../workspace-lock.js';
 import { readRunOutcomes } from '../../run-ledger.js';
 import type { WorkflowSpec } from '../../kernel/types.js';
 
@@ -88,7 +89,7 @@ class FakeHost extends EventEmitter {
 function fakeManager(scripts: Record<string, Reply[][]>, failStart: string[] = []) {
   const starts: Array<Record<string, unknown>> = [];
   const hosts = new Map<string, FakeHost>();
-  const adapters = new Map<string, TurnGoalSession>();
+  const adapters = new Map<string, WorkspaceHeldGoal>();
   const stopped: string[] = [];
   return {
     starts,
@@ -119,7 +120,9 @@ function fakeManager(scripts: Record<string, Reply[][]>, failStart: string[] = [
       let a = adapters.get(name);
       if (!a) {
         const host = hosts.get(name)!;
-        a = new TurnGoalSession(host as never, () => host.conversation, open as never);
+        // Wrapped as the session manager hands it out.
+        const loop = new TurnGoalSession(host as never, () => host.conversation, open as never);
+        a = new WorkspaceHeldGoal(loop, async () => undefined);
         adapters.set(name, a);
       }
       return a as never;
@@ -433,6 +436,19 @@ describe('what a goal was told, when its engine or its process goes', () => {
     expect(m.starts[1].resumeSessionId).toBe('grok-conv');
     expect(m.order()[1].prompts[0]).toContain(RULE);
     expect(consumed(run.runId)).toEqual([['goal', 1]]);
+  });
+
+  it('sets the goal again on a new conversation when its session closes in the wait after a refused first turn', async () => {
+    const m = fakeManager({ grok: [[new Error(GROK_LIMIT)], ['GOAL COMPLETE']] });
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal({ capacityRetry: { max: 3, backoffMs: 400 } }));
+    await until(() => (loadRun(run.runId)?.nodes.goal.data as GoalNodeData | undefined)?.resumes === 1);
+    m.order()[0].emit('close', 0);
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+    expect(m.starts).toHaveLength(2);
+    expect(m.starts[1].resumeSessionId).toBeUndefined();
+    expect(m.order()[1].prompts[0]).toContain('make the tests pass');
   });
 
   it('puts the goal on its forum again on the next engine, with what the user posted', async () => {

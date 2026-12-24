@@ -278,6 +278,27 @@ describe('goal node', () => {
     }
   });
 
+  it('resumes a goal codex blocked at a usage limit whose session closed during the wait', async () => {
+    const goal = { objective: 'make it faster', tokenBudget: null, tokensUsed: 10, timeUsedSeconds: 1 };
+    const m = fakeManager((_config, n) => {
+      const s = new FakeGoalSession('t');
+      if (n > 1) s.goal = { ...goal, status: 'blocked' };
+      s.onSet = (_p, self) => {
+        if (n > 1) return self.move('complete');
+        const message = "You've hit your usage limit";
+        self.emit('codex:error', { message, code: 'usageLimitExceeded', willRetry: false, at: '' });
+        self.move('blocked');
+        setTimeout(() => self.emit('close', 0), 100);
+      };
+      return s;
+    });
+    const kernel = kernelWith(m);
+    const done = await kernel.wait((await kernel.start(oneGoal({ capacityRetry: { max: 2, backoffMs: 300 } }))).runId);
+    expect(done!.nodes.goal.error).toBeUndefined();
+    expect([...m.sessions.values()][1].sets).toEqual([{ status: 'active' }]);
+    expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(1);
+  });
+
   it('waits for the reset time a usage limit gives, as one attempt', async () => {
     const real = Date.now;
     let skew = 0;
@@ -489,6 +510,30 @@ describe('goal node', () => {
     const session = [...m.sessions.values()][0];
     expect(session.interrupted).toBe(1);
     expect(session.sets.at(-1)).toEqual({ status: 'paused' });
+  });
+
+  it('on cancel, counts what the turn it cut short spent, known only once the turn has ended', async () => {
+    let cost = 0;
+    const m = Object.assign(
+      fakeManager(() => {
+        const s = new FakeGoalSession('t');
+        s.onSet = (p, self) => void (self.turnActive = p.status !== 'paused' || self.turnActive);
+        s.interrupt = async () => {
+          setTimeout(() => {
+            cost = 2.6;
+            s.turnActive = false;
+          }, 300);
+          return { interrupted: true };
+        };
+        return s;
+      }),
+      { getStatus: () => ({ model: 'gpt-5.5', stats: { costUsd: cost } }) as never },
+    );
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal());
+    await new Promise((r) => setTimeout(r, 50));
+    kernel.cancel(run.runId);
+    expect((await kernel.wait(run.runId))!.costUsd).toBeCloseTo(2.6);
   });
 
   it('on cancel, calls off a wait for the workspace the goal is still in', async () => {
