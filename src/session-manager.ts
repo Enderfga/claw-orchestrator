@@ -2464,10 +2464,11 @@ export class SessionManager {
       fullConfig.swarm = swarm;
       const model = fullConfig.resolvedModel || fullConfig.model;
       const own = { ...primaryTarget(fullConfig), ...(model ? { model } : {}) };
-      const charter = coordinatorCharter(swarm, ownEngineAllowed(own, swarm.engines));
-      if (!fullConfig.appendSystemPrompt?.includes(charter)) {
-        fullConfig.appendSystemPrompt = [fullConfig.appendSystemPrompt, charter].filter(Boolean).join('\n\n');
-      }
+      const ownAllowed = ownEngineAllowed(own, swarm.engines);
+      const charter = coordinatorCharter(swarm, ownAllowed);
+      // A session whose engine or model was replaced can carry the charter written for the one before.
+      const given = fullConfig.appendSystemPrompt?.split(coordinatorCharter(swarm, !ownAllowed)).join(charter);
+      fullConfig.appendSystemPrompt = given?.includes(charter) ? given : [given, charter].filter(Boolean).join('\n\n');
     }
     // A mode every message runs as (mode-runner.ts), read now so one that cannot be read fails the start.
     // Another way of running every message cannot go with it.

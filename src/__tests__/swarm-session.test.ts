@@ -704,6 +704,30 @@ describe('a swarm', () => {
     expect(kept.swarm).toEqual({ maxWorkers: 2 });
   });
 
+  it('carries one charter, for the engine and model it runs on now', async () => {
+    const charters = () => live('c').config.appendSystemPrompt!.split('You coordinate a swarm').length - 1;
+    const OWN = 'it runs on your engine and model';
+    const NAMED = 'engine= is required';
+    await startCoordinator({ model: 'opus', swarm: { engines: ['codex'] }, fallbackEngines: ['codex'] });
+    expect(live('c').config.appendSystemPrompt).toContain(NAMED);
+    live('c').replies.push(() => {
+      throw new Error("You've hit your usage limit. Resets 5pm");
+    });
+    await mgr.sendMessage('c', 'go');
+    expect(live('c').engine).toBe('codex');
+    expect(charters()).toBe(1);
+    expect(live('c').config.appendSystemPrompt).toContain(OWN);
+    expect(live('c').config.appendSystemPrompt).not.toContain(NAMED);
+    await mgr.stopSession('c');
+
+    await startCoordinator({ model: 'opus', swarm: { engines: ['claude:opus'] }, appendSystemPrompt: 'Be brief.' });
+    expect(live('c').config.appendSystemPrompt).toContain(OWN);
+    await mgr.switchModel('c', 'sonnet');
+    expect(charters()).toBe(1);
+    expect(live('c').config.appendSystemPrompt).toMatch(/^Be brief\./);
+    expect(live('c').config.appendSystemPrompt).toContain(NAMED);
+  });
+
   it("lands an author from its worktree into the coordinator's directory", async () => {
     const g = (...args: string[]) =>
       execFileSync('git', ['-C', tmpDir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' });
