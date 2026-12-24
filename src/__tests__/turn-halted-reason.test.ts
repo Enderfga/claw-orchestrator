@@ -32,6 +32,8 @@ class StoppableSession extends EventEmitter implements ISession {
   endsWith?: Record<string, unknown>;
   /** What a turn fails with as its process is ended. */
   dying = STDERR_WARNING;
+  /** Ends a stopped turn with a result event, as grok does, in place of a failure. */
+  bowsOut = false;
   turns = 0;
   constructor(readonly config: SessionConfig) {
     super();
@@ -65,8 +67,14 @@ class StoppableSession extends EventEmitter implements ISession {
     if (this.endsWith) {
       return Promise.resolve({ text: 'half', event: { type: 'result', ...this.endsWith } } as TurnResult);
     }
-    return new Promise((_, reject) => {
-      this.end = reject;
+    return new Promise((resolve, reject) => {
+      this.end = this.bowsOut
+        ? () =>
+            resolve({
+              text: '',
+              event: { type: 'result', stop_reason: 'error', stop_detail: 'grok stopped the turn (cancelled)' },
+            } as TurnResult)
+        : reject;
     });
   }
   getStats(): SessionStats & { sessionId?: string; uptime: number } {
@@ -232,6 +240,17 @@ describe('a turn the runtime stopped records the runtime’s reason', () => {
     await until(() => byName.get('w')!.isBusy);
     await mgr.stopSession('w');
     expect((await sent).message).toBe("Session 'w' was stopped");
+    expect(ledgerRows().find((x) => x.session === 'w')!.error).toBe("Session 'w' was stopped");
+  });
+
+  // grok 2.0.25 ends a stopped turn with a result of its own; it read as a reply, and the CLI exited 0.
+  it('an engine that answers the stop with a result still fails the send with the reason', async () => {
+    await start('w');
+    byName.get('w')!.bowsOut = true;
+    const sent = mgr.sendMessage('w', 'review the diff');
+    await until(() => byName.get('w')!.isBusy);
+    await mgr.stopSession('w');
+    expect((await sent).error).toBe("Session 'w' was stopped");
     expect(ledgerRows().find((x) => x.session === 'w')!.error).toBe("Session 'w' was stopped");
   });
 

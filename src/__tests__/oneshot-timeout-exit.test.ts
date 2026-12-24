@@ -77,7 +77,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(dir, { recursive: true, force: true });
+  // A fake engine just killed may still be writing there.
+  rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 describe.runIf(posix)('one-shot turn timeout waits for the engine process to exit', () => {

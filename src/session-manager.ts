@@ -3422,8 +3422,9 @@ export class SessionManager {
           if (typeof evt?.stop_detail === 'string') stopDetail = evt.stop_detail;
           // Stopped at a spend cap: the partial reply stays in `output`, the cap is the error.
           if (budgetWatch?.tripped) turnError = budgetWatch.tripped.message;
-          // Ended by the runtime: the reason is its own, not the engine's last words as it was stopped.
-          else if (turnError && managed.halted) turnError = managed.halted;
+          // Ended by the runtime: the reason is its own, not the engine's last words as it was stopped. grok still
+          // writes a result then (`cancelled`), which is no reply.
+          else if (managed.halted && (turnError || evt?.stop_reason === 'error')) turnError = managed.halted;
           // The whole reply too: an engine that streams nothing has written its blocks here.
           if (relay) relay.take(result.text);
           // Surfaced here because this is the one place every caller funnels
