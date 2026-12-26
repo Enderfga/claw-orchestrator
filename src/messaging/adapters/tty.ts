@@ -63,9 +63,11 @@ import { standingForumId } from '../standing.js';
 
 // ─── Long messages ──────────────────────────────────────────────────────────
 
-/** Longer than this, messages go in a file and the agent is handed a one-line pointer to it. */
+/** Longer than this, messages are not typed: they go in a file and a one-line pointer to it is typed. */
 export const INLINE_MAX = 900;
-const SPILL_KEEP_MS = 7 * 24 * 3600_000;
+/** The most bytes that go through an agent's own channel as they are (Claude Code's socket, Codex's daemon, agy's `agentapi`). */
+export const NATIVE_INLINE_MAX = 64 * 1024;
+const SPILL_KEEP_MS = 24 * 3600_000;
 
 export function defaultSpillDir(): string {
   return path.join(os.tmpdir(), 'clawo-messages');
@@ -83,21 +85,67 @@ function ownPrivateDir(dir: string): boolean {
   }
 }
 
-/** Write messages to a file of their own (0600) in `dir`; its path. Files older than a week there are removed. */
-export function spillMessages(text: string, dir = defaultSpillDir()): string {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  // A directory someone else made (a shared temp dir) is not ours to write messages into.
-  const into = ownPrivateDir(dir) ? dir : fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-messages-'));
-  const now = Date.now();
-  for (const f of fs.readdirSync(into)) {
-    const p = path.join(into, f);
+/** Remove the message files under `dir` older than a day, in it and in its recipients' directories, and those left empty. */
+export function sweepSpills(dir = defaultSpillDir(), now = Date.now()): void {
+  const entries = (at: string): fs.Dirent[] => {
     try {
-      if (f.startsWith('msg-') && now - fs.statSync(p).mtimeMs > SPILL_KEEP_MS) fs.rmSync(p, { force: true });
+      return fs.readdirSync(at, { withFileTypes: true });
     } catch {
-      // Gone already.
+      return [];
+    }
+  };
+  const old = (at: string): void => {
+    for (const e of entries(at)) {
+      const p = path.join(at, e.name);
+      try {
+        if (e.isFile() && e.name.startsWith('msg-') && now - fs.statSync(p).mtimeMs > SPILL_KEEP_MS) fs.rmSync(p);
+      } catch {
+        // Gone already.
+      }
+    }
+  };
+  if (!ownPrivateDir(dir)) return;
+  old(dir);
+  for (const e of entries(dir)) {
+    if (!e.isDirectory()) continue;
+    const at = path.join(dir, e.name);
+    old(at);
+    try {
+      // Only when empty.
+      fs.rmdirSync(at);
+    } catch {
+      // Holds messages still.
     }
   }
-  const file = path.join(into, `msg-${now}-${crypto.randomBytes(4).toString('hex')}.txt`);
+}
+
+let lastSweep = 0;
+
+/** `sweepSpills` at most once an hour in this process: few messages are spilled, so spilling alone would leave old files. */
+function sweepNow(dir?: string): void {
+  if (Date.now() - lastSweep < 3600_000) return;
+  lastSweep = Date.now();
+  sweepSpills(dir);
+}
+
+/** A directory name for a recipient: readable, and its own even where two names read the same once cleaned. */
+function recipientDir(recipient: string): string {
+  const hash = crypto.createHash('sha256').update(recipient).digest('hex').slice(0, 8);
+  return `${recipient.replace(/[^A-Za-z0-9_-]+/g, '-').slice(0, 40)}-${hash}`;
+}
+
+/**
+ * Write messages to a file of their own (0600), in the recipient's directory under `dir`; its path. An agent that
+ * lists the directory its file is in sees only its own messages.
+ */
+export function spillMessages(text: string, recipient: string, dir = defaultSpillDir()): string {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // A directory someone else made (a shared temp dir) is not ours to write messages into.
+  const root = ownPrivateDir(dir) ? dir : fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-messages-'));
+  sweepSpills(root);
+  const into = path.join(root, recipientDir(recipient));
+  fs.mkdirSync(into, { recursive: true, mode: 0o700 });
+  const file = path.join(into, `msg-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.txt`);
   fs.writeFileSync(file, text.endsWith('\n') ? text : `${text}\n`, { mode: 0o600, flag: 'wx' });
   return file;
 }
@@ -121,6 +169,7 @@ export interface TtyEndpointOptions {
   /** Where long messages are written. */
   spillDir?: string;
   inlineMax?: number;
+  nativeInlineMax?: number;
   /** Claude Code's own record of its state (`~/.claude/sessions/<pid>.json`); injectable for tests. */
   claudeStatus?: (pid: number) => 'busy' | 'idle' | undefined;
 }
@@ -134,7 +183,6 @@ export class TtyEndpoint implements Endpoint {
   private readonly runner: TtyRunner;
   private readonly quietSecs: number;
   private readonly busyMaxAgeMs: number;
-  private readonly inlineMax: number;
 
   constructor(
     readonly forumId: string,
@@ -146,7 +194,6 @@ export class TtyEndpoint implements Endpoint {
     this.runner = opts.runner ?? defaultTtyRunner;
     this.quietSecs = opts.quietSecs ?? 8;
     this.busyMaxAgeMs = opts.busyMaxAgeMs ?? BUSY_MAX_AGE_MS;
-    this.inlineMax = opts.inlineMax ?? INLINE_MAX;
   }
 
   /** Its agent's command line, as `live` last read it. */
@@ -236,9 +283,9 @@ export class TtyEndpoint implements Endpoint {
     return (await boxState(this.tty.pane, this.runner)) === 'empty' ? 'idle' : 'busy';
   }
 
-  private payload(text: string): string {
-    if (text.length <= this.inlineMax) return text;
-    return spillPointer(spillMessages(text, this.opts.spillDir));
+  /** One line that names a file of its own with the text in it. */
+  private pointer(text: string): string {
+    return spillPointer(spillMessages(text, this.record.name, this.opts.spillDir));
   }
 
   /**
@@ -263,14 +310,16 @@ export class TtyEndpoint implements Endpoint {
   async deliver(batch: Batch, opts: { wake: boolean }): Promise<DeliverOutcome> {
     if (!(await this.live())) return 'pending';
     const busy = await this.busyNow();
-    let payload: string | undefined;
-    const text = (): string => (payload ??= this.payload(batch.text));
+    sweepNow(this.opts.spillDir);
+    const fits = Buffer.byteLength(batch.text) <= (this.opts.nativeInlineMax ?? NATIVE_INLINE_MAX);
+    let forChannel: string | undefined;
+    const channelText = (): string => (forChannel ??= fits ? batch.text : this.pointer(batch.text));
     const sock = this.socket();
-    if (sock && (busy || opts.wake) && (await writeCcSocket(sock, text(), this.replyAddress(batch)))) {
+    if (sock && (busy || opts.wake) && (await writeCcSocket(sock, channelText(), this.replyAddress(batch)))) {
       return { via: 'socket' };
     }
     if (!sock && (busy || opts.wake) && this.nativeReady()) {
-      const r = await this.deliverNative(text(), opts.wake);
+      const r = await this.deliverNative(channelText(), opts.wake);
       if (r === 'sent') return { via: 'socket' };
       if (r === 'pending') return 'pending';
     }
@@ -281,8 +330,10 @@ export class TtyEndpoint implements Endpoint {
     // Looked at once more just before typing: an agent that started a turn meanwhile is not typed into.
     if (await workingNow(pane, this.tty.agent, this.runner)) return 'pending';
     // Typed, a slash command would run, not be read.
-    if (runsAsCommand(text())) return 'pending';
-    const r = await typeText(pane, text(), this.runner);
+    const short = batch.text.length <= (this.opts.inlineMax ?? INLINE_MAX);
+    if (short && runsAsCommand(batch.text)) return 'pending';
+    const typed = short ? batch.text : this.pointer(batch.text);
+    const r = await typeText(pane, typed, this.runner);
     // Stuck: in the box where the agent sees it, as `ta` counts it; typed again it would be there twice.
     if (r === 'sent' || r === 'stuck') return { via: 'keyboard' };
     // Not landed, or someone came to the box: it waits, and backs off.

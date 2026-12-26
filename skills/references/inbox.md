@@ -122,6 +122,13 @@ clawo msg read p00012
 clawo msg reply p00012 "Done: token bucket in auth/limit.ts"
 ```
 
+### Long messages
+
+An interactive Claude Code, Codex or agy takes a message whole through its own channel, up to 64 KB. A longer one,
+and one over 900 characters that has to be typed into the pane, goes in a file only the user can read, in a directory
+of the recipient's own under `clawo-messages` in the temp directory, and the agent is handed a line that names the
+file. The files are removed after a day; `clawo msg inbox` still has the messages.
+
 ### MCP tools
 
 - On clawo's MCP server, `msg_send`, `msg_inbox` and `msg_who` act as the agent that runs the

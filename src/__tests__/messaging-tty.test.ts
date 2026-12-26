@@ -48,6 +48,7 @@ import {
   paneKey,
   pendingMarkerPath,
   touchPending,
+  sweepSpills,
   TtyEndpoint,
   ttyIdentity,
 } from '../messaging/adapters/tty.js';
@@ -283,8 +284,9 @@ async function listenSocket(): Promise<{ path: string; lines: string[]; close():
   const lines: string[] = [];
   const server = net.createServer((conn) => {
     let buf = '';
+    conn.setEncoding('utf8');
     conn.on('data', (d) => {
-      buf += d.toString('utf8');
+      buf += String(d);
       let i: number;
       while ((i = buf.indexOf('\n')) >= 0) {
         lines.push(buf.slice(0, i));
@@ -715,13 +717,37 @@ describe('TtyEndpoint', () => {
     const m = /^Messages for you are in (\S+); read it and answer as it says\.$/.exec(typed);
     expect(m).not.toBeNull();
     const file = m![1];
-    expect(path.dirname(file)).toBe(path.join(ROOT, 'spill'));
+    // In a directory of its recipient's: an agent that lists it finds no one else's messages.
+    expect(path.dirname(path.dirname(file))).toBe(path.join(ROOT, 'spill'));
+    const h = new FakeTty();
+    await endpoint(CODEX, h).deliver(batch(long), { wake: true });
+    const other = /in (\S+);/.exec(h.pane('%3').submitted[0])![1];
+    expect(path.dirname(other)).not.toBe(path.dirname(file));
+    expect(fs.readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
     expect(fs.readFileSync(file, 'utf8')).toBe(`${long}\n`);
     expect((fs.statSync(file).mode & 0o777).toString(8)).toBe('600');
     // At the limit it is typed as it is.
     const g = new FakeTty();
     expect(await endpoint(AGY, g).deliver(batch('y'.repeat(900)), { wake: true })).toEqual({ via: 'keyboard' });
     expect(g.pane('%2').submitted).toEqual(['y'.repeat(900)]);
+  });
+
+  it('sweeps message files older than a day, wherever they lie, and nothing else', () => {
+    const dir = path.join(ROOT, 'sweep');
+    const put = (rel: string, hours: number): string => {
+      const p = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, 'x');
+      const at = new Date(Date.now() - hours * 3600_000);
+      fs.utimesSync(p, at, at);
+      return p;
+    };
+    const old = [put('msg-1.txt', 25), put('gone-1/msg-2.txt', 30)];
+    const kept = [put('msg-3.txt', 1), put('here-1/msg-4.txt', 23), put('notes.txt', 90), put('mine/notes.txt', 90)];
+    sweepSpills(dir);
+    expect(old.map((p) => fs.existsSync(p))).toEqual([false, false]);
+    expect(kept.every((p) => fs.existsSync(p))).toBe(true);
+    expect(fs.existsSync(path.join(dir, 'gone-1'))).toBe(false);
   });
 
   it('fails, without pressing Enter, when someone comes to the box while it types', async () => {
@@ -748,6 +774,27 @@ describe('TtyEndpoint', () => {
         expect(JSON.parse(s.lines[0]).message.content).toBe('<msg>hello</msg>');
         expect(f.keys('%1')).toEqual([]);
         expect(f.pane('%1').typed).toBe('my half-written thought');
+      } finally {
+        await s.close();
+      }
+    });
+
+    it('takes a long message whole through its socket, and a file only past 64 KB', async () => {
+      const s = await listenSocket();
+      try {
+        const f = new FakeTty();
+        f.sockets.add(s.path);
+        const cc = record('work', { agent: 'claude', pane: '%1', agentPid: 201, tmuxSession: 'work', sock: s.path });
+        const long = `<msg>${'字'.repeat(20_000)}</msg>`;
+        const spill = path.join(ROOT, 'spill-cc');
+        const cce = new TtyEndpoint(FORUM, cc, { runner: f, spillDir: spill });
+        expect(await cce.deliver(batch(long), { wake: true })).toEqual({ via: 'socket' });
+        await until(() => s.lines.length === 1);
+        expect(JSON.parse(s.lines[0]).message.content).toBe(long);
+        expect(fs.existsSync(spill)).toBe(false);
+        await cce.deliver(batch('字'.repeat(22_000)), { wake: true });
+        await until(() => s.lines.length === 2);
+        expect(JSON.parse(s.lines[1]).message.content).toMatch(/^Messages for you are in \S+; read it/);
       } finally {
         await s.close();
       }
@@ -798,20 +845,6 @@ describe('TtyEndpoint', () => {
         await until(() => s.lines.length === 1);
         expect(JSON.parse(s.lines[0]).message.content).toBe('mid-turn');
         expect(f.keys('%1')).toEqual([]);
-      } finally {
-        await s.close();
-      }
-    });
-
-    it('sends a pointer through the socket for a long message', async () => {
-      const s = await listenSocket();
-      try {
-        const f = new FakeTty();
-        f.sockets.add(s.path);
-        const cc = record('work', { agent: 'claude', pane: '%1', agentPid: 201, tmuxSession: 'work', sock: s.path });
-        expect(await endpoint(cc, f).deliver(batch('z'.repeat(2000)), { wake: true })).toEqual({ via: 'socket' });
-        await until(() => s.lines.length === 1);
-        expect(JSON.parse(s.lines[0]).message.content).toMatch(/^Messages for you are in \S+; read it/);
       } finally {
         await s.close();
       }
