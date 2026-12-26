@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.16.1] - 2026-12-26
+
+### Fixed
+
+- A message to an interactive Claude Code, Codex or Antigravity goes whole through the agent's own channel, up to 64 KB.
+  One over 900 characters went as a pointer to a file, a limit that is only the keyboard's.
+- A message that has to go in a file is in a directory of its recipient's, and is removed after a day. All were in one
+  directory for a week, where an agent that listed it could read messages meant for others.
+
 ## [8.16.0] - 2026-12-24
 
 ### Changed
