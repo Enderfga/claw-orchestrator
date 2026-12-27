@@ -26,6 +26,8 @@ type Reply = string | Error | ((prompt: string) => string | Error);
 
 /** A one-shot session: each send is one turn, answered by the next scripted reply. */
 class FakeTurnHost extends EventEmitter {
+  /** Keeps the second turn running until it resolves. */
+  hold?: Promise<void>;
   prompts: string[] = [];
   tokensIn = 0;
   tokensOut = 0;
@@ -40,6 +42,7 @@ class FakeTurnHost extends EventEmitter {
     this.prompts.push(message);
     await this.opts.hold;
     await new Promise((r) => setTimeout(r, 1));
+    if (this.hold && this.prompts.length === 2) await this.hold;
     const next = this.script.shift() ?? 'still working';
     const reply = typeof next === 'function' ? next(message) : next;
     this.tokensIn += this.opts.tokensPerTurn ?? 10;
@@ -259,12 +262,15 @@ describe('TurnGoalSession', () => {
 
   it('keeps a steer whose turn failed for the next one, and says which steers no turn has read', async () => {
     const host = new FakeTurnHost(['first', new Error('socket hang up'), 'GOAL COMPLETE'], { conversation: 'c' });
+    let fail!: () => void;
+    host.hold = new Promise((r) => (fail = r));
     const g = adapter(host);
     await g.setGoal({ objective: 'x' });
     await g.steer('Use port 8080.');
     expect(g.undelivered()).toEqual(['Use port 8080.']);
     await until(() => host.prompts.length === 2);
     expect(g.undelivered()).toEqual([]);
+    fail();
     await until(() => g.goal?.status === 'paused');
     expect(g.undelivered()).toEqual(['Use port 8080.']);
     await g.setGoal({ status: 'active' });
@@ -275,6 +281,8 @@ describe('TurnGoalSession', () => {
 
   it('keeps a steer delivered into a turn that then failed, after those the turn opened with', async () => {
     const host = new FakeTurnHost(['first', new Error('socket hang up'), 'GOAL COMPLETE'], { conversation: 'c' });
+    let fail!: () => void;
+    host.hold = new Promise((r) => (fail = r));
     const g = adapter(host);
     await g.setGoal({ objective: 'x' });
     await g.steer('A.');
@@ -283,6 +291,7 @@ describe('TurnGoalSession', () => {
     Object.assign(host, { deliverMidTurn: async () => true });
     await g.steer('B.');
     expect(g.undelivered()).toEqual([]);
+    fail();
     await until(() => g.goal?.status === 'paused');
     expect(g.undelivered()).toEqual(['A.', 'B.']);
     expect(g.carrying()).toEqual([]);
