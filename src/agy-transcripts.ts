@@ -63,6 +63,8 @@ export function agyBrainDirOf(logUri: string): string | undefined {
 /** One model request a transcript records. */
 export interface AgyRequest {
   step: number;
+  /** When it was made (ms), to the second. */
+  at?: number;
   model?: string;
   inputTokens: number;
   cacheReadTokens: number;
@@ -99,9 +101,11 @@ export function parseAgyTranscript(text: string): AgyTranscript {
       continue;
     }
     const step = typeof e.step_index === 'number' ? e.step_index : -1;
+    const at = typeof e.created_at === 'string' ? Date.parse(e.created_at) : Number.NaN;
     if (e.type === 'PLANNER_RESPONSE' && (e.input_tokens !== undefined || e.output_tokens !== undefined)) {
       requests.push({
         step,
+        ...(Number.isNaN(at) ? {} : { at }),
         ...(typeof e.model === 'string' ? { model: e.model } : {}),
         inputTokens: num(e.input_tokens),
         cacheReadTokens: num(e.cache_read_tokens),

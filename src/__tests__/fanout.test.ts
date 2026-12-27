@@ -69,6 +69,15 @@ describe('Fanout', () => {
     expect(stopped).toHaveLength(2);
   });
 
+  it('sets no step limit of its own, and passes on the one it is given', async () => {
+    for (const maxTurnsPerAgent of [undefined, 12]) {
+      const { manager, startedConfigs } = makeManager();
+      const agents = [{ name: 'a', engine: 'claude' as const }];
+      await new Fanout({ ...baseConfig(agents), ...(maxTurnsPerAgent ? { maxTurnsPerAgent } : {}) }, manager).run();
+      expect(startedConfigs[0].maxTurns).toBe(maxTurnsPerAgent);
+    }
+  });
+
   it('starts each agent in its own cwd when one is given, and reports it', async () => {
     const { manager, startedConfigs } = makeManager();
     const fan = new Fanout(

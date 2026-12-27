@@ -554,3 +554,15 @@ export function namesModel(strings: Iterable<string>, id: string): boolean {
   for (const s of strings) if (s.startsWith(id) && !/^-?\d/.test(s.slice(id.length))) return true;
   return false;
 }
+
+/** Model ids OpenAI's deprecations page dates at or before `now`: a table row opens with the shutdown date. */
+export function openaiShutdowns(md: string, now: Date): Set<string> {
+  const ids = new Set<string>();
+  for (const line of md.split('\n')) {
+    const [date, models] = line.split('|').slice(1, 3);
+    const at = Date.parse((date ?? '').replace(/\*/g, '').trim());
+    if (!models || Number.isNaN(at) || at > now.getTime()) continue;
+    for (const m of models.matchAll(/`([a-z0-9][a-z0-9.-]*)`/g)) ids.add(m[1]);
+  }
+  return ids;
+}

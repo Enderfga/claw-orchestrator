@@ -1485,7 +1485,10 @@ const plugin = {
             description:
               'Per-agent timeout in ms (default 1800000, 30 min). A turn that outlives it ends with timedOut: true and the text it had written so far.',
           },
-          maxTurnsPerAgent: { type: 'number', description: 'Max agent loop turns (default 30).' },
+          maxTurnsPerAgent: {
+            type: 'number',
+            description: 'Max agent loop turns, on claude and grok (default: no limit).',
+          },
           maxBudgetUsd: { type: 'number', description: 'Per-agent spend cap (USD).' },
           workspaceLock: {
             type: 'string',

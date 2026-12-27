@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.16.2] - 2026-12-27
+
+### Changed
+
+- A fan-out and an ultrareview set no limit on an agent's steps. The default was 30 (20 for a reviewer), and only Claude
+  Code and Grok have such a limit, so an agent there was cut in the middle of longer work and its answer lost. The time
+  limit and the spend cap still hold; set `maxTurnsPerAgent` for a step limit.
+- `o3`, `o4-mini` and `codex-mini-latest`, past their shutdown date at OpenAI, are no longer offered in `/v1/models`. (#211)
+
+### Fixed
+
+- An Antigravity turn cut short in the middle of a request, by its timeout for one, counts what that request used. It
+  was recorded as free.
+
 ## [8.16.1] - 2026-12-26
 
 ### Fixed

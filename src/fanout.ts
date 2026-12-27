@@ -104,6 +104,10 @@ export interface FanoutConfig {
    */
   synthesisPermissionMode?: PermissionMode;
   agentTimeoutMs?: number;
+  /**
+   * The most steps an agent's turn takes, on the engines with such a limit (Claude Code, Grok). None by default: an
+   * agent has its time and its spend cap, and one cut at a step count loses the answer it was working on.
+   */
   maxTurnsPerAgent?: number;
   maxBudgetUsd?: number;
   /**
@@ -233,7 +237,6 @@ export function isTurnTimeout(message: string): boolean {
 export function isTurnLimit(message: string): boolean {
   return /\bmax(?:imum)?[-_ ](?:number of )?turns\b/i.test(message);
 }
-const DEFAULT_MAX_TURNS = 30;
 
 function agentMessage(spec: FanoutAgentSpec, task: string): string {
   if (spec.prompt) return spec.prompt;
@@ -353,7 +356,7 @@ export class Fanout {
         sandboxMode: held.sandboxMode,
         ...(held.allowedTools ? { allowedTools: held.allowedTools } : {}),
         ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
-        maxTurns: this.config.maxTurnsPerAgent ?? DEFAULT_MAX_TURNS,
+        ...(this.config.maxTurnsPerAgent === undefined ? {} : { maxTurns: this.config.maxTurnsPerAgent }),
         maxBudgetUsd: this.config.maxBudgetUsd,
         customEngine: spec.customEngine,
         ...(spec.acpAgent === undefined ? {} : { acpAgent: spec.acpAgent }),
@@ -541,7 +544,7 @@ export class Fanout {
         ...(denied?.length ? { disallowedTools: denied } : {}),
         // Stopped after its send too: background work its turn launches reports before it is.
         awaitBackground: true,
-        maxTurns: this.config.maxTurnsPerAgent ?? DEFAULT_MAX_TURNS,
+        ...(this.config.maxTurnsPerAgent === undefined ? {} : { maxTurns: this.config.maxTurnsPerAgent }),
         maxBudgetUsd: this.config.maxBudgetUsd,
         ...this._owner(),
       });

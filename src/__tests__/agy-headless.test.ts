@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { getModelPricing } from '../models.js';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import * as fs from 'node:fs';
@@ -889,6 +890,22 @@ describe('member spend', () => {
     cache_read_tokens: cache,
     output_tokens: output,
   });
+  // agy 1.6.4: a turn stopped at its deadline in its first request reports no usage; the transcript has it, CANCELED.
+  it('counts a request its deadline cut short, and none of the turns before', async () => {
+    const at = (ms: number) => new Date(Date.now() + ms).toISOString().replace(/\.\d+/, '');
+    transcript(CONV, [
+      { ...request(1, 'gemini-4-carbon-high', 500_000, 0, 500_000), created_at: at(-60_000) },
+      { ...request(3, 'gemini-4-carbon-high', 24_544, 0, 10_890), created_at: at(0), status: 'CANCELED' },
+    ]);
+    const s = await started({ model: 'gemini-4-carbon-high' });
+    script({ lines: [result('', {}, { finished_reason: 'print_timeout' })], code: 3 });
+    await expect(s.send('hard question', { waitForComplete: true })).rejects.toThrow(/Timeout/);
+    const stats = s.getStats();
+    expect(stats).toMatchObject({ tokensIn: 24_544, tokensOut: 10_890 });
+    const p = getModelPricing('gemini-4-carbon');
+    expect(stats.costUsd).toBeCloseTo((24_544 * p.input + 10_890 * p.output) / 1e6, 3);
+  });
+
   let savedHome: string | undefined;
   beforeEach(() => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-members-'));

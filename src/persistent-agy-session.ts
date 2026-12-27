@@ -504,6 +504,10 @@ export const AGY_NATIVE_MODES: NativeModes = {
   },
 };
 
+function agyTokens(u: AgyUsage | undefined): number {
+  return (u?.input_tokens ?? 0) + (u?.output_tokens ?? 0) + (u?.cache_read_tokens ?? 0);
+}
+
 export class PersistentAgySession extends BaseOneShotSession {
   /** A message starting with `/word` is a command on agy (unless `disableSlashCommands`). */
   readonly commandStyle = 'text' as const;
@@ -1442,7 +1446,14 @@ export class PersistentAgySession extends BaseOneShotSession {
           // fallback for a turn that produced none (killed early, crashed, or an
           // output-format change) — a ~4-chars-per-token guess, and the only
           // source before agy grew a structured output mode.
-          if (usage) {
+          // A request cut short is in no step and no result, only in the conversation's transcript.
+          const cut = settled || finishedReason !== undefined ? this._cutTurnSpend(startedAt, turnModel) : undefined;
+          if (cut && cut.tokens > agyTokens(usage)) {
+            this._stats.tokensIn += cut.input;
+            this._stats.tokensOut += cut.output;
+            this._stats.cachedTokens += cut.cache;
+            this._stats.costUsd += cut.usd;
+          } else if (usage) {
             this._stats.tokensIn += usage.input_tokens ?? 0;
             this._stats.tokensOut += usage.output_tokens ?? 0;
             this._stats.cachedTokens += usage.cache_read_tokens ?? 0;
@@ -1698,6 +1709,19 @@ export class PersistentAgySession extends BaseOneShotSession {
       usd += this._members.peek(this.agyConversationId, [...turn.members], tail, turn.brainDir()).costUsd;
     }
     return usd;
+  }
+
+  /** What the conversation's transcript says its requests since `since` used, for a turn agy or clawo cut short. */
+  private _cutTurnSpend(since: number, model: string | undefined) {
+    if (!this.agyConversationId) return undefined;
+    const from = Math.floor(since / 1000) * 1000;
+    const transcript = readAgyTranscript(agyTranscriptPath(this.agyConversationId, agyBrainDir()));
+    const requests = (transcript?.requests ?? []).filter((r) => r.at !== undefined && r.at >= from);
+    if (!requests.length) return undefined;
+    const sum = (k: 'inputTokens' | 'outputTokens' | 'cacheReadTokens') => requests.reduce((n, r) => n + r[k], 0);
+    const [input, output, cache] = [sum('inputTokens'), sum('outputTokens'), sum('cacheReadTokens')];
+    const fallback = (model && agyPricedModel(model)) || this.engineCfg.defaultModel;
+    return { input, output, cache, tokens: input + output + cache, usd: priceAgyRequests(requests, fallback) };
   }
 
   // ── Pricing ────────────────────────────────────────────────

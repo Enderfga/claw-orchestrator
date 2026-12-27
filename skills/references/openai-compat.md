@@ -45,7 +45,7 @@ The `model` field picks the engine as well as the model, through the registry in
 
 1. **`agy/<model>`** runs `<model>` on Antigravity (`agy`).
 2. **A registered id or alias** runs on the engine it is registered to — `opus`, `sonnet`, `haiku` and the
-   `claude-*` ids on `claude`, the `gpt-*` ids, `o3`, `o4-mini` and `codex-mini-latest` on `codex`, Antigravity's
+   `claude-*` ids on `claude`, the `gpt-*` ids on `codex`, Antigravity's
    Gemini ids on `agy`, `grok` and the `grok-*` ids on `grok`. `GET /v1/models` lists the current ones.
 3. **An unregistered name** falls back on its prefix: `gpt*`, `o3*`, `o4*` and `codex*` run on `codex`, `grok*` on
    `grok`.

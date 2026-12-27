@@ -164,5 +164,5 @@ if (status?.status === 'completed') {
 | `engines`            | `['claude']`              | —     | Engines assigned to reviewers round-robin. Not `custom`, `acp` or `a2a`: none can be held read-only here |
 | `forum`              | on (`{}`)                 | —     | The reviewers' forum; `false` turns it off, an object is a forum config                              |
 
-Reviewers run once each (up to 20 turns) and never see each other's findings; there is no cross-review round.
+Reviewers run once each and never see each other's findings; there is no cross-review round.
 Results are stored as a durable run and remain queryable after a restart.

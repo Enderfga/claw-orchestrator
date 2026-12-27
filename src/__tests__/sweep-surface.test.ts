@@ -26,6 +26,7 @@ import {
   reviewNativeModes,
   namesModel,
   scanCovers,
+  openaiShutdowns,
   openaiStandardPrices,
   staleDecisions,
   tablesUnder,
@@ -91,6 +92,19 @@ describe('programRegion', () => {
   it('ends at the first subcommand, whose options are not the program’s', () => {
     expect(declaredOptions(programRegion(CLAUDE_PROGRAM)).has('--json')).toBe(false);
     expect(declaredOptions(CLAUDE_PROGRAM).has('--json')).toBe(true);
+  });
+});
+
+describe('openaiShutdowns', () => {
+  const page = [
+    '| Shutdown date | Model | Status | Replacement |',
+    '| --- | --- | --- | --- |',
+    '| **Apr 1, 2027** | <a id="x"></a>`gpt-5.1`, `gpt-5.1-2025-11-13` | Deprecated | `gpt-6.2-sol` |',
+    '| **Dec 11, 2026** | `o3`, `o3-2025-04-16` | `gpt-6.2-sol` | Jun 11, 2026 |',
+  ].join('\n');
+  it('names the models dated up to now, and neither later ones nor replacements', () => {
+    expect([...openaiShutdowns(page, new Date('2026-12-27'))]).toEqual(['o3', 'o3-2025-04-16']);
+    expect(openaiShutdowns('# moved', new Date('2026-12-27')).size).toBe(0);
   });
 });
 

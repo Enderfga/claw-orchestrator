@@ -84,6 +84,7 @@ import {
   helpScanProblem,
   money,
   nativeModeRegressions,
+  openaiShutdowns,
   openaiStandardPrices,
   opencodeListingEnv,
   programRegion,
@@ -1793,6 +1794,8 @@ interface RegistryReport {
   unregistered: string[];
   /** Registered models of the vendors read whose price no published row gave: retired, or a row this check missed. */
   unmatched: string[];
+  /** Offered by the registry, past its shutdown date at OpenAI. */
+  shutDown: string[];
   notes: string[];
 }
 
@@ -1990,6 +1993,13 @@ async function sweepRegistry(codexBin: string, claudeBin: string): Promise<Regis
     .data.map((m) => m.id)
     .filter((id) => /^(?:gpt-|o\d|claude-|grok-)/.test(id) && !priced.has(id));
 
+  const deprecations = await fetchText('https://developers.openai.com/api/docs/deprecations.md');
+  const gone = openaiShutdowns(deprecations ?? '', new Date());
+  if (!gone.size) notes.push('openai shutdown dates NOT verified — the deprecations page gave none');
+  const shutDown = getModelList()
+    .data.map((m) => m.id)
+    .filter((id) => gone.has(id));
+
   // Only flag an unregistered model the engine can really select. A vendor
   // prices plenty this project can never reach, and a list that cries wolf is
   // the list nobody reads. `gpt-5.6-pro` and `gpt-5.6-cyber` were each left out
@@ -2082,7 +2092,7 @@ async function sweepRegistry(codexBin: string, claudeBin: string): Promise<Regis
     }
   }
 
-  return { checked, drift, unregistered, unmatched, notes };
+  return { checked, drift, unregistered, unmatched, shutDown, notes };
 }
 
 // ─── Main ───────────────────────────────────────────────────────────────────
@@ -2171,6 +2181,8 @@ async function main(): Promise<void> {
   // A model an engine can select with no price of its own is priced at a fallback rate on every turn that runs on it:
   // a pricing error, not a note to judge later (Gemini Helium and a dozen of the unified Grok CLI's models went a
   // week as an info line nobody read).
+  if (registry.shutDown.length)
+    regressions.push(`registry: offered past its shutdown date at OpenAI: ${registry.shutDown.join(' ')}`);
   if (registry.unregistered.length)
     regressions.push(
       `registry: unregistered but selectable (priced at a fallback rate): ${registry.unregistered.join(' ')}`,

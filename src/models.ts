@@ -438,12 +438,14 @@ const MODELS: ModelDef[] = [
   // understating its cost by 2x until the sweep started diffing this file
   // against the published table. Read the Standard table, not whichever one the
   // eye lands on.
+  // Past their shutdown date at OpenAI: not offered, priced for the turns already on record.
   {
     id: 'o3',
     engine: 'codex',
     provider: 'openai',
     pricing: { input: 2, output: 8, cached: 0.5 },
     contextWindow: 200_000,
+    listed: false,
   },
   {
     id: 'o4-mini',
@@ -451,6 +453,7 @@ const MODELS: ModelDef[] = [
     provider: 'openai',
     pricing: { input: 1.1, output: 4.4, cached: 0.275 },
     contextWindow: 200_000,
+    listed: false,
   },
   {
     id: 'codex-mini-latest',
@@ -458,6 +461,7 @@ const MODELS: ModelDef[] = [
     provider: 'openai',
     pricing: { input: 1.5, output: 6 },
     contextWindow: 200_000,
+    listed: false,
   },
 
   // ── Google Gemini 3.x ──────────────────────────────────────────────────

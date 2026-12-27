@@ -367,6 +367,16 @@ describe('the 5.6 models', () => {
   });
 });
 
+describe('models past their shutdown date at OpenAI', () => {
+  it('are not offered, and keep their price for the turns on record', () => {
+    const offered = getModelList().data.map((m) => m.id);
+    for (const id of ['o3', 'o4-mini', 'codex-mini-latest']) {
+      expect(offered).not.toContain(id);
+      expect(lookupModel(id)!.pricing.input).toBeGreaterThan(0);
+    }
+  });
+});
+
 describe('claude-haiku-5-5', () => {
   it('takes the haiku alias, at the published base tier', () => {
     expect(resolveAlias('haiku')).toBe('claude-haiku-5-5');

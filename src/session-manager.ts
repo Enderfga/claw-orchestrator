@@ -11028,7 +11028,6 @@ export class SessionManager {
         // was not, which meant an ultrareview could still write through its
         // final pass.
         synthesisPermissionMode: 'plan',
-        maxTurnsPerAgent: 20,
         timeoutMs: maxMinutes * 60 * 1000,
       }),
       { runId, cwd },
