@@ -762,6 +762,9 @@ export class PersistentCodexSession extends BaseOneShotSession {
           settled = true;
           killEngineTree(proc);
           takeLastMessage();
+          // Now, from the rollout: the send's caller reads the session's spend as it fails, and may stop it. The
+          // process's end reads it once more, for what it wrote last.
+          account();
           reject(new Error('Timeout waiting for Codex response'));
         }
       }, timeout);

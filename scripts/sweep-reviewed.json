@@ -844,6 +844,7 @@
       "multi-model-review": "support: passthrough; its AskQuestion step is auto-skipped headless. Same worktree and wait caveats as best-of-n.",
       "new-repo": "support: builtin skill, passthrough (pushes to a Cursor-hosted repo when asked).",
       "origin": "support: builtin skill, passthrough.",
+      "origin-ci": "support: builtin skill, passthrough.",
       "rename-chat": "support: builtin skill, passthrough.",
       "sdk": "support: builtin skill, passthrough.",
       "share": "support: builtin skill, passthrough (creates a Cursor-hosted repo when asked).",

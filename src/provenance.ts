@@ -23,11 +23,20 @@ import type { EngineType, ISession, SessionConfig } from './types.js';
 /** How long one `--version` may take. */
 const VERSION_READ_TIMEOUT_MS = 15_000;
 
-/** This package's version, from its package.json; `unknown` when it cannot be read. */
+/**
+ * The version of this code: what the build wrote beside it (`dist/version.json`), else, from source, the package.json
+ * above it; `unknown` when neither can be read. A linked checkout whose package.json has moved on while its `dist` has
+ * not still runs, and names, the version that was built.
+ */
 function readClawoVersion(): string {
   let version = 'unknown';
   try {
     let dir = path.dirname(fileURLToPath(import.meta.url));
+    const built = path.join(dir, '..', 'version.json');
+    if (path.basename(dir) === 'src' && fs.existsSync(built)) {
+      const { version: v } = JSON.parse(fs.readFileSync(built, 'utf8')) as { version?: unknown };
+      if (typeof v === 'string' && v) return v;
+    }
     for (let i = 0; i < 6; i++) {
       const file = path.join(dir, 'package.json');
       if (fs.existsSync(file)) {

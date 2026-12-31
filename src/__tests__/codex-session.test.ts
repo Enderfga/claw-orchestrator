@@ -757,6 +757,24 @@ describe('PersistentCodexSession', () => {
   // fraction of codex's number or it reads ~4x low and the auto-compaction gate
   // stays under its threshold right up to a hard context-window failure.
   // Codex does not put it on the JSON stream, only in the thread's rollout file.
+  it('has counted what a timed-out turn spent by the time its send fails', async () => {
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp', model: 'gpt-5.5' });
+    await session.start();
+    const p = session.send('hi', { waitForComplete: true, timeout: 40 });
+    mockProc.stdout.push(JSON.stringify({ type: 'thread.started', thread_id: 'thread-late' }) + '\n');
+    writeRollout('thread-late', [rolloutTotal(200_000, 150_000, 4_000)]);
+    // The process has not ended yet: the caller that catches this reads the spend, and may stop the session.
+    await expect(p).rejects.toThrow('Timeout waiting for Codex response');
+    const spent = session.getStats();
+    expect(spent.tokensOut).toBe(4_000);
+    expect(spent.costUsd).toBeGreaterThan(0);
+    // Its end finds the same totals, and does not count them again.
+    mockProc.stdout.push(null);
+    mockProc.emit('close', null);
+    expect(session.getStats()).toMatchObject({ tokensOut: 4_000, costUsd: spent.costUsd });
+    session.stop();
+  });
+
   it('measures contextPercent against codex reported window, not the registry', async () => {
     writeRollout('thread-win', [
       JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', model_context_window: 258_400 } }),

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.16.3] - 2026-12-31
+
+### Fixed
+
+- A Codex turn that times out is recorded with what it spent. The spend was read only once its process had ended, after
+  the turn's ledger row, and the cost of its run and cap, had been written with $0.
+- The version in `/health`, `sessions_overview` and the run ledger is that of the build that runs. A linked checkout
+  that was updated and restarted without `npm run build` named the new version while it ran the old code.
+
 ## [8.16.2] - 2026-12-27
 
 ### Changed

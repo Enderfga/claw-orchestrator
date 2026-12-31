@@ -4,7 +4,7 @@
 // rather than reading package.json#main, so this shim lets the same package
 // satisfy both Node module resolution (via package.json#main) and OpenClaw.
 // See https://github.com/Enderfga/claw-orchestrator/issues/57
-import { writeFileSync, existsSync, mkdirSync, copyFileSync, readdirSync, statSync, chmodSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync, readdirSync, statSync, chmodSync } from 'node:fs';
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,6 +18,10 @@ if (!existsSync(resolve(dist, 'src', 'index.js'))) {
 
 writeFileSync(resolve(dist, 'index.js'), "export * from './src/index.js';\n");
 writeFileSync(resolve(dist, 'index.d.ts'), "export * from './src/index.js';\n");
+
+// The version this dist was built from, which a linked checkout's package.json may since have left behind.
+const { version } = JSON.parse(readFileSync(resolve(here, '..', 'package.json'), 'utf8'));
+writeFileSync(resolve(dist, 'version.json'), `${JSON.stringify({ version })}\n`);
 
 // Copy non-TS dashboard assets (HTML/CSS/JS lives in src/dashboard/) into the
 // dist tree so embedded-server can resolveConfigPath-style serve them.

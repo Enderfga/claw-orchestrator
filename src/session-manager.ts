@@ -22,26 +22,6 @@ import {
 } from './engine-spawn.js';
 
 import * as http from 'node:http';
-import { createRequire } from 'node:module';
-
-const _require = createRequire(import.meta.url);
-function getPluginVersion(): string {
-  try {
-    // Walk up from this file to find package.json
-    let dir = path.dirname(_require.resolve('./session-manager.js').replace('/dist/', '/'));
-    for (let i = 0; i < 5; i++) {
-      const pkgPath = path.join(dir, 'package.json');
-      if (fs.existsSync(pkgPath)) {
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
-        if (pkg.version) return pkg.version;
-      }
-      dir = path.dirname(dir);
-    }
-  } catch {
-    /* ignore */
-  }
-  return 'unknown';
-}
 
 // ─── Persistence ─────────────────────────────────────────────────────────────
 
@@ -268,7 +248,13 @@ import {
   compactionSummaryPrompt,
   withPlanInstruction,
 } from './capability-fallbacks.js';
-import { engineVersionNow, readEngineVersion, versionCommandOf, type EngineVersionRead } from './provenance.js';
+import {
+  clawoVersion,
+  engineVersionNow,
+  readEngineVersion,
+  versionCommandOf,
+  type EngineVersionRead,
+} from './provenance.js';
 import { describeCapabilities, probeEngineCapabilities, type EngineCapabilities } from './engine-capabilities.js';
 
 /**
@@ -8696,7 +8682,7 @@ export class SessionManager {
 
     return {
       ok: true,
-      version: getPluginVersion(),
+      version: clawoVersion(),
       sessions: this.sessions.size,
       sessionNames: Array.from(this.sessions.keys()),
       uptime: process.uptime(),
@@ -8705,9 +8691,9 @@ export class SessionManager {
     };
   }
 
-  /** Return plugin version from package.json */
+  /** The version of the code this process runs. */
   getVersion(): string {
-    return getPluginVersion();
+    return clawoVersion();
   }
 
   // ─── Shutdown ──────────────────────────────────────────────────────────

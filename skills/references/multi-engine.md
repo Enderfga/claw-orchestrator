@@ -473,7 +473,7 @@ await manager.codexGoal('codex-goal-task', { action: 'set', objective: 'build a 
 
 Wraps Google's **Antigravity CLI** (`agy`) — the successor to Gemini CLI (consumer
 Gemini CLI tiers stopped serving 2026-06-18). Each `send()` spawns a new process
-in print mode, with the message as the `-p` argument. Tested with `agy` **1.6.4**.
+in print mode, with the message as the `-p` argument. Tested with `agy` **1.6.7**.
 
 - One-shot execution per message (no persistent subprocess)
 - Images sent with a message (`session_send` `images`) are refused: `agy -p` takes none. Run the session on the `agy-acp` preset (`engine: 'acp'`), which takes them ([ACP agents](#acp-agents-engine-acp)).
@@ -842,7 +842,7 @@ await manager.startSession({
 Wraps xAI's **Grok Build** CLI. Each `send()` spawns `grok -p --output-format streaming-json` with
 the message on stdin, which prints one JSON object per line and exits: the reply as `text` pieces, a
 `usage` event per request, tool calls, and an `end` event with the rest. Tested with `grok`
-**2.0.25** (the unified build) and **1.0.104** (the stock build). Since 2026-11-30 Grok Build is also the
+**2.0.31** (the unified build) and **1.0.104** (the stock build). Since 2026-11-30 Grok Build is also the
 name of the former Cursor desktop app, and this CLI is its terminal product.
 
 - **Two builds, one wrapper.** The stock Grok CLI (`grok 1.0.x`) signs in with an xAI account. The unified
@@ -1102,7 +1102,7 @@ await manager.startSession({
 Wraps the [Cursor Agent](https://cursor.com/cli) CLI in print mode. Each `send()` spawns
 `cursor-agent -p … --trust --output-format stream-json --stream-partial-output --model <id>`, with the
 message on stdin.
-Tested with `cursor-agent` **2026.12.23**.
+Tested with `cursor-agent` **2026.12.29**.
 
 - **Cursor is now Grok Build** (2026-11-30): the desktop app was renamed, and the CLI is still
   `cursor-agent`, installed from `cursor.com/install`. The Cursor CLI can switch its commands to the unified
@@ -1263,7 +1263,7 @@ await manager.startSession({
 
 ### OpenCode (`engine: 'opencode'`)
 
-Wraps the [OpenCode](https://github.com/anomalyco/opencode) CLI with `run --format json`. Each `send()` spawns a new `run` process; on OpenCode 2 it is a client of a server the session holds (see [OpenCode 2](#opencode-2)). Tested with `opencode` **1.19.6** and OpenCode 2 **2.6.7**; the session reads `opencode --version` once at start and drives either line.
+Wraps the [OpenCode](https://github.com/anomalyco/opencode) CLI with `run --format json`. Each `send()` spawns a new `run` process; on OpenCode 2 it is a client of a server the session holds (see [OpenCode 2](#opencode-2)). Tested with `opencode` **1.19.6** and OpenCode 2 **2.7.0**; the session reads `opencode --version` once at start and drives either line.
 
 - Conversation continuity: the session id from the event envelope is captured and passed back as `--session <id>` on later sends, so the model sees prior turns. `--continue` is deliberately not used: it means "the last session on this machine", which collides between concurrent sessions.
 - NDJSON event stream with envelope `{ type, timestamp, sessionID, ... }`
