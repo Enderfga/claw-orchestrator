@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.16.4] - 2027-01-01
+
 ### Fixed
 
 - `fanout_status` has the results of a fan-out started with `clawo fanout` or the `fanout` template. It looked for the
