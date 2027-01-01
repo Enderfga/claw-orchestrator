@@ -206,6 +206,15 @@ const MODELS: ModelDef[] = [
     pricing: { input: 3, output: 15, cached: 0.3 },
     contextWindow: 200_000,
   },
+  // Retired at Anthropic; the unified Grok CLI lists it on a Cursor account and reports no cost.
+  {
+    id: 'claude-sonnet-4',
+    engine: 'claude',
+    provider: 'anthropic',
+    pricing: { input: 3, output: 15, cached: 0.3 },
+    listed: false,
+    contextWindow: 200_000,
+  },
   {
     id: 'claude-opus-4-5',
     engine: 'claude',
@@ -660,6 +669,15 @@ const MODELS: ModelDef[] = [
   // a non-issue — $2/$0.50/$6 below a 200K prompt and $4/$1/$12 at or above it,
   // charged across the whole request. We register the base tier, as with every
   // other long-context tier in this file; the engine bills the right one itself.
+  // Grok 5 Beta, for the accounts xAI gave access: half its list price during the beta, which is what a turn
+  // costs now, and double from a 256K prompt. `grok` stays on the model every account has.
+  {
+    id: 'grok-5-beta',
+    engine: 'grok',
+    provider: 'xai',
+    pricing: { input: 1, output: 3, cached: 0.1 },
+    contextWindow: 576_000,
+  },
   // Verified against docs.x.ai/docs/models.md and `grok models`: 1.0.67 made
   // grok-4.7 the default and only selectable model, at grok-4.6's prices.
   {

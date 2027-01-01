@@ -870,7 +870,8 @@ name of the former Cursor desktop app, and this CLI is its terminal product.
 - **Cost comes from the engine, not from the price table.** The `end` event carries
   `total_cost_usd`, and the wrapper writes it straight into the session's spend, so the run ledger
   and the `maxBudgetUsd` gate both read what xAI charged. Other engines multiply tokens by a rate in
-  `models.ts`. `grok-4.7` (grok's default since 1.0.67), `grok-4.6` and `grok-4.5` are still registered,
+  `models.ts`. `grok-5-beta` (for accounts xAI gave beta access; name it with `model`), `grok-4.7` (grok's
+  default since 1.0.67), `grok-4.6` and `grok-4.5` are still registered,
   for their context window and an indicative breakdown; with no `model` set, the session is labelled with
   the model grok reports under `modelUsage`. The unified build on a Cursor account reports no cost at
   all (no `total_cost_usd`, no `costUsdTicks` in `grok usage <id>`): its turns are priced from the tokens

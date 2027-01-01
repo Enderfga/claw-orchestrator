@@ -1792,6 +1792,8 @@ interface RegistryReport {
   drift: RegistryDrift[];
   /** Priced by the vendor and selectable by the engine binary, but unregistered. */
   unregistered: string[];
+  /** Priced by xAI and unregistered, and not offered to this account: a beta some accounts have, or a model left out. */
+  notOffered: string[];
   /** Registered models of the vendors read whose price no published row gave: retired, or a row this check missed. */
   unmatched: string[];
   /** Offered by the registry, past its shutdown date at OpenAI. */
@@ -2035,6 +2037,12 @@ async function sweepRegistry(codexBin: string, claudeBin: string): Promise<Regis
     .map((p) => p.id)
     .sort();
 
+  // xAI opens a model to some accounts first. This one's list does not show it, so it is only named: Grok 5 Beta
+  // was priced at the fallback rate for those who had it, and this check said nothing.
+  const notOffered = published
+    .filter((p) => p.id.startsWith('grok-') && !selectable(p) && !registered(p.id))
+    .map((p) => p.id);
+
   // The unified Grok CLI reports no cost: each turn is priced from this registry by the model it ran on, through
   // `cursorPricingModel` (an `auto…` router at Composer 2.5's rate). So every model it lists needs a price of its own,
   // whoever publishes it — Muse Spark, Gemini Helium, Kimi and GLM were all priced at Composer 2.5's rate for weeks,
@@ -2092,7 +2100,7 @@ async function sweepRegistry(codexBin: string, claudeBin: string): Promise<Regis
     }
   }
 
-  return { checked, drift, unregistered, unmatched, shutDown, notes };
+  return { checked, drift, unregistered, notOffered, unmatched, shutDown, notes };
 }
 
 // ─── Main ───────────────────────────────────────────────────────────────────
@@ -2223,6 +2231,8 @@ async function main(): Promise<void> {
       console.log(
         `registered but on no published price table read (retired, or a row missed): ${registry.unmatched.join(' ')}`,
       );
+    if (registry.notOffered.length)
+      console.log(`published by xAI, not registered, not offered to this account: ${registry.notOffered.join(' ')}`);
     if (registry.unregistered.length)
       console.log(
         `\nunregistered but selectable by an engine (priced at a fallback rate): ${registry.unregistered.join(' ')}`,

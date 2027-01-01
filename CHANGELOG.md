@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [8.16.4] - 2027-01-01
 
+### Added
+
+- `grok-5-beta` is registered, at its beta price ($1 in, $0.10 cached, $3 out per million tokens) and with its
+  576,000-token context. xAI offers it to selected accounts; the `grok` alias stays on Grok 4.7.
+- `claude-sonnet-4`, which the unified Grok CLI lists again, is priced at its own rate there.
+
 ### Fixed
 
 - `fanout_status` has the results of a fan-out started with `clawo fanout` or the `fanout` template. It looked for the

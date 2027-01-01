@@ -20,6 +20,7 @@ import {
   estimateTokens,
   getAliases,
 } from '../models.js';
+import { cursorPricingModel } from '../cursor-models.js';
 
 beforeEach(() => {
   _resetPricingOverrides();
@@ -713,5 +714,14 @@ describe('pricing a model the registry does not know', () => {
       _resetPricingOverrides();
       warn.mockRestore();
     }
+  });
+});
+
+describe('Grok 5 Beta', () => {
+  it('has its own price and window under grok’s id and a Cursor account’s effort-suffixed one', () => {
+    expect(getModelPricing('grok-5-beta')).toMatchObject({ input: 1, output: 3, cached: 0.1 });
+    expect(getContextWindow('grok-5-beta')).toBe(576_000);
+    expect(cursorPricingModel('grok-5-beta-high-fast')).toBe('grok-5-beta');
+    expect(resolveAlias('grok')).toBe('grok-4.7');
   });
 });
