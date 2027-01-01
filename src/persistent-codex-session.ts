@@ -61,6 +61,7 @@ import type {
 import { AUX_TIMEOUT_MS, SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
 import type { NativeModes } from './modes.js';
+import { isAtLeast } from './provenance.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { withPlanInstruction } from './capability-fallbacks.js';
 import { codexConfigArgs, codexFeatureArgs } from './codex-config.js';
@@ -200,6 +201,11 @@ interface ThreadJob {
  * the thread's saved policy, so a thread clawo resumes keeps it.
  */
 export const CODEX_EXEC_NO_APPROVALS: readonly string[] = ['-c', 'approval_policy="never"'];
+
+/** Effort as a config override, which every Codex and its app-server take. */
+function effortOverride(effort: string | undefined): string[] {
+  return effort ? ['-c', `model_reasoning_effort=${effort}`] : [];
+}
 
 /**
  * The modes Codex runs itself (`src/modes.ts`): a review is the app-server's
@@ -618,7 +624,9 @@ export class PersistentCodexSession extends BaseOneShotSession {
     // A model or effort given for this send only: the next process goes back to the session's.
     const model = turn.model ?? this.options.model;
     if (model) args.push('--model', model);
-    args.push(...this._reasoningEffortArgs(turn.effort));
+    const effort = codexReasoningEffort(turn.effort ?? this.options.effort);
+    // Codex 0.180 has a flag of its own and calls the config override deprecated; an older one knows only the override.
+    if (effort) args.push(...(isAtLeast(this.engineBin, 0, 180) ? ['--effort', effort] : effortOverride(effort)));
     // The caller's config overrides and feature switches, on every turn: like
     // the sandbox, nothing says a resumed thread keeps them. Keys the wrapper
     // sets itself were refused in start(). The session's MCP servers go first,
@@ -662,16 +670,6 @@ export class PersistentCodexSession extends BaseOneShotSession {
     // and mis-split one with an unbalanced quote; stdin carries it unchanged.
     args.push('-');
     return args;
-  }
-
-  /**
-   * Map the engine-agnostic `effort` to Codex's reasoning-effort config override
-   * (`-c model_reasoning_effort=<level>`), which both `exec` and `exec resume`
-   * accept.
-   */
-  private _reasoningEffortArgs(effort?: EffortLevel): string[] {
-    const e = codexReasoningEffort(effort ?? this.options.effort);
-    return e ? ['-c', `model_reasoning_effort=${e}`] : [];
   }
 
   /**
@@ -1332,7 +1330,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
         ...mcp.args,
         ...codexConfigArgs(this.options.codexConfig),
         ...codexFeatureArgs(this.options.codexFeatures),
-        ...this._reasoningEffortArgs(),
+        ...effortOverride(codexReasoningEffort(this.options.effort)),
       ],
     };
   }

@@ -18,6 +18,7 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
 }));
 
 const { PersistentCodexSession } = await import('../persistent-codex-session.js');
+const { noteEngineVersion } = await import('../provenance.js');
 const { PLAN_INSTRUCTION, withPlanInstruction } = await import('../capability-fallbacks.js');
 
 const codexHome = mkdtempSync(join(tmpdir(), 'clawo-codex-exec-cap-'));
@@ -204,6 +205,33 @@ describe('codex exec — per-send model, effort and plan', () => {
     expect(args2[args2.indexOf('--model') + 1]).toBe('gpt-5.5');
     expect(args2).toContain('model_reasoning_effort=high');
     expect(session.getStats().costUsd - miniCost).toBeGreaterThan(miniCost);
+  });
+
+  it.each([
+    ['0.180.0', ['--effort', 'high']],
+    ['0.179.2', ['-c', 'model_reasoning_effort=high']],
+  ])('gives codex %s its effort as %j', async (version, expected) => {
+    const dir = mkdtempSync(join(tmpdir(), 'clawo-codex-bin-'));
+    const bin = join(dir, 'codex');
+    writeFileSync(bin, `#!/bin/sh\necho "codex-cli ${version}"\n`, { mode: 0o755 });
+    vi.stubEnv('CODEX_BIN', bin);
+    try {
+      expect(await noteEngineVersion(bin, 'codex')).toBe(version);
+      const proc = execProc();
+      mockSpawn.mockReturnValueOnce(proc);
+      const session = new PersistentCodexSession({ name: 't', cwd: '/tmp', effort: 'high' });
+      await session.start();
+      const sent = session.send('a', { waitForComplete: true });
+      setTimeout(() => finishTurn(proc, 'th-v', 1_000), 5);
+      await sent;
+      const args = mockSpawn.mock.calls.at(-1)![1] as string[];
+      const i = args.indexOf(expected[1]);
+      expect(args.slice(i - 1, i + 1)).toEqual(expected);
+      expect(args.filter((x) => /effort/.test(x))).toHaveLength(1);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('prefixes a plan send, and takes /plan and a skill as turnCommand', async () => {

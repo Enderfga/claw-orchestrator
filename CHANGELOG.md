@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- On Codex 0.180 and later a session's effort goes in as `--effort`. Codex calls the config override it replaces
+  deprecated; an older Codex is still given that one.
+
 ## [8.16.3] - 2026-12-31
 
 ### Fixed

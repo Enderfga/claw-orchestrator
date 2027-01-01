@@ -174,6 +174,14 @@ export function engineVersionNow(read: EngineVersionRead, engine?: EngineType): 
   return read.file === executableFile(read.command) ? read : readVersion(read.command, engine);
 }
 
+/** Whether `command`, as installed now, is known to be at least `major.minor`; false while its version is not read. */
+export function isAtLeast(command: string, major: number, minor: number): boolean {
+  const last = versions.get(command);
+  if (!last?.value || last.file !== executableFile(command)) return false;
+  const [a, b] = last.value.split('.').map(Number);
+  return a > major || (a === major && b >= minor);
+}
+
 /** The version read last for `engine` in this process, whichever executable it came from. */
 export function knownVersionOfEngine(engine: string): string | undefined {
   return byEngine.get(engine as EngineType);

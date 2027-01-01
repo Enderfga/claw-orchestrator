@@ -201,7 +201,7 @@
       "--dangerously-bypass-approvals-and-sandbox": "skip: duplicates sandboxMode danger-full-access; exec never asks for approval",
       "--dangerously-bypass-hook-trust": "skip: runs repo hooks without persisted trust",
       "--disable": "covered: codexFeatures.disable via codexFeatureArgs (src/codex-config.ts)",
-      "--effort": "covered: -c model_reasoning_effort (effort)",
+      "--effort": "support: effort (0.180+; -c model_reasoning_effort before)",
       "--enable": "covered: codexFeatures.enable via codexFeatureArgs (src/codex-config.ts)",
       "--env": "skip: the saved Codex Cloud environment for --cloud",
       "--ignore-rules": "supported: ignoreRules",
