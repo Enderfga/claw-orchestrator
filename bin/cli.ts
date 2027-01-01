@@ -2125,7 +2125,11 @@ addAgentFlags(
   const runId = await startWorkflow(spec, cwd, buildContract(opts.check, opts.contract, undefined, opts), opts);
   if (!runId || !opts.wait || opts.json) return;
   const s = await runState(runId);
-  type FanoutData = { results?: Array<{ agent: string; outputFile?: string }>; synthesisFile?: string };
+  type FanoutData = {
+    results?: Array<{ agent: string; ok?: boolean; error?: string; outputFile?: string }>;
+    synthesisFile?: string;
+    synthesisError?: string;
+  };
   const node = (s.run as { nodes?: Record<string, { output?: string; data?: FanoutData }> } | undefined)?.nodes?.fanout;
   if (node?.output) console.log(`\n${node.output}`);
   // Each answer whole, as a file: the printed text is the same, but a caller reads one report at a time there.
@@ -2134,6 +2138,12 @@ addAgentFlags(
     ...(node?.data?.synthesisFile ? [`  synthesis: ${node.data.synthesisFile}`] : []),
   ];
   if (files.length) console.log(`\nSaved:\n${files.join('\n')}`);
+  // The run completes on the answers it has, so what is missing from it is said here.
+  const missing = [
+    ...(node?.data?.results ?? []).filter((r) => r.ok === false).map((r) => [r.agent, r.error] as const),
+    ...(node?.data?.synthesisError ? [['synthesis', node.data.synthesisError] as const] : []),
+  ];
+  for (const [who, why] of missing) console.error(`\n${who} failed: ${why ?? 'no reason given'}`);
 });
 
 // ─── swarm ───────────────────────────────────────────────────────────────────

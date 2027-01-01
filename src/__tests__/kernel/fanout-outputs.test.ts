@@ -9,8 +9,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { RunKernel } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
+import { fanoutWorkflow } from '../../kernel/templates/index.js';
 import { runDir } from '../../kernel/store.js';
-import { toFanoutSession } from '../../kernel/projections.js';
+import { fanoutNodeId, toFanoutSession } from '../../kernel/projections.js';
 
 describe('fan-out output files', () => {
   it('writes outputs/<agent>.md and outputs/synthesis.md, failures included, and names them in the results', async () => {
@@ -79,6 +80,31 @@ describe('fan-out output files', () => {
       expect(fan.synthesisFile).toBe(path.join(dir, 'synthesis.md'));
       expect(fan.synthesis).toBe('merged view\n\n**DONE: merged**\n\nall three agree');
       expect(fs.readFileSync(fan.synthesisFile!, 'utf8')).toBe(fan.synthesis);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('has the results of a run of the fanout template, whose node is not called main', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-fanout-tpl-'));
+    const manager = {
+      startSession: async (config: { name?: string }) => ({ name: config.name }) as never,
+      sendMessage: async (name: string) => {
+        if (name.includes('synth')) throw new Error('refused');
+        return { output: 'an answer', events: [] } as never;
+      },
+      async stopSession() {},
+    };
+    const kernel = registerDefaultExecutors(new RunKernel({ manager: manager as never, nodeTimeoutMs: 20_000 }));
+    try {
+      const agents = ['claude', 'codex'].map((name) => ({ name, engine: name })) as never;
+      const run = await kernel.start(fanoutWorkflow({ task: 'look', cwd: tmp, agents, synthesize: true }));
+      const done = (await kernel.wait(run.runId))!;
+      expect(fanoutNodeId(done)).toBe('fanout');
+      const fan = toFanoutSession(done);
+      expect(fan).toMatchObject({ status: 'done', task: 'look', agentCount: 2 });
+      expect(fan.results.map((r) => r.output)).toEqual(['an answer', 'an answer']);
+      expect(fan.synthesisError).toContain('refused');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

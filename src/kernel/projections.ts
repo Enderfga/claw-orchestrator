@@ -236,22 +236,24 @@ function suspension(record: RunRecord): { suspended?: { at: string; reason: stri
 }
 
 /**
- * The id of a run's council node. `council_start` names it `main`, the
- * `council` template `council`, and a spec of its own anything: the node the
- * run is on when that is a council, else the council that started last, else
- * the first council in the spec. Undefined for a run with no council node.
+ * The id of a run's node of `kind`. `council_start` and `fanout_start` name theirs `main`, the templates
+ * `council` and `fanout`, and a spec of its own anything: the node the run is on when that is of the kind,
+ * else the one that started last, else the first in the spec. Undefined for a run with no such node.
  */
-export function councilNodeId(record: RunRecord): string | undefined {
-  const councils = (record.spec?.nodes ?? []).filter((n) => n.kind === 'council');
-  if (councils.length === 0) return undefined;
-  if (record.currentNode && councils.some((n) => n.id === record.currentNode)) return record.currentNode;
+function nodeIdOfKind(record: RunRecord, kind: 'council' | 'fanout'): string | undefined {
+  const nodes = (record.spec?.nodes ?? []).filter((n) => n.kind === kind);
+  if (nodes.length === 0) return undefined;
+  if (record.currentNode && nodes.some((n) => n.id === record.currentNode)) return record.currentNode;
   let latest: { id: string; at: string } | undefined;
-  for (const n of councils) {
+  for (const n of nodes) {
     const at = record.nodes?.[n.id]?.startedAt;
     if (at && (!latest || at > latest.at)) latest = { id: n.id, at };
   }
-  return latest?.id ?? councils[0].id;
+  return latest?.id ?? nodes[0].id;
 }
+
+export const councilNodeId = (record: RunRecord): string | undefined => nodeIdOfKind(record, 'council');
+export const fanoutNodeId = (record: RunRecord): string | undefined => nodeIdOfKind(record, 'fanout');
 
 export function toCouncilSession(record: RunRecord): CouncilSession {
   const id = councilNodeId(record) ?? LEGACY_NODE;
@@ -296,8 +298,9 @@ export interface FanoutNodeData {
 }
 
 export function toFanoutSession(record: RunRecord): FanoutSession {
-  const data = node(record)?.data as FanoutNodeData | undefined;
-  const declared = spec<{ prompt: string; agents: unknown[] }>(record);
+  const id = fanoutNodeId(record) ?? LEGACY_NODE;
+  const data = node(record, id)?.data as FanoutNodeData | undefined;
+  const declared = spec<{ prompt: string; agents: unknown[] }>(record, id);
   const status: FanoutSession['status'] =
     record.state === 'cancelled'
       ? 'aborted'

@@ -165,6 +165,7 @@ import {
   joinFindings,
   toCouncilSession,
   toFanoutSession,
+  fanoutNodeId,
   toUltraplanResult,
   toUltrareviewResult,
   type FanoutNodeData,
@@ -10569,9 +10570,10 @@ export class SessionManager {
   }
 
   fanoutAbort(id: string): void {
-    if (!loadRun(id)) throw new Error(`Fanout '${id}' not found`);
+    const record = loadRun(id);
+    if (!record) throw new Error(`Fanout '${id}' not found`);
     this.kernel.cancel(id);
-    this.kernel.handle<Fanout>(id, LEGACY_NODE)?.abort();
+    this.kernel.handle<Fanout>(id, fanoutNodeId(record) ?? LEGACY_NODE)?.abort();
   }
 
   // ─── Messages (cross-session) — on the standing forum, through Messaging ────

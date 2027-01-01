@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `fanout_status` has the results of a fan-out started with `clawo fanout` or the `fanout` template. It looked for the
+  node name `fanout_start` uses, and answered `done` with no agents and no results; `fanout_abort` looked for the same.
+- `clawo fanout --wait` names each agent that failed and a synthesis that failed, with the reason. The run completes on
+  the answers it has, and nothing said that the synthesis was missing.
+
 ### Changed
 
 - On Codex 0.180 and later a session's effort goes in as `--effort`. Codex calls the config override it replaces

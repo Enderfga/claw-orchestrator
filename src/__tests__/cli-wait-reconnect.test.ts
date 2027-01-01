@@ -100,6 +100,25 @@ function fanout(...flags: string[]): Promise<{ code: number | null; stdout: stri
 }
 
 describe('clawo … --wait', () => {
+  it('names what a completed fan-out is missing: a failed agent, a failed synthesis', async () => {
+    lasts = 0;
+    node = {
+      output: '## codex\n\nfine',
+      data: {
+        results: [
+          { agent: 'codex', ok: true },
+          { agent: 'agy', ok: false, error: 'refused' },
+        ],
+        synthesisError: 'the synthesis was refused',
+      },
+    };
+    const result = await fanout('--synthesize');
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain('agy failed: refused');
+    expect(result.stderr).toContain('synthesis failed: the synthesis was refused');
+    expect(result.stderr).not.toContain('codex failed');
+  }, 60_000);
+
   it('keeps following a run whose event stream ends before it does, and exits with its verdict', async () => {
     const result = await fanout();
     expect(result.code).toBe(0);
